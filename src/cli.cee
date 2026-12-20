@@ -9,8 +9,8 @@ fn printUsage() {
                ceedocker engine start|stop|restart|status [--json]
                ceedocker doctor [--json]       check Apple container runtime & socket health
                ceedocker build [OPTIONS] [CONTEXT]  build an image via Apple container build
-        ceedocker compose [-f FILE] up|down|ps|logs  built-in Compose runner
-        ceedocker domains [routes|start|stop|status|serve|ca|dns-hint]  local *.ceedocker.local proxy
+        ceedocker compose [-f FILE] up|stop|restart|down|ps|logs  built-in Compose runner
+        ceedocker domains [routes|start|stop|status|serve|serve-https|ca|dns-hint]  local *.ceedocker.local proxy
         ceedocker setup [--use]         register docker context 'ceedocker'
                ceedocker ps [-a|--all]         list containers
                ceedocker inspect ID            inspect a container (JSON)

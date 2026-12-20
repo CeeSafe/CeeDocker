@@ -19,18 +19,23 @@
 struct ComposeService {
     name: String;
     image: String;
+    buildContext: String;
+    buildDockerfile: String;
     containerName: String;
     command: Vector<String>;
     workdir: String;
     ports: Vector<String>;
     volumes: Vector<String>;
     env: Vector<String>;
+    envFiles: Vector<String>;
+    dependsOn: Vector<String>;
     labels: Vector<LabelEntry>;
     networks: Vector<String>;
 }
 
 struct ComposeFile {
     project: String;
+    baseDir: String;
     services: Vector<ComposeService>;
     volumes: Vector<String>;
     networks: Vector<String>;
@@ -39,12 +44,16 @@ struct ComposeFile {
 fn emptyService(name: StringView) -> ComposeService => ComposeService {
     name: String.from(name)!,
     image: String.create(),
+    buildContext: String.create(),
+    buildDockerfile: String.create(),
     containerName: String.create(),
     command: Vector<String>.create(),
     workdir: String.create(),
     ports: Vector<String>.create(),
     volumes: Vector<String>.create(),
     env: Vector<String>.create(),
+    envFiles: Vector<String>.create(),
+    dependsOn: Vector<String>.create(),
     labels: Vector<LabelEntry>.create(),
     networks: Vector<String>.create(),
 };
@@ -187,9 +196,10 @@ fn inferProjectName(filePath: StringView) -> String {
     return sanitizeProjectName(baseNameOf(dir));
 }
 
-fn parseComposeYaml(project: StringView, yaml: StringView) -> ComposeFile {
+fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) -> ComposeFile {
     var cf = ComposeFile {
         project: String.from(project)!,
+        baseDir: String.from(baseDir)!,
         services: Vector<ComposeService>.create(),
         volumes: Vector<String>.create(),
         networks: Vector<String>.create(),
@@ -270,6 +280,10 @@ fn parseComposeYaml(project: StringView, yaml: StringView) -> ComposeFile {
                 cf.services[sidx].volumes.push(String.from(item)!)!;
             } else if (svcField.view() == "environment") {
                 cf.services[sidx].env.push(String.from(item)!)!;
+            } else if (svcField.view() == "env_file") {
+                cf.services[sidx].envFiles.push(String.from(item)!)!;
+            } else if (svcField.view() == "depends_on") {
+                cf.services[sidx].dependsOn.push(String.from(item)!)!;
             } else if (svcField.view() == "networks") {
                 cf.services[sidx].networks.push(String.from(item)!)!;
             } else if (svcField.view() == "labels") {
@@ -301,6 +315,18 @@ fn parseComposeYaml(project: StringView, yaml: StringView) -> ComposeFile {
                     cf.services[sidx].env.push(kv)!;
                     continue;
                 }
+                if (svcField.view() == "build" && indent > svcIndent + 2 && v.length > 0) {
+                    if (k == "context") {
+                        cf.services[sidx].buildContext = String.from(stripYamlQuotes(v))!;
+                    } else if (k == "dockerfile") {
+                        cf.services[sidx].buildDockerfile = String.from(stripYamlQuotes(v))!;
+                    }
+                    continue;
+                }
+                if (svcField.view() == "depends_on" && indent > svcIndent + 2 && trimmed.endsWith(":")) {
+                    cf.services[sidx].dependsOn.push(String.from(k)!)!;
+                    continue;
+                }
                 if (svcField.view() == "labels" && indent > svcIndent + 2 && v.length > 0) {
                     cf.services[sidx].labels.push(LabelEntry {
                         key: String.from(k)!,
@@ -313,6 +339,12 @@ fn parseComposeYaml(project: StringView, yaml: StringView) -> ComposeFile {
                 svcField = String.from(k)!;
                 if (k == "image" && v.length > 0) {
                     cf.services[sidx].image = String.from(stripYamlQuotes(v))!;
+                    svcField.clear();
+                } else if (k == "build" && v.length > 0) {
+                    cf.services[sidx].buildContext = String.from(stripYamlQuotes(v))!;
+                    svcField.clear();
+                } else if (k == "env_file" && v.length > 0) {
+                    cf.services[sidx].envFiles.push(String.from(stripYamlQuotes(v))!)!;
                     svcField.clear();
                 } else if (k == "container_name" && v.length > 0) {
                     cf.services[sidx].containerName = String.from(stripYamlQuotes(v))!;
@@ -369,6 +401,105 @@ fn defaultProjectNetwork(project: StringView) -> String {
     return out;
 }
 
+fn resolveRelativePath(baseDir: StringView, raw: StringView) -> String {
+    if (raw.startsWith("/")) {
+        return String.from(raw)!;
+    }
+    if (baseDir == "." || baseDir.length == 0) {
+        return String.from(raw)!;
+    }
+    return joinPath(baseDir, raw);
+}
+
+fn loadEnvFileEntries(baseDir: StringView, relPath: StringView, out: borrow mut Vector<String>) {
+    let full = resolveRelativePath(baseDir, relPath);
+    let text = match (readFileText(full.view())) {
+        Ok(s) => s,
+        Err(_) => {
+            Console.writeErrorLine($"ceedocker compose: warning: env_file not found: {full}");
+            return;
+        }
+    };
+    for (rawLine in text.view().split("\n")) {
+        let line = rawLine.trim();
+        if (line.length == 0 || line.startsWith("#")) {
+            continue;
+        }
+        if (line.indexOf("=").isSome()) {
+            out.push(String.from(line)!)!;
+        }
+    }
+}
+
+/// Topological startup order respecting `depends_on` (with cycle guard).
+fn composeStartOrder(cf: borrow ComposeFile) -> Vector<usize> {
+    var order = Vector<usize>.create();
+    var placed = Vector<bool>.create();
+    for (_ in 0..cf.services.length) {
+        placed.push(false)!;
+    }
+    var remaining = cf.services.length;
+    while (remaining > 0) {
+        var progressed = false;
+        for (i in 0..cf.services.length) {
+            if (placed[i]) {
+                continue;
+            }
+            var ready = true;
+            for (dep in cf.services[i].dependsOn.view()) {
+                for (j in 0..cf.services.length) {
+                    if (cf.services[j].name.view() == dep.view() && !placed[j]) {
+                        ready = false;
+                    }
+                }
+            }
+            if (ready) {
+                order.push(i)!;
+                placed[i] = true;
+                remaining -= 1;
+                progressed = true;
+            }
+        }
+        if (!progressed) {
+            // Cycle guard: append remaining services in declaration order
+            for (i in 0..cf.services.length) {
+                if (!placed[i]) {
+                    order.push(i)!;
+                    placed[i] = true;
+                    remaining -= 1;
+                }
+            }
+        }
+    }
+    return order;
+}
+
+fn buildComposeService(
+    backend: borrow AppleContainerBackend,
+    project: StringView,
+    baseDir: StringView,
+    svc: borrow ComposeService,
+    imageTag: StringView,
+) -> Result<void, BackendError> {
+    let ctx = resolveRelativePath(baseDir, svc.buildContext.view());
+    var bArgs = Vector<StringView>.create();
+    bArgs.push("-t")!;
+    bArgs.push(imageTag)!;
+    var dfPath = String.create();
+    if (svc.buildDockerfile.length > 0) {
+        dfPath = resolveRelativePath(ctx.view(), svc.buildDockerfile.view());
+        bArgs.push("-f")!;
+        bArgs.push(dfPath.view())!;
+    }
+    bArgs.push(ctx.view())!;
+    Console.writeLine($"[+] Building {imageTag} from {ctx}");
+    let rc = backend.buildImageStreaming(bArgs)?;
+    if (rc != 0) {
+        return Err(BackendError.of(BackendErrorKind.CommandFailed, "image build failed"));
+    }
+    return Ok();
+}
+
 fn composeUp(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i32 {
     let projNet = defaultProjectNetwork(cf.project.view());
     let existingNets = backend.listNetworks().ok() ?? Vector<NetworkInfo>.create();
@@ -411,20 +542,41 @@ fn composeUp(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i
         }
     }
 
-    // Start each service
-    for (svc in cf.services.view()) {
-        if (svc.image.length == 0) {
-            Console.writeErrorLine($"ceedocker compose: service '{svc.name}' has no image");
+    // Start services in topological `depends_on` order
+    let startOrder = composeStartOrder(cf);
+    for (idx in startOrder.view()) {
+        let svc = borrow cf.services[idx];
+        var imageName = String.from(svc.image.view())!;
+        if (svc.buildContext.length > 0) {
+            if (imageName.length == 0) {
+                imageName.append(cf.project.view())!;
+                imageName.append("-")!;
+                imageName.append(svc.name.view())!;
+                imageName.append(":latest")!;
+            }
+            match (buildComposeService(backend, cf.project.view(), cf.baseDir.view(), svc, imageName.view())) {
+                Ok(_) => {}
+                Err(e) => {
+                    Console.writeErrorLine($"ceedocker compose: build failed for {svc.name}: {e.message}");
+                    return 1;
+                }
+            }
+        }
+        if (imageName.length == 0) {
+            Console.writeErrorLine($"ceedocker compose: service '{svc.name}' has no image or build context");
             return 1;
         }
         let cname = serviceContainerName(cf.project.view(), svc);
-        var spec = CreateSpec.empty(svc.image.view());
+        var spec = CreateSpec.empty(imageName.view());
         spec.name = String.from(cname.view())!;
         spec.detach = true;
         spec.workdir = String.from(svc.workdir.view())!;
         spec.network = String.from(projNet.view())!;
         for (a in svc.command.view()) {
             spec.args.push(String.from(a.view())!)!;
+        }
+        for (ef in svc.envFiles.view()) {
+            loadEnvFileEntries(cf.baseDir.view(), ef.view(), mut spec.env);
         }
         for (e in svc.env.view()) {
             spec.env.push(String.from(e.view())!)!;
@@ -472,6 +624,46 @@ fn composeUp(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i
             Err(e) => {
                 Console.writeErrorLine($"ceedocker compose: failed to start {cname}: {e.message}");
                 return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+fn composeStop(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i32 {
+    let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
+    for (c in all.view()) {
+        if (c.primaryLabel("com.docker.compose.project") == cf.project.view() && c.isRunning()) {
+            match (backend.stopContainer(c.id.view())) {
+                Ok(_) => { Console.writeLine($"[-] Container {c.id} stopped"); }
+                Err(e) => { Console.writeErrorLine($"ceedocker compose: {c.id}: {e.message}"); }
+            }
+        }
+    }
+    return 0;
+}
+
+fn composeRestart(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i32 {
+    let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
+    for (c in all.view()) {
+        if (c.primaryLabel("com.docker.compose.project") == cf.project.view()) {
+            let _ = backend.stopContainer(c.id.view());
+            // Wait for Apple container VM to leave shuttingDown state before starting again.
+            for (_ in 0..20) {
+                match (backend.inspectContainer(c.id.view())) {
+                    Ok(info) => {
+                        let st = info.status.view();
+                        if (st != "running" && st != "shuttingDown" && st != "stopping") {
+                            break;
+                        }
+                    }
+                    Err(_) => { break; }
+                }
+                Thread.sleep(250);
+            }
+            match (backend.startContainer(c.id.view())) {
+                Ok(_) => { Console.writeLine($"[+] Container {c.id} restarted"); }
+                Err(e) => { Console.writeErrorLine($"ceedocker compose: {c.id}: {e.message}"); }
             }
         }
     }
@@ -563,9 +755,16 @@ public fn cmdCompose(backend: borrow AppleContainerBackend) -> i32 {
         }
     };
     let project = inferProjectName(path.view());
-    let cf = parseComposeYaml(project.view(), yaml.view());
+    let baseDir = dirNameOf(path.view());
+    let cf = parseComposeYaml(project.view(), baseDir, yaml.view());
     if (sub.view() == "up") {
         return composeUp(backend, cf);
+    }
+    if (sub.view() == "stop") {
+        return composeStop(backend, cf);
+    }
+    if (sub.view() == "restart") {
+        return composeRestart(backend, cf);
     }
     if (sub.view() == "down") {
         return composeDown(backend, cf);
@@ -576,6 +775,6 @@ public fn cmdCompose(backend: borrow AppleContainerBackend) -> i32 {
     if (sub.view() == "logs") {
         return composeLogs(backend, cf);
     }
-    Console.writeLine("usage: ceedocker compose [-f compose.yml] <up|down|ps|logs>");
+    Console.writeLine("usage: ceedocker compose [-f compose.yml] <up|stop|restart|down|ps|logs>");
     return 1;
 }

@@ -1,11 +1,14 @@
-// Local dev domains (*.ceedocker.local) HTTP reverse proxy inspired by Kiri.
-// Routes HTTP requests by Host header to running Apple container IPs dynamically.
+// Local dev domains (*.ceedocker.local) HTTP/HTTPS reverse proxy inspired by Kiri.
+// Routes HTTP (port 8080) and TLS via ceetls_tls (port 8443) by Host header to running Apple container IPs.
 // Optional container labels:
 //   ceedocker.domain=myapp.ceedocker.local
 //   ceedocker.port=3000
 
+import ceetls_tls;
+
 public const DEFAULT_DOMAIN_SUFFIX: StringView = "ceedocker.local";
 public const DEFAULT_PROXY_PORT: u16 = 8080;
+public const DEFAULT_HTTPS_PROXY_PORT: u16 = 8443;
 
 public struct DomainRoute {
     public host: String;
@@ -306,59 +309,280 @@ public fn stopProxyBackground() -> Result<void, String> {
     return Ok();
 }
 
+async fn handleHttpsClient(client: AsyncTcpStream, tlsCfg: borrow TlsConfig) -> Result<void, AsyncError> {
+    var tls = match (await TlsStream.acceptWithin(client, tlsCfg, 5000)) {
+        Ok(s) => s,
+        Err(_) => { return Ok(); }
+    };
+    var req = Vector<u8>.create();
+    var buf = [0u8; 4096];
+    var headerEnd: usize? = null;
+    while (headerEnd.isNull() && req.length < 65536) {
+        let n = match (await tls.read(mut buf[..])) {
+            Ok(c) => c,
+            Err(_) => 0,
+        };
+        if (n == 0) {
+            break;
+        }
+        let _ = req.extend(buf[..n]);
+        let view = StringView.fromUtf8(req.view()) ?? "";
+        match (view.indexOf("\r\n\r\n")) {
+            Some(idx) => { headerEnd = Some(idx); }
+            null => {}
+        }
+    }
+    let hdrEnd = headerEnd ?? {
+        let _ = await tls.shutdown();
+        return Ok();
+    };
+    let headText = StringView.fromUtf8(req.view()[..hdrEnd]) ?? "";
+    let host = String.from(extractHostHeader(headText))!;
+
+    let routes = await Async.blocking(() => {
+        let b = AppleContainerBackend.default();
+        return resolveDomainRoutes(b);
+    });
+
+    if (host.length == 0 || host.view() == "localhost" || host.view() == "127.0.0.1" ||
+        host.view() == DEFAULT_DOMAIN_SUFFIX) {
+        let body = buildDirectoryJson(routes);
+        var out = String.create();
+        out.add().text("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ").number(
+            body.length as u64,
+        ).text("\r\nConnection: close\r\n\r\n").text(body.view()).done()!;
+        let _ = await tls.write(out.view().bytes());
+        let _ = await tls.shutdown();
+        return Ok();
+    }
+
+    var targetIp = String.create();
+    var targetPort: u16 = 80;
+    match (findRoute(routes, host.view())) {
+        Some(r) => {
+            targetIp = String.from(r.targetIp.view())!;
+            targetPort = r.targetPort;
+        }
+        null => {
+            var msg = String.create();
+            msg.append("{\"error\":\"no running container matches host\",\"host\":")!;
+            appendJsonString(mut msg, host.view());
+            msg.append("}")!;
+            var out = String.create();
+            out.add().text("HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: ").number(
+                msg.length as u64,
+            ).text("\r\nConnection: close\r\n\r\n").text(msg.view()).done()!;
+            let _ = await tls.write(out.view().bytes());
+            let _ = await tls.shutdown();
+            return Ok();
+        }
+    }
+
+    let upstream = match (await AsyncTcpStream.connect(targetIp.view(), targetPort)) {
+        Ok(u) => u,
+        Err(_) => {
+            var msg = String.create();
+            msg.append("{\"error\":\"upstream unreachable\",\"target\":")!;
+            var t = String.create();
+            t.add().text(targetIp.view()).text(":").number(targetPort as u64).done()!;
+            appendJsonString(mut msg, t.view());
+            msg.append("}")!;
+            var out = String.create();
+            out.add().text("HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: ").number(
+                msg.length as u64,
+            ).text("\r\nConnection: close\r\n\r\n").text(msg.view()).done()!;
+            let _ = await tls.write(out.view().bytes());
+            let _ = await tls.shutdown();
+            return Ok();
+        }
+    };
+
+    await upstream.write(req.view())?;
+    let _ = upstream.shutdownWrite();
+
+    var respBuf = [0u8; 8192];
+    loop {
+        let n = match (await upstream.read(mut respBuf[..])) {
+            Ok(c) => c,
+            Err(_) => 0,
+        };
+        if (n == 0) {
+            break;
+        }
+        match (await tls.write(respBuf[..n])) {
+            Ok() => {}
+            Err(_) => { break; }
+        }
+    }
+    let _ = await tls.shutdown();
+    return Ok();
+}
+
+async fn serveHttpsProxy(port: u16, tlsCfg: TlsConfig) -> Result<void, AsyncError> {
+    let listener = match (AsyncTcpListener.bind("127.0.0.1", port)) {
+        Ok(l) => l,
+        Err(e) => {
+            let msg = e.message();
+            let _ = await Async.blocking(() => {
+                Console.writeErrorLine($"ceedocker domains: failed to bind https://127.0.0.1:{port}: {msg}");
+            });
+            return Err(AsyncError.Io(e));
+        }
+    };
+    let _ = await Async.blocking(() => {
+        Console.writeLine(
+            $"ceedocker domains HTTPS proxy listening on https://127.0.0.1:{port} (*.{DEFAULT_DOMAIN_SUFFIX})",
+        );
+    });
+    return await Async.tasks(
+        64,
+        AsyncError.Io(IoError.OutOfMemory),
+        async (set) => {
+            loop {
+                let client = await listener.accept()?;
+                let cfgClone = tlsCfg.clone();
+                let _ = await set.spawn(async move () => {
+                    let _ = await handleHttpsClient(client, cfgClone);
+                    return Ok();
+                });
+            }
+            return Ok();
+        },
+    );
+}
+
+fn generateWildcardCert(certsDir: StringView, caCrt: StringView, caKey: StringView) -> Result<void, String> {
+    let leafKey = joinPath(certsDir, "wildcard.key");
+    let leafCsr = joinPath(certsDir, "wildcard.csr");
+    let leafCrt = joinPath(certsDir, "wildcard.crt");
+    let extPath = joinPath(certsDir, "wildcard.ext");
+
+    let extContent =
+        "subjectAltName=DNS:ceedocker.local,DNS:*.ceedocker.local,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n";
+    match (writeFileText(extPath.view(), extContent)) {
+        Ok(_) => {}
+        Err(e) => { return Err(String.from(e.message())!); }
+    }
+
+    var keyArgs = Vector<StringView>.create();
+    keyArgs.push("req")!;
+    keyArgs.push("-newkey")!;
+    keyArgs.push("ec")!;
+    keyArgs.push("-pkeyopt")!;
+    keyArgs.push("ec_paramgen_curve:prime256v1")!;
+    keyArgs.push("-pkeyopt")!;
+    keyArgs.push("ec_param_enc:named_curve")!;
+    keyArgs.push("-nodes")!;
+    keyArgs.push("-subj")!;
+    keyArgs.push("/CN=*.ceedocker.local")!;
+    keyArgs.push("-keyout")!;
+    keyArgs.push(leafKey.view())!;
+    keyArgs.push("-out")!;
+    keyArgs.push(leafCsr.view())!;
+    match (Process.capture("openssl", keyArgs, null)) {
+        Ok(o) => {
+            if (o.status != 0) {
+                return Err(bytesToString(o.stderr.view()));
+            }
+        }
+        Err(e) => { return Err(String.from(e.message())!); }
+    }
+
+    var signArgs = Vector<StringView>.create();
+    signArgs.push("x509")!;
+    signArgs.push("-req")!;
+    signArgs.push("-in")!;
+    signArgs.push(leafCsr.view())!;
+    signArgs.push("-CA")!;
+    signArgs.push(caCrt)!;
+    signArgs.push("-CAkey")!;
+    signArgs.push(caKey)!;
+    signArgs.push("-CAcreateserial")!;
+    signArgs.push("-out")!;
+    signArgs.push(leafCrt.view())!;
+    signArgs.push("-days")!;
+    signArgs.push("825")!;
+    signArgs.push("-extfile")!;
+    signArgs.push(extPath.view())!;
+    return match (Process.capture("openssl", signArgs, null)) {
+        Ok(o) => {
+            if (o.status != 0) {
+                Err(bytesToString(o.stderr.view()))
+            } else {
+                Ok()
+            }
+        }
+        Err(e) => Err(String.from(e.message())!),
+    };
+}
+
 fn cmdDomainsCa() -> i32 {
     let paths = CeeDockerPaths.default();
     paths.ensureDirs();
     let caKey = joinPath(paths.certsDir.view(), "ca.key");
     let caCrt = joinPath(paths.certsDir.view(), "ca.crt");
+    let leafKey = joinPath(paths.certsDir.view(), "wildcard.key");
+    let leafCrt = joinPath(paths.certsDir.view(), "wildcard.crt");
     let sub = Process.argument(3) ?? "status";
 
     if (sub == "status") {
         let hasCa = fileExists(caCrt.view()) && fileExists(caKey.view());
+        let hasLeaf = fileExists(leafCrt.view()) && fileExists(leafKey.view());
         Console.writeLine($"Local CA dir:   {paths.certsDir}");
         let caStr = if (hasCa) "present" else "not initialized (run: ceedocker domains ca init)";
+        let leafStr = if (hasLeaf) "present (*.ceedocker.local)" else "missing";
         Console.writeLine($"Root CA cert:   {caStr}");
-        return if (hasCa) 0 else 1;
+        Console.writeLine($"Wildcard cert:  {leafStr}");
+        return if (hasCa && hasLeaf) 0 else 1;
     }
     if (sub == "init") {
-        if (fileExists(caCrt.view()) && fileExists(caKey.view())) {
-            Console.writeLine($"Local CA already exists at {caCrt}");
-            return 0;
-        }
-        var args = Vector<StringView>.create();
-        args.push("req")!;
-        args.push("-x509")!;
-        args.push("-newkey")!;
-        args.push("ec")!;
-        args.push("-pkeyopt")!;
-        args.push("ec_paramgen_curve:prime256v1")!;
-        args.push("-nodes")!;
-        args.push("-days")!;
-        args.push("3650")!;
-        args.push("-subj")!;
-        args.push("/CN=CeeDocker Local CA")!;
-        args.push("-keyout")!;
-        args.push(caKey.view())!;
-        args.push("-out")!;
-        args.push(caCrt.view())!;
-        return match (Process.capture("openssl", args, null)) {
-            Ok(out) => {
-                if (out.status != 0) {
-                    Console.writeErrorLine(bytesToString(out.stderr.view()).view());
+        if (!(fileExists(caCrt.view()) && fileExists(caKey.view()))) {
+            var args = Vector<StringView>.create();
+            args.push("req")!;
+            args.push("-x509")!;
+            args.push("-newkey")!;
+            args.push("ec")!;
+            args.push("-pkeyopt")!;
+            args.push("ec_paramgen_curve:prime256v1")!;
+            args.push("-pkeyopt")!;
+            args.push("ec_param_enc:named_curve")!;
+            args.push("-nodes")!;
+            args.push("-days")!;
+            args.push("3650")!;
+            args.push("-subj")!;
+            args.push("/CN=CeeDocker Local CA")!;
+            args.push("-keyout")!;
+            args.push(caKey.view())!;
+            args.push("-out")!;
+            args.push(caCrt.view())!;
+            match (Process.capture("openssl", args, null)) {
+                Ok(out) => {
+                    if (out.status != 0) {
+                        Console.writeErrorLine(bytesToString(out.stderr.view()).view());
+                        return 1;
+                    }
+                    Console.writeLine($"Created local root CA: {caCrt}");
+                }
+                Err(e) => {
+                    let msg = e.message();
+                    Console.writeErrorLine($"ceedocker domains ca init: openssl failed: {msg}");
                     return 1;
                 }
-                Console.writeLine($"Created local root CA: {caCrt}");
-                Console.writeLine(
-                    $"Trust on macOS: sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \"{caCrt}\"",
-                );
-                0
             }
-            Err(e) => {
-                let msg = e.message();
-                Console.writeErrorLine($"ceedocker domains ca init: openssl failed: {msg}");
-                1
+        }
+        if (!(fileExists(leafCrt.view()) && fileExists(leafKey.view()))) {
+            match (generateWildcardCert(paths.certsDir.view(), caCrt.view(), caKey.view())) {
+                Ok(_) => { Console.writeLine($"Created wildcard cert: {leafCrt}"); }
+                Err(m) => {
+                    Console.writeErrorLine($"ceedocker domains ca init: wildcard cert failed: {m}");
+                    return 1;
+                }
             }
-        };
+        }
+        Console.writeLine(
+            $"Trust on macOS: sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \"{caCrt}\"",
+        );
+        return 0;
     }
     if (sub == "trust-hint") {
         Console.writeLine(
@@ -455,6 +679,61 @@ public fn cmdDomains(backend: borrow AppleContainerBackend) -> i32 {
         };
         let _ = File.remove(paths.proxyPidPath.view());
         return rc;
+    }
+    if (sub == "serve-https") {
+        var port = DEFAULT_HTTPS_PROXY_PORT;
+        let n = Process.argumentCount();
+        var i: usize = 3;
+        while (i < n) {
+            let a = Process.argument(i) ?? "";
+            if (a == "--port" && i + 1 < n) {
+                let p = parseU16(Process.argument(i + 1) ?? "");
+                if (p > 0) {
+                    port = p;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        let paths = CeeDockerPaths.default();
+        let leafCrt = joinPath(paths.certsDir.view(), "wildcard.crt");
+        let leafKey = joinPath(paths.certsDir.view(), "wildcard.key");
+        let caCrt = joinPath(paths.certsDir.view(), "ca.crt");
+        var certPem = match (readFileText(leafCrt.view())) {
+            Ok(s) => s,
+            Err(_) => {
+                Console.writeErrorLine("ceedocker domains serve-https: run 'ceedocker domains ca init' first");
+                return 1;
+            }
+        };
+        match (readFileText(caCrt.view())) {
+            Ok(ca) => {
+                certPem.append("\n")!;
+                certPem.append(ca.view())!;
+            }
+            Err(_) => {}
+        }
+        let keyPem = match (readFileText(leafKey.view())) {
+            Ok(s) => s,
+            Err(_) => {
+                Console.writeErrorLine(
+                    "ceedocker domains serve-https: missing wildcard.key; run 'ceedocker domains ca init'",
+                );
+                return 1;
+            }
+        };
+        let tlsCfg = match (TlsConfig.server(certPem.view().bytes(), keyPem.view().bytes())) {
+            Ok(c) => c,
+            Err(_) => {
+                Console.writeErrorLine("ceedocker domains serve-https: failed to load TLS certificate/key");
+                return 1;
+            }
+        };
+        return match (Async.run(serveHttpsProxy(port, tlsCfg))) {
+            Ok() => 0,
+            Err(_) => 1,
+        };
     }
     if (sub == "ca") {
         return cmdDomainsCa();

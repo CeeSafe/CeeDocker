@@ -1,6 +1,14 @@
 # Written by ceesafec fetch (spec/tooling.md §4.3). Commit it with ceesafe.toml.
 
 [[package]]
+name = "ceetls"
+source = "path+../ceetls"
+
+[[package]]
+name = "ceetls_tls"
+source = "path+../ceetls/tls"
+
+[[package]]
 name = "ceeui"
 source = "path+../CeeUI/ceeui"
 

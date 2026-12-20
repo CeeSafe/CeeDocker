@@ -1,0 +1,47 @@
+#!/bin/sh
+# Builds out/CeeDocker.app: the native CeeUI desktop app + CLI binary bundled as a macOS application.
+# Defaults to ad-hoc signing (CEEDOCKER_SIGN_IDENTITY=-); set CEEDOCKER_SIGN_IDENTITY to a Developer ID
+# name/SHA-1 to sign for distribution.
+#
+#   tools/make-app.sh [--no-build]     CEESAFEC=path/to/ceesafec to use another compiler
+set -eu
+
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+CEESAFEC=${CEESAFEC:-ceesafec}
+BUNDLE_ID=com.ceesafe.ceedocker
+APP="$HERE/out/CeeDocker.app"
+IDENTITY=${CEEDOCKER_SIGN_IDENTITY:--}
+
+if [ "${1:-}" != "--no-build" ]; then
+    echo "make-app: building ceedocker"
+    (cd "$HERE" && "$CEESAFEC" build -o out/ceedocker)
+fi
+
+echo "make-app: assembling $APP"
+rm -rf "$APP.new"
+mkdir -p "$APP.new/Contents/MacOS" "$APP.new/Contents/Resources"
+cp "$HERE/out/ceedocker" "$APP.new/Contents/MacOS/ceedocker"
+chmod +x "$APP.new/Contents/MacOS/ceedocker"
+
+cat > "$APP.new/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
+    <key>CFBundleName</key><string>CeeDocker</string>
+    <key>CFBundleDisplayName</key><string>CeeDocker</string>
+    <key>CFBundleExecutable</key><string>ceedocker</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>15.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+EOF
+
+codesign --force --sign "$IDENTITY" "$APP.new"
+rm -rf "$APP"
+mv "$APP.new" "$APP"
+echo "make-app: ready at $APP"

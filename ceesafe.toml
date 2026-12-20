@@ -9,6 +9,7 @@ frameworks = ["CoreGraphics", "CoreFoundation"]
 
 [dependencies]
 json = { path = "../../CeeSafeLibs/json" }
+ceetls_tls = { path = "../ceetls/tls" }
 ceeui = { path = "../CeeUI/ceeui" }
 ceeui_desktop = { path = "../CeeUI/ceeui-desktop" }
 ceeui_fonts = { path = "../CeeUI/ceeui-fonts" }
