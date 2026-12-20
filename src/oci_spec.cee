@@ -156,7 +156,7 @@ public fn generateOciConfigJson(spec: borrow CreateSpec, opts: borrow OciOptions
     out.append(",\"rlimits\":[{\"type\":\"RLIMIT_NOFILE\",\"hard\":65536,\"soft\":65536}]")!;
     out.append(",\"capabilities\":{")!;
     let caps =
-        "[\"CAP_CHOWN\",\"CAP_DAC_OVERRIDE\",\"CAP_FOWNER\",\"CAP_FSETID\",\"CAP_KILL\",\"CAP_SETGID\",\"CAP_SETUID\",\"CAP_SETPCAP\",\"CAP_NET_BIND_SERVICE\",\"CAP_SYS_CHROOT\",\"CAP_MKNOD\",\"CAP_AUDIT_WRITE\",\"CAP_SETFCAP\"]";
+        "[\"CAP_CHOWN\",\"CAP_DAC_OVERRIDE\",\"CAP_FOWNER\",\"CAP_FSETID\",\"CAP_KILL\",\"CAP_SETGID\",\"CAP_SETUID\",\"CAP_SETPCAP\",\"CAP_NET_BIND_SERVICE\",\"CAP_SYS_CHROOT\",\"CAP_SETFCAP\"]";
     out.append("\"bounding\":")!;
     out.append(caps)!;
     out.append(",\"effective\":")!;
@@ -265,6 +265,9 @@ public fn generateOciConfigJson(spec: borrow CreateSpec, opts: borrow OciOptions
         }
         out.append("}")!;
     }
+    out.append(
+        ",\"seccomp\":{\"defaultAction\":\"SCMP_ACT_ALLOW\",\"architectures\":[\"SCMP_ARCH_X86_64\",\"SCMP_ARCH_AARCH64\"],\"syscalls\":[{\"names\":[\"kexec_load\",\"kexec_file_load\",\"reboot\",\"swapon\",\"swapoff\",\"mount\",\"umount2\",\"pivot_root\",\"init_module\",\"finit_module\",\"delete_module\",\"acct\",\"bpf\",\"perf_event_open\",\"ptrace\",\"open_by_handle_at\",\"userfaultfd\"],\"action\":\"SCMP_ACT_ERRNO\",\"errnoRet\":1}]}",
+    )!;
     out.append(
         ",\"maskedPaths\":[\"/proc/acpi\",\"/proc/kcore\",\"/proc/keys\",\"/proc/latency_stats\",\"/proc/timer_list\",\"/proc/sched_debug\",\"/sys/firmware\"]",
     )!;

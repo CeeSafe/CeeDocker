@@ -57,6 +57,9 @@ flowchart TD
 | `assets/CeeDocker.icns` | macOS application icon |
 | `tools/make-app.sh` | Assembles and signs `out/CeeDocker.app` |
 | `tools/smoke-test.sh` | Repeatable end-to-end verification suite with automatic cleanup |
+| `packaging/systemd/ceedocker-daemon.service` | systemd user unit for `ceedocker daemon` on Linux |
+| `packaging/linux/install.sh` | Linux installer (`~/.local/bin/ceedocker` + optional `--systemd`) |
+| `.github/workflows/ci.yml` | GitHub Actions matrix CI (`ubuntu-latest` + `macos-15`) |
 
 ---
 
@@ -275,6 +278,8 @@ Set `CEEDOCKER_BACKEND=linux-native` on Linux (override the runtime binary with 
 - **Pure-CeeSafe Dockerfile builder (`src/linux_build.cee`):** supports multi-stage builds (`FROM ... AS stage` + `COPY --from=stage`), `ARG` substitution, `USER` (`uid:gid`), `.dockerignore` filtering, `WORKDIR`, `ENV`, `LABEL`, `COPY`/`ADD`, `RUN` (with `\` line continuations), `CMD`, and `ENTRYPOINT`, persisting defaults in `image.json` and powering `ceedocker build`, `POST /build`, and `compose build:`.
 - **Image management (`tag`, `push`, `save`, `load`):** CLI commands and Docker Engine API endpoints (`POST /images/{name}/tag`, `POST /images/{name}/push` via `skopeo`, `GET /images/{name}/get`, `POST /images/load`).
 - **Zero-`python3` rootless networking:** `slirp4netns` `add_hostfwd` speaks directly over a native CeeSafe `AsyncUnixStream`.
+- **OCI security hardening (`src/oci_spec.cee`):** drops `CAP_MKNOD` and `CAP_AUDIT_WRITE` from default capabilities and applies a baseline `linux.seccomp` policy (`SCMP_ACT_ERRNO` `EPERM` on high-risk syscalls like `kexec_load`, `mount`, `umount2`, `pivot_root`, `init_module`, `bpf`, `ptrace`, `userfaultfd`), verified live with `Seccomp: 2` under both `crun 1.21` and `runc 1.3.6`.
+- **Linux packaging & CI:** install on Linux with `./packaging/linux/install.sh` (pass `--systemd` to enable `ceedocker-daemon.service`). Matrix CI runs `ceesafec check`, `fmt --check`, `build`, and `oci-spec` assertions on both Linux and macOS.
 - **Shared `ActiveBackend` (`src/backends.cee`):** `desktop.cee` (CeeUI desktop & headless), `daemon.cee` (Docker Engine API v1.45), `compose.cee`, and `proxy.cee` all route seamlessly to `LinuxNativeBackend` (which auto-defaults on Linux when `CEEDOCKER_BACKEND` is unset).
 - **Bridge `/etc/hosts` peer discovery:** containers on the same bridge network automatically get bidirectional `/etc/hosts` entries for container names and `com.docker.compose.service` aliases.
 - **Live cgroup v2 `stats`, real image sizes & `pruneImages`:** `GET /containers/{id}/stats` reads real `memory.current`/`max`, `cpu.stat`, and `io.stat`; `images/index.tsv` records real directory sizes via `du -sb`; `POST /images/prune` removes unreferenced images and returns actual `ImagesDeleted` & `SpaceReclaimed`.

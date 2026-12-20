@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: ceesafec-linux-x64.tar.gz
+          - os: macos-15
+            asset: ceesafec-macos-arm64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Check out CeeDocker
+        uses: actions/checkout@v4
+        with:
+          path: ws/CeeSafeApps/CeeDocker
+
+      - name: Check out CeeSafeLibs
+        uses: actions/checkout@v4
+        with:
+          repository: CeeSafe/CeeSafeLibs
+          path: ws/CeeSafeLibs
+
+      - name: Check out ceetls
+        uses: actions/checkout@v4
+        with:
+          repository: CeeSafe/ceetls
+          path: ws/CeeSafeApps/ceetls
+
+      - name: Check out CeeUI
+        uses: actions/checkout@v4
+        with:
+          repository: CeeSafe/CeeUI
+          path: ws/CeeSafeApps/CeeUI
+
+      - name: Install latest ceesafec
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.ceesafe/bin"
+          curl -fsSL "https://github.com/CeeSafe/CeeSafe/releases/latest/download/${{ matrix.asset }}" \
+            | tar -xz -C "$HOME/.ceesafe/bin"
+          echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
+          "$HOME/.ceesafe/bin/ceesafec" --version
+
+      - name: Check, format-check, and build
+        working-directory: ws/CeeSafeApps/CeeDocker
+        shell: bash
+        run: |
+          ceesafec check
+          ceesafec fmt --check
+          ceesafec build
+
+      - name: Validate OCI Runtime Spec output
+        working-directory: ws/CeeSafeApps/CeeDocker
+        shell: bash
+        run: |
+          ./out/ceedocker oci-spec --name ci-test --cpus 2 --memory 256m -e FOO=bar alpine:latest /bin/sh -c "echo ok" \
+            | python3 -c '
+          import json, sys
+          c = json.load(sys.stdin)
+          assert c["ociVersion"] == "1.0.2"
+          assert c["linux"]["resources"]["memory"]["limit"] == 268435456
+          assert c["linux"]["resources"]["cpu"] == {"quota": 200000, "period": 100000}
+          assert "CAP_MKNOD" not in c["process"]["capabilities"]["bounding"]
+          assert c["linux"]["seccomp"]["defaultAction"] == "SCMP_ACT_ALLOW"
+          assert len(c["linux"]["seccomp"]["syscalls"]) > 0
+          print("rootful oci-spec OK")
+          '
+          ./out/ceedocker oci-spec --rootless --no-net busybox:latest \
+            | python3 -c '
+          import json, sys
+          c = json.load(sys.stdin)
+          ns = [n["type"] for n in c["linux"]["namespaces"]]
+          assert "user" in ns and "network" not in ns
+          assert "uidMappings" in c["linux"]
+          print("rootless oci-spec OK")
+          '
