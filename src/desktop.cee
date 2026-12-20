@@ -38,6 +38,8 @@ struct UiActions {
     stopProxy: bool;
     startHttpsProxy: bool;
     stopHttpsProxy: bool;
+    startAllServices: bool;
+    stopAllServices: bool;
     startContainer: String;
     stopContainer: String;
     killContainer: String;
@@ -66,6 +68,8 @@ fn emptyActions() -> UiActions => UiActions {
     stopProxy: false,
     startHttpsProxy: false,
     stopHttpsProxy: false,
+    startAllServices: false,
+    stopAllServices: false,
     startContainer: String.create(),
     stopContainer: String.create(),
     killContainer: String.create(),
@@ -127,10 +131,26 @@ fn navButton(ui: borrow mut Ui, id: StringView, label: StringView, active: bool,
     return clicked;
 }
 
+fn isSystemContainer(c: borrow ContainerInfo) -> bool => c.id.view() == "buildkit";
+
+fn visibleContainerCount(snap: borrow RuntimeSnapshot, showSystem: bool) -> usize {
+    if (showSystem) {
+        return snap.containers.length;
+    }
+    var n: usize = 0;
+    for (c in snap.containers.view()) {
+        if (!isSystemContainer(c)) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
 fn sidebar(
     ui: borrow mut Ui,
     nav: usize,
     snap: borrow RuntimeSnapshot,
+    showSystem: bool,
     daemonUp: bool,
     proxyUp: bool,
     httpsUp: bool,
@@ -144,7 +164,13 @@ fn sidebar(
     ui.open(Style.box().h(Size.fixed(8.0)));
     ui.close();
 
-    if (navButton(mut ui, "nav-containers", "Containers", nav == NAV_CONTAINERS, Some(snap.containers.length))) {
+    if (navButton(
+        mut ui,
+        "nav-containers",
+        "Containers",
+        nav == NAV_CONTAINERS,
+        Some(visibleContainerCount(snap, showSystem)),
+    )) {
         a.nav = Some(NAV_CONTAINERS);
     }
     var composeProjects = Vector<String>.create();
@@ -208,6 +234,7 @@ fn sidebar(
 fn containersView(
     ui: borrow mut Ui,
     snap: borrow RuntimeSnapshot,
+    showSystem: borrow mut bool,
     selected: usize,
     logsText: StringView,
     logsFor: StringView,
@@ -221,7 +248,12 @@ fn containersView(
     runPortLen: borrow mut usize,
     a: borrow mut UiActions,
 ) {
+    ui.open(Style.row().w(Size.grow()).gap(12.0).items(Items.Center));
     uiTitle(mut ui, "Containers");
+    ui.open(Style.box().w(Size.grow()));
+    ui.close();
+    let _ = Controls.checkbox(mut ui, "show-system", "Show system (buildkit)", mut *showSystem);
+    ui.close();
     if (!snap.engine.running) {
         ui.label("Apple container engine is stopped.", TextStyle.of().color(AMBER_400));
         a.startEngine = Controls.button(mut ui, "start-engine-inline", "Start Engine");
@@ -253,6 +285,9 @@ fn containersView(
     // Table header / rows
     for (i in 0..snap.containers.length) {
         let c = borrow snap.containers[i];
+        if (!*showSystem && isSystemContainer(c)) {
+            continue;
+        }
         let isSel = i == selected;
         let rowBg = if (isSel) SLATE_800 else SLATE_900;
         ui.open(Style.row().w(Size.grow()).p(8.0).gap(10.0).items(Items.Center).bg(rowBg));
@@ -261,6 +296,9 @@ fn containersView(
         selId.add().text("sel-").number(i as u64).done()!;
         if (Controls.button(mut ui, selId.view(), c.shortId())) {
             a.selectContainer = Some(i);
+        }
+        if (isSystemContainer(c)) {
+            ui.label("[sys]", TextStyle.of().color(AMBER_400));
         }
         let stColor = if (c.isRunning()) GREEN_400 else SLATE_400;
         ui.open(Style.box().w(Size.fixed(72.0)));
@@ -297,9 +335,23 @@ fn containersView(
         ui.close();
     }
 
-    // Selected container details & logs
-    if (selected < snap.containers.length) {
-        let c = borrow snap.containers[selected];
+    // Selected container details & logs (skip hidden system container when Show system is off).
+    var detailIdx = selected;
+    if (!*showSystem && detailIdx < snap.containers.length && isSystemContainer(snap.containers[detailIdx])) {
+        var found = false;
+        for (i in 0..snap.containers.length) {
+            if (!isSystemContainer(snap.containers[i])) {
+                detailIdx = i;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return;
+        }
+    }
+    if (detailIdx < snap.containers.length) {
+        let c = borrow snap.containers[detailIdx];
         ui.open(Style.column().w(Size.grow()).p(14.0).gap(6.0).bg(SLATE_950));
         uiHeading(mut ui, "Container Details");
         uiField(mut ui, "ID", c.id.view());
@@ -623,6 +675,12 @@ fn engineView(
     }
     ui.close();
     ui.close();
+
+    ui.open(Style.row().gap(8.0).items(Items.Center));
+    a.startAllServices = Controls.button(mut ui, "all-start", "Start All Services");
+    a.stopAllServices = Controls.button(mut ui, "all-stop", "Stop All Services");
+    uiDim(ui, "Docker socket + HTTP proxy + HTTPS proxy");
+    ui.close();
 }
 
 fn spawnRefresh() -> Thread<RefreshResult>? {
@@ -727,6 +785,7 @@ public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
     var netLen: usize = 0;
     var emptyLogs = String.create();
     var emptyLogsFor = String.create();
+    var showSystem = false;
 
     var platform = DesktopPlatform.create(Dims { w: round<f32>(w), h: round<f32>(h) });
     ui.setDarkMode(true);
@@ -736,7 +795,7 @@ public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
         ui.begin(mut platform);
         ui.open(Style.row().w(Size.grow()).h(Size.grow()));
         var a = emptyActions();
-        sidebar(mut ui, nav, snap, daemonUp, proxyUp, httpsUp, mut a);
+        sidebar(mut ui, nav, snap, showSystem, daemonUp, proxyUp, httpsUp, mut a);
         ui.open(
             Style.column().id("main").w(Size.grow()).h(Size.grow()).p(24.0).gap(12.0).scroll(
                 ScrollAxis.Vertical,
@@ -744,8 +803,8 @@ public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
         );
         if (nav == NAV_CONTAINERS) {
             containersView(
-                mut ui, snap, 0, emptyLogs.view(), emptyLogsFor.view(), mut execBuf, mut execLen, mut runImage,
-                mut runImageLen, mut runName, mut runNameLen, mut runPort, mut runPortLen, mut a,
+                mut ui, snap, mut showSystem, 0, emptyLogs.view(), emptyLogsFor.view(), mut execBuf, mut execLen,
+                mut runImage, mut runImageLen, mut runName, mut runNameLen, mut runPort, mut runPortLen, mut a,
             );
         } else if (nav == NAV_COMPOSE) {
             composeView(mut ui, snap, mut a);
@@ -819,6 +878,7 @@ public fn runDesktopUi() -> i32 {
     var daemonUp = false;
     var proxyUp = false;
     var httpsUp = false;
+    var showSystem = false;
     var nav = NAV_CONTAINERS;
     var selected: usize = 0;
     var statusMsg = String.from("Refreshing runtime status…")!;
@@ -909,7 +969,7 @@ public fn runDesktopUi() -> i32 {
         pane.ui.open(Style.row().w(Size.grow()).h(Size.grow()));
 
         var a = emptyActions();
-        sidebar(mut pane.ui, nav, snap, daemonUp, proxyUp, httpsUp, mut a);
+        sidebar(mut pane.ui, nav, snap, showSystem, daemonUp, proxyUp, httpsUp, mut a);
 
         pane.ui.open(
             Style.column().id("main").w(Size.grow()).h(Size.grow()).p(24.0).gap(12.0).scroll(
@@ -918,8 +978,8 @@ public fn runDesktopUi() -> i32 {
         );
         if (nav == NAV_CONTAINERS) {
             containersView(
-                mut pane.ui, snap, selected, logsText.view(), logsFor.view(), mut execBuf, mut execLen, mut runImage,
-                mut runImageLen, mut runName, mut runNameLen, mut runPort, mut runPortLen, mut a,
+                mut pane.ui, snap, mut showSystem, selected, logsText.view(), logsFor.view(), mut execBuf, mut execLen,
+                mut runImage, mut runImageLen, mut runName, mut runNameLen, mut runPort, mut runPortLen, mut a,
             );
         } else if (nav == NAV_COMPOSE) {
             composeView(mut pane.ui, snap, mut a);
@@ -1108,6 +1168,38 @@ public fn runDesktopUi() -> i32 {
                     return ActionResult {
                         ok: true,
                         message: String.from("HTTPS proxy stopped.")!,
+                        logs: String.create(),
+                        logsFor: String.create(),
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.startAllServices) {
+                statusMsg = String.from("Starting socket daemon + HTTP & HTTPS proxies…")!;
+                match (Thread.spawn(move () => {
+                    let _ = startDaemonBackground();
+                    let _ = startProxyBackground(DEFAULT_PROXY_PORT);
+                    let _ = startHttpsProxyBackground(DEFAULT_HTTPS_PROXY_PORT);
+                    return ActionResult {
+                        ok: true,
+                        message: String.from("Started socket daemon, HTTP proxy, and HTTPS proxy.")!,
+                        logs: String.create(),
+                        logsFor: String.create(),
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.stopAllServices) {
+                statusMsg = String.from("Stopping socket daemon + HTTP & HTTPS proxies…")!;
+                match (Thread.spawn(move () => {
+                    let _ = stopDaemonBackground();
+                    let _ = stopProxyBackground();
+                    let _ = stopHttpsProxyBackground();
+                    return ActionResult {
+                        ok: true,
+                        message: String.from("Stopped socket daemon, HTTP proxy, and HTTPS proxy.")!,
                         logs: String.create(),
                         logsFor: String.create(),
                     };

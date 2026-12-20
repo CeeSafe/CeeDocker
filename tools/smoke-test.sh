@@ -1,0 +1,169 @@
+#!/bin/sh
+# End-to-end non-destructive smoke test for CeeDocker on macOS (Apple container 0.5.0).
+# Tests: CLI CRUD, Docker Engine API socket (filters, platform, rename, logs, exec -i,
+# stderr, top, stats, events, cp, POST /build), built-in compose (depends_on, env_file,
+# mem_limit, relative bind mount, restart), HTTP/HTTPS proxies (verified with --cacert),
+# and headless UI screenshot rendering. Cleans up all temporary resources on exit.
+set -eu
+
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+BIN=${CEEDOCKER_BIN:-"$HERE/out/ceedocker"}
+TAG="smoke-$$"
+SOCK="/tmp/ceedocker-smoke-$TAG.sock"
+TMP="/tmp/ceedocker-smoke-$TAG"
+NET="smoke-net-$TAG"
+VOL="smoke-vol-$TAG"
+C_CLI="smoke-cli-$TAG"
+C_OLD="smoke-old-$TAG"
+C_NEW="smoke-new-$TAG"
+IMG_BUILD="ceedocker-smoke-build:$TAG"
+HTTP_PORT=18088
+HTTPS_PORT=18448
+
+DPID=""
+PPID_HTTP=""
+PPID_HTTPS=""
+
+cleanup() {
+    set +e
+    [ -n "$DPID" ] && kill "$DPID" 2>/dev/null
+    [ -n "$PPID_HTTP" ] && kill "$PPID_HTTP" 2>/dev/null
+    [ -n "$PPID_HTTPS" ] && kill "$PPID_HTTPS" 2>/dev/null
+    wait "$DPID" "$PPID_HTTP" "$PPID_HTTPS" 2>/dev/null
+    "$BIN" stop "$C_CLI" "$C_NEW" "$C_OLD" >/dev/null 2>&1
+    "$BIN" rm -f "$C_CLI" "$C_NEW" "$C_OLD" >/dev/null 2>&1
+    "$BIN" compose -f "$TMP/comp/compose.yml" down >/dev/null 2>&1
+    "$BIN" volume rm "$VOL" >/dev/null 2>&1
+    "$BIN" network rm "$NET" >/dev/null 2>&1
+    "$BIN" rmi "$IMG_BUILD" >/dev/null 2>&1
+    rm -f "$SOCK"
+    rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+fail() {
+    echo "FAIL: $1" >&2
+    exit 1
+}
+
+pass() {
+    echo "  [OK] $1"
+}
+
+mkdir -p "$TMP/ctx" "$TMP/comp/data" "$TMP/ui"
+
+echo "==> 1. Doctor & backend guard"
+"$BIN" doctor --json >/dev/null || fail "doctor --json"
+CEEDOCKER_BACKEND=ceevm "$BIN" ps >/dev/null 2>&1 && fail "ceevm backend should fail cleanly"
+pass "doctor & CEEDOCKER_BACKEND guard"
+
+echo "==> 2. CLI CRUD (network, volume, run, ps, logs, exec, stop, rm)"
+"$BIN" network create "$NET" >/dev/null
+"$BIN" volume create "$VOL" >/dev/null
+"$BIN" run -d --name "$C_CLI" --network "$NET" -e GREETING=hello-smoke docker.io/library/ubuntu:latest /bin/sh -c "echo \$GREETING; sleep 45" >/dev/null
+sleep 1
+"$BIN" ps | grep -q "$(echo "$C_CLI" | cut -c1-12)" || fail "cli ps missing $C_CLI"
+"$BIN" logs "$C_CLI" | grep -q "hello-smoke" || fail "cli logs mismatch"
+"$BIN" exec "$C_CLI" /bin/sh -c "echo EXEC_CLI_OK:\$GREETING" | grep -q "EXEC_CLI_OK:hello-smoke" || fail "cli exec mismatch"
+"$BIN" stop "$C_CLI" >/dev/null
+"$BIN" rm -f "$C_CLI" >/dev/null
+"$BIN" volume rm "$VOL" >/dev/null
+"$BIN" network rm "$NET" >/dev/null
+pass "CLI CRUD lifecycle"
+
+echo "==> 3. Docker Engine API socket"
+"$BIN" daemon --socket "$SOCK" >/dev/null 2>&1 &
+DPID=$!
+for _ in $(seq 1 30); do [ -S "$SOCK" ] && break; sleep 0.1; done
+[ -S "$SOCK" ] || fail "daemon socket did not bind"
+sleep 0.2
+
+docker -H "unix://$SOCK" version >/dev/null || fail "docker version"
+docker -H "unix://$SOCK" info >/dev/null || fail "docker info"
+docker -H "unix://$SOCK" create --name "$C_OLD" --platform linux/arm64 --label "com.docker.compose.project=$TAG" docker.io/library/ubuntu:latest /bin/sh -c "echo DK_LOG_OK; sleep 60" >/dev/null
+docker -H "unix://$SOCK" ps -a --filter "label=com.docker.compose.project=$TAG" | grep -q "$C_OLD" || fail "label filter positive"
+docker -H "unix://$SOCK" ps -a --filter "label=com.docker.compose.project=no-such-project" | grep -q "$C_OLD" && fail "label filter negative"
+docker -H "unix://$SOCK" rename "$C_OLD" "$C_NEW" >/dev/null
+docker -H "unix://$SOCK" inspect --format '{{.Name}}' "$C_NEW" | grep -q "/$C_NEW" || fail "rename inspect"
+docker -H "unix://$SOCK" start "$C_NEW" >/dev/null
+sleep 1
+docker -H "unix://$SOCK" logs "$C_NEW" | grep -q "DK_LOG_OK" || fail "docker logs multiplexed"
+echo "STDIN_SMOKE_OK" | docker -H "unix://$SOCK" exec -i "$C_NEW" cat | grep -q "STDIN_SMOKE_OK" || fail "docker exec -i stdin"
+docker -H "unix://$SOCK" exec "$C_NEW" /bin/sh -c "echo STDERR_SMOKE_OK >&2" 2>&1 | grep -q "STDERR_SMOKE_OK" || fail "docker exec stderr"
+docker -H "unix://$SOCK" top "$C_NEW" | grep -q "sleep 60" || fail "docker top"
+docker -H "unix://$SOCK" stats --no-stream "$C_NEW" >/dev/null || fail "docker stats"
+curl -sf --max-time 3 --unix-socket "$SOCK" http://localhost/events | grep -q "$C_NEW" || fail "GET /events"
+
+echo "CP_SMOKE_OK" > "$TMP/in.txt"
+docker -H "unix://$SOCK" cp "$TMP/in.txt" "$C_NEW:/tmp/smoke.txt" >/dev/null
+docker -H "unix://$SOCK" cp "$C_NEW:/tmp/smoke.txt" "$TMP/out.txt" >/dev/null
+grep -q "CP_SMOKE_OK" "$TMP/out.txt" || fail "docker cp roundtrip"
+
+cat > "$TMP/ctx/Dockerfile" <<'DF'
+FROM docker.io/library/ubuntu:latest
+CMD ["/bin/sh", "-c", "echo BUILT_API_OK"]
+DF
+tar -cf "$TMP/ctx.tar" -C "$TMP/ctx" Dockerfile
+curl -sf --max-time 90 --unix-socket "$SOCK" -X POST -H "Content-Type: application/x-tar" \
+    --data-binary "@$TMP/ctx.tar" \
+    "http://localhost/build?t=$IMG_BUILD&dockerfile=Dockerfile" | grep -q "Successfully built" || fail "POST /build"
+docker -H "unix://$SOCK" rmi "$IMG_BUILD" >/dev/null 2>&1 || true
+docker -H "unix://$SOCK" stop "$C_NEW" >/dev/null
+docker -H "unix://$SOCK" rm -f "$C_NEW" >/dev/null
+pass "Docker Engine API socket (filters, platform, rename, logs, exec -i, stderr, top, stats, events, cp, POST /build)"
+
+echo "==> 4. Built-in compose (depends_on, env_file, mem_limit, bind mount, restart)"
+echo "MOUNT_SMOKE_OK" > "$TMP/comp/data/m.txt"
+cat > "$TMP/comp/app.env" <<'ENV'
+SMOKE_ENV=from-env-file
+ENV
+cat > "$TMP/comp/compose.yml" <<'YAML'
+services:
+  app:
+    image: docker.io/library/ubuntu:latest
+    depends_on:
+      - db
+    env_file: app.env
+    mem_limit: 2g
+    volumes:
+      - ./data:/mntdata
+    command: "/bin/sh -c 'echo $SMOKE_ENV; cat /mntdata/m.txt; sleep 30'"
+  db:
+    image: docker.io/library/ubuntu:latest
+    command: "/bin/sh -c 'echo DB_OK; sleep 30'"
+YAML
+"$BIN" compose -f "$TMP/comp/compose.yml" up -d >/dev/null
+sleep 1
+CLOGS=$("$BIN" compose -f "$TMP/comp/compose.yml" logs)
+echo "$CLOGS" | grep -q "from-env-file" || fail "compose env_file"
+echo "$CLOGS" | grep -q "MOUNT_SMOKE_OK" || fail "compose relative bind mount"
+echo "$CLOGS" | grep -q "DB_OK" || fail "compose depends_on db"
+"$BIN" compose -f "$TMP/comp/compose.yml" restart >/dev/null
+"$BIN" compose -f "$TMP/comp/compose.yml" down >/dev/null
+pass "built-in compose"
+
+echo "==> 5. HTTP & HTTPS local domain proxies"
+"$BIN" domains serve --port "$HTTP_PORT" >/dev/null 2>&1 &
+PPID_HTTP=$!
+sleep 0.4
+curl -sf --max-time 3 "http://127.0.0.1:$HTTP_PORT/" | grep -q "ceedocker.local" || fail "HTTP proxy directory"
+CODE=$(curl -s --max-time 3 -H "Host: nope.ceedocker.local" -o /dev/null -w "%{http_code}" "http://127.0.0.1:$HTTP_PORT/")
+[ "$CODE" = "404" ] || fail "HTTP proxy unknown host expected 404 got $CODE"
+
+"$BIN" domains ca init >/dev/null
+"$BIN" domains serve-https --port "$HTTPS_PORT" >/dev/null 2>&1 &
+PPID_HTTPS=$!
+sleep 0.5
+curl -sf --max-time 5 --cacert "$HOME/.ceedocker/certs/ca.crt" \
+    --resolve "ceedocker.local:$HTTPS_PORT:127.0.0.1" \
+    "https://ceedocker.local:$HTTPS_PORT/" | grep -q "ceedocker.local" || fail "HTTPS proxy verified TLS"
+pass "HTTP & HTTPS proxies (verified with --cacert, no -k)"
+
+echo "==> 6. Headless UI screenshots"
+for tab in containers compose images volumes networks engine; do
+    "$BIN" ui --tab "$tab" --screenshot "$TMP/ui/$tab.ppm" >/dev/null
+    [ -s "$TMP/ui/$tab.ppm" ] || fail "empty screenshot for $tab"
+done
+pass "headless UI screenshots (all 6 tabs)"
+
+echo "ALL SMOKE TESTS PASSED"
