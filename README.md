@@ -57,7 +57,8 @@ flowchart TD
 | `src/paths.cee` | `~/.ceedocker/{run/, logs/, certs/}` paths, file helpers, and formatting utilities |
 | `src/json_helpers.cee` | Safe JSON read/encode helpers built on `CeeSafeLibs/json` |
 | `assets/CeeDocker.icns` | macOS application icon |
-| `tools/make-app.sh` | Assembles and signs `out/CeeDocker.app` |
+| `tools/make-app.sh` | Assembles and signs `out/CeeDocker.app` (Hardened Runtime + timestamp for non-ad-hoc identities) |
+| `tools/notarize.sh` | Signs, notarizes, staples, and Gatekeeper-verifies `out/CeeDocker.app` using `~/.appstoreconnect` |
 | `tools/smoke-test.sh` | Repeatable end-to-end verification suite with automatic cleanup |
 | `packaging/systemd/ceedocker-daemon.service` | systemd user unit for `ceedocker daemon` on Linux |
 | `packaging/linux/install.sh` | Linux installer (`~/.local/bin/ceedocker` + optional `--systemd`) |
@@ -102,6 +103,7 @@ Optional — bundle & sign the macOS `.app` (defaults to ad-hoc signing; set `CE
 
 ```sh
 ./tools/make-app.sh --no-build     # produces out/CeeDocker.app
+./tools/notarize.sh                # Developer ID sign, notarize, staple & Gatekeeper-verify
 ```
 
 Optional — put `ceedocker` on your `PATH` (stays automatically up to date after rebuilds):

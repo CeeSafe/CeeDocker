@@ -45,7 +45,12 @@ cat > "$APP.new/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-codesign --force --sign "$IDENTITY" "$APP.new"
+if [ "$IDENTITY" = "-" ]; then
+    codesign --force --sign - "$APP.new"
+else
+    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP.new"
+fi
 rm -rf "$APP"
 mv "$APP.new" "$APP"
+codesign --verify --deep --strict "$APP"
 echo "make-app: ready at $APP"
