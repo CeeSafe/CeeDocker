@@ -115,3 +115,72 @@ public fn removeContainerCreated(id: StringView) {
         let _ = writeFileText(path.view(), out.view());
     }
 }
+
+/// Persisted exec spec for Docker Engine API (`POST /containers/{id}/exec` -> `POST /exec/{execId}/start`).
+public struct ExecRecord {
+    public id: String;
+    public containerId: String;
+    public cmd: Vector<String>;
+}
+
+fn metaExecPath() -> String {
+    let paths = CeeDockerPaths.default();
+    paths.ensureDirs();
+    return joinPath(paths.root.view(), "exec.tsv");
+}
+
+public fn saveExecRecord(containerId: StringView, cmd: borrow Vector<String>) -> String {
+    let nanos = Clock.monotonicNanos();
+    var execId = String.create();
+    execId.add().text("exec-").number(nanos).done()!;
+    var line = String.create();
+    line.append(execId.view())!;
+    line.append("\t")!;
+    line.append(containerId)!;
+    for (part in cmd.view()) {
+        line.append("\t")!;
+        line.append(part.view())!;
+    }
+    line.append("\n")!;
+    let path = metaExecPath();
+    var content = readFileText(path.view()).ok() ?? String.create();
+    content.append(line.view())!;
+    let _ = writeFileText(path.view(), content.view());
+    return execId;
+}
+
+public fn loadExecRecord(execId: StringView) -> ExecRecord? {
+    let path = metaExecPath();
+    let content = match (readFileText(path.view())) {
+        Ok(s) => s,
+        Err(_) => { return null; }
+    };
+    for (rawLine in content.view().split("\n")) {
+        let line = rawLine.trim();
+        if (line.length == 0) {
+            continue;
+        }
+        var idx: usize = 0;
+        var matched = false;
+        var containerId = String.create();
+        var cmd = Vector<String>.create();
+        for (part in line.split("\t")) {
+            if (idx == 0) {
+                if (part == execId) {
+                    matched = true;
+                } else {
+                    break;
+                }
+            } else if (idx == 1) {
+                containerId = String.from(part)!;
+            } else {
+                cmd.push(String.from(part)!)!;
+            }
+            idx += 1;
+        }
+        if (matched) {
+            return Some(ExecRecord { id: String.from(execId)!, containerId: containerId, cmd: cmd });
+        }
+    }
+    return null;
+}

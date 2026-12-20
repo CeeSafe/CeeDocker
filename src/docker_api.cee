@@ -86,8 +86,13 @@ public struct HttpResponse {
         head.append("Server: CeeDocker/0.1.0 (apple-container)\r\n")!;
         head.append("Ostype: linux\r\n")!;
         head.append("Docker-Experimental: false\r\n")!;
-        head.add().text("Content-Length: ").number(this.body.length as u64).text("\r\n").done()!;
-        head.append("Connection: close\r\n\r\n")!;
+        if (this.status == 101) {
+            head.append("Connection: Upgrade\r\n")!;
+            head.append("Upgrade: tcp\r\n\r\n")!;
+        } else {
+            head.add().text("Content-Length: ").number(this.body.length as u64).text("\r\n").done()!;
+            head.append("Connection: close\r\n\r\n")!;
+        }
         var out = Vector<u8>.create();
         let _ = out.extend(head.view().bytes());
         if (!isHead && this.body.length > 0) {
@@ -903,6 +908,76 @@ public fn routeDockerApi(
             )!;
             return HttpResponse.json(200, "OK", emptyStats);
         }
+        if (sub == "/exec" && method == "POST") {
+            let parsed = match (Json.parse(body.bytes())) {
+                Ok(v) => v,
+                Err(_) => { return HttpResponse.badRequest("Invalid JSON body"); }
+            };
+            var cmd = Vector<String>.create();
+            match (parsed.get("Cmd")) {
+                Some(cmdVal) => {
+                    match (cmdVal.asArray()) {
+                        Some(arr) => {
+                            for (item in arr.view()) {
+                                cmd.push(String.from(item.asStr() ?? "")!)!;
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+            if (cmd.length == 0) {
+                return HttpResponse.badRequest("Missing Cmd array");
+            }
+            let execId = saveExecRecord(id.view(), cmd);
+            var b = String.create();
+            b.append("{")!;
+            appendJsonKvString(mut b, "Id", execId.view(), false);
+            b.append("}")!;
+            return HttpResponse.json(201, "Created", b);
+        }
+        if (sub == "/top" && method == "GET") {
+            let info = match (backend.inspectContainer(id.view())) {
+                Ok(v) => v,
+                Err(e) => { return HttpResponse.error(e); }
+            };
+            if (!info.isRunning()) {
+                return HttpResponse.json(409, "Conflict", String.from("{\"message\":\"container is not running\"}")!);
+            }
+            var psCmd = Vector<String>.create();
+            psCmd.push(String.from("ps")!)!;
+            psCmd.push(String.from("-ef")!)!;
+            let out = match (backend.execContainer(id.view(), psCmd)) {
+                Ok(s) => s,
+                Err(e) => { return HttpResponse.error(e); }
+            };
+            var b = String.create();
+            b.append("{\"Titles\":[\"LINE\"],\"Processes\":[")!;
+            var wrote = false;
+            for (rawLine in out.view().split("\n")) {
+                let ln = rawLine.trim();
+                if (ln.length == 0) {
+                    continue;
+                }
+                if (wrote) {
+                    b.append(",")!;
+                }
+                b.append("[")!;
+                appendJsonString(mut b, ln);
+                b.append("]")!;
+                wrote = true;
+            }
+            b.append("]}")!;
+            return HttpResponse.json(200, "OK", b);
+        }
+        if (sub == "/rename" && method == "POST") {
+            return HttpResponse.json(
+                501,
+                "Not Implemented",
+                String.from("{\"message\":\"container rename is not supported by Apple container 0.5.0\"}")!,
+            );
+        }
         if (sub == "/archive" && (method == "HEAD" || method == "GET")) {
             return HttpResponse.notFound("Container archive endpoint not implemented");
         }
@@ -975,9 +1050,69 @@ public fn routeDockerApi(
         };
     }
 
-    // GET /events (returns cleanly for Compose/CLI probes)
+    // /exec/{execId}/start & /exec/{execId}/json
+    if (cleanPath.startsWith("/exec/")) {
+        let rest = cleanPath[6..];
+        var execId = rest;
+        var sub: StringView = "";
+        match (rest.indexOf("/")) {
+            Some(idx) => {
+                execId = rest[..idx];
+                sub = rest[idx..];
+            }
+            null => {}
+        }
+        let rec = loadExecRecord(execId) ?? {
+            return HttpResponse.notFound("Exec instance not found");
+        };
+        if (sub == "/json" && method == "GET") {
+            var b = String.create();
+            b.append("{")!;
+            appendJsonKvString(mut b, "ID", rec.id.view(), false);
+            appendJsonKvString(mut b, "ContainerID", rec.containerId.view(), true);
+            appendJsonKvBool(mut b, "Running", false, true);
+            appendJsonKvU64(mut b, "ExitCode", 0, true);
+            b.append("}")!;
+            return HttpResponse.json(200, "OK", b);
+        }
+        if (sub == "/start" && method == "POST") {
+            let out = match (backend.execContainer(rec.containerId.view(), rec.cmd)) {
+                Ok(s) => s,
+                Err(e) => { return HttpResponse.error(e); }
+            };
+            let framed = dockerMultiplexFrame(1, out.view().bytes());
+            return HttpResponse.raw(101, "UPGRADED", "application/vnd.docker.multiplexed-stream", framed);
+        }
+    }
+
+    // POST /build (direct users to Apple container build / ceedocker build)
+    if (cleanPath == "/build" && method == "POST") {
+        return HttpResponse.json(
+            501,
+            "Not Implemented",
+            String.from(
+                "{\"message\":\"streaming tar /build is not implemented; use 'ceedocker build' or 'container build'\"}",
+            )!,
+        );
+    }
+
+    // GET /events (emits snapshot JSON event lines for running containers)
     if (cleanPath == "/events" && method == "GET") {
-        return HttpResponse.json(200, "OK", String.create());
+        let running = backend.listContainers(false).ok() ?? Vector<ContainerInfo>.create();
+        let nowSec = metaNowUnixSeconds();
+        var b = String.create();
+        for (c in running.view()) {
+            b.append("{\"Type\":\"container\",\"Action\":\"start\",\"Actor\":{")!;
+            appendJsonKvString(mut b, "ID", c.id.view(), false);
+            b.append(",\"Attributes\":{")!;
+            appendJsonKvString(mut b, "image", c.image.view(), false);
+            appendJsonKvString(mut b, "name", c.name.view(), true);
+            b.append("}},")!;
+            appendJsonKvString(mut b, "id", c.id.view(), false);
+            appendJsonKvU64(mut b, "time", nowSec, true);
+            b.append("}\n")!;
+        }
+        return HttpResponse.json(200, "OK", b);
     }
 
     // GET /images/{name}/json

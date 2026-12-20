@@ -8,6 +8,10 @@ fn printUsage() {
                ceedocker daemon [--socket PATH]  serve Docker Engine API on unix socket
                ceedocker engine start|stop|restart|status [--json]
                ceedocker doctor [--json]       check Apple container runtime & socket health
+        ceedocker diag report [--out PATH]  write token-redacted diagnostic report
+        ceedocker import [kiri|orbstack|desktop-linux] [--list]  import images
+        ceedocker share PORT [--to USER@HOST]  expose a local port via cloudflared/ssh
+        ceedocker k8s [status|start|stop|delete]  manage local Kubernetes (kind/k3s)
                ceedocker build [OPTIONS] [CONTEXT]  build an image via Apple container build
         ceedocker compose [-f FILE] up|stop|restart|down|ps|logs  built-in Compose runner
         ceedocker domains [routes|start|stop|status|start-https|stop-https|status-https|serve|serve-https|ca|dns-hint]
@@ -460,6 +464,14 @@ fn cmdRun(backend: borrow AppleContainerBackend) -> i32 {
 }
 
 public fn dispatchCli(command: StringView) -> i32 {
+    let bkind = configuredBackendKind();
+    match (bkind) {
+        BackendKind.AppleContainer => {}
+        _ => {
+            let err = unsupportedBackendError(bkind);
+            return dieBackend(err);
+        }
+    }
     let backend = AppleContainerBackend.default();
 
     if (command == "help" || command == "--help" || command == "-h") {
@@ -479,6 +491,18 @@ public fn dispatchCli(command: StringView) -> i32 {
     }
     if (command == "engine") {
         return cmdEngine(backend);
+    }
+    if (command == "diag") {
+        return cmdDiag(backend);
+    }
+    if (command == "import") {
+        return cmdImport(backend);
+    }
+    if (command == "share") {
+        return cmdShare();
+    }
+    if (command == "k8s") {
+        return cmdK8s();
     }
     if (command == "doctor") {
         return cmdDoctor(backend);
