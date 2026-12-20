@@ -1,0 +1,466 @@
+// CeeVM runtime backend wrapping ~/dev/CeeSafeApps/CeeVM/out/ceevm (or CEEDOCKER_CEEVM_BIN / PATH).
+// Implements RuntimeBackend so `CEEDOCKER_BACKEND=ceevm ceedocker ...` and `ceedocker machine ...`
+// manage CeeVM virtual machines through the same domain types as AppleContainerBackend.
+
+public struct CeeVmBackend {
+    public binaryPath: String;
+
+    public fn default() -> CeeVmBackend {
+        let envPath = Environment.variable("CEEDOCKER_CEEVM_BIN");
+        if (envPath.isSome()) {
+            return CeeVmBackend { binaryPath: String.from(envPath ?? "")! };
+        }
+        let home = Environment.variable("HOME") ?? "/tmp";
+        let devBin = joinPath(home, "dev/CeeSafeApps/CeeVM/out/ceevm");
+        if (fileExists(devBin.view())) {
+            return CeeVmBackend { binaryPath: devBin };
+        }
+        if (fileExists("../CeeVM/out/ceevm")) {
+            return CeeVmBackend { binaryPath: String.from("../CeeVM/out/ceevm")! };
+        }
+        if (fileExists("/Applications/CeeVM.app/Contents/MacOS/ceevm")) {
+            return CeeVmBackend { binaryPath: String.from("/Applications/CeeVM.app/Contents/MacOS/ceevm")! };
+        }
+        return CeeVmBackend { binaryPath: String.from("ceevm")! };
+    }
+
+    fn exec(borrow this, args: borrow Vector<StringView>) -> Result<ProcessOutput, BackendError> {
+        return match (Process.capture(this.binaryPath.view(), args, null)) {
+            Ok(out) => Ok(out),
+            Err(IoError.NotFound) => Err(
+                BackendError.of(
+                    BackendErrorKind.NotInstalled,
+                    "CeeVM binary not found (set CEEDOCKER_CEEVM_BIN or build ~/dev/CeeSafeApps/CeeVM)",
+                ),
+            ),
+            Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+        };
+    }
+
+    fn execChecked(borrow this, args: borrow Vector<StringView>) -> Result<String, BackendError> {
+        let out = this.exec(args)?;
+        let stdout = bytesToString(out.stdout.view());
+        let stderr = bytesToString(out.stderr.view());
+        if (out.status != 0) {
+            let detail = if (stderr.view().trim().length > 0) stderr.view().trim() else stdout.view().trim();
+            let kind = if (detail.indexOf("not found").isSome() || detail.indexOf("no VM").isSome()) {
+                BackendErrorKind.NotFound
+            } else {
+                BackendErrorKind.CommandFailed
+            };
+            return Err(BackendError.of(kind, if (detail.length > 0) detail else "ceevm command failed"));
+        }
+        return Ok(stdout);
+    }
+
+    fn inferVmOs(name: StringView) -> StringView {
+        if (containsIgnoreCase(name, "windows")) {
+            return "windows";
+        }
+        if (containsIgnoreCase(name, "macos")) {
+            return "macos";
+        }
+        if (containsIgnoreCase(name, "freebsd")) {
+            return "freebsd";
+        }
+        if (containsIgnoreCase(name, "cosmo")) {
+            return "cosmoos";
+        }
+        return "linux";
+    }
+
+    fn parseLeadingU64(text: StringView) -> u64 {
+        var v: u64 = 0;
+        let t = text.trim();
+        for (b in t.bytes()) {
+            if (b >= '0' && b <= '9') {
+                v = v * 10 + ((b - '0') as u64);
+            } else {
+                break;
+            }
+        }
+        return v;
+    }
+
+    /// Parse one line from `ceevm ctl list`:
+    ///   `Ubuntu 26.04  stopped  4 CPUs, 6144 MiB, 1280x800, network shared, forward 8080:8000, 2222:22`
+    fn parseListLine(borrow this, rawLine: StringView) -> ContainerInfo? {
+        let line = rawLine.trim();
+        if (line.length == 0) {
+            return null;
+        }
+        let firstGap = match (line.indexOf("  ")) {
+            Some(i) => i,
+            null => { return null; }
+        };
+        let name = line[..firstGap].trim();
+        var rest = line[firstGap..].trim();
+        let secondGap = rest.indexOf("  ");
+        var state: StringView = rest;
+        var details: StringView = "";
+        match (secondGap) {
+            Some(j) => {
+                state = rest[..j].trim();
+                details = rest[j..].trim();
+            }
+            null => {}
+        }
+
+        let os = CeeVmBackend.inferVmOs(name);
+        var img = String.create();
+        img.append("ceevm/")!;
+        img.append(os)!;
+        img.append(":")!;
+        img.append(name)!;
+
+        var info = ContainerInfo {
+            id: String.from(name)!,
+            name: String.from(name)!,
+            image: img,
+            imageDigest: String.from("ceevm-vm")!,
+            status: String.from(state)!,
+            command: String.from("ceevm run")!,
+            initExecutable: String.from("ceevm")!,
+            initArgs: Vector<String>.create(),
+            workingDir: String.create(),
+            cpus: 0,
+            memoryBytes: 0,
+            platformOs: String.from(os)!,
+            platformArch: String.from("arm64")!,
+            ipAddress: String.create(),
+            networkNames: Vector<String>.create(),
+            env: Vector<String>.create(),
+            ports: Vector<PortMapping>.create(),
+            mounts: Vector<MountInfo>.create(),
+            labels: Vector<LabelEntry>.create(),
+            tty: false,
+            hostname: String.from(name)!,
+        };
+
+        var inForward = false;
+        for (rawPart in details.split(",")) {
+            let part = rawPart.trim();
+            if (part.endsWith(" CPUs") || part.endsWith(" CPU")) {
+                info.cpus = truncate<u32>(CeeVmBackend.parseLeadingU64(part));
+                inForward = false;
+            } else if (part.endsWith(" MiB")) {
+                info.memoryBytes = CeeVmBackend.parseLeadingU64(part) * 1024 * 1024;
+                inForward = false;
+            } else if (part.startsWith("network")) {
+                let mode = if (part.length > 8) part[8..].trim() else "nat";
+                var netName = String.from("ceevm-")!;
+                netName.append(mode)!;
+                info.networkNames.push(netName)!;
+                inForward = false;
+            } else if (part.startsWith("forward ")) {
+                inForward = true;
+                match (parsePortSpec(part[8..].trim())) {
+                    Some(pm) => { info.ports.push(pm)!; }
+                    null => {}
+                }
+            } else if (part.startsWith("share ")) {
+                inForward = false;
+                let sharePath = part[6..].trim();
+                info.mounts.push(MountInfo {
+                    source: String.from(sharePath)!,
+                    destination: String.from("/shared")!,
+                    mountType: String.from("virtiofs")!,
+                    readOnly: false,
+                })!;
+            } else if (inForward && part.indexOf(":").isSome()) {
+                match (parsePortSpec(part)) {
+                    Some(pm) => { info.ports.push(pm)!; }
+                    null => {}
+                }
+            } else {
+                inForward = false;
+            }
+        }
+        return Some(info);
+    }
+
+    public fn showVm(borrow this, name: StringView) -> Result<String, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("ctl")!;
+        args.push("show")!;
+        args.push(name)!;
+        return this.execChecked(args);
+    }
+}
+
+impl RuntimeBackend for CeeVmBackend {
+    fn backendName(borrow this) -> StringView => "ceevm";
+
+    fn status(borrow this) -> EngineStatus {
+        let home = Environment.variable("HOME") ?? "/tmp";
+        let dataRoot = joinPath(home, "Library/Application Support/CeeVM/VMs");
+        var st = EngineStatus {
+            backendName: String.from("ceevm")!,
+            installed: false,
+            running: false,
+            cliVersion: String.create(),
+            serverVersion: String.create(),
+            dataRoot: dataRoot,
+            installRoot: String.from(this.binaryPath.view())!,
+            rawStatus: String.create(),
+        };
+        var args = Vector<StringView>.create();
+        args.push("ctl")!;
+        args.push("list")!;
+        match (this.exec(args)) {
+            Ok(out) => {
+                st.installed = true;
+                st.running = out.status == 0;
+                st.cliVersion = String.from("ceevm ctl")!;
+                st.rawStatus = if (out.status == 0) {
+                    String.from("CeeVM ready")!
+                } else {
+                    bytesToString(out.stderr.view())
+                };
+            }
+            Err(e) => {
+                st.rawStatus = e.message;
+            }
+        }
+        return st;
+    }
+
+    fn startEngine(borrow this) -> Result<void, BackendError> {
+        let st = this.status();
+        if (!st.installed) {
+            return Err(BackendError.of(BackendErrorKind.NotInstalled, st.rawStatus.view()));
+        }
+        return Ok();
+    }
+
+    fn stopEngine(borrow this) -> Result<void, BackendError> => Ok();
+
+    fn listContainers(borrow this, all: bool) -> Result<Vector<ContainerInfo>, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("ctl")!;
+        args.push("list")!;
+        let raw = this.execChecked(args)?;
+        var list = Vector<ContainerInfo>.create();
+        for (line in raw.view().split("\n")) {
+            match (this.parseListLine(line)) {
+                Some(info) => {
+                    if (all || info.isRunning()) {
+                        list.push(info)!;
+                    }
+                }
+                null => {}
+            }
+        }
+        return Ok(list);
+    }
+
+    fn inspectContainer(borrow this, id: StringView) -> Result<ContainerInfo, BackendError> {
+        let list = this.listContainers(true)?;
+        for (c in list.view()) {
+            if (c.id.view() == id || c.name.view() == id) {
+                return Ok(ContainerInfo {
+                    id: String.from(c.id.view())!,
+                    name: String.from(c.name.view())!,
+                    image: String.from(c.image.view())!,
+                    imageDigest: String.from(c.imageDigest.view())!,
+                    status: String.from(c.status.view())!,
+                    command: String.from(c.command.view())!,
+                    initExecutable: String.from(c.initExecutable.view())!,
+                    initArgs: Vector<String>.create(),
+                    workingDir: String.from(c.workingDir.view())!,
+                    cpus: c.cpus,
+                    memoryBytes: c.memoryBytes,
+                    platformOs: String.from(c.platformOs.view())!,
+                    platformArch: String.from(c.platformArch.view())!,
+                    ipAddress: String.from(c.ipAddress.view())!,
+                    networkNames: Vector<String>.create(),
+                    env: Vector<String>.create(),
+                    ports: Vector<PortMapping>.create(),
+                    mounts: Vector<MountInfo>.create(),
+                    labels: Vector<LabelEntry>.create(),
+                    tty: c.tty,
+                    hostname: String.from(c.hostname.view())!,
+                });
+            }
+        }
+        return Err(BackendError.of(BackendErrorKind.NotFound, "CeeVM machine not found"));
+    }
+
+    fn createContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> {
+        if (spec.name.length == 0) {
+            return Err(BackendError.of(BackendErrorKind.InvalidInput, "CeeVM requires --name NAME"));
+        }
+        var args = Vector<String>.create();
+        args.push(String.from("ctl")!)!;
+        args.push(String.from("create")!)!;
+        args.push(String.from(spec.name.view())!)!;
+        if (spec.cpus > 0) {
+            args.push(String.from("--cpus")!)!;
+            var cs = String.create();
+            cs.add().number(spec.cpus as u64).done()!;
+            args.push(cs)!;
+        }
+        if (spec.memoryBytes >= 1024 * 1024) {
+            args.push(String.from("--memory")!)!;
+            var ms = String.create();
+            ms.add().number(spec.memoryBytes / (1024 * 1024)).done()!;
+            args.push(ms)!;
+        }
+        for (p in spec.ports.view()) {
+            args.push(String.from("--forward")!)!;
+            var ps = String.create();
+            ps.add().number(p.hostPort as u64).text(":").number(p.containerPort as u64).done()!;
+            args.push(ps)!;
+        }
+        if (spec.mounts.length > 0) {
+            args.push(String.from("--share")!)!;
+            args.push(String.from(spec.mounts[0].source.view())!)!;
+        }
+        var views = Vector<StringView>.create();
+        for (a in args.view()) {
+            views.push(a.view())!;
+        }
+        let _ = this.execChecked(views)?;
+        return Ok(String.from(spec.name.view())!);
+    }
+
+    fn runContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> {
+        let name = this.createContainer(spec)?;
+        this.startContainer(name.view())?;
+        return Ok(name);
+    }
+
+    fn startContainer(borrow this, id: StringView) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("ctl")!;
+        args.push("start")!;
+        args.push(id)!;
+        let _ = this.execChecked(args)?;
+        return Ok();
+    }
+
+    fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("ctl")!;
+        args.push("stop")!;
+        args.push(id)!;
+        let _ = this.execChecked(args)?;
+        return Ok();
+    }
+
+    fn killContainer(borrow this, id: StringView, signal: StringView) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("ctl")!;
+        args.push("stop")!;
+        args.push(id)!;
+        args.push("--force")!;
+        let _ = this.execChecked(args)?;
+        return Ok();
+    }
+
+    fn removeContainer(borrow this, id: StringView, force: bool) -> Result<void, BackendError> {
+        if (force) {
+            let _ = this.killContainer(id, "");
+        }
+        var args = Vector<StringView>.create();
+        args.push("ctl")!;
+        args.push("delete")!;
+        args.push(id)!;
+        let _ = this.execChecked(args)?;
+        return Ok();
+    }
+
+    fn containerLogs(borrow this, id: StringView, tail: u32) -> Result<String, BackendError> =>
+        Err(
+            BackendError.of(
+                BackendErrorKind.Unsupported,
+                "CeeVM backend does not expose container stdio logs; use 'ceevm run NAME --console'",
+            ),
+        );
+
+    fn execContainer(borrow this, id: StringView, cmd: borrow Vector<String>) -> Result<String, BackendError> =>
+        Err(
+            BackendError.of(
+                BackendErrorKind.Unsupported,
+                "CeeVM backend does not support container exec yet; use SSH or 'ceevm ctl type'",
+            ),
+        );
+
+    fn listImages(borrow this) -> Result<Vector<ImageInfo>, BackendError> {
+        let vms = this.listContainers(true)?;
+        var imgs = Vector<ImageInfo>.create();
+        for (vm in vms.view()) {
+            imgs.push(ImageInfo {
+                reference: String.from(vm.image.view())!,
+                digest: String.from("ceevm-vm")!,
+                mediaType: String.from("application/vnd.ceevm.vm")!,
+                sizeBytes: vm.memoryBytes,
+            })!;
+        }
+        return Ok(imgs);
+    }
+
+    fn pullImage(borrow this, reference: StringView) -> Result<String, BackendError> =>
+        Err(
+            BackendError.of(
+                BackendErrorKind.Unsupported,
+                "CeeVM backend uses VM disk images, not OCI registry pulls",
+            ),
+        );
+
+    fn removeImage(borrow this, reference: StringView) -> Result<void, BackendError> =>
+        Err(
+            BackendError.of(
+                BackendErrorKind.Unsupported,
+                "Use 'ceedocker rm NAME' or 'ceevm ctl delete NAME' to remove a CeeVM VM",
+            ),
+        );
+
+    fn pruneImages(borrow this) -> Result<String, BackendError> => Ok(String.from("Nothing to prune for CeeVM")!);
+
+    fn listNetworks(borrow this) -> Result<Vector<NetworkInfo>, BackendError> {
+        var list = Vector<NetworkInfo>.create();
+        list.push(NetworkInfo {
+            id: String.from("ceevm-nat")!,
+            state: String.from("running")!,
+            mode: String.from("nat")!,
+            subnet: String.from("user-mode")!,
+            gateway: String.from("-")!,
+            labels: Vector<LabelEntry>.create(),
+        })!;
+        list.push(NetworkInfo {
+            id: String.from("ceevm-shared")!,
+            state: String.from("running")!,
+            mode: String.from("shared")!,
+            subnet: String.from("vmnet")!,
+            gateway: String.from("-")!,
+            labels: Vector<LabelEntry>.create(),
+        })!;
+        return Ok(list);
+    }
+
+    fn createNetwork(borrow this, name: StringView) -> Result<void, BackendError> =>
+        Err(
+            BackendError.of(
+                BackendErrorKind.Unsupported,
+                "CeeVM provides built-in ceevm-nat and ceevm-shared networks",
+            ),
+        );
+
+    fn removeNetwork(borrow this, name: StringView) -> Result<void, BackendError> =>
+        Err(
+            BackendError.of(BackendErrorKind.Unsupported, "CeeVM built-in networks cannot be removed"),
+        );
+
+    fn listVolumes(borrow this) -> Result<Vector<VolumeInfo>, BackendError> => Ok(Vector<VolumeInfo>.create());
+
+    fn createVolume(borrow this, name: StringView, sizeBytes: u64) -> Result<void, BackendError> =>
+        Err(
+            BackendError.of(BackendErrorKind.Unsupported, "CeeVM uses shared folders (--share) instead of volumes"),
+        );
+
+    fn removeVolume(borrow this, name: StringView) -> Result<void, BackendError> =>
+        Err(
+            BackendError.of(BackendErrorKind.Unsupported, "CeeVM does not use named volumes"),
+        );
+}

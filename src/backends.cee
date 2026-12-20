@@ -20,19 +20,16 @@ public fn configuredBackendKind() -> BackendKind {
 
 public fn backendKindName(kind: BackendKind) -> StringView => match (kind) {
     BackendKind.AppleContainer => "apple-container",
-    BackendKind.CeeVm => "ceevm (planned)",
+    BackendKind.CeeVm => "ceevm",
     BackendKind.LinuxNative => "linux-native (planned)",
 };
 
 /// Placeholder error helper for future backends not yet implemented on this host.
 public fn unsupportedBackendError(kind: BackendKind) -> BackendError => match (kind) {
-    BackendKind.CeeVm => BackendError.of(
-        BackendErrorKind.Unsupported,
-        "CeeVM backend is planned; unset CEEDOCKER_BACKEND to use apple-container on macOS",
-    ),
+    BackendKind.CeeVm => BackendError.of(BackendErrorKind.Unsupported, "CeeVM backend unavailable"),
     BackendKind.LinuxNative => BackendError.of(
         BackendErrorKind.Unsupported,
-        "Linux native backend is planned for Linux hosts; use apple-container on macOS",
+        "Linux native backend is planned for Linux hosts; use apple-container or ceevm on macOS",
     ),
     BackendKind.AppleContainer => BackendError.of(BackendErrorKind.Unsupported, "Apple container backend unavailable"),
 };

@@ -12,6 +12,7 @@ fn printUsage() {
         ceedocker import [kiri|orbstack|desktop-linux] [--list]  import images
         ceedocker share PORT [--to USER@HOST]  expose a local port via cloudflared/ssh
         ceedocker k8s [status|start|stop|delete]  manage local Kubernetes (kind/k3s)
+        ceedocker machine [list|show|start|stop|kill|rm NAME]  manage CeeVM virtual machines
                ceedocker build [OPTIONS] [CONTEXT]  build an image via Apple container build
         ceedocker compose [-f FILE] up|stop|restart|down|ps|logs  built-in Compose runner
         ceedocker domains [routes|start|stop|status|start-https|stop-https|status-https|serve|serve-https|ca|dns-hint]
@@ -469,10 +470,191 @@ fn cmdRun(backend: borrow AppleContainerBackend) -> i32 {
     }
 }
 
+fn cmdMachine() -> i32 {
+    let vm = CeeVmBackend.default();
+    let sub = Process.argument(2) ?? "list";
+    if (sub == "list" || sub == "ls") {
+        let all = match (vm.listContainers(true)) {
+            Ok(v) => v,
+            Err(e) => { return dieBackend(e); }
+        };
+        Console.writeLine("NAME                 STATE     OS        CPUS  MEMORY     PORTS");
+        for (c in all.view()) {
+            let nm = padRight(c.name.view(), 20);
+            let st = padRight(c.status.view(), 9);
+            let os = padRight(c.platformOs.view(), 9);
+            var cpuStr = String.create();
+            cpuStr.add().number(c.cpus as u64).done()!;
+            let cp = padRight(cpuStr.view(), 5);
+            let mem = padRight(formatBytes(c.memoryBytes).view(), 10);
+            var ports = String.create();
+            for (i in 0..c.ports.length) {
+                if (i > 0) {
+                    ports.append(",")!;
+                }
+                ports.add().number(c.ports[i].hostPort as u64).text(":").number(
+                    c.ports[i].containerPort as u64,
+                ).done()!;
+            }
+            let ps = if (ports.length > 0) ports.view() else "-";
+            Console.writeLine($"{nm} {st} {os} {cp} {mem} {ps}");
+        }
+        return 0;
+    }
+    if (sub == "status") {
+        let st = vm.status();
+        let inst = if (st.installed) "yes" else "no";
+        let run = if (st.running) "ready" else "unavailable";
+        Console.writeLine($"CeeVM backend: {run} (installed: {inst})");
+        Console.writeLine($"Binary:        {vm.binaryPath}");
+        Console.writeLine($"VMs root:      {st.dataRoot}");
+        return if (st.installed && st.running) 0 else 1;
+    }
+    let name = Process.argument(3) ?? {
+        Console.writeLine("usage: ceedocker machine [list|status|show|start|stop|kill|rm NAME]");
+        return 1;
+    };
+    if (sub == "show" || sub == "inspect") {
+        return match (vm.showVm(name)) {
+            Ok(out) => { Console.write(out.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (sub == "start") {
+        return match (vm.startContainer(name)) {
+            Ok(_) => { Console.writeLine(name); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (sub == "stop") {
+        return match (vm.stopContainer(name)) {
+            Ok(_) => { Console.writeLine(name); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (sub == "kill") {
+        return match (vm.killContainer(name, "")) {
+            Ok(_) => { Console.writeLine(name); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (sub == "rm" || sub == "delete") {
+        return match (vm.removeContainer(name, hasFlag("-f") || hasFlag("--force"))) {
+            Ok(_) => { Console.writeLine(name); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    Console.writeLine("usage: ceedocker machine [list|status|show|start|stop|kill|rm NAME]");
+    return 1;
+}
+
+fn dispatchCeeVm(command: StringView) -> i32 {
+    let vm = CeeVmBackend.default();
+    if (command == "help" || command == "--help" || command == "-h") {
+        printUsage();
+        return 0;
+    }
+    if (command == "engine") {
+        let st = vm.status();
+        printEngineStatus(st, false, "", hasFlag("--json"));
+        return if (st.installed && st.running) 0 else 1;
+    }
+    if (command == "ps" || command == "ls") {
+        let all = hasFlag("-a") || hasFlag("--all");
+        let list = match (vm.listContainers(all)) {
+            Ok(v) => v,
+            Err(e) => { return dieBackend(e); }
+        };
+        Console.writeLine("CONTAINER ID           IMAGE                          STATE     IP               MEM");
+        for (c in list.view()) {
+            let id = padRight(c.name.view(), 22);
+            let img = padRight(c.image.view(), 30);
+            let st = padRight(c.status.view(), 9);
+            let ip = padRight("-", 16);
+            let mem = formatBytes(c.memoryBytes);
+            Console.writeLine($"{id} {img} {st} {ip} {mem}");
+        }
+        return 0;
+    }
+    if (command == "images") {
+        let list = match (vm.listImages()) {
+            Ok(v) => v,
+            Err(e) => { return dieBackend(e); }
+        };
+        Console.writeLine("IMAGE ID       REPOSITORY:TAG                                 MEMORY");
+        for (img in list.view()) {
+            let id = padRight(img.shortId(), 14);
+            let r = padRight(img.reference.view(), 46);
+            let sz = formatBytes(img.sizeBytes);
+            Console.writeLine($"{id} {r} {sz}");
+        }
+        return 0;
+    }
+    if (command == "networks") {
+        let list = match (vm.listNetworks()) {
+            Ok(v) => v,
+            Err(e) => { return dieBackend(e); }
+        };
+        Console.writeLine("NAME                 MODE     STATE     SUBNET              GATEWAY");
+        for (n in list.view()) {
+            let nm = padRight(n.id.view(), 20);
+            let md = padRight(n.mode.view(), 8);
+            let st = padRight(n.state.view(), 9);
+            let sn = padRight(n.subnet.view(), 19);
+            Console.writeLine($"{nm} {md} {st} {sn} {n.gateway}");
+        }
+        return 0;
+    }
+    if (command == "inspect") {
+        let name = Process.argument(2) ?? { printUsage(); return 1; };
+        return match (vm.showVm(name)) {
+            Ok(out) => { Console.write(out.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "start") {
+        let name = Process.argument(2) ?? { printUsage(); return 1; };
+        return match (vm.startContainer(name)) {
+            Ok(_) => { Console.writeLine(name); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "stop") {
+        let name = Process.argument(2) ?? { printUsage(); return 1; };
+        return match (vm.stopContainer(name)) {
+            Ok(_) => { Console.writeLine(name); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "kill") {
+        let name = Process.argument(2) ?? { printUsage(); return 1; };
+        return match (vm.killContainer(name, "")) {
+            Ok(_) => { Console.writeLine(name); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "rm" || command == "delete") {
+        let name = Process.argument(2) ?? { printUsage(); return 1; };
+        return match (vm.removeContainer(name, hasFlag("-f") || hasFlag("--force"))) {
+            Ok(_) => { Console.writeLine(name); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "machine") {
+        return cmdMachine();
+    }
+    Console.writeErrorLine($"ceedocker (ceevm backend): command '{command}' is not supported on CeeVM yet");
+    return 1;
+}
+
 public fn dispatchCli(command: StringView) -> i32 {
+    if (command == "machine") {
+        return cmdMachine();
+    }
     let bkind = configuredBackendKind();
     match (bkind) {
         BackendKind.AppleContainer => {}
+        BackendKind.CeeVm => { return dispatchCeeVm(command); }
         _ => {
             let err = unsupportedBackendError(bkind);
             return dieBackend(err);

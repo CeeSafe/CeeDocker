@@ -52,10 +52,12 @@ pass() {
 
 mkdir -p "$TMP/ctx" "$TMP/comp/data" "$TMP/ui"
 
-echo "==> 1. Doctor & backend guard"
+echo "==> 1. Doctor, backend guard & CeeVM backend"
 "$BIN" doctor --json >/dev/null || fail "doctor --json"
-CEEDOCKER_BACKEND=ceevm "$BIN" ps >/dev/null 2>&1 && fail "ceevm backend should fail cleanly"
-pass "doctor & CEEDOCKER_BACKEND guard"
+CEEDOCKER_BACKEND=linux-native "$BIN" ps >/dev/null 2>&1 && fail "linux-native backend should fail cleanly"
+CEEDOCKER_BACKEND=ceevm "$BIN" engine status >/dev/null || fail "ceevm backend engine status"
+"$BIN" machine list >/dev/null || fail "ceedocker machine list"
+pass "doctor, backend guard & CeeVM backend"
 
 echo "==> 2. CLI CRUD (network, volume, run, ps, logs, exec, stop, rm)"
 "$BIN" network create "$NET" >/dev/null

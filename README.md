@@ -1,6 +1,6 @@
 # CeeDocker
 
-A Kiri-inspired container runtime manager written in **CeeSafe**. On macOS it wraps Apple's native [`container`](https://github.com/apple/container) platform behind a runtime-agnostic `RuntimeBackend` interface (`CEEDOCKER_BACKEND=apple-container`; `ceevm` and `linux-native` extension points included).
+A Kiri-inspired container & VM runtime manager written in **CeeSafe**. On macOS it wraps Apple's native [`container`](https://github.com/apple/container) platform by default **and** supports **CeeVM** virtual machines via `CEEDOCKER_BACKEND=ceevm` or `ceedocker machine` (`linux-native` extension point included).
 
 ## Features
 
@@ -25,7 +25,9 @@ A Kiri-inspired container runtime manager written in **CeeSafe**. On macOS it wr
   - `import [kiri|orbstack|desktop-linux] [--list]` (imports tagged images from existing Docker contexts)
   - `share <PORT> [--to USER@HOST]` (exposes a local port via `cloudflared` or `ssh -R`)
   - `k8s status|start|stop|delete` (detects `kubectl`/`kind`/`k3s`; manages `kind` cluster if installed)
-  - `setup [--use]`, `build [OPTIONS] [CONTEXT]`, plus full CRUD (`ps`, `images`, `pull`, `rmi`, `networks`, `volumes`, `run`, `start`, `stop`, `kill`, `rm`, `logs`, `exec`, `inspect`).
+  - `machine [list|status|show|start|stop|kill|rm NAME]` (manages **CeeVM** virtual machines right alongside Apple `container`)
+  - `CEEDOCKER_BACKEND=ceevm ceedocker engine|ps|images|networks|inspect|start|stop|kill|rm` (routes the CLI through `CeeVmBackend`)
+  - `setup [--use]`, `build [OPTIONS] [CONTEXT]`, plus full CRUD (`ps`, `images`, `pull`, `rmi`, `networks`, `volumes`, `run`, `start`, `stop`, `kill`, `rm`, `logs`, `exec [-i] [-t] [-it]`, `inspect`).
 
 ## Quickstart
 
@@ -49,6 +51,7 @@ ceesafec build
 | `src/model.cee` | Runtime-agnostic domain types and `RuntimeBackend` interface |
 | `src/backends.cee` | `CEEDOCKER_BACKEND` selector & `ceevm`/`linux-native` extension points |
 | `src/apple_container.cee` | macOS backend wrapping `/usr/local/bin/container` (`--format json`) |
+| `src/ceevm_backend.cee` | CeeVM backend wrapping `~/dev/CeeSafeApps/CeeVM/out/ceevm` (`RuntimeBackend`) |
 | `src/compose.cee` | Built-in Compose YAML parser & runner |
 | `src/proxy.cee` | HTTP/HTTPS `*.ceedocker.local` reverse proxy (`ceetls_tls`) & local CA helper |
 | `src/docker_api.cee` | Docker Engine API v1.45 router (incl. `101 UPGRADED` exec, `top`, `events`, filters) |
