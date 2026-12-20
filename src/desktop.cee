@@ -14,6 +14,7 @@ const NAV_ENGINE: usize = 4;
 struct RefreshResult {
     snap: RuntimeSnapshot;
     daemonUp: bool;
+    proxyUp: bool;
 }
 
 struct ActionResult {
@@ -31,6 +32,8 @@ struct UiActions {
     stopEngine: bool;
     startDaemon: bool;
     stopDaemon: bool;
+    startProxy: bool;
+    stopProxy: bool;
     startContainer: String;
     stopContainer: String;
     killContainer: String;
@@ -53,6 +56,8 @@ fn emptyActions() -> UiActions => UiActions {
     stopEngine: false,
     startDaemon: false,
     stopDaemon: false,
+    startProxy: false,
+    stopProxy: false,
     startContainer: String.create(),
     stopContainer: String.create(),
     killContainer: String.create(),
@@ -117,6 +122,7 @@ fn sidebar(
     nav: usize,
     snap: borrow RuntimeSnapshot,
     daemonUp: bool,
+    proxyUp: bool,
     a: borrow mut UiActions,
 ) {
     ui.open(
@@ -155,6 +161,11 @@ fn sidebar(
     ui.label(
         if (daemonUp) "● Docker socket live" else "○ Docker socket off",
         TextStyle.of().color(sockColor),
+    );
+    let proxyColor = if (proxyUp) GREEN_400 else SLATE_400;
+    ui.label(
+        if (proxyUp) "● Domains proxy live" else "○ Domains proxy off",
+        TextStyle.of().color(proxyColor),
     );
     a.refreshNow = Controls.button(mut ui, "refresh-btn", "Refresh");
     ui.close();
@@ -427,6 +438,7 @@ fn engineView(
     ui: borrow mut Ui,
     snap: borrow RuntimeSnapshot,
     daemonUp: bool,
+    proxyUp: bool,
     socketPath: StringView,
     a: borrow mut UiActions,
 ) {
@@ -467,6 +479,20 @@ fn engineView(
     }
     ui.close();
     ui.close();
+
+    ui.open(Style.column().w(Size.grow()).p(14.0).gap(6.0).bg(SLATE_950));
+    uiHeading(mut ui, "Local Dev Domains Proxy");
+    uiField(mut ui, "Endpoint", "http://127.0.0.1:8080 (*.ceedocker.local)");
+    uiField(mut ui, "Proxy", if (proxyUp) "Listening" else "Stopped");
+    uiDim(mut ui, "Optional HTTPS root CA:  ceedocker domains ca init");
+    ui.open(Style.row().gap(8.0));
+    if (proxyUp) {
+        a.stopProxy = Controls.button(mut ui, "proxy-stop", "Stop Domains Proxy");
+    } else {
+        a.startProxy = Controls.button(mut ui, "proxy-start", "Start Domains Proxy");
+    }
+    ui.close();
+    ui.close();
 }
 
 fn spawnRefresh() -> Thread<RefreshResult>? {
@@ -476,7 +502,8 @@ fn spawnRefresh() -> Thread<RefreshResult>? {
         let backend = AppleContainerBackend.default();
         let snap = backend.snapshot();
         let daemonUp = daemonIsListening(sock.view());
-        return RefreshResult { snap: snap, daemonUp: daemonUp };
+        let proxyUp = proxyIsListening(DEFAULT_PROXY_PORT);
+        return RefreshResult { snap: snap, daemonUp: daemonUp, proxyUp: proxyUp };
     }).ok();
 }
 
@@ -488,12 +515,16 @@ public fn runDesktopUi() -> i32 {
             return 1;
         }
     };
+    var rasterCap = RasterCapacity.of(MAX_PIXELS_WIDTH, MAX_PIXELS_HEIGHT);
+    rasterCap.layerPixels = MAX_PIXELS_WIDTH * MAX_PIXELS_HEIGHT;
+    rasterCap.imagePixels = 262144;
+    rasterCap.fontBytes = 41943040;
     var storage = zeros(33554432);
-    var pixels = zeros(301989888);
+    var pixels = zeros(rasterCap.bytes());
     let arena = FixedBufferAllocator.over(mut storage.viewMut());
     let rasterArena = FixedBufferAllocator.over(mut pixels.viewMut());
     var pane = Pane.create(arena, 1, 4096, 16384, MAX_PIXELS_WIDTH * MAX_PIXELS_HEIGHT, window.size())!;
-    var raster = Raster.create(rasterArena, desktopRasterCapacity())!;
+    var raster = Raster.create(rasterArena, rasterCap)!;
     if (!loadSystemFonts(mut raster)) {
         Console.writeErrorLine("ceedocker: cannot load system fonts");
         return 1;
@@ -503,6 +534,7 @@ public fn runDesktopUi() -> i32 {
 
     var snap = RuntimeSnapshot.empty();
     var daemonUp = false;
+    var proxyUp = false;
     var nav = NAV_CONTAINERS;
     var selected: usize = 0;
     var statusMsg = String.from("Refreshing runtime status…")!;
@@ -539,6 +571,7 @@ public fn runDesktopUi() -> i32 {
             let r = t.join();
             snap = r.snap;
             daemonUp = r.daemonUp;
+            proxyUp = r.proxyUp;
             if (snap.error.length > 0) {
                 statusMsg = String.from(snap.error.view())!;
             } else if (statusMsg.view() == "Refreshing runtime status…") {
@@ -585,7 +618,7 @@ public fn runDesktopUi() -> i32 {
         pane.ui.open(Style.row().w(Size.grow()).h(Size.grow()));
 
         var a = emptyActions();
-        sidebar(mut pane.ui, nav, snap, daemonUp, mut a);
+        sidebar(mut pane.ui, nav, snap, daemonUp, proxyUp, mut a);
 
         pane.ui.open(
             Style.column().id("main").w(Size.grow()).h(Size.grow()).p(24.0).gap(12.0).scroll(
@@ -604,7 +637,7 @@ public fn runDesktopUi() -> i32 {
         } else if (nav == NAV_NETWORKS) {
             networksView(mut pane.ui, snap, mut netBuf, mut netLen, mut a);
         } else {
-            engineView(mut pane.ui, snap, daemonUp, paths.socketPath.view(), mut a);
+            engineView(mut pane.ui, snap, daemonUp, proxyUp, paths.socketPath.view(), mut a);
         }
 
         if (statusMsg.length > 0) {
@@ -709,6 +742,41 @@ public fn runDesktopUi() -> i32 {
                     return ActionResult {
                         ok: true,
                         message: String.from("Docker API socket daemon stopped.")!,
+                        logs: String.create(),
+                        logsFor: String.create(),
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.startProxy) {
+                statusMsg = String.from("Starting local domains proxy…")!;
+                match (Thread.spawn(move () => {
+                    return match (startProxyBackground(DEFAULT_PROXY_PORT)) {
+                        Ok(_) => ActionResult {
+                            ok: true,
+                            message: String.from("Domains proxy started on http://127.0.0.1:8080.")!,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                        Err(m) => ActionResult {
+                            ok: false,
+                            message: m,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.stopProxy) {
+                statusMsg = String.from("Stopping local domains proxy…")!;
+                match (Thread.spawn(move () => {
+                    let _ = stopProxyBackground();
+                    return ActionResult {
+                        ok: true,
+                        message: String.from("Domains proxy stopped.")!,
                         logs: String.create(),
                         logsFor: String.create(),
                     };

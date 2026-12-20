@@ -238,6 +238,138 @@ async fn serveProxy(port: u16) -> Result<void, AsyncError> {
     );
 }
 
+async fn pingProxyTcp(port: u16) -> Result<bool, AsyncError> {
+    let s = await AsyncTcpStream.connect("127.0.0.1", port)?;
+    await s.write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".bytes())?;
+    var buf = [0u8; 64];
+    let n = await s.read(mut buf[..])?;
+    return Ok(n > 0);
+}
+
+public fn proxyIsListening(port: u16) -> bool {
+    return match (Async.run(pingProxyTcp(port))) {
+        Ok(ok) => ok,
+        Err(_) => false,
+    };
+}
+
+public fn startProxyBackground(port: u16) -> Result<void, String> {
+    let paths = CeeDockerPaths.default();
+    paths.ensureDirs();
+    if (proxyIsListening(port)) {
+        return Ok();
+    }
+    let exe = match (Process.executable()) {
+        Ok(p) => p,
+        Err(e) => { return Err(String.from(e.message())!); }
+    };
+    var portStr = String.create();
+    portStr.add().number(port as u64).done()!;
+    var args = Vector<StringView>.create();
+    args.push("domains")!;
+    args.push("serve")!;
+    args.push("--port")!;
+    args.push(portStr.view())!;
+    var opts = ChildOptions.inherit();
+    opts.input = ChildStream.Null;
+    opts.output = ChildStream.Null;
+    opts.error = ChildStream.Null;
+    return match (Process.spawn(exe.view(), args, opts)) {
+        Ok(_) => {
+            for (_ in 0..10) {
+                Thread.sleep(100);
+                if (proxyIsListening(port)) {
+                    return Ok();
+                }
+            }
+            return Ok();
+        }
+        Err(e) => Err(String.from(e.message())!),
+    };
+}
+
+public fn stopProxyBackground() -> Result<void, String> {
+    let paths = CeeDockerPaths.default();
+    let pidStr = match (readFileText(paths.proxyPidPath.view())) {
+        Ok(s) => s,
+        Err(_) => { return Ok(); }
+    };
+    let pid = pidStr.view().trim();
+    if (pid.length > 0) {
+        var args = Vector<StringView>.create();
+        args.push("-TERM")!;
+        args.push(pid)!;
+        let _ = Process.capture("kill", args, null);
+        Thread.sleep(150);
+    }
+    let _ = File.remove(paths.proxyPidPath.view());
+    return Ok();
+}
+
+fn cmdDomainsCa() -> i32 {
+    let paths = CeeDockerPaths.default();
+    paths.ensureDirs();
+    let caKey = joinPath(paths.certsDir.view(), "ca.key");
+    let caCrt = joinPath(paths.certsDir.view(), "ca.crt");
+    let sub = Process.argument(3) ?? "status";
+
+    if (sub == "status") {
+        let hasCa = fileExists(caCrt.view()) && fileExists(caKey.view());
+        Console.writeLine($"Local CA dir:   {paths.certsDir}");
+        let caStr = if (hasCa) "present" else "not initialized (run: ceedocker domains ca init)";
+        Console.writeLine($"Root CA cert:   {caStr}");
+        return if (hasCa) 0 else 1;
+    }
+    if (sub == "init") {
+        if (fileExists(caCrt.view()) && fileExists(caKey.view())) {
+            Console.writeLine($"Local CA already exists at {caCrt}");
+            return 0;
+        }
+        var args = Vector<StringView>.create();
+        args.push("req")!;
+        args.push("-x509")!;
+        args.push("-newkey")!;
+        args.push("ec")!;
+        args.push("-pkeyopt")!;
+        args.push("ec_paramgen_curve:prime256v1")!;
+        args.push("-nodes")!;
+        args.push("-days")!;
+        args.push("3650")!;
+        args.push("-subj")!;
+        args.push("/CN=CeeDocker Local CA")!;
+        args.push("-keyout")!;
+        args.push(caKey.view())!;
+        args.push("-out")!;
+        args.push(caCrt.view())!;
+        return match (Process.capture("openssl", args, null)) {
+            Ok(out) => {
+                if (out.status != 0) {
+                    Console.writeErrorLine(bytesToString(out.stderr.view()).view());
+                    return 1;
+                }
+                Console.writeLine($"Created local root CA: {caCrt}");
+                Console.writeLine(
+                    $"Trust on macOS: sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \"{caCrt}\"",
+                );
+                0
+            }
+            Err(e) => {
+                let msg = e.message();
+                Console.writeErrorLine($"ceedocker domains ca init: openssl failed: {msg}");
+                1
+            }
+        };
+    }
+    if (sub == "trust-hint") {
+        Console.writeLine(
+            $"sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain \"{caCrt}\"",
+        );
+        return 0;
+    }
+    Console.writeLine("usage: ceedocker domains ca [init|status|trust-hint]");
+    return 1;
+}
+
 public fn cmdDomains(backend: borrow AppleContainerBackend) -> i32 {
     let sub = Process.argument(2) ?? "routes";
     if (sub == "routes" || sub == "list" || sub == "ls") {
@@ -256,6 +388,45 @@ public fn cmdDomains(backend: borrow AppleContainerBackend) -> i32 {
         }
         return 0;
     }
+    if (sub == "status") {
+        var port = DEFAULT_PROXY_PORT;
+        let up = proxyIsListening(port);
+        let st = if (up) "listening" else "stopped";
+        Console.writeLine($"Domains proxy: {st} (http://127.0.0.1:{port}, *.{DEFAULT_DOMAIN_SUFFIX})");
+        return if (up) 0 else 1;
+    }
+    if (sub == "start") {
+        var port = DEFAULT_PROXY_PORT;
+        let n = Process.argumentCount();
+        var i: usize = 3;
+        while (i < n) {
+            let a = Process.argument(i) ?? "";
+            if (a == "--port" && i + 1 < n) {
+                let p = parseU16(Process.argument(i + 1) ?? "");
+                if (p > 0) {
+                    port = p;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        return match (startProxyBackground(port)) {
+            Ok(_) => {
+                Console.writeLine($"Domains proxy started on http://127.0.0.1:{port} (*.{DEFAULT_DOMAIN_SUFFIX})");
+                0
+            }
+            Err(m) => {
+                Console.writeErrorLine($"ceedocker domains start: {m}");
+                1
+            }
+        };
+    }
+    if (sub == "stop") {
+        let _ = stopProxyBackground();
+        Console.writeLine("Domains proxy stopped.");
+        return 0;
+    }
     if (sub == "serve") {
         var port = DEFAULT_PROXY_PORT;
         let n = Process.argumentCount();
@@ -272,20 +443,33 @@ public fn cmdDomains(backend: borrow AppleContainerBackend) -> i32 {
                 i += 1;
             }
         }
-        return match (Async.run(serveProxy(port))) {
+        let paths = CeeDockerPaths.default();
+        paths.ensureDirs();
+        let pid = Process.id();
+        var pidText = String.create();
+        pidText.add().number(pid as u64).text("\n").done()!;
+        let _ = writeFileText(paths.proxyPidPath.view(), pidText.view());
+        let rc = match (Async.run(serveProxy(port))) {
             Ok() => 0,
             Err(_) => 1,
         };
+        let _ = File.remove(paths.proxyPidPath.view());
+        return rc;
+    }
+    if (sub == "ca") {
+        return cmdDomainsCa();
     }
     if (sub == "dns-hint") {
         Console.writeLine("Optional macOS DNS setup for *.ceedocker.local (requires sudo):");
         Console.writeLine("  sudo container system dns create ceedocker.local");
         Console.writeLine("  container system dns list");
         Console.writeLine("Or run the HTTP reverse proxy without sudo:");
-        Console.writeLine("  ceedocker domains serve --port 8080");
+        Console.writeLine("  ceedocker domains start --port 8080");
         Console.writeLine("  curl -H 'Host: myapp.ceedocker.local' http://127.0.0.1:8080/");
         return 0;
     }
-    Console.writeLine("usage: ceedocker domains [routes [--json] | serve [--port N] | dns-hint]");
+    Console.writeLine(
+        "usage: ceedocker domains [routes [--json] | start|stop|status|serve [--port N] | ca init|status|trust-hint | dns-hint]",
+    );
     return 1;
 }

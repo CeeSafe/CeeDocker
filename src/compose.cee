@@ -1,0 +1,581 @@
+// Built-in `ceedocker compose up|down|ps|logs` in pure CeeSafe (no external Compose plugin required).
+// Supports a practical subset of Compose YAML:
+//   services:
+//     <name>:
+//       image: ...
+//       container_name: ...
+//       command: "..." | ["...", "..."]
+//       working_dir: ...
+//       ports: ["8080:80", ...]
+//       volumes: ["./dir:/data", "vol:/data:ro", ...]
+//       environment: ["K=V", ...] or { K: V }
+//       labels: ["K=V", ...] or { K: V }
+//       networks: ["default", ...]
+//   volumes:
+//     <name>:
+//   networks:
+//     <name>:
+
+struct ComposeService {
+    name: String;
+    image: String;
+    containerName: String;
+    command: Vector<String>;
+    workdir: String;
+    ports: Vector<String>;
+    volumes: Vector<String>;
+    env: Vector<String>;
+    labels: Vector<LabelEntry>;
+    networks: Vector<String>;
+}
+
+struct ComposeFile {
+    project: String;
+    services: Vector<ComposeService>;
+    volumes: Vector<String>;
+    networks: Vector<String>;
+}
+
+fn emptyService(name: StringView) -> ComposeService => ComposeService {
+    name: String.from(name)!,
+    image: String.create(),
+    containerName: String.create(),
+    command: Vector<String>.create(),
+    workdir: String.create(),
+    ports: Vector<String>.create(),
+    volumes: Vector<String>.create(),
+    env: Vector<String>.create(),
+    labels: Vector<LabelEntry>.create(),
+    networks: Vector<String>.create(),
+};
+
+fn countIndent(line: StringView) -> usize {
+    var i: usize = 0;
+    while (i < line.length && line[i] == ' ') {
+        i += 1;
+    }
+    return i;
+}
+
+fn stripYamlQuotes(s: StringView) -> StringView {
+    let t = s.trim();
+    if (t.length >= 2 && (t[0] == '"' && t[t.length - 1] == '"' || t[0] == '\'' && t[t.length - 1] == '\'')) {
+        return t[1..t.length - 1];
+    }
+    return t;
+}
+
+fn stripYamlComment(line: StringView) -> StringView {
+    var inSingle = false;
+    var inDouble = false;
+    let b = line.bytes();
+    for (i in 0..b.length) {
+        let ch = b[i];
+        if (ch == '\'' && !inDouble) {
+            inSingle = !inSingle;
+        } else if (ch == '"' && !inSingle) {
+            inDouble = !inDouble;
+        } else if (ch == '#' && !inSingle && !inDouble) {
+            if (i == 0 || b[i - 1] == ' ' || b[i - 1] == '\t') {
+                return line[..i];
+            }
+        }
+    }
+    return line;
+}
+
+fn splitCommandWords(raw: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
+    let trimmed = stripYamlQuotes(raw);
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+        let inner = trimmed[1..trimmed.length - 1];
+        for (part in inner.split(",")) {
+            let w = stripYamlQuotes(part);
+            if (w.length > 0) {
+                out.push(String.from(w)!)!;
+            }
+        }
+        return out;
+    }
+    var cur = Vector<u8>.create();
+    var inSingle = false;
+    var inDouble = false;
+    for (ch in trimmed.bytes()) {
+        if (ch == '\'' && !inDouble) {
+            inSingle = !inSingle;
+        } else if (ch == '"' && !inSingle) {
+            inDouble = !inDouble;
+        } else if ((ch == ' ' || ch == '\t') && !inSingle && !inDouble) {
+            if (cur.length > 0) {
+                out.push(bytesToString(cur.view()))!;
+                cur.clear();
+            }
+        } else {
+            cur.push(ch)!;
+        }
+    }
+    if (cur.length > 0) {
+        out.push(bytesToString(cur.view()))!;
+    }
+    return out;
+}
+
+fn baseNameOf(path: StringView) -> StringView {
+    var end = path.length;
+    while (end > 1 && path[end - 1] == '/') {
+        end -= 1;
+    }
+    let trimmed = path[..end];
+    var lastSlash: usize? = null;
+    for (i in 0..trimmed.length) {
+        if (trimmed[i] == '/') {
+            lastSlash = Some(i);
+        }
+    }
+    return match (lastSlash) {
+        Some(idx) => trimmed[idx + 1..],
+        null => trimmed,
+    };
+}
+
+fn dirNameOf(path: StringView) -> StringView {
+    var lastSlash: usize? = null;
+    for (i in 0..path.length) {
+        if (path[i] == '/') {
+            lastSlash = Some(i);
+        }
+    }
+    return match (lastSlash) {
+        Some(idx) => if (idx == 0) "/" else path[..idx],
+        null => ".",
+    };
+}
+
+fn sanitizeProjectName(raw: StringView) -> String {
+    var out = Vector<u8>.create();
+    for (ch in raw.bytes()) {
+        if (ch >= 'A' && ch <= 'Z') {
+            out.push(ch + 32)!;
+        } else if (ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-' || ch == '_') {
+            out.push(ch)!;
+        } else {
+            out.push('-')!;
+        }
+    }
+    if (out.length == 0) {
+        return String.from("ceedocker")!;
+    }
+    return bytesToString(out.view());
+}
+
+fn inferProjectName(filePath: StringView) -> String {
+    let dir = dirNameOf(filePath);
+    if (dir == ".") {
+        var pwdArgs = Vector<StringView>.create();
+        match (Process.capture("pwd", pwdArgs, null)) {
+            Ok(o) => {
+                let p = bytesToString(o.stdout.view());
+                let base = baseNameOf(p.view().trim());
+                if (base.length > 0) {
+                    return sanitizeProjectName(base);
+                }
+            }
+            Err(_) => {}
+        }
+        return String.from("ceedocker")!;
+    }
+    return sanitizeProjectName(baseNameOf(dir));
+}
+
+fn parseComposeYaml(project: StringView, yaml: StringView) -> ComposeFile {
+    var cf = ComposeFile {
+        project: String.from(project)!,
+        services: Vector<ComposeService>.create(),
+        volumes: Vector<String>.create(),
+        networks: Vector<String>.create(),
+    };
+
+    var topSection = String.create();
+    var svcField = String.create();
+    var curSvcIdx: usize? = null;
+    var svcIndent: usize = 0;
+
+    for (rawLine in yaml.split("\n")) {
+        let withoutComment = stripYamlComment(rawLine);
+        let trimmed = withoutComment.trim();
+        if (trimmed.length == 0) {
+            continue;
+        }
+        let indent = countIndent(withoutComment);
+
+        if (indent == 0 && trimmed.endsWith(":")) {
+            topSection = String.from(trimmed[..trimmed.length - 1].trim())!;
+            curSvcIdx = null;
+            svcField.clear();
+            continue;
+        }
+
+        if (topSection.view() == "volumes") {
+            match (trimmed.indexOf(":")) {
+                Some(c) => {
+                    let vn = trimmed[..c].trim();
+                    if (vn.length > 0) {
+                        cf.volumes.push(String.from(vn)!)!;
+                    }
+                }
+                null => {}
+            }
+            continue;
+        }
+
+        if (topSection.view() == "networks") {
+            match (trimmed.indexOf(":")) {
+                Some(c) => {
+                    let nn = trimmed[..c].trim();
+                    if (nn.length > 0) {
+                        cf.networks.push(String.from(nn)!)!;
+                    }
+                }
+                null => {}
+            }
+            continue;
+        }
+
+        if (topSection.view() != "services") {
+            continue;
+        }
+
+        // New service header (e.g. "  web:")
+        if (curSvcIdx.isNull() || indent <= svcIndent) {
+            if (trimmed.endsWith(":")) {
+                let sname = trimmed[..trimmed.length - 1].trim();
+                if (sname.length > 0) {
+                    cf.services.push(emptyService(sname))!;
+                    curSvcIdx = Some(cf.services.length - 1);
+                    svcIndent = indent;
+                    svcField.clear();
+                }
+            }
+            continue;
+        }
+
+        let sidx = curSvcIdx ?? 0;
+
+        // List item inside current service field
+        if (trimmed.startsWith("- ")) {
+            let item = stripYamlQuotes(trimmed[2..]);
+            if (svcField.view() == "ports") {
+                cf.services[sidx].ports.push(String.from(item)!)!;
+            } else if (svcField.view() == "volumes") {
+                cf.services[sidx].volumes.push(String.from(item)!)!;
+            } else if (svcField.view() == "environment") {
+                cf.services[sidx].env.push(String.from(item)!)!;
+            } else if (svcField.view() == "networks") {
+                cf.services[sidx].networks.push(String.from(item)!)!;
+            } else if (svcField.view() == "labels") {
+                match (item.indexOf("=")) {
+                    Some(eq) => {
+                        cf.services[sidx].labels.push(LabelEntry {
+                            key: String.from(item[..eq].trim())!,
+                            value: String.from(item[eq + 1..].trim())!,
+                        })!;
+                    }
+                    null => {}
+                }
+            } else if (svcField.view() == "command") {
+                cf.services[sidx].command.push(String.from(item)!)!;
+            }
+            continue;
+        }
+
+        // Key-value pair
+        match (trimmed.indexOf(":")) {
+            Some(colon) => {
+                let k = trimmed[..colon].trim();
+                let v = trimmed[colon + 1..].trim();
+                if (svcField.view() == "environment" && indent > svcIndent + 2 && v.length > 0) {
+                    var kv = String.create();
+                    kv.append(k)!;
+                    kv.append("=")!;
+                    kv.append(stripYamlQuotes(v))!;
+                    cf.services[sidx].env.push(kv)!;
+                    continue;
+                }
+                if (svcField.view() == "labels" && indent > svcIndent + 2 && v.length > 0) {
+                    cf.services[sidx].labels.push(LabelEntry {
+                        key: String.from(k)!,
+                        value: String.from(stripYamlQuotes(v))!,
+                    })!;
+                    continue;
+                }
+
+                // Service-level property
+                svcField = String.from(k)!;
+                if (k == "image" && v.length > 0) {
+                    cf.services[sidx].image = String.from(stripYamlQuotes(v))!;
+                    svcField.clear();
+                } else if (k == "container_name" && v.length > 0) {
+                    cf.services[sidx].containerName = String.from(stripYamlQuotes(v))!;
+                    svcField.clear();
+                } else if (k == "working_dir" && v.length > 0) {
+                    cf.services[sidx].workdir = String.from(stripYamlQuotes(v))!;
+                    svcField.clear();
+                } else if (k == "command" && v.length > 0) {
+                    cf.services[sidx].command = splitCommandWords(v);
+                    svcField.clear();
+                }
+            }
+            null => {}
+        }
+    }
+
+    return cf;
+}
+
+fn findComposeFile(overridePath: StringView) -> String? {
+    if (overridePath.length > 0) {
+        return if (fileExists(overridePath)) Some(String.from(overridePath)!) else null;
+    }
+    if (fileExists("compose.yml")) {
+        return Some(String.from("compose.yml")!);
+    }
+    if (fileExists("compose.yaml")) {
+        return Some(String.from("compose.yaml")!);
+    }
+    if (fileExists("docker-compose.yml")) {
+        return Some(String.from("docker-compose.yml")!);
+    }
+    if (fileExists("docker-compose.yaml")) {
+        return Some(String.from("docker-compose.yaml")!);
+    }
+    return null;
+}
+
+fn serviceContainerName(project: StringView, svc: borrow ComposeService) -> String {
+    if (svc.containerName.length > 0) {
+        return String.from(svc.containerName.view())!;
+    }
+    var out = String.create();
+    out.append(project)!;
+    out.append("-")!;
+    out.append(svc.name.view())!;
+    return out;
+}
+
+fn defaultProjectNetwork(project: StringView) -> String {
+    var out = String.create();
+    out.append(project)!;
+    out.append("_default")!;
+    return out;
+}
+
+fn composeUp(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i32 {
+    let projNet = defaultProjectNetwork(cf.project.view());
+    let existingNets = backend.listNetworks().ok() ?? Vector<NetworkInfo>.create();
+    var hasProjNet = false;
+    for (n in existingNets.view()) {
+        if (n.id.view() == projNet.view()) {
+            hasProjNet = true;
+        }
+    }
+    if (!hasProjNet) {
+        match (backend.createNetwork(projNet.view())) {
+            Ok(_) => { Console.writeLine($"[+] Network {projNet} created"); }
+            Err(e) => {
+                Console.writeErrorLine($"ceedocker compose: network error: {e.message}");
+                return 1;
+            }
+        }
+    }
+
+    // Ensure named volumes
+    if (cf.volumes.length > 0) {
+        let existingVols = backend.listVolumes().ok() ?? Vector<VolumeInfo>.create();
+        for (v in cf.volumes.view()) {
+            var fullName = String.create();
+            fullName.append(cf.project.view())!;
+            fullName.append("_")!;
+            fullName.append(v.view())!;
+            var exists = false;
+            for (ev in existingVols.view()) {
+                if (ev.name.view() == fullName.view()) {
+                    exists = true;
+                }
+            }
+            if (!exists) {
+                match (backend.createVolume(fullName.view(), 0)) {
+                    Ok(_) => { Console.writeLine($"[+] Volume {fullName} created"); }
+                    Err(e) => { Console.writeErrorLine($"ceedocker compose: volume {fullName}: {e.message}"); }
+                }
+            }
+        }
+    }
+
+    // Start each service
+    for (svc in cf.services.view()) {
+        if (svc.image.length == 0) {
+            Console.writeErrorLine($"ceedocker compose: service '{svc.name}' has no image");
+            return 1;
+        }
+        let cname = serviceContainerName(cf.project.view(), svc);
+        var spec = CreateSpec.empty(svc.image.view());
+        spec.name = String.from(cname.view())!;
+        spec.detach = true;
+        spec.workdir = String.from(svc.workdir.view())!;
+        spec.network = String.from(projNet.view())!;
+        for (a in svc.command.view()) {
+            spec.args.push(String.from(a.view())!)!;
+        }
+        for (e in svc.env.view()) {
+            spec.env.push(String.from(e.view())!)!;
+        }
+        for (p in svc.ports.view()) {
+            match (parsePortSpec(p.view())) {
+                Some(pm) => { spec.ports.push(pm)!; }
+                null => {}
+            }
+        }
+        for (v in svc.volumes.view()) {
+            match (parseMountSpec(v.view())) {
+                Some(m) => { spec.mounts.push(m)!; }
+                null => {}
+            }
+        }
+        for (l in svc.labels.view()) {
+            spec.labels.push(LabelEntry {
+                key: String.from(l.key.view())!,
+                value: String.from(l.value.view())!,
+            })!;
+        }
+        // Standard Compose labels
+        spec.labels.push(LabelEntry {
+            key: String.from("com.docker.compose.project")!,
+            value: String.from(cf.project.view())!,
+        })!;
+        spec.labels.push(LabelEntry {
+            key: String.from("com.docker.compose.service")!,
+            value: String.from(svc.name.view())!,
+        })!;
+        // Auto-wire ceedocker.port from first published port if unset
+        if (spec.ports.length > 0) {
+            var pStr = String.create();
+            pStr.add().number(spec.ports[0].containerPort as u64).done()!;
+            spec.labels.push(LabelEntry { key: String.from("ceedocker.port")!, value: pStr })!;
+        }
+
+        // Replace stopped/existing container with same name cleanly
+        let _ = backend.stopContainer(cname.view());
+        let _ = backend.removeContainer(cname.view(), true);
+
+        match (backend.runContainer(spec)) {
+            Ok(_) => { Console.writeLine($"[+] Container {cname} started ({svc.name}.ceedocker.local)"); }
+            Err(e) => {
+                Console.writeErrorLine($"ceedocker compose: failed to start {cname}: {e.message}");
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+fn composeDown(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i32 {
+    let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
+    for (c in all.view()) {
+        if (c.primaryLabel("com.docker.compose.project") == cf.project.view()) {
+            let _ = backend.stopContainer(c.id.view());
+            match (backend.removeContainer(c.id.view(), true)) {
+                Ok(_) => { Console.writeLine($"[-] Container {c.id} removed"); }
+                Err(e) => { Console.writeErrorLine($"ceedocker compose: {c.id}: {e.message}"); }
+            }
+        }
+    }
+    let projNet = defaultProjectNetwork(cf.project.view());
+    match (backend.removeNetwork(projNet.view())) {
+        Ok(_) => { Console.writeLine($"[-] Network {projNet} removed"); }
+        Err(_) => {}
+    }
+    return 0;
+}
+
+fn composePs(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i32 {
+    let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
+    Console.writeLine("NAME                   SERVICE        STATUS     IP               IMAGE");
+    for (c in all.view()) {
+        if (c.primaryLabel("com.docker.compose.project") == cf.project.view()) {
+            let nm = padRight(c.name.view(), 22);
+            let sv = padRight(c.primaryLabel("com.docker.compose.service"), 14);
+            let st = padRight(c.status.view(), 10);
+            let ip = padRight(if (c.ipAddress.length > 0) c.ipAddress.view() else "-", 16);
+            Console.writeLine($"{nm} {sv} {st} {ip} {c.image}");
+        }
+    }
+    return 0;
+}
+
+fn composeLogs(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i32 {
+    let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
+    for (c in all.view()) {
+        if (c.primaryLabel("com.docker.compose.project") == cf.project.view()) {
+            let svc = c.primaryLabel("com.docker.compose.service");
+            Console.writeLine($"=== {svc} ({c.id}) ===");
+            match (backend.containerLogs(c.id.view(), 100)) {
+                Ok(t) => { Console.write(t.view()); }
+                Err(e) => { Console.writeErrorLine(e.message.view()); }
+            }
+        }
+    }
+    return 0;
+}
+
+public fn cmdCompose(backend: borrow AppleContainerBackend) -> i32 {
+    var fileOverride = String.create();
+    var sub = String.create();
+    let n = Process.argumentCount();
+    var i: usize = 2;
+    while (i < n) {
+        let a = Process.argument(i) ?? "";
+        if ((a == "-f" || a == "--file") && i + 1 < n) {
+            fileOverride = String.from(Process.argument(i + 1) ?? "")!;
+            i += 2;
+        } else if (a == "-d" || a == "--detach") {
+            i += 1;
+        } else if (sub.length == 0) {
+            sub = String.from(a)!;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if (sub.length == 0) {
+        Console.writeLine("usage: ceedocker compose [-f compose.yml] <up|down|ps|logs>");
+        return 1;
+    }
+    let path = findComposeFile(fileOverride.view()) ?? {
+        Console.writeErrorLine("ceedocker compose: no compose.yml / docker-compose.yml found");
+        return 1;
+    };
+    let yaml = match (readFileText(path.view())) {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = e.message();
+            Console.writeErrorLine($"ceedocker compose: cannot read {path}: {msg}");
+            return 1;
+        }
+    };
+    let project = inferProjectName(path.view());
+    let cf = parseComposeYaml(project.view(), yaml.view());
+    if (sub.view() == "up") {
+        return composeUp(backend, cf);
+    }
+    if (sub.view() == "down") {
+        return composeDown(backend, cf);
+    }
+    if (sub.view() == "ps") {
+        return composePs(backend, cf);
+    }
+    if (sub.view() == "logs") {
+        return composeLogs(backend, cf);
+    }
+    Console.writeLine("usage: ceedocker compose [-f compose.yml] <up|down|ps|logs>");
+    return 1;
+}

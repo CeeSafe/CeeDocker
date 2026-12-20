@@ -4,8 +4,10 @@ public struct CeeDockerPaths {
     public root: String;
     public runDir: String;
     public logDir: String;
+    public certsDir: String;
     public socketPath: String;
     public pidPath: String;
+    public proxyPidPath: String;
     public daemonLogPath: String;
 
     public fn default() -> CeeDockerPaths {
@@ -13,15 +15,19 @@ public struct CeeDockerPaths {
         let root = joinPath(home, ".ceedocker");
         let runDir = joinPath(root.view(), "run");
         let logDir = joinPath(root.view(), "logs");
+        let certsDir = joinPath(root.view(), "certs");
         let socketPath = joinPath(runDir.view(), "docker.sock");
         let pidPath = joinPath(runDir.view(), "daemon.pid");
+        let proxyPidPath = joinPath(runDir.view(), "proxy.pid");
         let daemonLogPath = joinPath(logDir.view(), "daemon.log");
         return CeeDockerPaths {
             root: root,
             runDir: runDir,
             logDir: logDir,
+            certsDir: certsDir,
             socketPath: socketPath,
             pidPath: pidPath,
+            proxyPidPath: proxyPidPath,
             daemonLogPath: daemonLogPath,
         };
     }
@@ -30,6 +36,7 @@ public struct CeeDockerPaths {
         ensureDir(this.root.view());
         ensureDir(this.runDir.view());
         ensureDir(this.logDir.view());
+        ensureDir(this.certsDir.view());
     }
 }
 
