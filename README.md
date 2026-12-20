@@ -28,7 +28,7 @@ flowchart TD
     BE{"RuntimeBackend<br/>(src/model.cee, src/backends.cee)"}
     BE --> AC["AppleContainerBackend<br/>/usr/local/bin/container<br/>(src/apple_container.cee)"]
     BE --> CV["CeeVmBackend<br/>ceevm ctl<br/>(src/ceevm_backend.cee)"]
-    BE -.-> LX["linux-native<br/>(planned)"]
+    BE --> LX["LinuxNativeBackend<br/>crun / runc + OCI v1.0.2<br/>(src/linux_backend.cee, src/oci_spec.cee)"]
 ```
 
 ### Source Layout
@@ -37,9 +37,11 @@ flowchart TD
 |---|---|
 | `src/main.cee` | Entry point: launches desktop UI (no args), headless screenshot mode, or CLI dispatcher |
 | `src/model.cee` | Runtime-agnostic domain types (`ContainerInfo`, `ImageInfo`, `NetworkInfo`, `VolumeInfo`, `EngineStatus`, `CreateSpec`, `RuntimeSnapshot`) and the `RuntimeBackend` interface |
-| `src/backends.cee` | `CEEDOCKER_BACKEND` selection (`apple-container`, `ceevm`, planned `linux-native`) |
+| `src/backends.cee` | `CEEDOCKER_BACKEND` selection (`apple-container`, `ceevm`, `linux-native`) |
 | `src/apple_container.cee` | macOS backend wrapping Apple's `container` CLI (`--format json`) |
 | `src/ceevm_backend.cee` | CeeVM backend wrapping `ceevm ctl` virtual machines |
+| `src/oci_spec.cee` | Pure CeeSafe OCI Runtime Specification v1.0.2 (`config.json`) generator for `crun` / `runc` |
+| `src/linux_backend.cee` | Linux native daemonless backend wrapping `crun` (preferred) or `runc` with tarball & optional `skopeo`+`umoci` image unpacking |
 | `src/docker_api.cee` | Docker Engine API v1.45 router (filters, multiplexed logs, `101 UPGRADED` exec, `top`, `stats`, `wait`, `events`, `cp`, `rename`, `POST /build`) |
 | `src/daemon.cee` | Concurrent `AsyncUnixListener` daemon (`Async.tasks`) with binary HTTP/chunked decoding and live bidirectional streaming `exec` relay |
 | `src/compose.cee` | Zero-dependency Compose YAML subset parser & runner (`up`, `stop`, `restart`, `down`, `ps`, `logs`) |
@@ -254,6 +256,18 @@ ceedocker domains ca trust-hint
 | `ceedocker share <PORT> [--to USER@HOST]` | Expose a local port using `cloudflared` (quick tunnel) or `ssh -R` |
 | `ceedocker k8s [status\|start\|stop\|delete]` | Detect `kubectl`/`kind`/`k3s`; creates/deletes a `ceedocker` `kind` cluster when `kind` is installed |
 | `ceedocker machine [list\|status\|show\|start\|stop\|kill\|rm NAME]` | Manage **CeeVM** virtual machines right alongside Apple `container` |
+| `ceedocker oci-spec [--rootless] [--no-net] [--name N] [--cpus N] [--memory MEM] [-e K=V] [-v S:D[:ro]] [-w DIR] [-l K=V] [-t] IMAGE [CMD...]` | Generate an OCI Runtime Spec v1.0.2 `config.json` (works on both macOS and Linux) |
+
+### Linux Native Backend (`crun` / `runc`)
+
+Set `CEEDOCKER_BACKEND=linux-native` on Linux (override the runtime binary with `CEEDOCKER_OCI_RUNTIME`):
+
+- Uses `crun` (preferred) or `runc` directly — daemonless, storing state under `~/.ceedocker/linux/{images,containers,volumes,networks}/`.
+- Generates OCI Runtime Spec v1.0.2 bundles via `src/oci_spec.cee`, including rootless user namespaces (`uidMappings`/`gidMappings` using the host UID/GID and omitting unmapped `gid=5` on `/dev/pts`), bind/tmpfs mounts, annotations (`io.ceedocker.image` + labels), and CPU/memory resource limits.
+- `ceedocker pull <path.tar>` unpacks local rootfs tarballs via `tar -xf`; registry pulls (`ceedocker pull docker.io/...`) use optional `skopeo` + `umoci` (`unpack --rootless` when non-root).
+- Supports `engine status|start|stop`, `doctor [--json]`, `ps [-a]`, `inspect`, `create`, `run`, `start`, `stop`, `kill`, `rm [-f]`, `logs [-n N]`, `exec`, `images`, `pull`, `rmi`, `networks`/`network`, and `volumes`/`volume`.
+- **Verified:** Generated `config.json` passed real `crun 1.21` execution inside an Apple `container` `ubuntu:latest` VM (`Linux 6.12.28 aarch64`). Full backend lifecycle was exercised on macOS with a mock `crun` shim and isolated `HOME`.
+- **Requires native Linux host:** `skopeo`+`umoci` registry pulls, rootless user namespaces, cgroup v2 resource enforcement, and container networking setup beyond bundle creation.
 
 ---
 
@@ -286,7 +300,8 @@ ceedocker domains ca trust-hint
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `CEEDOCKER_BACKEND` | Select runtime backend (`apple-container`, `ceevm`, planned `linux-native`) | `apple-container` |
+| `CEEDOCKER_BACKEND` | Select runtime backend (`apple-container`, `ceevm`, `linux-native`) | `apple-container` |
+| `CEEDOCKER_OCI_RUNTIME` | Path to `crun` or `runc` for `linux-native` | auto-detected (`crun`, then `runc`) |
 | `CEEDOCKER_CONTAINER_BIN` | Path to Apple `container` CLI | `/usr/local/bin/container` |
 | `CEEDOCKER_CEEVM_BIN` | Path to `ceevm` binary | `~/dev/CeeSafeApps/CeeVM/out/ceevm` |
 
@@ -312,7 +327,7 @@ Run the repeatable end-to-end smoke suite (non-destructive; cleans up all tempor
 ```
 
 It verifies:
-1. `doctor --json`, `CEEDOCKER_BACKEND=linux-native` clean guard, `CEEDOCKER_BACKEND=ceevm engine status`, and `ceedocker machine list`
+1. `doctor --json`, `oci-spec` (rootful & rootless JSON assertions), `CEEDOCKER_BACKEND=linux-native` `doctor --json` + missing-runtime guard, `CEEDOCKER_BACKEND=ceevm engine status`, and `ceedocker machine list`
 2. CLI CRUD (`network`, `volume`, `run`, `ps`, `logs`, `exec`, `stop`, `rm`)
 3. Docker Engine API socket (`version`, `info`, filters, `--platform`, `rename`, multiplexed `logs`, `exec -i` piped stdin, stderr frames, `top`, `stats`, `events`, `cp` round-trip, `POST /build`)
 4. Built-in `compose` (`depends_on`, `env_file`, `mem_limit`, relative bind mount, `restart`, `down`)
@@ -329,7 +344,7 @@ It verifies:
 - **Stats:** `GET /containers/{id}/stats` returns a minimal valid payload (`0` metrics) until Apple `container` exposes per-VM live resource stats.
 - **Compose subset:** covers common single-host Compose workflows; features like `healthcheck`, `profiles`, and `configs`/`secrets` are not yet parsed.
 - **CeeVM backend:** supports VM lifecycle, inspection, and listing; container-only operations (OCI pulls, named volumes, stdio logs, exec) return explicit `Unsupported` errors.
-- **Linux native backend:** extension point is wired in `src/backends.cee`; native Linux namespace/cgroup execution is planned.
+- **Linux native backend:** OCI v1.0.2 `config.json` generation was live-tested with `crun 1.21` inside a Linux 6.12.28 VM, and CLI/bundle lifecycle was tested on macOS via a mock `crun` shim. Registry pulls (`skopeo`+`umoci`), rootfs copy-on-write/overlayfs, stdio log capture redirection, bridge networking, and rootless cgroup v2 enforcement are not yet live-tested on a bare-metal Linux host.
 - **Local `k8s` & `share`:** delegate to host tools (`kind`/`kubectl`, `cloudflared`/`ssh`) rather than bundling k3s or hosting a custom tunnel relay.
 
 ---

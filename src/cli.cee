@@ -13,6 +13,7 @@ fn printUsage() {
         ceedocker share PORT [--to USER@HOST]  expose a local port via cloudflared/ssh
         ceedocker k8s [status|start|stop|delete]  manage local Kubernetes (kind/k3s)
         ceedocker machine [list|show|start|stop|kill|rm NAME]  manage CeeVM virtual machines
+        ceedocker oci-spec [--rootless] [--no-net] [--name N] [--cpus N] [--memory MEM] [-e K=V] [-v S:D] [-w DIR] [-t] IMAGE [CMD...]
                ceedocker build [OPTIONS] [CONTEXT]  build an image via Apple container build
         ceedocker compose [-f FILE] up|stop|restart|down|ps|logs  built-in Compose runner
         ceedocker domains [routes|start|stop|status|start-https|stop-https|status-https|serve|serve-https|ca|dns-hint]
@@ -647,18 +648,489 @@ fn dispatchCeeVm(command: StringView) -> i32 {
     return 1;
 }
 
+fn parseLabelSpec(raw: StringView) -> LabelEntry? {
+    match (raw.indexOf("=")) {
+        Some(idx) => {
+            return Some(LabelEntry {
+                key: String.from(raw[..idx])!,
+                value: String.from(raw[idx + 1..])!,
+            });
+        }
+        null => { return null; }
+    }
+}
+
+fn cmdOciSpec() -> i32 {
+    let n = Process.argumentCount();
+    var i: usize = 2;
+    var spec = CreateSpec.empty("");
+    var opts = OciOptions.defaults("ceedocker");
+    var imageFound = false;
+
+    while (i < n) {
+        let a = Process.argument(i) ?? "";
+        if (!imageFound && a == "--rootless") {
+            opts.rootless = true;
+            i += 1;
+        } else if (!imageFound && a == "--no-net") {
+            opts.networkNamespace = false;
+            i += 1;
+        } else if (!imageFound && (a == "-t" || a == "--tty")) {
+            spec.tty = true;
+            i += 1;
+        } else if (!imageFound && a == "--name" && i + 1 < n) {
+            let nm = Process.argument(i + 1) ?? "";
+            spec.name = String.from(nm)!;
+            opts.hostname = String.from(nm)!;
+            i += 2;
+        } else if (!imageFound && a == "--cpus" && i + 1 < n) {
+            spec.cpus = parseU32(Process.argument(i + 1) ?? "0");
+            i += 2;
+        } else if (!imageFound && (a == "-m" || a == "--memory") && i + 1 < n) {
+            spec.memoryBytes = parseMemoryBytes(Process.argument(i + 1) ?? "");
+            i += 2;
+        } else if (!imageFound && (a == "-e" || a == "--env") && i + 1 < n) {
+            spec.env.push(String.from(Process.argument(i + 1) ?? "")!)!;
+            i += 2;
+        } else if (!imageFound && (a == "-w" || a == "--workdir") && i + 1 < n) {
+            spec.workdir = String.from(Process.argument(i + 1) ?? "")!;
+            i += 2;
+        } else if (!imageFound && (a == "-l" || a == "--label") && i + 1 < n) {
+            match (parseLabelSpec(Process.argument(i + 1) ?? "")) {
+                Some(lb) => { spec.labels.push(lb)!; }
+                null => {}
+            }
+            i += 2;
+        } else if (!imageFound && (a == "-v" || a == "--volume") && i + 1 < n) {
+            match (parseMountSpec(Process.argument(i + 1) ?? "")) {
+                Some(m) => { spec.mounts.push(m)!; }
+                null => {}
+            }
+            i += 2;
+        } else if (!imageFound) {
+            spec.image = String.from(a)!;
+            imageFound = true;
+            i += 1;
+        } else {
+            spec.args.push(String.from(a)!)!;
+            i += 1;
+        }
+    }
+    if (!imageFound) {
+        Console.writeErrorLine(
+            "usage: ceedocker oci-spec [--rootless] [--no-net] [--name N] [--cpus N] [--memory MEM] [-e K=V] [-v S:D[:ro]] [-w DIR] [-l K=V] [-t] IMAGE [CMD...]",
+        );
+        return 1;
+    }
+    let json = generateOciConfigJson(spec, opts);
+    Console.writeLine(json.view());
+    return 0;
+}
+
+fn parseCreateSpecFromCli(startIdx: usize) -> CreateSpec? {
+    let n = Process.argumentCount();
+    var i = startIdx;
+    var spec = CreateSpec.empty("");
+    spec.detach = false;
+    var imageFound = false;
+
+    while (i < n) {
+        let a = Process.argument(i) ?? "";
+        if (!imageFound && (a == "-d" || a == "--detach")) {
+            spec.detach = true;
+            i += 1;
+        } else if (!imageFound && a == "--rm") {
+            spec.removeAfter = true;
+            i += 1;
+        } else if (!imageFound && a == "-i") {
+            spec.interactive = true;
+            i += 1;
+        } else if (!imageFound && a == "-t") {
+            spec.tty = true;
+            i += 1;
+        } else if (!imageFound && (a == "-it" || a == "-ti")) {
+            spec.interactive = true;
+            spec.tty = true;
+            i += 1;
+        } else if (!imageFound && a == "--name" && i + 1 < n) {
+            spec.name = String.from(Process.argument(i + 1) ?? "")!;
+            i += 2;
+        } else if (!imageFound && a == "--network" && i + 1 < n) {
+            spec.network = String.from(Process.argument(i + 1) ?? "")!;
+            i += 2;
+        } else if (!imageFound && a == "--platform" && i + 1 < n) {
+            spec.platform = String.from(Process.argument(i + 1) ?? "")!;
+            i += 2;
+        } else if (!imageFound && a == "--cpus" && i + 1 < n) {
+            spec.cpus = parseU32(Process.argument(i + 1) ?? "0");
+            i += 2;
+        } else if (!imageFound && (a == "-m" || a == "--memory") && i + 1 < n) {
+            spec.memoryBytes = parseMemoryBytes(Process.argument(i + 1) ?? "");
+            i += 2;
+        } else if (!imageFound && (a == "-e" || a == "--env") && i + 1 < n) {
+            spec.env.push(String.from(Process.argument(i + 1) ?? "")!)!;
+            i += 2;
+        } else if (!imageFound && (a == "-w" || a == "--workdir") && i + 1 < n) {
+            spec.workdir = String.from(Process.argument(i + 1) ?? "")!;
+            i += 2;
+        } else if (!imageFound && (a == "-l" || a == "--label") && i + 1 < n) {
+            match (parseLabelSpec(Process.argument(i + 1) ?? "")) {
+                Some(lb) => { spec.labels.push(lb)!; }
+                null => {}
+            }
+            i += 2;
+        } else if (!imageFound && (a == "-p" || a == "--publish") && i + 1 < n) {
+            match (parsePortSpec(Process.argument(i + 1) ?? "")) {
+                Some(p) => { spec.ports.push(p)!; }
+                null => {}
+            }
+            i += 2;
+        } else if (!imageFound && (a == "-v" || a == "--volume") && i + 1 < n) {
+            match (parseMountSpec(Process.argument(i + 1) ?? "")) {
+                Some(m) => { spec.mounts.push(m)!; }
+                null => {}
+            }
+            i += 2;
+        } else if (!imageFound) {
+            spec.image = String.from(a)!;
+            imageFound = true;
+            i += 1;
+        } else {
+            spec.args.push(String.from(a)!)!;
+            i += 1;
+        }
+    }
+    return if (imageFound) Some(spec) else null;
+}
+
+fn dispatchLinuxNative(command: StringView) -> i32 {
+    let backend = LinuxNativeBackend.default();
+    if (command == "help" || command == "--help" || command == "-h") {
+        printUsage();
+        return 0;
+    }
+    if (command == "oci-spec") {
+        return cmdOciSpec();
+    }
+    if (command == "engine") {
+        let sub = Process.argument(2) ?? "status";
+        if (sub == "status") {
+            let st = backend.status();
+            printEngineStatus(st, false, "", hasFlag("--json"));
+            return if (st.installed && st.running) 0 else 1;
+        }
+        if (sub == "start") {
+            return match (backend.startEngine()) {
+                Ok(_) => {
+                    Console.writeLine($"linux-native backend ready ({backend.runtimePath})");
+                    0
+                }
+                Err(e) => dieBackend(e),
+            };
+        }
+        if (sub == "stop") {
+            Console.writeLine("linux-native backend is daemonless (nothing to stop).");
+            return 0;
+        }
+        printUsage();
+        return 1;
+    }
+    if (command == "doctor") {
+        let st = backend.status();
+        let hasSkopeo = findOnPath("skopeo").isSome();
+        let hasUmoci = findOnPath("umoci").isSome();
+        if (hasFlag("--json")) {
+            var out = String.create();
+            out.append("{")!;
+            appendJsonKvString(mut out, "backend", st.backendName.view(), false);
+            appendJsonKvString(mut out, "runtime", backend.runtimePath.view(), true);
+            appendJsonKvBool(mut out, "runtimeInstalled", st.installed, true);
+            appendJsonKvBool(mut out, "rootless", backend.rootless, true);
+            appendJsonKvBool(mut out, "skopeoInstalled", hasSkopeo, true);
+            appendJsonKvBool(mut out, "umociInstalled", hasUmoci, true);
+            appendJsonKvString(mut out, "dataRoot", st.dataRoot.view(), true);
+            out.append("}")!;
+            Console.writeLine(out.view());
+            return if (st.installed) 0 else 1;
+        }
+        let rMark = if (st.installed) "OK" else "X";
+        let sMark = if (hasSkopeo) "OK" else "!";
+        let uMark = if (hasUmoci) "OK" else "!";
+        let modeStr = if (backend.rootless) "rootless" else "root";
+        Console.writeLine("CeeDocker Doctor (linux-native)");
+        Console.writeLine($"  [{rMark}] OCI runtime ({backend.runtimePath}, {modeStr})");
+        if (!st.installed) {
+            Console.writeLine("      Install: crun (preferred) or runc, or set CEEDOCKER_OCI_RUNTIME");
+        }
+        Console.writeLine($"  [{sMark}] skopeo (registry image pull)");
+        Console.writeLine($"  [{uMark}] umoci (OCI image unpack)");
+        Console.writeLine($"  Data root: {st.dataRoot}");
+        return if (st.installed) 0 else 1;
+    }
+    if (command == "ps" || command == "ls") {
+        let all = hasFlag("-a") || hasFlag("--all");
+        let list = match (backend.listContainers(all)) {
+            Ok(v) => v,
+            Err(e) => { return dieBackend(e); }
+        };
+        Console.writeLine("CONTAINER ID   IMAGE                                  STATE     MEM");
+        for (c in list.view()) {
+            let id = padRight(c.shortId(), 14);
+            let imgRaw = c.image.view();
+            let imgClip = if (imgRaw.length > 37) imgRaw[..37] else imgRaw;
+            let img = padRight(imgClip, 38);
+            let st = padRight(c.status.view(), 9);
+            let mem = formatBytes(c.memoryBytes);
+            Console.writeLine($"{id} {img} {st} {mem}");
+        }
+        return 0;
+    }
+    if (command == "inspect") {
+        let id = Process.argument(2) ?? { printUsage(); return 1; };
+        let c = match (backend.inspectContainer(id)) {
+            Ok(v) => v,
+            Err(e) => { return dieBackend(e); }
+        };
+        var out = String.create();
+        out.append("{")!;
+        appendJsonKvString(mut out, "id", c.id.view(), false);
+        appendJsonKvString(mut out, "image", c.image.view(), true);
+        appendJsonKvString(mut out, "status", c.status.view(), true);
+        appendJsonKvString(mut out, "bundle", c.imageDigest.view(), true);
+        appendJsonKvU64(mut out, "memoryBytes", c.memoryBytes, true);
+        appendJsonKvU64(mut out, "cpus", c.cpus as u64, true);
+        out.append("}")!;
+        Console.writeLine(out.view());
+        return 0;
+    }
+    if (command == "create") {
+        let spec = parseCreateSpecFromCli(2) ?? {
+            Console.writeErrorLine("ceedocker create: missing IMAGE");
+            return 1;
+        };
+        return match (backend.createContainer(spec)) {
+            Ok(cid) => { Console.writeLine(cid.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "run") {
+        let spec = parseCreateSpecFromCli(2) ?? {
+            Console.writeErrorLine("ceedocker run: missing IMAGE");
+            return 1;
+        };
+        return match (backend.runContainer(spec)) {
+            Ok(cid) => { Console.writeLine(cid.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "start") {
+        let id = Process.argument(2) ?? { printUsage(); return 1; };
+        return match (backend.startContainer(id)) {
+            Ok(_) => { Console.writeLine(id); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "stop") {
+        let id = Process.argument(2) ?? { printUsage(); return 1; };
+        return match (backend.stopContainer(id)) {
+            Ok(_) => { Console.writeLine(id); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "kill") {
+        let id = Process.argument(2) ?? { printUsage(); return 1; };
+        return match (backend.killContainer(id, "KILL")) {
+            Ok(_) => { Console.writeLine(id); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "rm" || command == "delete") {
+        let force = hasFlag("-f") || hasFlag("--force");
+        var id: StringView = "";
+        for (i in 2..Process.argumentCount()) {
+            let a = Process.argument(i) ?? "";
+            if (!a.startsWith("-")) {
+                id = a;
+                break;
+            }
+        }
+        if (id.length == 0) {
+            printUsage();
+            return 1;
+        }
+        return match (backend.removeContainer(id, force)) {
+            Ok(_) => { Console.writeLine(id); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "logs") {
+        var tail: u32 = 200;
+        var id: StringView = "";
+        let n = Process.argumentCount();
+        var i: usize = 2;
+        while (i < n) {
+            let a = Process.argument(i) ?? "";
+            if (a == "-n" && i + 1 < n) {
+                tail = parseU32(Process.argument(i + 1) ?? "200");
+                i += 2;
+            } else {
+                id = a;
+                i += 1;
+            }
+        }
+        if (id.length == 0) {
+            printUsage();
+            return 1;
+        }
+        return match (backend.containerLogs(id, tail)) {
+            Ok(text) => { Console.write(text.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "exec") {
+        let id = Process.argument(2) ?? { printUsage(); return 1; };
+        var cmd = Vector<String>.create();
+        for (i in 3..Process.argumentCount()) {
+            cmd.push(String.from(Process.argument(i) ?? "")!)!;
+        }
+        if (cmd.length == 0) {
+            printUsage();
+            return 1;
+        }
+        return match (backend.execContainer(id, cmd)) {
+            Ok(out) => { Console.write(out.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "images") {
+        let list = match (backend.listImages()) {
+            Ok(v) => v,
+            Err(e) => { return dieBackend(e); }
+        };
+        Console.writeLine("IMAGE ID       REPOSITORY:TAG                                 SIZE");
+        for (img in list.view()) {
+            let id = padRight(img.shortId(), 14);
+            let r = padRight(img.reference.view(), 46);
+            let sz = formatBytes(img.sizeBytes);
+            Console.writeLine($"{id} {r} {sz}");
+        }
+        return 0;
+    }
+    if (command == "pull") {
+        let img = Process.argument(2) ?? { printUsage(); return 1; };
+        return match (backend.pullImage(img)) {
+            Ok(out) => { Console.writeLine(out.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "rmi") {
+        let img = Process.argument(2) ?? { printUsage(); return 1; };
+        return match (backend.removeImage(img)) {
+            Ok(_) => { Console.writeLine(img); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "networks") {
+        let list = match (backend.listNetworks()) {
+            Ok(v) => v,
+            Err(e) => { return dieBackend(e); }
+        };
+        Console.writeLine("NAME                 MODE     STATE     SUBNET              GATEWAY");
+        for (net in list.view()) {
+            let nm = padRight(net.id.view(), 20);
+            let md = padRight(net.mode.view(), 8);
+            let st = padRight(net.state.view(), 9);
+            let sn = padRight(net.subnet.view(), 19);
+            Console.writeLine($"{nm} {md} {st} {sn} {net.gateway}");
+        }
+        return 0;
+    }
+    if (command == "network") {
+        let sub = Process.argument(2) ?? "list";
+        if (sub == "list" || sub == "ls") {
+            let list = match (backend.listNetworks()) {
+                Ok(v) => v,
+                Err(e) => { return dieBackend(e); }
+            };
+            for (net in list.view()) {
+                Console.writeLine(net.id.view());
+            }
+            return 0;
+        }
+        let name = Process.argument(3) ?? { printUsage(); return 1; };
+        if (sub == "create") {
+            return match (backend.createNetwork(name)) {
+                Ok(_) => { Console.writeLine(name); 0 }
+                Err(e) => dieBackend(e),
+            };
+        }
+        if (sub == "rm" || sub == "delete") {
+            return match (backend.removeNetwork(name)) {
+                Ok(_) => { Console.writeLine(name); 0 }
+                Err(e) => dieBackend(e),
+            };
+        }
+        printUsage();
+        return 1;
+    }
+    if (command == "volumes") {
+        let list = match (backend.listVolumes()) {
+            Ok(v) => v,
+            Err(e) => { return dieBackend(e); }
+        };
+        Console.writeLine("NAME                 DRIVER   SIZE       MOUNTPOINT");
+        for (v in list.view()) {
+            let nm = padRight(v.name.view(), 20);
+            let dr = padRight(v.driver.view(), 8);
+            let sz = padRight(formatBytes(v.sizeBytes).view(), 10);
+            Console.writeLine($"{nm} {dr} {sz} {v.mountpoint}");
+        }
+        return 0;
+    }
+    if (command == "volume") {
+        let sub = Process.argument(2) ?? "list";
+        if (sub == "list" || sub == "ls") {
+            let list = match (backend.listVolumes()) {
+                Ok(v) => v,
+                Err(e) => { return dieBackend(e); }
+            };
+            for (v in list.view()) {
+                Console.writeLine(v.name.view());
+            }
+            return 0;
+        }
+        let name = Process.argument(3) ?? { printUsage(); return 1; };
+        if (sub == "create") {
+            return match (backend.createVolume(name, 0)) {
+                Ok(_) => { Console.writeLine(name); 0 }
+                Err(e) => dieBackend(e),
+            };
+        }
+        if (sub == "rm" || sub == "delete") {
+            return match (backend.removeVolume(name)) {
+                Ok(_) => { Console.writeLine(name); 0 }
+                Err(e) => dieBackend(e),
+            };
+        }
+        printUsage();
+        return 1;
+    }
+    Console.writeErrorLine($"ceedocker (linux-native backend): unknown or unsupported command '{command}'");
+    return 1;
+}
+
 public fn dispatchCli(command: StringView) -> i32 {
     if (command == "machine") {
         return cmdMachine();
+    }
+    if (command == "oci-spec") {
+        return cmdOciSpec();
     }
     let bkind = configuredBackendKind();
     match (bkind) {
         BackendKind.AppleContainer => {}
         BackendKind.CeeVm => { return dispatchCeeVm(command); }
-        _ => {
-            let err = unsupportedBackendError(bkind);
-            return dieBackend(err);
-        }
+        BackendKind.LinuxNative => { return dispatchLinuxNative(command); }
     }
     let backend = AppleContainerBackend.default();
 

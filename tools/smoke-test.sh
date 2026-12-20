@@ -52,12 +52,17 @@ pass() {
 
 mkdir -p "$TMP/ctx" "$TMP/comp/data" "$TMP/ui"
 
-echo "==> 1. Doctor, backend guard & CeeVM backend"
+echo "==> 1. Doctor, OCI spec, linux-native guard & CeeVM backend"
 "$BIN" doctor --json >/dev/null || fail "doctor --json"
-CEEDOCKER_BACKEND=linux-native "$BIN" ps >/dev/null 2>&1 && fail "linux-native backend should fail cleanly"
+"$BIN" oci-spec --name smoke-oci --cpus 2 --memory 256m -e FOO=bar docker.io/library/alpine:latest /bin/sh -c "echo ok" | python3 -c 'import json,sys; c=json.load(sys.stdin); assert c["ociVersion"]=="1.0.2"; assert c["linux"]["resources"]["memory"]["limit"]==268435456; assert c["linux"]["resources"]["cpu"]=={"quota":200000,"period":100000}' || fail "oci-spec rootful"
+"$BIN" oci-spec --rootless --no-net busybox:latest | python3 -c 'import json,sys; c=json.load(sys.stdin); ns=[n["type"] for n in c["linux"]["namespaces"]]; assert "user" in ns and "network" not in ns; assert "uidMappings" in c["linux"]' || fail "oci-spec rootless"
+CEEDOCKER_BACKEND=linux-native "$BIN" doctor --json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["backend"]=="linux-native"' || fail "linux-native doctor --json"
+if ! command -v crun >/dev/null 2>&1 && ! command -v runc >/dev/null 2>&1; then
+    CEEDOCKER_BACKEND=linux-native "$BIN" ps >/dev/null 2>&1 && fail "linux-native ps should report missing crun/runc"
+fi
 CEEDOCKER_BACKEND=ceevm "$BIN" engine status >/dev/null || fail "ceevm backend engine status"
 "$BIN" machine list >/dev/null || fail "ceedocker machine list"
-pass "doctor, backend guard & CeeVM backend"
+pass "doctor, OCI spec, linux-native guard & CeeVM backend"
 
 echo "==> 2. CLI CRUD (network, volume, run, ps, logs, exec, stop, rm)"
 "$BIN" network create "$NET" >/dev/null

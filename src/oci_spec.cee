@@ -1,0 +1,252 @@
+// Pure CeeSafe OCI Runtime Specification v1.0.2 (config.json) generator for crun / runc.
+// Unit-testable on macOS and Linux with zero host syscalls.
+
+public struct OciOptions {
+    public rootless: bool;
+    public hostname: String;
+    public networkNamespace: bool;
+    public hostUid: u32;
+    public hostGid: u32;
+
+    public fn defaults(hostname: StringView) -> OciOptions => OciOptions {
+        rootless: false,
+        hostname: String.from(hostname)!,
+        networkNamespace: true,
+        hostUid: 1000,
+        hostGid: 1000,
+    };
+}
+
+/// Convert an OCI image reference (e.g. "docker.io/library/alpine:latest") into a safe directory name.
+public fn safeImageDirName(reference: StringView) -> String {
+    var out = Vector<u8>.create();
+    for (ch in reference.bytes()) {
+        if (ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '-' || ch == '.' ||
+            ch == '_') {
+            out.push(ch)!;
+        } else {
+            out.push('_')!;
+        }
+    }
+    if (out.length == 0) {
+        return String.from("image")!;
+    }
+    return bytesToString(out.view());
+}
+
+fn appendJsonStrArray(out: borrow mut String, items: borrow Vector<String>) {
+    out.append("[")!;
+    for (i in 0..items.length) {
+        if (i > 0) {
+            out.append(",")!;
+        }
+        appendJsonString(mut out, items[i].view());
+    }
+    out.append("]")!;
+}
+
+fn appendDefaultMount(
+    out: borrow mut String,
+    dest: StringView,
+    mtype: StringView,
+    source: StringView,
+    options: StringView,
+    comma: bool,
+) {
+    if (comma) {
+        out.append(",")!;
+    }
+    out.append("{")!;
+    appendJsonKvString(mut out, "destination", dest, false);
+    appendJsonKvString(mut out, "type", mtype, true);
+    appendJsonKvString(mut out, "source", source, true);
+    out.append(",\"options\":[")!;
+    var first = true;
+    for (opt in options.split(",")) {
+        let trimmed = opt.trim();
+        if (trimmed.length == 0) {
+            continue;
+        }
+        if (!first) {
+            out.append(",")!;
+        }
+        appendJsonString(mut out, trimmed);
+        first = false;
+    }
+    out.append("]}")!;
+}
+
+fn appendUserMount(out: borrow mut String, m: borrow MountInfo, comma: bool) {
+    if (comma) {
+        out.append(",")!;
+    }
+    out.append("{")!;
+    appendJsonKvString(mut out, "destination", m.destination.view(), false);
+    let mtype = if (m.mountType.view() == "tmpfs") "tmpfs" else "bind";
+    appendJsonKvString(mut out, "type", mtype, true);
+    appendJsonKvString(mut out, "source", if (mtype == "tmpfs") "tmpfs" else m.source.view(), true);
+    out.append(",\"options\":[")!;
+    if (mtype == "tmpfs") {
+        out.append("\"nosuid\",\"strictatime\",\"mode=755\"")!;
+    } else {
+        out.append("\"rbind\"")!;
+        out.append(if (m.readOnly) ",\"ro\"" else ",\"rw\"")!;
+    }
+    out.append("]}")!;
+}
+
+/// Generate a complete OCI Runtime Spec v1.0.2 `config.json` document for `crun` / `runc`.
+public fn generateOciConfigJson(spec: borrow CreateSpec, opts: borrow OciOptions) -> String {
+    var out = String.create();
+    out.append("{")!;
+    appendJsonKvString(mut out, "ociVersion", "1.0.2", false);
+
+    // process
+    out.append(",\"process\":{")!;
+    appendJsonKvBool(mut out, "terminal", spec.tty, false);
+    out.append(",\"user\":{\"uid\":0,\"gid\":0}")!;
+
+    var procArgs = Vector<String>.create();
+    if (spec.entrypoint.length > 0) {
+        procArgs.push(String.from(spec.entrypoint.view())!)!;
+    }
+    for (a in spec.args.view()) {
+        procArgs.push(String.from(a.view())!)!;
+    }
+    if (procArgs.length == 0) {
+        procArgs.push(String.from("/bin/sh")!)!;
+    }
+    out.append(",\"args\":")!;
+    appendJsonStrArray(mut out, procArgs);
+
+    var env = Vector<String>.create();
+    var hasPath = false;
+    var hasTerm = false;
+    for (e in spec.env.view()) {
+        if (e.view().startsWith("PATH=")) {
+            hasPath = true;
+        }
+        if (e.view().startsWith("TERM=")) {
+            hasTerm = true;
+        }
+        env.push(String.from(e.view())!)!;
+    }
+    if (!hasPath) {
+        env.push(String.from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")!)!;
+    }
+    if (!hasTerm && spec.tty) {
+        env.push(String.from("TERM=xterm")!)!;
+    }
+    out.append(",\"env\":")!;
+    appendJsonStrArray(mut out, env);
+
+    let cwd = if (spec.workdir.length > 0) spec.workdir.view() else "/";
+    appendJsonKvString(mut out, "cwd", cwd, true);
+    appendJsonKvBool(mut out, "noNewPrivileges", true, true);
+    out.append(",\"rlimits\":[{\"type\":\"RLIMIT_NOFILE\",\"hard\":65536,\"soft\":65536}]")!;
+    out.append(",\"capabilities\":{")!;
+    let caps =
+        "[\"CAP_CHOWN\",\"CAP_DAC_OVERRIDE\",\"CAP_FOWNER\",\"CAP_FSETID\",\"CAP_KILL\",\"CAP_SETGID\",\"CAP_SETUID\",\"CAP_SETPCAP\",\"CAP_NET_BIND_SERVICE\",\"CAP_SYS_CHROOT\",\"CAP_MKNOD\",\"CAP_AUDIT_WRITE\",\"CAP_SETFCAP\"]";
+    out.append("\"bounding\":")!;
+    out.append(caps)!;
+    out.append(",\"effective\":")!;
+    out.append(caps)!;
+    out.append(",\"permitted\":")!;
+    out.append(caps)!;
+    out.append(",\"inheritable\":")!;
+    out.append(caps)!;
+    out.append("}}")!;
+
+    // root
+    out.append(",\"root\":{\"path\":\"rootfs\",\"readonly\":false}")!;
+
+    // hostname
+    let hn = if (opts.hostname.length > 0) opts.hostname.view()
+        else if (spec.name.length > 0) spec.name.view() else "ceedocker";
+    appendJsonKvString(mut out, "hostname", hn, true);
+
+    // mounts
+    out.append(",\"mounts\":[")!;
+    appendDefaultMount(mut out, "/proc", "proc", "proc", "nosuid,noexec,nodev", false);
+    appendDefaultMount(mut out, "/dev", "tmpfs", "tmpfs", "nosuid,strictatime,mode=755,size=65536k", true);
+    let ptsOpts = if (opts.rootless) {
+        "nosuid,noexec,newinstance,ptmxmode=0666,mode=0620"
+    } else {
+        "nosuid,noexec,newinstance,ptmxmode=0666,mode=0620,gid=5"
+    };
+    appendDefaultMount(mut out, "/dev/pts", "devpts", "devpts", ptsOpts, true);
+    appendDefaultMount(mut out, "/dev/shm", "tmpfs", "shm", "nosuid,noexec,nodev,mode=1777,size=65536k", true);
+    appendDefaultMount(mut out, "/dev/mqueue", "mqueue", "mqueue", "nosuid,noexec,nodev", true);
+    let sysOpts = if (opts.rootless) "rbind,nosuid,noexec,nodev,ro" else "nosuid,noexec,nodev,ro";
+    let sysType = if (opts.rootless) "none" else "sysfs";
+    appendDefaultMount(mut out, "/sys", sysType, "/sys", sysOpts, true);
+    for (m in spec.mounts.view()) {
+        if (m.destination.length > 0) {
+            appendUserMount(mut out, m, true);
+        }
+    }
+    out.append("]")!;
+
+    // annotations (carry image + labels for crun/runc inspection)
+    out.append(",\"annotations\":{")!;
+    var wroteAnn = false;
+    if (spec.image.length > 0) {
+        appendJsonKvString(mut out, "io.ceedocker.image", spec.image.view(), false);
+        wroteAnn = true;
+    }
+    for (l in spec.labels.view()) {
+        appendJsonKvString(mut out, l.key.view(), l.value.view(), wroteAnn);
+        wroteAnn = true;
+    }
+    out.append("}")!;
+
+    // linux namespaces & resources
+    out.append(",\"linux\":{\"namespaces\":[")!;
+    out.append("{\"type\":\"pid\"}")!;
+    out.append(",{\"type\":\"ipc\"}")!;
+    out.append(",{\"type\":\"uts\"}")!;
+    out.append(",{\"type\":\"mount\"}")!;
+    if (opts.networkNamespace) {
+        out.append(",{\"type\":\"network\"}")!;
+    }
+    if (opts.rootless) {
+        out.append(",{\"type\":\"user\"}")!;
+    }
+    out.append("]")!;
+    if (opts.rootless) {
+        out.add().text(",\"uidMappings\":[{\"containerID\":0,\"hostID\":").number(opts.hostUid as u64).text(
+            ",\"size\":1}]",
+        ).done()!;
+        out.add().text(",\"gidMappings\":[{\"containerID\":0,\"hostID\":").number(opts.hostGid as u64).text(
+            ",\"size\":1}]",
+        ).done()!;
+    }
+    if (spec.memoryBytes > 0 || spec.cpus > 0) {
+        out.append(",\"resources\":{")!;
+        var wroteRes = false;
+        if (spec.memoryBytes > 0) {
+            out.append("\"memory\":{")!;
+            appendJsonKvU64(mut out, "limit", spec.memoryBytes, false);
+            out.append("}")!;
+            wroteRes = true;
+        }
+        if (spec.cpus > 0) {
+            if (wroteRes) {
+                out.append(",")!;
+            }
+            let period: u64 = 100000;
+            let quota: u64 = (spec.cpus as u64) * period;
+            out.append("\"cpu\":{")!;
+            appendJsonKvU64(mut out, "quota", quota, false);
+            appendJsonKvU64(mut out, "period", period, true);
+            out.append("}")!;
+        }
+        out.append("}")!;
+    }
+    out.append(
+        ",\"maskedPaths\":[\"/proc/acpi\",\"/proc/kcore\",\"/proc/keys\",\"/proc/latency_stats\",\"/proc/timer_list\",\"/proc/sched_debug\",\"/sys/firmware\"]",
+    )!;
+    out.append(",\"readonlyPaths\":[\"/proc/bus\",\"/proc/fs\",\"/proc/irq\",\"/proc/sys\",\"/proc/sysrq-trigger\"]")!;
+    out.append("}}")!;
+    return out;
+}

@@ -1,0 +1,844 @@
+// Linux native runtime backend wrapping `crun` (preferred) or `runc` directly with
+// native OCI Runtime Spec v1.0.2 bundle generation (`src/oci_spec.cee`).
+// Image unpack layer supports:
+//   - Local rootfs tarballs (`ceedocker pull /path/to/rootfs.tar` or `docker save` archives)
+//   - Optional `skopeo` + `umoci` for pulling OCI images directly from registries
+// Storage layout under ~/.ceedocker/linux/:
+//   images/index.tsv               <ref>\t<digest>\t<sizeBytes>\t<rootfsDir>
+//   containers/<id>/bundle/        config.json + rootfs/
+//   containers/<id>/meta.json      persisted CreateSpec metadata
+//   containers/<id>/stdio.log      stdout/stderr log capture
+//   volumes/<name>/                persistent volume directories
+//   networks/<name>.json           persisted network metadata
+
+import json;
+
+public struct LinuxNativePaths {
+    public root: String;
+    public imagesDir: String;
+    public imagesIndex: String;
+    public containersDir: String;
+    public volumesDir: String;
+    public networksDir: String;
+
+    public fn default() -> LinuxNativePaths {
+        let paths = CeeDockerPaths.default();
+        let root = joinPath(paths.root.view(), "linux");
+        let imagesDir = joinPath(root.view(), "images");
+        let imagesIndex = joinPath(imagesDir.view(), "index.tsv");
+        let containersDir = joinPath(root.view(), "containers");
+        let volumesDir = joinPath(root.view(), "volumes");
+        let networksDir = joinPath(root.view(), "networks");
+        return LinuxNativePaths {
+            root: root,
+            imagesDir: imagesDir,
+            imagesIndex: imagesIndex,
+            containersDir: containersDir,
+            volumesDir: volumesDir,
+            networksDir: networksDir,
+        };
+    }
+
+    public fn ensureDirs(borrow this) {
+        ensureDir(this.root.view());
+        ensureDir(this.imagesDir.view());
+        ensureDir(this.containersDir.view());
+        ensureDir(this.volumesDir.view());
+        ensureDir(this.networksDir.view());
+    }
+
+    public fn containerDir(borrow this, id: StringView) -> String => joinPath(this.containersDir.view(), id);
+
+    public fn bundleDir(borrow this, id: StringView) -> String {
+        let cdir = this.containerDir(id);
+        return joinPath(cdir.view(), "bundle");
+    }
+
+    public fn configJsonPath(borrow this, id: StringView) -> String {
+        let bdir = this.bundleDir(id);
+        return joinPath(bdir.view(), "config.json");
+    }
+
+    public fn rootfsPath(borrow this, id: StringView) -> String {
+        let bdir = this.bundleDir(id);
+        return joinPath(bdir.view(), "rootfs");
+    }
+
+    public fn metaJsonPath(borrow this, id: StringView) -> String {
+        let cdir = this.containerDir(id);
+        return joinPath(cdir.view(), "meta.json");
+    }
+
+    public fn logPath(borrow this, id: StringView) -> String {
+        let cdir = this.containerDir(id);
+        return joinPath(cdir.view(), "stdio.log");
+    }
+}
+
+/// Pure JSON parser matching `crun list --format json` and `runc list --format json`.
+/// Returns entries with id, status, bundle, and rootfs (unit-testable on macOS).
+public fn parseOciRuntimeListJson(rawJson: StringView, all: bool) -> Result<Vector<ContainerInfo>, BackendError> {
+    var list = Vector<ContainerInfo>.create();
+    let trimmed = rawJson.trim();
+    if (trimmed.length == 0 || trimmed == "[]" || trimmed == "null") {
+        return Ok(list);
+    }
+    let parsed = match (Json.parse(trimmed.bytes())) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(BackendError.of(BackendErrorKind.ParseError, "Failed to parse crun/runc list JSON"));
+        }
+    };
+    match (parsed.asArray()) {
+        Some(arr) => {
+            for (item in arr.view()) {
+                let id = jsonStr(item, "id");
+                let rawStatus = jsonStr(item, "status");
+                let status = if (rawStatus == "running") {
+                    String.from("running")!
+                } else if (rawStatus == "created") {
+                    String.from("created")!
+                } else {
+                    String.from("stopped")!
+                };
+                if (!all && status.view() != "running") {
+                    continue;
+                }
+                let bundle = jsonStr(item, "bundle");
+                var labels = Vector<LabelEntry>.create();
+                match (item.get("annotations")) {
+                    Some(annVal) => {
+                        match (annVal.asObject()) {
+                            Some(annObj) => {
+                                for (mem in annObj.members()) {
+                                    labels.push(LabelEntry {
+                                        key: String.from(mem.key.view())!,
+                                        value: String.from(mem.value.asStr() ?? "")!,
+                                    })!;
+                                }
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+                var image = String.create();
+                for (l in labels.view()) {
+                    if (l.key.view() == "io.ceedocker.image") {
+                        image = String.from(l.value.view())!;
+                    }
+                }
+                list.push(ContainerInfo {
+                    id: String.from(id.view())!,
+                    name: id,
+                    image: if (image.length > 0) image else String.from("oci-bundle")!,
+                    imageDigest: bundle,
+                    status: status,
+                    command: String.create(),
+                    initExecutable: String.create(),
+                    initArgs: Vector<String>.create(),
+                    workingDir: String.create(),
+                    cpus: 0,
+                    memoryBytes: 0,
+                    platformOs: String.from("linux")!,
+                    platformArch: String.from("unknown")!,
+                    ipAddress: String.create(),
+                    networkNames: Vector<String>.create(),
+                    env: Vector<String>.create(),
+                    ports: Vector<PortMapping>.create(),
+                    mounts: Vector<MountInfo>.create(),
+                    labels: labels,
+                    tty: false,
+                    hostname: String.create(),
+                })!;
+            }
+        }
+        null => {}
+    }
+    return Ok(list);
+}
+
+fn findOnPath(bin: StringView) -> String? {
+    var args = Vector<StringView>.create();
+    args.push(bin)!;
+    return match (Process.capture("which", args, null)) {
+        Ok(o) => {
+            if (o.status == 0) {
+                let p = bytesToString(o.stdout.view());
+                let trimmed = p.view().trim();
+                if (trimmed.length > 0) Some(String.from(trimmed)!) else null
+            } else {
+                null
+            }
+        }
+        Err(_) => null,
+    };
+}
+
+fn currentHostId(flag: StringView) -> u32 {
+    var args = Vector<StringView>.create();
+    args.push(flag)!;
+    return match (Process.capture("id", args, null)) {
+        Ok(o) => {
+            if (o.status == 0) {
+                let s = bytesToString(o.stdout.view());
+                let v = parseU64Simple(s.view().trim());
+                if (v > 0) truncate<u32>(v) else 1000
+            } else {
+                1000
+            }
+        }
+        Err(_) => 1000,
+    };
+}
+
+public struct LinuxNativeBackend {
+    public runtimePath: String;
+    public runtimeName: String;
+    public rootless: bool;
+    public paths: LinuxNativePaths;
+
+    public fn default() -> LinuxNativeBackend {
+        let envBin = Environment.variable("CEEDOCKER_OCI_RUNTIME");
+        var bin = String.create();
+        var rname = String.create();
+        if (envBin.isSome()) {
+            bin = String.from(envBin ?? "")!;
+            rname = String.from(baseNameOf(bin.view()))!;
+        } else {
+            match (findOnPath("crun")) {
+                Some(p) => {
+                    bin = p;
+                    rname = String.from("crun")!;
+                }
+                null => {
+                    match (findOnPath("runc")) {
+                        Some(p) => {
+                            bin = p;
+                            rname = String.from("runc")!;
+                        }
+                        null => {
+                            bin = String.from("crun")!;
+                            rname = String.from("crun")!;
+                        }
+                    }
+                }
+            }
+        }
+        let user = Environment.variable("USER") ?? "";
+        let isRootless = user.length > 0 && user != "root";
+        return LinuxNativeBackend {
+            runtimePath: bin,
+            runtimeName: rname,
+            rootless: isRootless,
+            paths: LinuxNativePaths.default(),
+        };
+    }
+
+    fn execRuntime(borrow this, args: borrow Vector<StringView>) -> Result<ProcessOutput, BackendError> {
+        return match (Process.capture(this.runtimePath.view(), args, null)) {
+            Ok(out) => Ok(out),
+            Err(IoError.NotFound) => Err(
+                BackendError.of(
+                    BackendErrorKind.NotInstalled,
+                    "Neither crun nor runc was found. Install crun (preferred) or runc, or set CEEDOCKER_OCI_RUNTIME.",
+                ),
+            ),
+            Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+        };
+    }
+
+    fn execRuntimeChecked(borrow this, args: borrow Vector<StringView>) -> Result<String, BackendError> {
+        let out = this.execRuntime(args)?;
+        let stdout = bytesToString(out.stdout.view());
+        let stderr = bytesToString(out.stderr.view());
+        if (out.status != 0) {
+            let detail = if (stderr.view().trim().length > 0) stderr.view().trim() else stdout.view().trim();
+            return Err(
+                BackendError.of(
+                    BackendErrorKind.CommandFailed,
+                    if (detail.length > 0) detail else "OCI runtime command failed",
+                ),
+            );
+        }
+        return Ok(stdout);
+    }
+
+    fn lookupImageRootfs(borrow this, reference: StringView) -> String? {
+        let content = readFileText(this.paths.imagesIndex.view()).ok() ?? { return null; };
+        for (rawLine in content.view().split("\n")) {
+            let line = rawLine.trim();
+            if (line.length == 0) {
+                continue;
+            }
+            var idx: usize = 0;
+            var matched = false;
+            var rootfs = String.create();
+            for (part in line.split("\t")) {
+                if (idx == 0 && part == reference) {
+                    matched = true;
+                } else if (idx == 3 && matched) {
+                    rootfs = String.from(part)!;
+                }
+                idx += 1;
+            }
+            if (matched && rootfs.length > 0) {
+                return Some(rootfs);
+            }
+        }
+        return null;
+    }
+
+    fn recordImage(borrow this, reference: StringView, digest: StringView, sizeBytes: u64, rootfs: StringView) {
+        this.paths.ensureDirs();
+        var out = String.create();
+        match (readFileText(this.paths.imagesIndex.view())) {
+            Ok(existing) => {
+                for (rawLine in existing.view().split("\n")) {
+                    let line = rawLine.trim();
+                    if (line.length == 0) {
+                        continue;
+                    }
+                    match (line.indexOf("\t")) {
+                        Some(tab) => {
+                            if (line[..tab] != reference) {
+                                out.append(line)!;
+                                out.append("\n")!;
+                            }
+                        }
+                        null => {}
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        out.append(reference)!;
+        out.add().text("\t").text(digest).text("\t").number(sizeBytes).text("\t").text(rootfs).text("\n").done()!;
+        let _ = writeFileText(this.paths.imagesIndex.view(), out.view());
+    }
+
+    fn writeMetaJson(borrow this, id: StringView, spec: borrow CreateSpec) {
+        var b = String.create();
+        b.append("{")!;
+        appendJsonKvString(mut b, "id", id, false);
+        appendJsonKvString(mut b, "image", spec.image.view(), true);
+        appendJsonKvU64(mut b, "created", metaNowUnixSeconds(), true);
+        appendJsonKvU64(mut b, "memoryBytes", spec.memoryBytes, true);
+        appendJsonKvU64(mut b, "cpus", spec.cpus as u64, true);
+        b.append(",\"labels\":{")!;
+        for (i in 0..spec.labels.length) {
+            appendJsonKvString(mut b, spec.labels[i].key.view(), spec.labels[i].value.view(), i > 0);
+        }
+        b.append("}}")!;
+        let _ = writeFileText(this.paths.metaJsonPath(id).view(), b.view());
+    }
+
+    fn enrichFromMeta(borrow this, info: borrow mut ContainerInfo) {
+        let meta = readFileText(this.paths.metaJsonPath(info.id.view()).view()).ok() ?? { return; };
+        let parsed = Json.parse(meta.view().bytes()).ok() ?? { return; };
+        let img = jsonStr(parsed, "image");
+        if (img.length > 0) {
+            info.image = img;
+        }
+        info.memoryBytes = jsonU64(parsed, "memoryBytes");
+        info.cpus = truncate<u32>(jsonU64(parsed, "cpus"));
+        if (info.labels.length == 0) {
+            match (parsed.get("labels")) {
+                Some(lv) => {
+                    match (lv.asObject()) {
+                        Some(lo) => {
+                            for (mem in lo.members()) {
+                                info.labels.push(LabelEntry {
+                                    key: String.from(mem.key.view())!,
+                                    value: String.from(mem.value.asStr() ?? "")!,
+                                })!;
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+        }
+    }
+
+    public fn prepareBundle(borrow this, id: StringView, spec: borrow CreateSpec) -> Result<String, BackendError> {
+        this.paths.ensureDirs();
+        let cdir = this.paths.containerDir(id);
+        let bdir = this.paths.bundleDir(id);
+        let rootfsDst = this.paths.rootfsPath(id);
+        ensureDir(cdir.view());
+        ensureDir(bdir.view());
+        ensureDir(rootfsDst.view());
+
+        let imgRootfs = this.lookupImageRootfs(spec.image.view()) ?? {
+            return Err(
+                BackendError.of(
+                    BackendErrorKind.NotFound,
+                    "Image not found in ~/.ceedocker/linux/images; import with 'ceedocker pull <ref>' (requires skopeo+umoci) or local tarball",
+                ),
+            );
+        };
+
+        // Copy image rootfs into container bundle (overlayfs can replace this later on root/kernel-enabled hosts).
+        var cpArgs = Vector<StringView>.create();
+        cpArgs.push("-a")!;
+        var srcGlob = String.from(imgRootfs.view())!;
+        srcGlob.append("/.")!;
+        cpArgs.push(srcGlob.view())!;
+        cpArgs.push(rootfsDst.view())!;
+        match (Process.capture("cp", cpArgs, null)) {
+            Ok(o) => {
+                if (o.status != 0) {
+                    return Err(
+                        BackendError.of(
+                            BackendErrorKind.CommandFailed,
+                            bytesToString(o.stderr.view()).view(),
+                        ),
+                    );
+                }
+            }
+            Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+        }
+
+        let opts = OciOptions {
+            rootless: this.rootless,
+            hostname: String.from(id)!,
+            networkNamespace: true,
+            hostUid: if (this.rootless) currentHostId("-u") else 0,
+            hostGid: if (this.rootless) currentHostId("-g") else 0,
+        };
+        let configJson = generateOciConfigJson(spec, opts);
+        let cfgPath = this.paths.configJsonPath(id);
+        match (writeFileText(cfgPath.view(), configJson.view())) {
+            Ok(_) => {}
+            Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+        }
+        this.writeMetaJson(id, spec);
+        recordContainerCreated(id);
+        return Ok(bdir);
+    }
+
+    fn pullFromTarball(borrow this, tarPath: StringView, reference: StringView) -> Result<String, BackendError> {
+        this.paths.ensureDirs();
+        let safeName = safeImageDirName(reference);
+        let imgDir = joinPath(this.paths.imagesDir.view(), safeName.view());
+        let rootfs = joinPath(imgDir.view(), "rootfs");
+        ensureDir(imgDir.view());
+        ensureDir(rootfs.view());
+
+        var xArgs = Vector<StringView>.create();
+        xArgs.push("-xf")!;
+        xArgs.push(tarPath)!;
+        xArgs.push("-C")!;
+        xArgs.push(rootfs.view())!;
+        match (Process.capture("tar", xArgs, null)) {
+            Ok(o) => {
+                if (o.status != 0) {
+                    return Err(
+                        BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
+                    );
+                }
+            }
+            Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+        }
+        this.recordImage(reference, "local-tar", 0, rootfs.view());
+        return Ok(String.from(rootfs.view())!);
+    }
+
+    fn pullWithSkopeoUmoci(borrow this, reference: StringView) -> Result<String, BackendError> {
+        let skopeo = findOnPath("skopeo") ?? {
+            return Err(
+                BackendError.of(
+                    BackendErrorKind.NotInstalled,
+                    "Registry pulls on linux-native require 'skopeo' and 'umoci' (or pass a local rootfs .tar path)",
+                ),
+            );
+        };
+        let umoci = findOnPath("umoci") ?? {
+            return Err(
+                BackendError.of(
+                    BackendErrorKind.NotInstalled,
+                    "Registry pulls on linux-native require 'umoci' alongside 'skopeo'",
+                ),
+            );
+        };
+        this.paths.ensureDirs();
+        let safeName = safeImageDirName(reference);
+        let imgDir = joinPath(this.paths.imagesDir.view(), safeName.view());
+        let ociDir = joinPath(imgDir.view(), "oci");
+        let bundleDir = joinPath(imgDir.view(), "unpacked");
+        let rootfs = joinPath(bundleDir.view(), "rootfs");
+        ensureDir(imgDir.view());
+
+        var src = String.from("docker://")!;
+        src.append(reference)!;
+        var dst = String.from("oci:")!;
+        dst.append(ociDir.view())!;
+        dst.append(":latest")!;
+
+        var sArgs = Vector<StringView>.create();
+        sArgs.push("copy")!;
+        sArgs.push(src.view())!;
+        sArgs.push(dst.view())!;
+        match (Process.capture(skopeo.view(), sArgs, null)) {
+            Ok(o) => {
+                if (o.status != 0) {
+                    return Err(
+                        BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
+                    );
+                }
+            }
+            Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+        }
+
+        var imageArg = String.from(ociDir.view())!;
+        imageArg.append(":latest")!;
+        var uArgs = Vector<StringView>.create();
+        uArgs.push("unpack")!;
+        if (this.rootless) {
+            uArgs.push("--rootless")!;
+        }
+        uArgs.push("--image")!;
+        uArgs.push(imageArg.view())!;
+        uArgs.push(bundleDir.view())!;
+        match (Process.capture(umoci.view(), uArgs, null)) {
+            Ok(o) => {
+                if (o.status != 0) {
+                    return Err(
+                        BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
+                    );
+                }
+            }
+            Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+        }
+
+        this.recordImage(reference, "oci-unpacked", 0, rootfs.view());
+        return Ok(String.from(rootfs.view())!);
+    }
+}
+
+impl RuntimeBackend for LinuxNativeBackend {
+    fn backendName(borrow this) -> StringView => "linux-native";
+
+    fn status(borrow this) -> EngineStatus {
+        var st = EngineStatus {
+            backendName: String.from("linux-native")!,
+            installed: false,
+            running: false,
+            cliVersion: String.create(),
+            serverVersion: String.create(),
+            dataRoot: String.from(this.paths.root.view())!,
+            installRoot: String.from(this.runtimePath.view())!,
+            rawStatus: String.create(),
+        };
+        var args = Vector<StringView>.create();
+        args.push("--version")!;
+        match (this.execRuntime(args)) {
+            Ok(out) => {
+                st.installed = out.status == 0;
+                st.running = out.status == 0;
+                let ver = bytesToString(out.stdout.view());
+                st.cliVersion = String.from(ver.view().trim())!;
+                st.serverVersion = String.from(this.runtimeName.view())!;
+                st.rawStatus = if (out.status == 0) {
+                    String.from("OCI runtime ready (daemonless)")!
+                } else {
+                    bytesToString(out.stderr.view())
+                };
+            }
+            Err(e) => {
+                st.rawStatus = e.message;
+            }
+        }
+        return st;
+    }
+
+    fn startEngine(borrow this) -> Result<void, BackendError> {
+        let st = this.status();
+        if (!st.installed) {
+            return Err(BackendError.of(BackendErrorKind.NotInstalled, st.rawStatus.view()));
+        }
+        this.paths.ensureDirs();
+        return Ok();
+    }
+
+    fn stopEngine(borrow this) -> Result<void, BackendError> => Ok();
+
+    fn listContainers(borrow this, all: bool) -> Result<Vector<ContainerInfo>, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("list")!;
+        args.push("--format")!;
+        args.push("json")!;
+        let raw = this.execRuntimeChecked(args)?;
+        var list = parseOciRuntimeListJson(raw.view(), all)?;
+        for (i in 0..list.length) {
+            this.enrichFromMeta(mut list[i]);
+        }
+        return Ok(list);
+    }
+
+    fn inspectContainer(borrow this, id: StringView) -> Result<ContainerInfo, BackendError> {
+        var list = this.listContainers(true)?;
+        while (list.length > 0) {
+            let c = list.pop()!;
+            if (c.id.view() == id || c.name.view() == id) {
+                return Ok(c);
+            }
+        }
+        return Err(BackendError.of(BackendErrorKind.NotFound, "Container not found"));
+    }
+
+    fn createContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> {
+        var cid = String.from(spec.name.view())!;
+        if (cid.length == 0) {
+            let nanos = Clock.monotonicNanos();
+            cid.add().text("cee-").number(nanos).done()!;
+        }
+        let bdir = this.prepareBundle(cid.view(), spec)?;
+        var args = Vector<StringView>.create();
+        args.push("create")!;
+        args.push("--bundle")!;
+        args.push(bdir.view())!;
+        args.push(cid.view())!;
+        let _ = this.execRuntimeChecked(args)?;
+        return Ok(cid);
+    }
+
+    fn runContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> {
+        let cid = this.createContainer(spec)?;
+        this.startContainer(cid.view())?;
+        return Ok(cid);
+    }
+
+    fn startContainer(borrow this, id: StringView) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("start")!;
+        args.push(id)!;
+        let _ = this.execRuntimeChecked(args)?;
+        return Ok();
+    }
+
+    fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> => this.killContainer(id, "TERM");
+
+    fn killContainer(borrow this, id: StringView, signal: StringView) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("kill")!;
+        args.push(id)!;
+        args.push(if (signal.length > 0) signal else "KILL")!;
+        let _ = this.execRuntimeChecked(args)?;
+        return Ok();
+    }
+
+    fn removeContainer(borrow this, id: StringView, force: bool) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("delete")!;
+        if (force) {
+            args.push("--force")!;
+        }
+        args.push(id)!;
+        let _ = this.execRuntimeChecked(args)?;
+        let cdir = this.paths.containerDir(id);
+        var rmArgs = Vector<StringView>.create();
+        rmArgs.push("-rf")!;
+        rmArgs.push(cdir.view())!;
+        let _ = Process.capture("rm", rmArgs, null);
+        removeContainerCreated(id);
+        return Ok();
+    }
+
+    fn containerLogs(borrow this, id: StringView, tail: u32) -> Result<String, BackendError> {
+        let logFile = this.paths.logPath(id);
+        let text = match (readFileText(logFile.view())) {
+            Ok(s) => s,
+            Err(_) => { return Ok(String.create()); }
+        };
+        if (tail == 0) {
+            return Ok(text);
+        }
+        var lines = Vector<StringView>.create();
+        for (ln in text.view().split("\n")) {
+            lines.push(ln)!;
+        }
+        let start = if (lines.length > (tail as usize)) lines.length - (tail as usize) else 0;
+        var out = String.create();
+        for (i in start..lines.length) {
+            out.append(lines[i])!;
+            if (i + 1 < lines.length) {
+                out.append("\n")!;
+            }
+        }
+        return Ok(out);
+    }
+
+    fn execContainer(borrow this, id: StringView, cmd: borrow Vector<String>) -> Result<String, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("exec")!;
+        args.push(id)!;
+        for (c in cmd.view()) {
+            args.push(c.view())!;
+        }
+        return this.execRuntimeChecked(args);
+    }
+
+    fn listImages(borrow this) -> Result<Vector<ImageInfo>, BackendError> {
+        var list = Vector<ImageInfo>.create();
+        let content = readFileText(this.paths.imagesIndex.view()).ok() ?? { return Ok(list); };
+        for (rawLine in content.view().split("\n")) {
+            let line = rawLine.trim();
+            if (line.length == 0) {
+                continue;
+            }
+            var idx: usize = 0;
+            var reference = String.create();
+            var digest = String.create();
+            var sizeBytes: u64 = 0;
+            for (part in line.split("\t")) {
+                if (idx == 0) {
+                    reference = String.from(part)!;
+                } else if (idx == 1) {
+                    digest = String.from(part)!;
+                } else if (idx == 2) {
+                    sizeBytes = parseU64Simple(part);
+                }
+                idx += 1;
+            }
+            if (reference.length > 0) {
+                list.push(ImageInfo {
+                    reference: reference,
+                    digest: digest,
+                    mediaType: String.from("application/vnd.oci.image.index.v1+json")!,
+                    sizeBytes: sizeBytes,
+                })!;
+            }
+        }
+        return Ok(list);
+    }
+
+    fn pullImage(borrow this, reference: StringView) -> Result<String, BackendError> {
+        if (fileExists(reference)) {
+            return this.pullFromTarball(reference, baseNameOf(reference));
+        }
+        return this.pullWithSkopeoUmoci(reference);
+    }
+
+    fn removeImage(borrow this, reference: StringView) -> Result<void, BackendError> {
+        let safeName = safeImageDirName(reference);
+        let imgDir = joinPath(this.paths.imagesDir.view(), safeName.view());
+        var rmArgs = Vector<StringView>.create();
+        rmArgs.push("-rf")!;
+        rmArgs.push(imgDir.view())!;
+        let _ = Process.capture("rm", rmArgs, null);
+        // Remove line from index.tsv
+        let content = readFileText(this.paths.imagesIndex.view()).ok() ?? { return Ok(); };
+        var out = String.create();
+        for (rawLine in content.view().split("\n")) {
+            let line = rawLine.trim();
+            if (line.length == 0) {
+                continue;
+            }
+            match (line.indexOf("\t")) {
+                Some(tab) => {
+                    if (line[..tab] != reference) {
+                        out.append(line)!;
+                        out.append("\n")!;
+                    }
+                }
+                null => {}
+            }
+        }
+        let _ = writeFileText(this.paths.imagesIndex.view(), out.view());
+        return Ok();
+    }
+
+    fn pruneImages(borrow this) -> Result<String, BackendError> => Ok(String.from("Nothing to prune")!);
+
+    fn listNetworks(borrow this) -> Result<Vector<NetworkInfo>, BackendError> {
+        var list = Vector<NetworkInfo>.create();
+        list.push(NetworkInfo {
+            id: String.from("host")!,
+            state: String.from("running")!,
+            mode: String.from("host")!,
+            subnet: String.from("-")!,
+            gateway: String.from("-")!,
+            labels: Vector<LabelEntry>.create(),
+        })!;
+        list.push(NetworkInfo {
+            id: String.from("none")!,
+            state: String.from("running")!,
+            mode: String.from("none")!,
+            subnet: String.from("-")!,
+            gateway: String.from("-")!,
+            labels: Vector<LabelEntry>.create(),
+        })!;
+        match (Directory.entries(this.paths.networksDir.view())) {
+            Ok(entries) => {
+                for (ent in entries.view()) {
+                    let name = bytesToString(ent.name.bytes());
+                    if (name.length == 0 || name.view() == "host" || name.view() == "none") {
+                        continue;
+                    }
+                    list.push(NetworkInfo {
+                        id: name,
+                        state: String.from("created")!,
+                        mode: String.from("bridge")!,
+                        subnet: String.from("-")!,
+                        gateway: String.from("-")!,
+                        labels: Vector<LabelEntry>.create(),
+                    })!;
+                }
+            }
+            Err(_) => {}
+        }
+        return Ok(list);
+    }
+
+    fn createNetwork(borrow this, name: StringView) -> Result<void, BackendError> {
+        this.paths.ensureDirs();
+        let path = joinPath(this.paths.networksDir.view(), name);
+        let _ = writeFileText(path.view(), "{\"mode\":\"bridge\"}");
+        return Ok();
+    }
+
+    fn removeNetwork(borrow this, name: StringView) -> Result<void, BackendError> {
+        let path = joinPath(this.paths.networksDir.view(), name);
+        let _ = File.remove(path.view());
+        return Ok();
+    }
+
+    fn listVolumes(borrow this) -> Result<Vector<VolumeInfo>, BackendError> {
+        var list = Vector<VolumeInfo>.create();
+        let entries = match (Directory.entries(this.paths.volumesDir.view())) {
+            Ok(e) => e,
+            Err(_) => { return Ok(list); }
+        };
+        for (ent in entries.view()) {
+            let vname = bytesToString(ent.name.bytes());
+            let mp = joinPath(this.paths.volumesDir.view(), vname.view());
+            list.push(VolumeInfo {
+                name: vname,
+                driver: String.from("local")!,
+                mountpoint: mp,
+                sizeBytes: 0,
+                labels: Vector<LabelEntry>.create(),
+            })!;
+        }
+        return Ok(list);
+    }
+
+    fn createVolume(borrow this, name: StringView, sizeBytes: u64) -> Result<void, BackendError> {
+        this.paths.ensureDirs();
+        let mp = joinPath(this.paths.volumesDir.view(), name);
+        ensureDir(mp.view());
+        return Ok();
+    }
+
+    fn removeVolume(borrow this, name: StringView) -> Result<void, BackendError> {
+        let mp = joinPath(this.paths.volumesDir.view(), name);
+        var rmArgs = Vector<StringView>.create();
+        rmArgs.push("-rf")!;
+        rmArgs.push(mp.view())!;
+        let _ = Process.capture("rm", rmArgs, null);
+        return Ok();
+    }
+}

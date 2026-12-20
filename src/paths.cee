@@ -54,10 +54,24 @@ public fn joinPath(base: StringView, leaf: StringView) -> String {
 }
 
 public fn ensureDir(path: StringView) {
-    match (File.kind(path)) {
-        Ok(Some(PathKind.Directory)) => {}
-        _ => { let _ = Directory.createWith(path, 493); }
+    if (path.length == 0) {
+        return;
     }
+    match (File.kind(path)) {
+        Ok(Some(PathKind.Directory)) => { return; }
+        _ => {}
+    }
+    let bytes = path.bytes();
+    for (i in 1..bytes.length) {
+        if (bytes[i] == '/') {
+            let prefix = path[..i];
+            match (File.kind(prefix)) {
+                Ok(Some(PathKind.Directory)) => {}
+                _ => { let _ = Directory.createWith(prefix, 493); }
+            }
+        }
+    }
+    let _ = Directory.createWith(path, 493);
 }
 
 public fn fileExists(path: StringView) -> bool => match (File.kind(path)) {
