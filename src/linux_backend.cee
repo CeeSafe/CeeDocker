@@ -731,6 +731,97 @@ public struct LinuxNativeBackend {
         return Ok();
     }
 
+    /// Tag an existing local image reference under a new repository:tag.
+    public fn tagImage(borrow this, srcRef: StringView, dstRef: StringView) -> Result<void, BackendError> {
+        let srcRootfs = this.lookupImageRootfs(srcRef) ?? {
+            return Err(BackendError.of(BackendErrorKind.NotFound, "Source image not found"));
+        };
+        let dstSafe = safeImageDirName(dstRef);
+        let dstImgDir = joinPath(this.paths.imagesDir.view(), dstSafe.view());
+        let dstRootfs = joinPath(dstImgDir.view(), "rootfs");
+        let _ = cleanupDir(dstRootfs.view());
+        ensureDir(dstImgDir.view());
+        ensureDir(dstRootfs.view());
+        copyDirContents(srcRootfs.view(), dstRootfs.view())?;
+        match (loadLinuxImageConfig(this.paths, srcRef)) {
+            Some(cfg) => { saveLinuxImageConfig(this.paths, dstRef, cfg); }
+            null => {}
+        }
+        this.recordImage(dstRef, "local-tag", dirSizeBytes(dstRootfs.view()), dstRootfs.view());
+        return Ok();
+    }
+
+    /// Push an image to a registry using `skopeo` (expects an OCI layout dir from pull, or reports honestly).
+    public fn pushImage(borrow this, reference: StringView) -> Result<String, BackendError> {
+        let skopeo = findOnPath("skopeo") ?? {
+            return Err(
+                BackendError.of(
+                    BackendErrorKind.NotInstalled,
+                    "Pushing images on linux-native requires 'skopeo'",
+                ),
+            );
+        };
+        let safeName = safeImageDirName(reference);
+        let imgDir = joinPath(this.paths.imagesDir.view(), safeName.view());
+        let ociDir = joinPath(imgDir.view(), "oci");
+        if (!fileExists(ociDir.view())) {
+            return Err(
+                BackendError.of(
+                    BackendErrorKind.Unsupported,
+                    "Image has no local OCI layout to push (only skopeo-pulled images can be pushed directly today)",
+                ),
+            );
+        }
+        var src = String.from("oci:")!;
+        src.append(ociDir.view())!;
+        src.append(":latest")!;
+        var dst = String.from("docker://")!;
+        dst.append(reference)!;
+        var args = Vector<StringView>.create();
+        args.push("copy")!;
+        args.push(src.view())!;
+        args.push(dst.view())!;
+        return match (Process.capture(skopeo.view(), args, null)) {
+            Ok(o) => {
+                if (o.status != 0) {
+                    Err(BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()))
+                } else {
+                    Ok(bytesToString(o.stdout.view()))
+                }
+            }
+            Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+        };
+    }
+
+    /// Save an image rootfs into a tar archive at `outPath`.
+    public fn saveImage(borrow this, reference: StringView, outPath: StringView) -> Result<void, BackendError> {
+        let rootfs = this.lookupImageRootfs(reference) ?? {
+            return Err(BackendError.of(BackendErrorKind.NotFound, "Image not found"));
+        };
+        var args = Vector<StringView>.create();
+        args.push("-cf")!;
+        args.push(outPath)!;
+        args.push("-C")!;
+        args.push(rootfs.view())!;
+        args.push(".")!;
+        return match (Process.capture("tar", args, null)) {
+            Ok(o) => {
+                if (o.status != 0) {
+                    Err(BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()))
+                } else {
+                    Ok()
+                }
+            }
+            Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+        };
+    }
+
+    /// Load an image rootfs tarball from `tarPath` under `reference`.
+    public fn loadImage(borrow this, tarPath: StringView, reference: StringView) -> Result<String, BackendError> {
+        let tag = if (reference.length > 0) reference else baseNameOf(tarPath);
+        return this.pullFromTarball(tarPath, tag);
+    }
+
     public fn buildImageStreaming(borrow this, buildArgs: borrow Vector<StringView>) -> Result<i32, BackendError> {
         var tag = String.create();
         var dockerfile = String.create();
@@ -848,6 +939,8 @@ public struct LinuxNativeBackend {
                 value: String.from(l.value.view())!,
             })!;
         }
+        var procUid: u32 = 0;
+        var procGid: u32 = 0;
         match (loadLinuxImageConfig(this.paths, spec.image.view())) {
             Some(imgCfg) => {
                 if (effSpec.entrypoint.length == 0 && imgCfg.entrypoint.length > 0) {
@@ -860,6 +953,11 @@ public struct LinuxNativeBackend {
                 }
                 if (effSpec.workdir.length == 0 && imgCfg.workdir.length > 0) {
                     effSpec.workdir = imgCfg.workdir;
+                }
+                if (imgCfg.user.length > 0) {
+                    let (u, g) = parseUserIds(imgCfg.user.view());
+                    procUid = u;
+                    procGid = g;
                 }
                 for (ie in imgCfg.env.view()) {
                     effSpec.env.push(String.from(ie.view())!)!;
@@ -898,6 +996,8 @@ public struct LinuxNativeBackend {
             hostGid: if (this.rootless) currentHostId("-g") else 0,
             networkNsPath: rlNetNs,
             userNsPath: rlUserNs,
+            processUid: procUid,
+            processGid: procGid,
         };
         let configJson = generateOciConfigJson(effSpec, opts);
         let cfgPath = this.paths.configJsonPath(id);

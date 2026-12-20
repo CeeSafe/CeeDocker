@@ -9,6 +9,8 @@ public struct OciOptions {
     public hostGid: u32;
     public networkNsPath: String;
     public userNsPath: String;
+    public processUid: u32;
+    public processGid: u32;
 
     public fn defaults(hostname: StringView) -> OciOptions => OciOptions {
         rootless: false,
@@ -18,6 +20,8 @@ public struct OciOptions {
         hostGid: 1000,
         networkNsPath: String.create(),
         userNsPath: String.create(),
+        processUid: 0,
+        processGid: 0,
     };
 }
 
@@ -108,7 +112,9 @@ public fn generateOciConfigJson(spec: borrow CreateSpec, opts: borrow OciOptions
     // process
     out.append(",\"process\":{")!;
     appendJsonKvBool(mut out, "terminal", spec.tty, false);
-    out.append(",\"user\":{\"uid\":0,\"gid\":0}")!;
+    out.add().text(",\"user\":{\"uid\":").number(opts.processUid as u64).text(",\"gid\":").number(
+        opts.processGid as u64,
+    ).text("}").done()!;
 
     var procArgs = Vector<String>.create();
     if (spec.entrypoint.length > 0) {

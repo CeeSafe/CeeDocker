@@ -24,12 +24,18 @@ struct ComposeService {
     containerName: String;
     platform: String;
     memoryBytes: u64;
+    entrypoint: String;
+    user: String;
+    restartPolicy: String;
+    healthcheckCmd: String;
     command: Vector<String>;
     workdir: String;
     ports: Vector<String>;
     volumes: Vector<String>;
     env: Vector<String>;
     envFiles: Vector<String>;
+    extraHosts: Vector<String>;
+    profiles: Vector<String>;
     dependsOn: Vector<String>;
     labels: Vector<LabelEntry>;
     networks: Vector<String>;
@@ -51,12 +57,18 @@ fn emptyService(name: StringView) -> ComposeService => ComposeService {
     containerName: String.create(),
     platform: String.create(),
     memoryBytes: 0,
+    entrypoint: String.create(),
+    user: String.create(),
+    restartPolicy: String.create(),
+    healthcheckCmd: String.create(),
     command: Vector<String>.create(),
     workdir: String.create(),
     ports: Vector<String>.create(),
     volumes: Vector<String>.create(),
     env: Vector<String>.create(),
     envFiles: Vector<String>.create(),
+    extraHosts: Vector<String>.create(),
+    profiles: Vector<String>.create(),
     dependsOn: Vector<String>.create(),
     labels: Vector<LabelEntry>.create(),
     networks: Vector<String>.create(),
@@ -349,6 +361,10 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
                 cf.services[sidx].dependsOn.push(String.from(item)!)!;
             } else if (svcField.view() == "networks") {
                 cf.services[sidx].networks.push(String.from(item)!)!;
+            } else if (svcField.view() == "extra_hosts") {
+                cf.services[sidx].extraHosts.push(String.from(item)!)!;
+            } else if (svcField.view() == "profiles") {
+                cf.services[sidx].profiles.push(String.from(item)!)!;
             } else if (svcField.view() == "labels") {
                 match (item.indexOf("=")) {
                     Some(eq) => {
@@ -396,6 +412,10 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
                     }
                     continue;
                 }
+                if (svcField.view() == "healthcheck" && indent > svcIndent + 2 && k == "test" && v.length > 0) {
+                    cf.services[sidx].healthcheckCmd = String.from(stripYamlQuotes(v))!;
+                    continue;
+                }
                 if (svcField.view() == "labels" && indent > svcIndent + 2 && v.length > 0) {
                     cf.services[sidx].labels.push(LabelEntry {
                         key: String.from(k)!,
@@ -429,6 +449,15 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
                     svcField.clear();
                 } else if (k == "command" && v.length > 0) {
                     cf.services[sidx].command = splitCommandWords(v);
+                    svcField.clear();
+                } else if (k == "entrypoint" && v.length > 0) {
+                    cf.services[sidx].entrypoint = String.from(stripYamlQuotes(v))!;
+                    svcField.clear();
+                } else if (k == "user" && v.length > 0) {
+                    cf.services[sidx].user = String.from(stripYamlQuotes(v))!;
+                    svcField.clear();
+                } else if (k == "restart" && v.length > 0) {
+                    cf.services[sidx].restartPolicy = String.from(stripYamlQuotes(v))!;
                     svcField.clear();
                 }
             }
@@ -650,7 +679,24 @@ fn composeUp(backend: borrow ActiveBackend, cf: borrow ComposeFile, rebuild: boo
         spec.name = String.from(cname.view())!;
         spec.detach = true;
         spec.workdir = String.from(svc.workdir.view())!;
-        spec.network = String.from(projNet.view())!;
+        spec.entrypoint = String.from(svc.entrypoint.view())!;
+        spec.network = if (svc.networks.length > 0) {
+            String.from(svc.networks[0].view())!
+        } else {
+            String.from(projNet.view())!
+        };
+        if (svc.restartPolicy.length > 0) {
+            spec.labels.push(LabelEntry {
+                key: String.from("com.ceedocker.restart")!,
+                value: String.from(svc.restartPolicy.view())!,
+            })!;
+        }
+        if (svc.user.length > 0) {
+            spec.labels.push(LabelEntry {
+                key: String.from("com.ceedocker.user")!,
+                value: String.from(svc.user.view())!,
+            })!;
+        }
         spec.platform = String.from(svc.platform.view())!;
         spec.memoryBytes = svc.memoryBytes;
         for (a in svc.command.view()) {
@@ -787,9 +833,78 @@ fn composeLogs(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
     return 0;
 }
 
+fn composeBuild(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
+    for (svc in cf.services.view()) {
+        if (svc.buildContext.length == 0) {
+            continue;
+        }
+        var imageName = String.from(svc.image.view())!;
+        if (imageName.length == 0) {
+            imageName.append(cf.project.view())!;
+            imageName.append("-")!;
+            imageName.append(svc.name.view())!;
+            imageName.append(":latest")!;
+        }
+        match (buildComposeService(backend, cf.project.view(), cf.baseDir.view(), svc, imageName.view())) {
+            Ok(_) => {}
+            Err(e) => {
+                Console.writeErrorLine($"ceedocker compose: build failed for {svc.name}: {e.message}");
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+fn composeExec(backend: borrow ActiveBackend, cf: borrow ComposeFile, startIdx: usize) -> i32 {
+    let n = Process.argumentCount();
+    var svcName = String.create();
+    var cmdIdx = startIdx;
+    while (cmdIdx < n) {
+        let a = Process.argument(cmdIdx) ?? "";
+        if (a == "-T" || a == "-i" || a == "-t" || a == "-it") {
+            cmdIdx += 1;
+        } else {
+            svcName = String.from(a)!;
+            cmdIdx += 1;
+            break;
+        }
+    }
+    if (svcName.length == 0 || cmdIdx >= n) {
+        Console.writeLine("usage: ceedocker compose [-f compose.yml] exec SERVICE CMD...");
+        return 1;
+    }
+    var cname = String.create();
+    for (svc in cf.services.view()) {
+        if (svc.name.view() == svcName.view()) {
+            cname = serviceContainerName(cf.project.view(), svc);
+            break;
+        }
+    }
+    if (cname.length == 0) {
+        Console.writeErrorLine($"ceedocker compose: unknown service '{svcName}'");
+        return 1;
+    }
+    var args = Vector<StringView>.create();
+    args.push("exec")!;
+    args.push(cname.view())!;
+    while (cmdIdx < n) {
+        args.push(Process.argument(cmdIdx) ?? "")!;
+        cmdIdx += 1;
+    }
+    return match (Process.runWith(backend.binaryPath(), args, ChildOptions.inherit())) {
+        Ok(code) => code,
+        Err(e) => {
+            Console.writeErrorLine(e.message());
+            1
+        }
+    };
+}
+
 public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
     var fileOverride = String.create();
     var sub = String.create();
+    var subEndIdx: usize = 2;
     let n = Process.argumentCount();
     var i: usize = 2;
     while (i < n) {
@@ -801,13 +916,14 @@ public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
             i += 1;
         } else if (sub.length == 0) {
             sub = String.from(a)!;
+            subEndIdx = i + 1;
             i += 1;
         } else {
             i += 1;
         }
     }
     if (sub.length == 0) {
-        Console.writeLine("usage: ceedocker compose [-f compose.yml] <up|down|ps|logs>");
+        Console.writeLine("usage: ceedocker compose [-f compose.yml] <up|build|exec|stop|restart|down|ps|logs>");
         return 1;
     }
     let path = findComposeFile(fileOverride.view()) ?? {
@@ -828,6 +944,12 @@ public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
     if (sub.view() == "up") {
         return composeUp(backend, cf, true);
     }
+    if (sub.view() == "build") {
+        return composeBuild(backend, cf);
+    }
+    if (sub.view() == "exec") {
+        return composeExec(backend, cf, subEndIdx);
+    }
     if (sub.view() == "stop") {
         return composeStop(backend, cf);
     }
@@ -843,6 +965,6 @@ public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
     if (sub.view() == "logs") {
         return composeLogs(backend, cf);
     }
-    Console.writeLine("usage: ceedocker compose [-f compose.yml] <up|stop|restart|down|ps|logs>");
+    Console.writeLine("usage: ceedocker compose [-f compose.yml] <up|build|exec|stop|restart|down|ps|logs>");
     return 1;
 }

@@ -9,6 +9,7 @@ public struct LinuxImageConfig {
     public cmd: Vector<String>;
     public env: Vector<String>;
     public workdir: String;
+    public user: String;
     public labels: Vector<LabelEntry>;
 }
 
@@ -24,6 +25,7 @@ public fn saveLinuxImageConfig(paths: borrow LinuxNativePaths, reference: String
     out.append("{")!;
     appendJsonKvString(mut out, "entrypoint", cfg.entrypoint.view(), false);
     appendJsonKvString(mut out, "workdir", cfg.workdir.view(), true);
+    appendJsonKvString(mut out, "user", cfg.user.view(), true);
     out.append(",\"cmd\":[")!;
     for (i in 0..cfg.cmd.length) {
         if (i > 0) {
@@ -100,6 +102,7 @@ public fn loadLinuxImageConfig(paths: borrow LinuxNativePaths, reference: String
         cmd: cmd,
         env: env,
         workdir: jsonStr(parsed, "workdir"),
+        user: jsonStr(parsed, "user"),
         labels: labels,
     });
 }
@@ -229,8 +232,116 @@ fn parseTwoTokens(rest: StringView) -> (StringView, StringView) {
     return (first, second);
 }
 
+/// Parse a `uid` or `uid:gid` string (non-numeric usernames fall back to 0:0).
+public fn parseUserIds(raw: StringView) -> (u32, u32) {
+    let t = raw.trim();
+    if (t.length == 0 || t == "root") {
+        return (0, 0);
+    }
+    match (t.indexOf(":")) {
+        Some(c) => {
+            let u = t[..c].trim();
+            let g = t[c + 1..].trim();
+            let uid = if (u.length > 0 && u[0] >= '0' && u[0] <= '9') truncate<u32>(parseU64Simple(u)) else 0;
+            let gid = if (g.length > 0 && g[0] >= '0' && g[0] <= '9') truncate<u32>(parseU64Simple(g)) else uid;
+            return (uid, gid);
+        }
+        null => {
+            let uid = if (t[0] >= '0' && t[0] <= '9') truncate<u32>(parseU64Simple(t)) else 0;
+            return (uid, uid);
+        }
+    }
+}
+
+fn expandBuildArgs(input: StringView, args: borrow Vector<LabelEntry>) -> String {
+    var out = String.from(input)!;
+    for (entry in args.view()) {
+        var k1 = String.from("${")!;
+        k1.append(entry.key.view())!;
+        k1.append("}")!;
+        var k2 = String.from("$")!;
+        k2.append(entry.key.view())!;
+        out = replaceAllStr(out.view(), k1.view(), entry.value.view());
+        out = replaceAllStr(out.view(), k2.view(), entry.value.view());
+    }
+    return out;
+}
+
+fn replaceAllStr(src: StringView, needle: StringView, repl: StringView) -> String {
+    if (needle.length == 0) {
+        return String.from(src)!;
+    }
+    var out = String.create();
+    var rest = src;
+    loop {
+        match (rest.indexOf(needle)) {
+            Some(idx) => {
+                out.append(rest[..idx])!;
+                out.append(repl)!;
+                rest = rest[idx + needle.length..];
+            }
+            null => {
+                out.append(rest)!;
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+fn loadDockerIgnore(contextDir: StringView) -> Vector<String> {
+    var patterns = Vector<String>.create();
+    let p = joinPath(contextDir, ".dockerignore");
+    let txt = readFileText(p.view()).ok() ?? { return patterns; };
+    for (raw in txt.view().split("\n")) {
+        let ln = raw.trim();
+        if (ln.length == 0 || ln.startsWith("#")) {
+            continue;
+        }
+        patterns.push(String.from(ln)!)!;
+    }
+    return patterns;
+}
+
+fn isIgnoredByDockerIgnore(relPath: StringView, patterns: borrow Vector<String>) -> bool {
+    var norm = relPath;
+    if (norm.startsWith("./")) {
+        norm = norm[2..];
+    }
+    let base = baseNameOf(norm);
+    for (p in patterns.view()) {
+        var pat = p.view();
+        if (pat.startsWith("./")) {
+            pat = pat[2..];
+        }
+        if (pat.endsWith("/")) {
+            pat = pat[..pat.length - 1];
+        }
+        if (pat == norm || pat == base) {
+            return true;
+        }
+        if (pat.startsWith("*.") && base.endsWith(pat[1..])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn parseFromStage(rest: StringView) -> (StringView, StringView) {
+    let (baseImg, rawTail) = parseTwoTokens(rest);
+    let tail = rawTail.trim();
+    if (tail.length == 0) {
+        return (baseImg, "");
+    }
+    let (kw, stageName) = parseTwoTokens(tail);
+    if (kw == "AS" || kw == "as") {
+        return (baseImg, stageName.trim());
+    }
+    return (baseImg, "");
+}
+
 /// Build an image from a Dockerfile inside `contextDir` using `crun`/`runc`.
-/// Returns build log output and registers the image in `~/.ceedocker/linux/images/index.tsv`.
+/// Supports multi-stage builds (`FROM ... AS stage` + `COPY --from=stage`), `ARG`, `USER`, and `.dockerignore`.
 public fn buildLinuxImageFromDockerfile(
     backend: borrow LinuxNativeBackend,
     tag: StringView,
@@ -256,11 +367,17 @@ public fn buildLinuxImageFromDockerfile(
     let nanos = Clock.monotonicNanos();
     var workRoot = String.create();
     workRoot.add().text("/tmp/ceedocker-build-").number(nanos).done()!;
-    let bundleDir = joinPath(workRoot.view(), "bundle");
-    let buildRootfs = joinPath(bundleDir.view(), "rootfs");
+    var bundleDir = joinPath(workRoot.view(), "bundle");
+    var buildRootfs = joinPath(bundleDir.view(), "rootfs");
     ensureDir(workRoot.view());
     ensureDir(bundleDir.view());
     ensureDir(buildRootfs.view());
+
+    let ignorePatterns = loadDockerIgnore(contextDir);
+    var buildArgs = Vector<LabelEntry>.create();
+    var stageNames = Vector<String>.create();
+    var stageRoots = Vector<String>.create();
+    var currentStage = String.create();
 
     var logOut = String.create();
     var cfg = LinuxImageConfig {
@@ -268,6 +385,7 @@ public fn buildLinuxImageFromDockerfile(
         cmd: Vector<String>.create(),
         env: Vector<String>.create(),
         workdir: String.create(),
+        user: String.create(),
         labels: Vector<LabelEntry>.create(),
     };
     var hasBase = false;
@@ -275,7 +393,9 @@ public fn buildLinuxImageFromDockerfile(
 
     for (line in lines.view()) {
         step += 1;
-        let (kw, rest) = splitInstruction(line.view());
+        let (kw, rawRest) = splitInstruction(line.view());
+        let expandedRest = expandBuildArgs(rawRest, buildArgs);
+        let rest = expandedRest.view();
         var hdr = String.create();
         hdr.add().text("Step ").number(step).text(" : ").text(line.view()).text("\n").done()!;
         logOut.append(hdr.view())!;
@@ -283,8 +403,47 @@ public fn buildLinuxImageFromDockerfile(
             Console.write(hdr.view());
         }
 
+        if (kw == "ARG") {
+            match (parseKeyValue(rawRest)) {
+                Some(kv) => { buildArgs.push(kv)!; }
+                null => {}
+            }
+            continue;
+        }
+
         if (kw == "FROM") {
-            let (baseImg, _) = parseTwoTokens(rest);
+            // Save previous named stage rootfs for multi-stage COPY --from=<stage>.
+            if (hasBase && currentStage.length > 0) {
+                var stDirName = String.from("stage-")!;
+                stDirName.append(safeImageDirName(currentStage.view()).view())!;
+                let stRoot = joinPath(workRoot.view(), stDirName.view());
+                ensureDir(stRoot.view());
+                match (copyDirContents(buildRootfs.view(), stRoot.view())) {
+                    Ok(_) => {
+                        stageNames.push(String.from(currentStage.view())!)!;
+                        stageRoots.push(stRoot)!;
+                    }
+                    Err(e) => {
+                        let _ = cleanupDir(workRoot.view());
+                        return Err(e);
+                    }
+                }
+            }
+            // Start a fresh build rootfs for this stage.
+            if (hasBase) {
+                let _ = cleanupDir(buildRootfs.view());
+                ensureDir(buildRootfs.view());
+                cfg = LinuxImageConfig {
+                    entrypoint: String.create(),
+                    cmd: Vector<String>.create(),
+                    env: Vector<String>.create(),
+                    workdir: String.create(),
+                    user: String.create(),
+                    labels: Vector<LabelEntry>.create(),
+                };
+            }
+            let (baseImg, stageAlias) = parseFromStage(rest);
+            currentStage = String.from(stageAlias)!;
             if (baseImg.length == 0) {
                 let _ = cleanupDir(workRoot.view());
                 return Err(BackendError.of(BackendErrorKind.InvalidInput, "FROM missing image reference"));
@@ -318,7 +477,6 @@ public fn buildLinuxImageFromDockerfile(
                         return Err(e);
                     }
                 }
-                // Inherit base image metadata if present.
                 match (loadLinuxImageConfig(backend.paths, baseImg)) {
                     Some(baseCfg) => { cfg = baseCfg; }
                     null => {}
@@ -336,6 +494,8 @@ public fn buildLinuxImageFromDockerfile(
                 let hostWd = joinPath(buildRootfs.view(), relWd);
                 ensureDir(hostWd.view());
             }
+        } else if (kw == "USER") {
+            cfg.user = String.from(stripOuterQuotes(rest))!;
         } else if (kw == "ENV") {
             match (parseKeyValue(rest)) {
                 Some(kv) => {
@@ -353,12 +513,40 @@ public fn buildLinuxImageFromDockerfile(
                 null => {}
             }
         } else if (kw == "COPY" || kw == "ADD") {
-            let (srcRel, dstRaw) = parseTwoTokens(rest);
+            var copyRest = rest;
+            var fromStage = String.create();
+            if (copyRest.startsWith("--from=")) {
+                let (stName, stTail) = parseTwoTokens(copyRest[7..]);
+                fromStage = String.from(stName)!;
+                copyRest = stTail;
+            }
+            let (srcRel, dstRaw) = parseTwoTokens(copyRest);
             if (srcRel.length == 0 || dstRaw.length == 0) {
                 let _ = cleanupDir(workRoot.view());
                 return Err(BackendError.of(BackendErrorKind.InvalidInput, "COPY/ADD requires <src> <dst>"));
             }
-            let srcPath = joinPath(contextDir, srcRel);
+            var srcBase = String.from(contextDir)!;
+            var srcSub = srcRel;
+            if (fromStage.length > 0) {
+                var foundStage = false;
+                for (si in 0..stageNames.length) {
+                    if (stageNames[si].view() == fromStage.view()) {
+                        srcBase = String.from(stageRoots[si].view())!;
+                        foundStage = true;
+                        break;
+                    }
+                }
+                if (!foundStage) {
+                    let _ = cleanupDir(workRoot.view());
+                    return Err(BackendError.of(BackendErrorKind.NotFound, "COPY --from stage not found"));
+                }
+                if (srcSub.startsWith("/")) {
+                    srcSub = srcSub[1..];
+                }
+            } else if (isIgnoredByDockerIgnore(srcRel, ignorePatterns)) {
+                continue;
+            }
+            let srcPath = joinPath(srcBase.view(), srcSub);
             var dstOwned = String.create();
             if (dstRaw == "." || dstRaw == "./") {
                 dstOwned = String.from(if (cfg.workdir.length > 0) cfg.workdir.view() else "/")!;
@@ -406,6 +594,7 @@ public fn buildLinuxImageFromDockerfile(
             runSpec.args.push(String.from("/bin/sh")!)!;
             runSpec.args.push(String.from("-c")!)!;
             runSpec.args.push(String.from(rest)!)!;
+            let (puid, pgid) = parseUserIds(cfg.user.view());
             let opts = OciOptions {
                 rootless: backend.rootless,
                 hostname: String.from("build")!,
@@ -414,6 +603,8 @@ public fn buildLinuxImageFromDockerfile(
                 hostGid: if (backend.rootless) currentHostId("-g") else 0,
                 networkNsPath: String.create(),
                 userNsPath: String.create(),
+                processUid: puid,
+                processGid: pgid,
             };
             let ociJson = generateOciConfigJson(runSpec, opts);
             let cfgPath = joinPath(bundleDir.view(), "config.json");

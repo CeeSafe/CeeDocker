@@ -975,6 +975,70 @@ public fn routeDockerApiBytes(
     if (cleanPath == "/build" && method == "POST") {
         return handleDockerBuild(backend, query, bodyBytes);
     }
+    if (cleanPath == "/images/load" && method == "POST") {
+        if (!backend.isLinuxNative()) {
+            return HttpResponse.error(
+                BackendError.of(BackendErrorKind.Unsupported, "POST /images/load is implemented on linux-native"),
+            );
+        }
+        let nanos = Clock.monotonicNanos();
+        var tmpTar = String.create();
+        tmpTar.add().text("/tmp/ceedocker-load-").number(nanos).text(".tar").done()!;
+        match (writeRawBytesFile(tmpTar.view(), bodyBytes)) {
+            Ok(_) => {}
+            Err(e) => { return HttpResponse.error(BackendError.of(BackendErrorKind.IoError, e.message())); }
+        }
+        let tag = queryParam(query, "t");
+        let res = backend.linux.loadImage(tmpTar.view(), tag.view());
+        let _ = File.remove(tmpTar.view());
+        return match (res) {
+            Ok(_) => {
+                var body = String.create();
+                body.append("{\"stream\":\"Loaded image\\n\"}\n")!;
+                HttpResponse.json(200, "OK", body)
+            }
+            Err(e) => HttpResponse.error(e),
+        };
+    }
+    if (cleanPath.startsWith("/images/") && cleanPath.endsWith("/get") && method == "GET") {
+        if (!backend.isLinuxNative()) {
+            return HttpResponse.error(
+                BackendError.of(BackendErrorKind.Unsupported, "GET /images/{name}/get is implemented on linux-native"),
+            );
+        }
+        let imgRef = urlDecode(cleanPath[8..cleanPath.length - 4]);
+        let nanos = Clock.monotonicNanos();
+        var tmpTar = String.create();
+        tmpTar.add().text("/tmp/ceedocker-save-").number(nanos).text(".tar").done()!;
+        match (backend.linux.saveImage(imgRef.view(), tmpTar.view())) {
+            Ok(_) => {}
+            Err(e) => { return HttpResponse.error(e); }
+        }
+        var data = Vector<u8>.create();
+        match (File.open(tmpTar.view())) {
+            Ok(opened) => {
+                var f = opened;
+                var buf = [0u8; 4096];
+                loop {
+                    match (f.read(mut buf[..])) {
+                        Ok(n) => {
+                            if (n == 0) {
+                                break;
+                            }
+                            let _ = data.extend(buf[..n]);
+                        }
+                        Err(_) => { break; }
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = File.remove(tmpTar.view());
+                return HttpResponse.error(BackendError.of(BackendErrorKind.IoError, e.message()));
+            }
+        }
+        let _ = File.remove(tmpTar.view());
+        return HttpResponse.raw(200, "OK", "application/x-tar", data);
+    }
     if (cleanPath.startsWith("/containers/")) {
         let rest = cleanPath[12..];
         var idEnc = rest;
@@ -1518,6 +1582,45 @@ public fn routeDockerApi(
             b.append("}\n")!;
         }
         return HttpResponse.json(200, "OK", b);
+    }
+
+    // POST /images/{name}/tag?repo=...&tag=...
+    if (cleanPath.startsWith("/images/") && cleanPath.endsWith("/tag") && method == "POST") {
+        if (!backend.isLinuxNative()) {
+            return HttpResponse.error(
+                BackendError.of(BackendErrorKind.Unsupported, "POST /images/{name}/tag is implemented on linux-native"),
+            );
+        }
+        let srcRef = urlDecode(cleanPath[8..cleanPath.length - 4]);
+        let repo = queryParam(query, "repo");
+        let tag = queryParam(query, "tag");
+        if (repo.length == 0) {
+            return HttpResponse.badRequest("Missing repo query parameter");
+        }
+        var dstRef = String.from(repo.view())!;
+        dstRef.append(":")!;
+        dstRef.append(if (tag.length > 0) tag.view() else "latest")!;
+        return match (backend.linux.tagImage(srcRef.view(), dstRef.view())) {
+            Ok(_) => HttpResponse.empty(201, "Created"),
+            Err(e) => HttpResponse.error(e),
+        };
+    }
+
+    // POST /images/{name}/push
+    if (cleanPath.startsWith("/images/") && cleanPath.endsWith("/push") && method == "POST") {
+        if (!backend.isLinuxNative()) {
+            return HttpResponse.error(
+                BackendError.of(
+                    BackendErrorKind.Unsupported,
+                    "POST /images/{name}/push is implemented on linux-native",
+                ),
+            );
+        }
+        let imgRef = urlDecode(cleanPath[8..cleanPath.length - 5]);
+        return match (backend.linux.pushImage(imgRef.view())) {
+            Ok(_) => HttpResponse.json(200, "OK", String.from("{\"status\":\"Pushed\"}\n")!),
+            Err(e) => HttpResponse.error(e),
+        };
     }
 
     // GET /images/{name}/json

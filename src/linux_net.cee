@@ -369,6 +369,14 @@ public fn rootlessNetTool() -> String? {
     return findOnPath("slirp4netns");
 }
 
+async fn sendSlirpCommand(sockPath: StringView, payload: StringView) -> Result<void, AsyncError> {
+    let s = await AsyncUnixStream.connect(sockPath)?;
+    await s.write(payload.bytes())?;
+    var buf = [0u8; 512];
+    let _ = await s.read(mut buf[..])?;
+    return Ok();
+}
+
 fn configureSlirpHostFwd(sockPath: StringView, ports: borrow Vector<PortMapping>) {
     if (ports.length == 0) {
         return;
@@ -386,14 +394,7 @@ fn configureSlirpHostFwd(sockPath: StringView, ports: borrow Vector<PortMapping>
         appendJsonKvString(mut payload, "guest_addr", "10.0.2.100", true);
         appendJsonKvU64(mut payload, "guest_port", p.containerPort as u64, true);
         payload.append("}}")!;
-        var pyArgs = Vector<StringView>.create();
-        pyArgs.push("-c")!;
-        pyArgs.push(
-            "import socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect(sys.argv[1]); s.sendall(sys.argv[2].encode()); s.recv(4096); s.close()",
-        )!;
-        pyArgs.push(sockPath)!;
-        pyArgs.push(payload.view())!;
-        let _ = Process.capture("python3", pyArgs, null);
+        let _ = Async.run(sendSlirpCommand(sockPath, payload.view()));
     }
 }
 
