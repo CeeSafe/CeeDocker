@@ -221,6 +221,261 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
     return Ok(ParsedHttpRequest { method: method, target: target, body: body, upgrade: upgrade });
 }
 
+fn spawnExecProcess(
+    containerId: StringView,
+    isTty: bool,
+    isInteractive: bool,
+    cmd: borrow Vector<String>,
+) -> Result<ChildProcess, IoError> {
+    let backend = AppleContainerBackend.default();
+    var args = Vector<StringView>.create();
+    var opts = ChildOptions.inherit();
+    opts.input = ChildStream.Piped;
+    opts.output = ChildStream.Piped;
+    opts.error = ChildStream.Piped;
+
+    if (isTty) {
+        // Wrap with macOS /usr/bin/script so Apple container allocates a real PTY.
+        args.push("-q")!;
+        args.push("/dev/null")!;
+        args.push(backend.binaryPath.view())!;
+        args.push("exec")!;
+        if (isInteractive) {
+            args.push("-i")!;
+        }
+        args.push("-t")!;
+        args.push(containerId)!;
+        for (c in cmd.view()) {
+            args.push(c.view())!;
+        }
+        return Process.spawn("/usr/bin/script", args, opts);
+    }
+
+    args.push("exec")!;
+    if (isInteractive) {
+        args.push("-i")!;
+    }
+    args.push(containerId)!;
+    for (c in cmd.view()) {
+        args.push(c.view())!;
+    }
+    return Process.spawn(backend.binaryPath.view(), args, opts);
+}
+
+fn pipeReaderWorker(output: ChildOutput, tx: Channel<Vector<u8>>) {
+    var r = output;
+    var buf = [0u8; 4096];
+    loop {
+        match (r.read(mut buf[..])) {
+            Ok(n) => {
+                if (n == 0) {
+                    break;
+                }
+                var chunk = Vector<u8>.create();
+                let _ = chunk.extend(buf[..n]);
+                match (tx.send(chunk)) {
+                    Ok() => {}
+                    Err(_) => { break; }
+                }
+            }
+            Err(_) => { break; }
+        }
+    }
+    tx.close();
+}
+
+fn pipeWriterWorker(input: ChildInput, rx: Channel<Vector<u8>>) {
+    var w = input;
+    loop {
+        match (rx.recv()) {
+            Some(chunk) => {
+                if (chunk.length > 0) {
+                    match (w.write(chunk.view())) {
+                        Ok() => {}
+                        Err(_) => { break; }
+                    }
+                }
+            }
+            null => { break; }
+        }
+    }
+    // Dropping w closes the child's stdin pipe (EOF).
+}
+
+fn superviseExec(
+    containerId: StringView,
+    isTty: bool,
+    isInteractive: bool,
+    cmd: borrow Vector<String>,
+    stdoutCh: Channel<Vector<u8>>,
+    stderrCh: Channel<Vector<u8>>,
+    stdinCh: Channel<Vector<u8>>,
+) {
+    var child = match (spawnExecProcess(containerId, isTty, isInteractive, cmd)) {
+        Ok(p) => p,
+        Err(e) => {
+            var errChunk = Vector<u8>.create();
+            let _ = errChunk.extend(e.message().bytes());
+            let _ = stderrCh.send(errChunk);
+            stdoutCh.close();
+            stderrCh.close();
+            stdinCh.close();
+            return;
+        }
+    };
+
+    var workers = Vector<Thread<void>>.create();
+    match (child.takeOutput()) {
+        Some(outPipe) => {
+            let tx = stdoutCh.clone();
+            match (Thread.spawn(move () => pipeReaderWorker(outPipe, tx))) {
+                Ok(t) => { workers.push(t)!; }
+                Err(_) => { stdoutCh.close(); }
+            }
+        }
+        null => { stdoutCh.close(); }
+    }
+    match (child.takeErrors()) {
+        Some(errPipe) => {
+            let tx = stderrCh.clone();
+            match (Thread.spawn(move () => pipeReaderWorker(errPipe, tx))) {
+                Ok(t) => { workers.push(t)!; }
+                Err(_) => { stderrCh.close(); }
+            }
+        }
+        null => { stderrCh.close(); }
+    }
+    match (child.takeInput()) {
+        Some(inPipe) => {
+            if (isInteractive) {
+                let rx = stdinCh.clone();
+                match (Thread.spawn(move () => pipeWriterWorker(inPipe, rx))) {
+                    Ok(t) => { workers.push(t)!; }
+                    Err(_) => { stdinCh.close(); }
+                }
+            } else {
+                stdinCh.close();
+            }
+        }
+        null => { stdinCh.close(); }
+    }
+
+    let _ = child.wait();
+    while (workers.length > 0) {
+        let t = workers.pop()!;
+        t.join();
+    }
+    stdoutCh.close();
+    stderrCh.close();
+    stdinCh.close();
+}
+
+async fn relayExecStream(
+    stream: borrow AsyncUnixStream,
+    isTty: bool,
+    isInteractive: bool,
+    stdoutCh: Channel<Vector<u8>>,
+    stderrCh: Channel<Vector<u8>>,
+    stdinCh: Channel<Vector<u8>>,
+) -> Result<void, AsyncError> {
+    var outDone = false;
+    var errDone = false;
+    var inClosed = !isInteractive;
+    var inBuf = [0u8; 4096];
+
+    while (!outDone || !errDone) {
+        if (!outDone) {
+            loop {
+                match (stdoutCh.tryRecv()) {
+                    Some(chunk) => {
+                        if (isTty) {
+                            match (await stream.write(chunk.view())) {
+                                Ok() => {}
+                                Err(_) => { outDone = true; errDone = true; break; }
+                            }
+                        } else {
+                            let f = dockerMultiplexFrame(1, chunk.view());
+                            if (f.length > 0) {
+                                match (await stream.write(f.view())) {
+                                    Ok() => {}
+                                    Err(_) => { outDone = true; errDone = true; break; }
+                                }
+                            }
+                        }
+                    }
+                    null => {
+                        if (stdoutCh.isClosed()) {
+                            outDone = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (!errDone) {
+            loop {
+                match (stderrCh.tryRecv()) {
+                    Some(chunk) => {
+                        if (isTty) {
+                            match (await stream.write(chunk.view())) {
+                                Ok() => {}
+                                Err(_) => { outDone = true; errDone = true; break; }
+                            }
+                        } else {
+                            let f = dockerMultiplexFrame(2, chunk.view());
+                            if (f.length > 0) {
+                                match (await stream.write(f.view())) {
+                                    Ok() => {}
+                                    Err(_) => { outDone = true; errDone = true; break; }
+                                }
+                            }
+                        }
+                    }
+                    null => {
+                        if (stderrCh.isClosed()) {
+                            errDone = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (outDone && errDone) {
+            break;
+        }
+        if (!inClosed) {
+            let got: Result<usize, AsyncError> = await Async.timeout(
+                15,
+                AsyncError.TimedOut,
+                async () => await stream.read(mut inBuf[..]),
+            );
+            match (got) {
+                Ok(n) => {
+                    if (n == 0) {
+                        stdinCh.close();
+                        inClosed = true;
+                    } else {
+                        var chunk = Vector<u8>.create();
+                        let _ = chunk.extend(inBuf[..n]);
+                        let _ = await stdinCh.sendAsync(chunk);
+                    }
+                }
+                Err(AsyncError.TimedOut) => {}
+                Err(_) => {
+                    stdinCh.close();
+                    inClosed = true;
+                }
+            }
+        } else {
+            let _ = await Timer.sleep(10);
+        }
+    }
+
+    stdinCh.close();
+    let _ = stream.shutdownWrite();
+    return Ok();
+}
+
 async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Result<void, AsyncError> {
     var path = target;
     match (target.indexOf("?")) {
@@ -243,69 +498,57 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
         }
     };
 
-    // Send 101 UPGRADED headers FIRST so the docker CLI proceeds to send stdin bytes.
-    let ctype = if (rec.tty) "application/vnd.docker.raw-stream" else "application/vnd.docker.multiplexed-stream";
+    // Send 101 UPGRADED headers FIRST so the docker CLI proceeds to stream stdin immediately.
+    let isTty = rec.tty;
+    let isInteractive = rec.interactive;
+    let ctype = if (isTty) "application/vnd.docker.raw-stream" else "application/vnd.docker.multiplexed-stream";
     var hdr = String.create();
     hdr.append("HTTP/1.1 101 UPGRADED\r\nContent-Type: ")!;
     hdr.append(ctype)!;
     hdr.append("\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nApi-Version: 1.45\r\n\r\n")!;
     await stream.write(hdr.view().bytes())?;
 
-    var stdinData = Vector<u8>.create();
-    if (rec.interactive) {
-        var inBuf = [0u8; 4096];
-        for (_ in 0..32) {
-            let got: Result<usize, AsyncError> = await Async.timeout(
-                150,
-                AsyncError.TimedOut,
-                async () => await stream.read(mut inBuf[..]),
-            );
-            match (got) {
-                Ok(n) => {
-                    if (n == 0) {
-                        break;
-                    }
-                    let _ = stdinData.extend(inBuf[..n]);
-                }
-                Err(_) => { break; }
-            }
-        }
-    }
+    let stdoutCh = Channel<Vector<u8>>.create(64)!;
+    let stderrCh = Channel<Vector<u8>>.create(64)!;
+    let stdinCh = Channel<Vector<u8>>.create(64)!;
 
+    let supOut = stdoutCh.clone();
+    let supErr = stderrCh.clone();
+    let supIn = stdinCh.clone();
     let containerId = rec.containerId;
     let cmd = rec.cmd;
-    let isTty = rec.tty;
-    let isInteractive = rec.interactive || stdinData.length > 0;
-    let res = await Async.blocking(move () => {
-        let backend = AppleContainerBackend.default();
-        let inputOpt: Slice<u8>? = if (stdinData.length > 0) Some(stdinData.view()) else null;
-        return backend.execContainerRaw(containerId.view(), isInteractive, cmd, inputOpt);
-    });
-    match (res) {
-        Ok(out) => {
-            if (isTty) {
-                await stream.write(out.stdout.view())?;
-                await stream.write(out.stderr.view())?;
-            } else {
-                let sf = dockerMultiplexFrame(1, out.stdout.view());
-                if (sf.length > 0) {
-                    await stream.write(sf.view())?;
-                }
-                let ef = dockerMultiplexFrame(2, out.stderr.view());
-                if (ef.length > 0) {
-                    await stream.write(ef.view())?;
-                }
+
+    return await Async.tasks(
+        2,
+        AsyncError.Io(IoError.OutOfMemory),
+        async (set) => {
+            let supCid = String.from(containerId.view())!;
+            var supCmd = Vector<String>.create();
+            for (c in cmd.view()) {
+                supCmd.push(String.from(c.view())!)!;
             }
-        }
-        Err(e) => {
-            let ef = dockerMultiplexFrame(2, e.message.view().bytes());
-            if (ef.length > 0) {
-                await stream.write(ef.view())?;
-            }
-        }
-    }
-    let _ = stream.shutdownWrite();
-    return Ok();
+            let cOut = supOut.clone();
+            let cErr = supErr.clone();
+            let cIn = supIn.clone();
+            let _ = await set.spawn(
+                async move () => {
+                    await Async.blocking(move () => {
+                        superviseExec(supCid.view(), isTty, isInteractive, supCmd, cOut, cErr, cIn);
+                    });
+                    return Ok();
+                },
+            );
+            let _ = await relayExecStream(
+                stream,
+                isTty,
+                isInteractive,
+                stdoutCh.clone(),
+                stderrCh.clone(),
+                stdinCh.clone(),
+            );
+            return Ok();
+        },
+    );
 }
 
 async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
