@@ -344,6 +344,10 @@ public struct AppleContainerBackend {
             args.push(String.from("--network")!)!;
             args.push(String.from(spec.network.view())!)!;
         }
+        if (spec.platform.length > 0) {
+            args.push(String.from("--platform")!)!;
+            args.push(String.from(spec.platform.view())!)!;
+        }
         if (spec.cpus > 0) {
             var cs = String.create();
             cs.add().number(spec.cpus as u64).done()!;

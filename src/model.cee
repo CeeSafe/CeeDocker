@@ -149,6 +149,7 @@ public struct CreateSpec {
     public mounts: Vector<MountInfo>;
     public labels: Vector<LabelEntry>;
     public network: String;
+    public platform: String;
     public cpus: u32;
     public memoryBytes: u64;
     public tty: bool;
@@ -167,6 +168,7 @@ public struct CreateSpec {
         mounts: Vector<MountInfo>.create(),
         labels: Vector<LabelEntry>.create(),
         network: String.create(),
+        platform: String.create(),
         cpus: 0,
         memoryBytes: 0,
         tty: false,

@@ -22,6 +22,8 @@ struct ComposeService {
     buildContext: String;
     buildDockerfile: String;
     containerName: String;
+    platform: String;
+    memoryBytes: u64;
     command: Vector<String>;
     workdir: String;
     ports: Vector<String>;
@@ -47,6 +49,8 @@ fn emptyService(name: StringView) -> ComposeService => ComposeService {
     buildContext: String.create(),
     buildDockerfile: String.create(),
     containerName: String.create(),
+    platform: String.create(),
+    memoryBytes: 0,
     command: Vector<String>.create(),
     workdir: String.create(),
     ports: Vector<String>.create(),
@@ -196,6 +200,65 @@ fn inferProjectName(filePath: StringView) -> String {
     return sanitizeProjectName(baseNameOf(dir));
 }
 
+fn parseMemoryBytes(raw: StringView) -> u64 {
+    let t = stripYamlQuotes(raw);
+    if (t.length == 0) {
+        return 0;
+    }
+    var num: u64 = 0;
+    var i: usize = 0;
+    let b = t.bytes();
+    while (i < b.length && b[i] >= '0' && b[i] <= '9') {
+        num = num * 10 + ((b[i] - '0') as u64);
+        i += 1;
+    }
+    let suffix = t[i..].trim();
+    if (suffix.length == 0 || suffix == "b" || suffix == "B") {
+        return num;
+    }
+    if (suffix == "k" || suffix == "K" || suffix == "kb" || suffix == "KB" || suffix == "kib" || suffix == "KiB") {
+        return num * 1024;
+    }
+    if (suffix == "m" || suffix == "M" || suffix == "mb" || suffix == "MB" || suffix == "mib" || suffix == "MiB") {
+        return num * 1024 * 1024;
+    }
+    if (suffix == "g" || suffix == "G" || suffix == "gb" || suffix == "GB" || suffix == "gib" || suffix == "GiB") {
+        return num * 1024 * 1024 * 1024;
+    }
+    return num;
+}
+
+fn resolveBindMountSource(baseDir: StringView, src: StringView) -> String {
+    if (src.startsWith("/")) {
+        return String.from(src)!;
+    }
+    if (src.startsWith("./") || src.startsWith("../") || src == ".") {
+        var rel = src;
+        if (rel.startsWith("./")) {
+            rel = rel[2..];
+        }
+        var dir = String.from(baseDir)!;
+        if (dir.view() == "." || dir.length == 0) {
+            var pwdArgs = Vector<StringView>.create();
+            match (Process.capture("pwd", pwdArgs, null)) {
+                Ok(o) => {
+                    let p = bytesToString(o.stdout.view());
+                    let trimmed = p.view().trim();
+                    if (trimmed.length > 0) {
+                        dir = String.from(trimmed)!;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if (rel == ".") {
+            return dir;
+        }
+        return joinPath(dir.view(), rel);
+    }
+    return String.from(src)!;
+}
+
 fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) -> ComposeFile {
     var cf = ComposeFile {
         project: String.from(project)!,
@@ -327,6 +390,12 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
                     cf.services[sidx].dependsOn.push(String.from(k)!)!;
                     continue;
                 }
+                if (svcField.view() == "deploy" && indent > svcIndent + 2) {
+                    if (k == "memory" && v.length > 0) {
+                        cf.services[sidx].memoryBytes = parseMemoryBytes(v);
+                    }
+                    continue;
+                }
                 if (svcField.view() == "labels" && indent > svcIndent + 2 && v.length > 0) {
                     cf.services[sidx].labels.push(LabelEntry {
                         key: String.from(k)!,
@@ -339,6 +408,12 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
                 svcField = String.from(k)!;
                 if (k == "image" && v.length > 0) {
                     cf.services[sidx].image = String.from(stripYamlQuotes(v))!;
+                    svcField.clear();
+                } else if (k == "platform" && v.length > 0) {
+                    cf.services[sidx].platform = String.from(stripYamlQuotes(v))!;
+                    svcField.clear();
+                } else if (k == "mem_limit" && v.length > 0) {
+                    cf.services[sidx].memoryBytes = parseMemoryBytes(v);
                     svcField.clear();
                 } else if (k == "build" && v.length > 0) {
                     cf.services[sidx].buildContext = String.from(stripYamlQuotes(v))!;
@@ -576,6 +651,8 @@ fn composeUp(backend: borrow AppleContainerBackend, cf: borrow ComposeFile, rebu
         spec.detach = true;
         spec.workdir = String.from(svc.workdir.view())!;
         spec.network = String.from(projNet.view())!;
+        spec.platform = String.from(svc.platform.view())!;
+        spec.memoryBytes = svc.memoryBytes;
         for (a in svc.command.view()) {
             spec.args.push(String.from(a.view())!)!;
         }
@@ -593,7 +670,11 @@ fn composeUp(backend: borrow AppleContainerBackend, cf: borrow ComposeFile, rebu
         }
         for (v in svc.volumes.view()) {
             match (parseMountSpec(v.view())) {
-                Some(m) => { spec.mounts.push(m)!; }
+                Some(m) => {
+                    var resolved = m;
+                    resolved.source = resolveBindMountSource(cf.baseDir.view(), resolved.source.view());
+                    spec.mounts.push(resolved)!;
+                }
                 null => {}
             }
         }

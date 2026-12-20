@@ -423,6 +423,12 @@ fn cmdRun(backend: borrow AppleContainerBackend) -> i32 {
         } else if (!imageFound && a == "--network" && i + 1 < n) {
             spec.network = String.from(Process.argument(i + 1) ?? "")!;
             i += 2;
+        } else if (!imageFound && a == "--platform" && i + 1 < n) {
+            spec.platform = String.from(Process.argument(i + 1) ?? "")!;
+            i += 2;
+        } else if (!imageFound && (a == "-m" || a == "--memory") && i + 1 < n) {
+            spec.memoryBytes = parseMemoryBytes(Process.argument(i + 1) ?? "");
+            i += 2;
         } else if (!imageFound && (a == "-e" || a == "--env") && i + 1 < n) {
             spec.env.push(String.from(Process.argument(i + 1) ?? "")!)!;
             i += 2;
