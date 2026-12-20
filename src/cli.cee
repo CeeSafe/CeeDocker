@@ -10,7 +10,7 @@ fn printUsage() {
                ceedocker doctor [--json]       check Apple container runtime & socket health
                ceedocker build [OPTIONS] [CONTEXT]  build an image via Apple container build
         ceedocker compose [-f FILE] up|stop|restart|down|ps|logs  built-in Compose runner
-        ceedocker domains [routes|start|stop|status|serve|serve-https|ca|dns-hint]  local *.ceedocker.local proxy
+        ceedocker domains [routes|start|stop|status|start-https|stop-https|status-https|serve|serve-https|ca|dns-hint]
         ceedocker setup [--use]         register docker context 'ceedocker'
                ceedocker ps [-a|--all]         list containers
                ceedocker inspect ID            inspect a container (JSON)
@@ -121,6 +121,11 @@ fn cmdDoctor(backend: borrow AppleContainerBackend) -> i32 {
     let paths = CeeDockerPaths.default();
     let st = backend.status();
     let daemonUp = daemonIsListening(paths.socketPath.view());
+    let caCrt = joinPath(paths.certsDir.view(), "ca.crt");
+    let leafCrt = joinPath(paths.certsDir.view(), "wildcard.crt");
+    let hasCa = fileExists(caCrt.view()) && fileExists(leafCrt.view());
+    let proxyUp = proxyIsListening(DEFAULT_PROXY_PORT);
+    let httpsUp = httpsProxyIsListening(DEFAULT_HTTPS_PROXY_PORT);
     var hasDocker = false;
     var dArgs = Vector<StringView>.create();
     dArgs.push("--version")!;
@@ -135,6 +140,9 @@ fn cmdDoctor(backend: borrow AppleContainerBackend) -> i32 {
         appendJsonKvBool(mut out, "containerCliInstalled", st.installed, false);
         appendJsonKvBool(mut out, "apiserverRunning", st.running, true);
         appendJsonKvBool(mut out, "dockerSocketListening", daemonUp, true);
+        appendJsonKvBool(mut out, "httpProxyListening", proxyUp, true);
+        appendJsonKvBool(mut out, "httpsProxyListening", httpsUp, true);
+        appendJsonKvBool(mut out, "localCaPresent", hasCa, true);
         appendJsonKvBool(mut out, "dockerCliFound", hasDocker, true);
         appendJsonKvString(mut out, "socketPath", paths.socketPath.view(), true);
         appendJsonKvString(mut out, "backend", st.backendName.view(), true);
@@ -146,6 +154,9 @@ fn cmdDoctor(backend: borrow AppleContainerBackend) -> i32 {
     let cMark = if (st.installed) "OK" else "X";
     let eMark = if (st.running) "OK" else "X";
     let sMark = if (daemonUp) "OK" else "!";
+    let pMark = if (proxyUp) "OK" else "!";
+    let hMark = if (httpsUp) "OK" else "!";
+    let caMark = if (hasCa) "OK" else "!";
     let dMark = if (hasDocker) "OK" else "!";
     Console.writeLine("CeeDocker Doctor");
     Console.writeLine($"  [{cMark}] Apple container CLI ({backend.binaryPath})");
@@ -159,6 +170,12 @@ fn cmdDoctor(backend: borrow AppleContainerBackend) -> i32 {
     Console.writeLine($"  [{sMark}] CeeDocker API socket ({paths.socketPath})");
     if (!daemonUp) {
         Console.writeLine("      Start: ceedocker daemon   (or ceedocker engine start)");
+    }
+    Console.writeLine($"  [{pMark}] Domains HTTP proxy (http://127.0.0.1:8080)");
+    Console.writeLine($"  [{hMark}] Domains HTTPS proxy (https://127.0.0.1:8443)");
+    Console.writeLine($"  [{caMark}] Local CA & *.ceedocker.local cert ({paths.certsDir})");
+    if (!hasCa) {
+        Console.writeLine("      Init: ceedocker domains ca init");
     }
     Console.writeLine($"  [{dMark}] docker CLI on PATH");
     if (hasDocker) {

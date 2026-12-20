@@ -22,6 +22,9 @@ rm -rf "$APP.new"
 mkdir -p "$APP.new/Contents/MacOS" "$APP.new/Contents/Resources"
 cp "$HERE/out/ceedocker" "$APP.new/Contents/MacOS/ceedocker"
 chmod +x "$APP.new/Contents/MacOS/ceedocker"
+if [ -f "$HERE/assets/CeeDocker.icns" ]; then
+    cp "$HERE/assets/CeeDocker.icns" "$APP.new/Contents/Resources/CeeDocker.icns"
+fi
 
 cat > "$APP.new/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -32,6 +35,7 @@ cat > "$APP.new/Contents/Info.plist" <<EOF
     <key>CFBundleName</key><string>CeeDocker</string>
     <key>CFBundleDisplayName</key><string>CeeDocker</string>
     <key>CFBundleExecutable</key><string>ceedocker</string>
+    <key>CFBundleIconFile</key><string>CeeDocker</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
     <key>CFBundleVersion</key><string>1</string>

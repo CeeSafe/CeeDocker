@@ -516,6 +516,77 @@ fn generateWildcardCert(certsDir: StringView, caCrt: StringView, caKey: StringVi
     };
 }
 
+async fn probeHttpsTcp(port: u16) -> Result<bool, AsyncError> {
+    let s = await AsyncTcpStream.connect("127.0.0.1", port)?;
+    let _ = s.shutdownWrite();
+    return Ok(true);
+}
+
+public fn httpsProxyIsListening(port: u16) -> bool {
+    return match (Async.run(probeHttpsTcp(port))) {
+        Ok(ok) => ok,
+        Err(_) => false,
+    };
+}
+
+public fn startHttpsProxyBackground(port: u16) -> Result<void, String> {
+    let paths = CeeDockerPaths.default();
+    paths.ensureDirs();
+    if (httpsProxyIsListening(port)) {
+        return Ok();
+    }
+    let leafCrt = joinPath(paths.certsDir.view(), "wildcard.crt");
+    let leafKey = joinPath(paths.certsDir.view(), "wildcard.key");
+    if (!fileExists(leafCrt.view()) || !fileExists(leafKey.view())) {
+        return Err(String.from("run 'ceedocker domains ca init' first")!);
+    }
+    let exe = match (Process.executable()) {
+        Ok(p) => p,
+        Err(e) => { return Err(String.from(e.message())!); }
+    };
+    var portStr = String.create();
+    portStr.add().number(port as u64).done()!;
+    var args = Vector<StringView>.create();
+    args.push("domains")!;
+    args.push("serve-https")!;
+    args.push("--port")!;
+    args.push(portStr.view())!;
+    var opts = ChildOptions.inherit();
+    opts.input = ChildStream.Null;
+    opts.output = ChildStream.Null;
+    opts.error = ChildStream.Null;
+    return match (Process.spawn(exe.view(), args, opts)) {
+        Ok(_) => {
+            for (_ in 0..10) {
+                Thread.sleep(100);
+                if (httpsProxyIsListening(port)) {
+                    return Ok();
+                }
+            }
+            return Ok();
+        }
+        Err(e) => Err(String.from(e.message())!),
+    };
+}
+
+public fn stopHttpsProxyBackground() -> Result<void, String> {
+    let paths = CeeDockerPaths.default();
+    let pidStr = match (readFileText(paths.httpsProxyPidPath.view())) {
+        Ok(s) => s,
+        Err(_) => { return Ok(); }
+    };
+    let pid = pidStr.view().trim();
+    if (pid.length > 0) {
+        var args = Vector<StringView>.create();
+        args.push("-TERM")!;
+        args.push(pid)!;
+        let _ = Process.capture("kill", args, null);
+        Thread.sleep(150);
+    }
+    let _ = File.remove(paths.httpsProxyPidPath.view());
+    return Ok();
+}
+
 fn cmdDomainsCa() -> i32 {
     let paths = CeeDockerPaths.default();
     paths.ensureDirs();
@@ -680,6 +751,47 @@ public fn cmdDomains(backend: borrow AppleContainerBackend) -> i32 {
         let _ = File.remove(paths.proxyPidPath.view());
         return rc;
     }
+    if (sub == "status-https") {
+        let port = DEFAULT_HTTPS_PROXY_PORT;
+        let up = httpsProxyIsListening(port);
+        let st = if (up) "listening" else "stopped";
+        Console.writeLine($"Domains HTTPS proxy: {st} (https://127.0.0.1:{port}, *.{DEFAULT_DOMAIN_SUFFIX})");
+        return if (up) 0 else 1;
+    }
+    if (sub == "start-https") {
+        var port = DEFAULT_HTTPS_PROXY_PORT;
+        let n = Process.argumentCount();
+        var i: usize = 3;
+        while (i < n) {
+            let a = Process.argument(i) ?? "";
+            if (a == "--port" && i + 1 < n) {
+                let p = parseU16(Process.argument(i + 1) ?? "");
+                if (p > 0) {
+                    port = p;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        return match (startHttpsProxyBackground(port)) {
+            Ok(_) => {
+                Console.writeLine(
+                    $"Domains HTTPS proxy started on https://127.0.0.1:{port} (*.{DEFAULT_DOMAIN_SUFFIX})",
+                );
+                0
+            }
+            Err(m) => {
+                Console.writeErrorLine($"ceedocker domains start-https: {m}");
+                1
+            }
+        };
+    }
+    if (sub == "stop-https") {
+        let _ = stopHttpsProxyBackground();
+        Console.writeLine("Domains HTTPS proxy stopped.");
+        return 0;
+    }
     if (sub == "serve-https") {
         var port = DEFAULT_HTTPS_PROXY_PORT;
         let n = Process.argumentCount();
@@ -730,10 +842,17 @@ public fn cmdDomains(backend: borrow AppleContainerBackend) -> i32 {
                 return 1;
             }
         };
-        return match (Async.run(serveHttpsProxy(port, tlsCfg))) {
+        paths.ensureDirs();
+        let pid = Process.id();
+        var pidText = String.create();
+        pidText.add().number(pid as u64).text("\n").done()!;
+        let _ = writeFileText(paths.httpsProxyPidPath.view(), pidText.view());
+        let rc = match (Async.run(serveHttpsProxy(port, tlsCfg))) {
             Ok() => 0,
             Err(_) => 1,
         };
+        let _ = File.remove(paths.httpsProxyPidPath.view());
+        return rc;
     }
     if (sub == "ca") {
         return cmdDomainsCa();

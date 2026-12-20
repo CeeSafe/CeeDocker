@@ -8,6 +8,7 @@ public struct CeeDockerPaths {
     public socketPath: String;
     public pidPath: String;
     public proxyPidPath: String;
+    public httpsProxyPidPath: String;
     public daemonLogPath: String;
 
     public fn default() -> CeeDockerPaths {
@@ -19,6 +20,7 @@ public struct CeeDockerPaths {
         let socketPath = joinPath(runDir.view(), "docker.sock");
         let pidPath = joinPath(runDir.view(), "daemon.pid");
         let proxyPidPath = joinPath(runDir.view(), "proxy.pid");
+        let httpsProxyPidPath = joinPath(runDir.view(), "https-proxy.pid");
         let daemonLogPath = joinPath(logDir.view(), "daemon.log");
         return CeeDockerPaths {
             root: root,
@@ -28,6 +30,7 @@ public struct CeeDockerPaths {
             socketPath: socketPath,
             pidPath: pidPath,
             proxyPidPath: proxyPidPath,
+            httpsProxyPidPath: httpsProxyPidPath,
             daemonLogPath: daemonLogPath,
         };
     }

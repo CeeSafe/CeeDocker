@@ -15,6 +15,7 @@ struct RefreshResult {
     snap: RuntimeSnapshot;
     daemonUp: bool;
     proxyUp: bool;
+    httpsUp: bool;
 }
 
 struct ActionResult {
@@ -34,6 +35,8 @@ struct UiActions {
     stopDaemon: bool;
     startProxy: bool;
     stopProxy: bool;
+    startHttpsProxy: bool;
+    stopHttpsProxy: bool;
     startContainer: String;
     stopContainer: String;
     killContainer: String;
@@ -58,6 +61,8 @@ fn emptyActions() -> UiActions => UiActions {
     stopDaemon: false,
     startProxy: false,
     stopProxy: false,
+    startHttpsProxy: false,
+    stopHttpsProxy: false,
     startContainer: String.create(),
     stopContainer: String.create(),
     killContainer: String.create(),
@@ -123,6 +128,7 @@ fn sidebar(
     snap: borrow RuntimeSnapshot,
     daemonUp: bool,
     proxyUp: bool,
+    httpsUp: bool,
     a: borrow mut UiActions,
 ) {
     ui.open(
@@ -166,6 +172,11 @@ fn sidebar(
     ui.label(
         if (proxyUp) "● Domains proxy live" else "○ Domains proxy off",
         TextStyle.of().color(proxyColor),
+    );
+    let httpsColor = if (httpsUp) GREEN_400 else SLATE_400;
+    ui.label(
+        if (httpsUp) "● HTTPS proxy live" else "○ HTTPS proxy off",
+        TextStyle.of().color(httpsColor),
     );
     a.refreshNow = Controls.button(mut ui, "refresh-btn", "Refresh");
     ui.close();
@@ -439,6 +450,7 @@ fn engineView(
     snap: borrow RuntimeSnapshot,
     daemonUp: bool,
     proxyUp: bool,
+    httpsUp: bool,
     socketPath: StringView,
     a: borrow mut UiActions,
 ) {
@@ -482,14 +494,20 @@ fn engineView(
 
     ui.open(Style.column().w(Size.grow()).p(14.0).gap(6.0).bg(SLATE_950));
     uiHeading(mut ui, "Local Dev Domains Proxy");
-    uiField(mut ui, "Endpoint", "http://127.0.0.1:8080 (*.ceedocker.local)");
-    uiField(mut ui, "Proxy", if (proxyUp) "Listening" else "Stopped");
-    uiDim(mut ui, "Optional HTTPS root CA:  ceedocker domains ca init");
+    uiField(mut ui, "HTTP", "http://127.0.0.1:8080 (*.ceedocker.local)");
+    uiField(mut ui, "HTTP Status", if (proxyUp) "Listening" else "Stopped");
+    uiField(mut ui, "HTTPS", "https://127.0.0.1:8443 (ceetls TLS)");
+    uiField(mut ui, "HTTPS Status", if (httpsUp) "Listening" else "Stopped");
     ui.open(Style.row().gap(8.0));
     if (proxyUp) {
-        a.stopProxy = Controls.button(mut ui, "proxy-stop", "Stop Domains Proxy");
+        a.stopProxy = Controls.button(mut ui, "proxy-stop", "Stop HTTP Proxy");
     } else {
-        a.startProxy = Controls.button(mut ui, "proxy-start", "Start Domains Proxy");
+        a.startProxy = Controls.button(mut ui, "proxy-start", "Start HTTP Proxy");
+    }
+    if (httpsUp) {
+        a.stopHttpsProxy = Controls.button(mut ui, "https-stop", "Stop HTTPS Proxy");
+    } else {
+        a.startHttpsProxy = Controls.button(mut ui, "https-start", "Start HTTPS Proxy");
     }
     ui.close();
     ui.close();
@@ -503,7 +521,8 @@ fn spawnRefresh() -> Thread<RefreshResult>? {
         let snap = backend.snapshot();
         let daemonUp = daemonIsListening(sock.view());
         let proxyUp = proxyIsListening(DEFAULT_PROXY_PORT);
-        return RefreshResult { snap: snap, daemonUp: daemonUp, proxyUp: proxyUp };
+        let httpsUp = httpsProxyIsListening(DEFAULT_HTTPS_PROXY_PORT);
+        return RefreshResult { snap: snap, daemonUp: daemonUp, proxyUp: proxyUp, httpsUp: httpsUp };
     }).ok();
 }
 
@@ -572,6 +591,7 @@ public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
     let snap = backend.snapshot();
     let daemonUp = daemonIsListening(paths.socketPath.view());
     let proxyUp = proxyIsListening(DEFAULT_PROXY_PORT);
+    let httpsUp = httpsProxyIsListening(DEFAULT_HTTPS_PROXY_PORT);
 
     var runImage = [0u8; 160];
     var runImageLen: usize = 0;
@@ -596,7 +616,7 @@ public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
         ui.begin(mut platform);
         ui.open(Style.row().w(Size.grow()).h(Size.grow()));
         var a = emptyActions();
-        sidebar(mut ui, nav, snap, daemonUp, proxyUp, mut a);
+        sidebar(mut ui, nav, snap, daemonUp, proxyUp, httpsUp, mut a);
         ui.open(
             Style.column().id("main").w(Size.grow()).h(Size.grow()).p(24.0).gap(12.0).scroll(
                 ScrollAxis.Vertical,
@@ -614,7 +634,7 @@ public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
         } else if (nav == NAV_NETWORKS) {
             networksView(mut ui, snap, mut netBuf, mut netLen, mut a);
         } else {
-            engineView(mut ui, snap, daemonUp, proxyUp, paths.socketPath.view(), mut a);
+            engineView(mut ui, snap, daemonUp, proxyUp, httpsUp, paths.socketPath.view(), mut a);
         }
         ui.close();
         ui.close();
@@ -666,6 +686,7 @@ public fn runDesktopUi() -> i32 {
     var snap = RuntimeSnapshot.empty();
     var daemonUp = false;
     var proxyUp = false;
+    var httpsUp = false;
     var nav = NAV_CONTAINERS;
     var selected: usize = 0;
     var statusMsg = String.from("Refreshing runtime status…")!;
@@ -703,6 +724,7 @@ public fn runDesktopUi() -> i32 {
             snap = r.snap;
             daemonUp = r.daemonUp;
             proxyUp = r.proxyUp;
+            httpsUp = r.httpsUp;
             if (snap.error.length > 0) {
                 statusMsg = String.from(snap.error.view())!;
             } else if (statusMsg.view() == "Refreshing runtime status…") {
@@ -749,7 +771,7 @@ public fn runDesktopUi() -> i32 {
         pane.ui.open(Style.row().w(Size.grow()).h(Size.grow()));
 
         var a = emptyActions();
-        sidebar(mut pane.ui, nav, snap, daemonUp, proxyUp, mut a);
+        sidebar(mut pane.ui, nav, snap, daemonUp, proxyUp, httpsUp, mut a);
 
         pane.ui.open(
             Style.column().id("main").w(Size.grow()).h(Size.grow()).p(24.0).gap(12.0).scroll(
@@ -768,7 +790,7 @@ public fn runDesktopUi() -> i32 {
         } else if (nav == NAV_NETWORKS) {
             networksView(mut pane.ui, snap, mut netBuf, mut netLen, mut a);
         } else {
-            engineView(mut pane.ui, snap, daemonUp, proxyUp, paths.socketPath.view(), mut a);
+            engineView(mut pane.ui, snap, daemonUp, proxyUp, httpsUp, paths.socketPath.view(), mut a);
         }
 
         if (statusMsg.length > 0) {
@@ -908,6 +930,41 @@ public fn runDesktopUi() -> i32 {
                     return ActionResult {
                         ok: true,
                         message: String.from("Domains proxy stopped.")!,
+                        logs: String.create(),
+                        logsFor: String.create(),
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.startHttpsProxy) {
+                statusMsg = String.from("Starting HTTPS domains proxy…")!;
+                match (Thread.spawn(move () => {
+                    return match (startHttpsProxyBackground(DEFAULT_HTTPS_PROXY_PORT)) {
+                        Ok(_) => ActionResult {
+                            ok: true,
+                            message: String.from("HTTPS proxy started on https://127.0.0.1:8443.")!,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                        Err(m) => ActionResult {
+                            ok: false,
+                            message: m,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.stopHttpsProxy) {
+                statusMsg = String.from("Stopping HTTPS domains proxy…")!;
+                match (Thread.spawn(move () => {
+                    let _ = stopHttpsProxyBackground();
+                    return ActionResult {
+                        ok: true,
+                        message: String.from("HTTPS proxy stopped.")!,
                         logs: String.create(),
                         logsFor: String.create(),
                     };

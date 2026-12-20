@@ -488,9 +488,11 @@ fn buildComposeService(
     var dfPath = String.create();
     if (svc.buildDockerfile.length > 0) {
         dfPath = resolveRelativePath(ctx.view(), svc.buildDockerfile.view());
-        bArgs.push("-f")!;
-        bArgs.push(dfPath.view())!;
+    } else {
+        dfPath = resolveRelativePath(ctx.view(), "Dockerfile");
     }
+    bArgs.push("-f")!;
+    bArgs.push(dfPath.view())!;
     bArgs.push(ctx.view())!;
     Console.writeLine($"[+] Building {imageTag} from {ctx}");
     let rc = backend.buildImageStreaming(bArgs)?;
@@ -500,7 +502,7 @@ fn buildComposeService(
     return Ok();
 }
 
-fn composeUp(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i32 {
+fn composeUp(backend: borrow AppleContainerBackend, cf: borrow ComposeFile, rebuild: bool) -> i32 {
     let projNet = defaultProjectNetwork(cf.project.view());
     let existingNets = backend.listNetworks().ok() ?? Vector<NetworkInfo>.create();
     var hasProjNet = false;
@@ -554,11 +556,13 @@ fn composeUp(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i
                 imageName.append(svc.name.view())!;
                 imageName.append(":latest")!;
             }
-            match (buildComposeService(backend, cf.project.view(), cf.baseDir.view(), svc, imageName.view())) {
-                Ok(_) => {}
-                Err(e) => {
-                    Console.writeErrorLine($"ceedocker compose: build failed for {svc.name}: {e.message}");
-                    return 1;
+            if (rebuild) {
+                match (buildComposeService(backend, cf.project.view(), cf.baseDir.view(), svc, imageName.view())) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        Console.writeErrorLine($"ceedocker compose: build failed for {svc.name}: {e.message}");
+                        return 1;
+                    }
                 }
             }
         }
@@ -644,30 +648,13 @@ fn composeStop(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) ->
 }
 
 fn composeRestart(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i32 {
-    let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
-    for (c in all.view()) {
-        if (c.primaryLabel("com.docker.compose.project") == cf.project.view()) {
-            let _ = backend.stopContainer(c.id.view());
-            // Wait for Apple container VM to leave shuttingDown state before starting again.
-            for (_ in 0..20) {
-                match (backend.inspectContainer(c.id.view())) {
-                    Ok(info) => {
-                        let st = info.status.view();
-                        if (st != "running" && st != "shuttingDown" && st != "stopping") {
-                            break;
-                        }
-                    }
-                    Err(_) => { break; }
-                }
-                Thread.sleep(250);
-            }
-            match (backend.startContainer(c.id.view())) {
-                Ok(_) => { Console.writeLine($"[+] Container {c.id} restarted"); }
-                Err(e) => { Console.writeErrorLine($"ceedocker compose: {c.id}: {e.message}"); }
-            }
-        }
+    // Apple container 0.5.0 can reject immediate start after stop while shuttingDown;
+    // recreate cleanly in topological depends_on order without rebuilding images.
+    let rc = composeUp(backend, cf, false);
+    if (rc == 0) {
+        Console.writeLine($"[+] Project {cf.project} restarted");
     }
-    return 0;
+    return rc;
 }
 
 fn composeDown(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i32 {
@@ -758,7 +745,7 @@ public fn cmdCompose(backend: borrow AppleContainerBackend) -> i32 {
     let baseDir = dirNameOf(path.view());
     let cf = parseComposeYaml(project.view(), baseDir, yaml.view());
     if (sub.view() == "up") {
-        return composeUp(backend, cf);
+        return composeUp(backend, cf, true);
     }
     if (sub.view() == "stop") {
         return composeStop(backend, cf);
