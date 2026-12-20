@@ -175,6 +175,14 @@ fn findOnPath(bin: StringView) -> String? {
     };
 }
 
+fn firstLine(text: StringView) -> StringView {
+    let trimmed = text.trim();
+    return match (trimmed.indexOf("\n")) {
+        Some(idx) => trimmed[..idx].trim(),
+        null => trimmed,
+    };
+}
+
 fn currentHostId(flag: StringView) -> u32 {
     var args = Vector<StringView>.create();
     args.push(flag)!;
@@ -182,8 +190,12 @@ fn currentHostId(flag: StringView) -> u32 {
         Ok(o) => {
             if (o.status == 0) {
                 let s = bytesToString(o.stdout.view());
-                let v = parseU64Simple(s.view().trim());
-                if (v > 0) truncate<u32>(v) else 1000
+                let trimmed = s.view().trim();
+                if (trimmed.length > 0 && trimmed[0] >= '0' && trimmed[0] <= '9') {
+                    truncate<u32>(parseU64Simple(trimmed))
+                } else {
+                    1000
+                }
             } else {
                 1000
             }
@@ -225,8 +237,7 @@ public struct LinuxNativeBackend {
                 }
             }
         }
-        let user = Environment.variable("USER") ?? "";
-        let isRootless = user.length > 0 && user != "root";
+        let isRootless = currentHostId("-u") != 0;
         return LinuxNativeBackend {
             runtimePath: bin,
             runtimeName: rname,
@@ -539,7 +550,7 @@ impl RuntimeBackend for LinuxNativeBackend {
                 st.installed = out.status == 0;
                 st.running = out.status == 0;
                 let ver = bytesToString(out.stdout.view());
-                st.cliVersion = String.from(ver.view().trim())!;
+                st.cliVersion = String.from(firstLine(ver.view()))!;
                 st.serverVersion = String.from(this.runtimeName.view())!;
                 st.rawStatus = if (out.status == 0) {
                     String.from("OCI runtime ready (daemonless)")!
