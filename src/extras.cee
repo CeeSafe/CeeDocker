@@ -1,5 +1,6 @@
-// Kiri-inspired extra commands: diag report, import, share, and k8s status/orchestration helpers.
-// Uses only real local tools/APIs; reports clear guidance when an optional external tool isn't installed.
+// Kiri-inspired extra commands: diag report, import, share (cloudflared, ssh, bore, built-in LAN TCP relay),
+// and k8s (kind, k3s, minikube, or container-backed rancher/k3s + kubectl wrappers).
+// Works on both macOS (Apple container) and Linux (crun/runc) via ActiveBackend.
 
 fn toolAvailable(bin: StringView) -> bool {
     var wArgs = Vector<StringView>.create();
@@ -10,7 +11,57 @@ fn toolAvailable(bin: StringView) -> bool {
     };
 }
 
-fn buildDiagReport(backend: borrow AppleContainerBackend) -> String {
+fn isAllDigits(s: StringView) -> bool {
+    if (s.length == 0) {
+        return false;
+    }
+    for (b in s.bytes()) {
+        if (b < '0' || b > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn detectLanIp() -> String {
+    // macOS
+    for (iface in ["en0", "en1"]) {
+        var args = Vector<StringView>.create();
+        args.push("getifaddr")!;
+        args.push(iface)!;
+        match (Process.capture("ipconfig", args, null)) {
+            Ok(o) => {
+                if (o.status == 0) {
+                    let s = bytesToString(o.stdout.view());
+                    let t = s.view().trim();
+                    if (t.length > 0) {
+                        return String.from(t)!;
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    // Linux
+    var hArgs = Vector<StringView>.create();
+    hArgs.push("-I")!;
+    match (Process.capture("hostname", hArgs, null)) {
+        Ok(o) => {
+            if (o.status == 0) {
+                let s = bytesToString(o.stdout.view());
+                for (tok in s.view().trim().split(" ")) {
+                    if (tok.length > 0 && tok.indexOf(":").isNull()) {
+                        return String.from(tok)!;
+                    }
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    return String.from("127.0.0.1")!;
+}
+
+fn buildDiagReport(backend: borrow ActiveBackend) -> String {
     let paths = CeeDockerPaths.default();
     let st = backend.status();
     let daemonUp = daemonIsListening(paths.socketPath.view());
@@ -25,11 +76,22 @@ fn buildDiagReport(backend: borrow AppleContainerBackend) -> String {
     let networks = backend.listNetworks().ok() ?? Vector<NetworkInfo>.create();
     let volumes = backend.listVolumes().ok() ?? Vector<VolumeInfo>.create();
 
-    var swVers = String.from("unknown")!;
+    var osInfo = String.from("unknown")!;
     var swArgs = Vector<StringView>.create();
     match (Process.capture("sw_vers", swArgs, null)) {
-        Ok(o) => { swVers = String.from(bytesToString(o.stdout.view()).view().trim())!; }
-        Err(_) => {}
+        Ok(o) => {
+            if (o.status == 0) {
+                osInfo = String.from(bytesToString(o.stdout.view()).view().trim())!;
+            }
+        }
+        Err(_) => {
+            var uArgs = Vector<StringView>.create();
+            uArgs.push("-a")!;
+            match (Process.capture("uname", uArgs, null)) {
+                Ok(uo) => { osInfo = String.from(bytesToString(uo.stdout.view()).view().trim())!; }
+                Err(_) => {}
+            }
+        }
     }
 
     var report = String.create();
@@ -60,21 +122,30 @@ fn buildDiagReport(backend: borrow AppleContainerBackend) -> String {
     report.append("\n--- Optional Tools ---\n")!;
     let tDocker = if (toolAvailable("docker")) "found" else "missing";
     let tOpenSsl = if (toolAvailable("openssl")) "found" else "missing";
+    let tCrun = if (toolAvailable("crun")) "found" else "missing";
+    let tRunc = if (toolAvailable("runc")) "found" else "missing";
+    let tSkopeo = if (toolAvailable("skopeo")) "found" else "missing";
+    let tUmoci = if (toolAvailable("umoci")) "found" else "missing";
     let tKubectl = if (toolAvailable("kubectl")) "found" else "missing";
     let tKind = if (toolAvailable("kind")) "found" else "missing";
+    let tK3s = if (toolAvailable("k3s")) "found" else "missing";
     let tCf = if (toolAvailable("cloudflared")) "found" else "missing";
+    let tBore = if (toolAvailable("bore")) "found" else "missing";
     report.add().text("docker:        ").text(tDocker).text("\n").done()!;
     report.add().text("openssl:       ").text(tOpenSsl).text("\n").done()!;
+    report.add().text("crun/runc:     ").text(tCrun).text(" / ").text(tRunc).text("\n").done()!;
+    report.add().text("skopeo/umoci:  ").text(tSkopeo).text(" / ").text(tUmoci).text("\n").done()!;
     report.add().text("kubectl:       ").text(tKubectl).text("\n").done()!;
-    report.add().text("kind:          ").text(tKind).text("\n").done()!;
+    report.add().text("kind/k3s:      ").text(tKind).text(" / ").text(tK3s).text("\n").done()!;
     report.add().text("cloudflared:   ").text(tCf).text("\n").done()!;
-    report.append("\n--- macOS ---\n")!;
-    report.append(swVers.view())!;
+    report.add().text("bore:          ").text(tBore).text("\n").done()!;
+    report.append("\n--- Host OS ---\n")!;
+    report.append(osInfo.view())!;
     report.append("\n")!;
     return report;
 }
 
-public fn cmdDiag(backend: borrow AppleContainerBackend) -> i32 {
+public fn cmdDiag(backend: borrow ActiveBackend) -> i32 {
     let sub = Process.argument(2) ?? "report";
     if (sub != "report") {
         Console.writeLine("usage: ceedocker diag report [--out PATH]");
@@ -121,7 +192,7 @@ fn detectDockerContext(name: StringView) -> bool {
     };
 }
 
-public fn cmdImport(backend: borrow AppleContainerBackend) -> i32 {
+public fn cmdImport(backend: borrow ActiveBackend) -> i32 {
     let source = Process.argument(2) ?? "";
     let listOnly = hasFlag("--list");
     let home = Environment.variable("HOME") ?? "/tmp";
@@ -187,7 +258,8 @@ public fn cmdImport(backend: borrow AppleContainerBackend) -> i32 {
         return 0;
     }
     for (img in found.view()) {
-        Console.writeLine($"[+] Pulling {img} into Apple container...");
+        let bname = backend.backendName();
+        Console.writeLine($"[+] Pulling {img} into {bname}...");
         match (backend.pullImage(img.view())) {
             Ok(_) => { Console.writeLine($"    imported {img}"); }
             Err(e) => { Console.writeErrorLine($"    skipped {img}: {e.message}"); }
@@ -196,22 +268,143 @@ public fn cmdImport(backend: borrow AppleContainerBackend) -> i32 {
     return 0;
 }
 
-public fn cmdShare() -> i32 {
+// --- Native TCP relay for `ceedocker share --via lan` ---
+
+async fn handleShareRelayClient(
+    client: AsyncTcpStream,
+    targetIp: StringView,
+    targetPort: u16,
+) -> Result<void, AsyncError> {
+    let upstream = await AsyncTcpStream.connect(targetIp, targetPort)?;
+    var req = Vector<u8>.create();
+    var buf = [0u8; 8192];
+    loop {
+        let n = await client.read(mut buf[..])?;
+        if (n == 0) {
+            break;
+        }
+        let _ = req.extend(buf[..n]);
+        if (n < buf.length || (StringView.fromUtf8(req.view()) ?? "").indexOf("\r\n\r\n").isSome()) {
+            break;
+        }
+    }
+    if (req.length > 0) {
+        await upstream.write(req.view())?;
+    }
+    let _ = upstream.shutdownWrite();
+    loop {
+        let n = match (await upstream.read(mut buf[..])) {
+            Ok(c) => c,
+            Err(_) => 0,
+        };
+        if (n == 0) {
+            break;
+        }
+        await client.write(buf[..n])?;
+    }
+    let _ = client.shutdownWrite();
+    return Ok();
+}
+
+async fn runShareTcpRelay(listenPort: u16, targetIp: StringView, targetPort: u16) -> Result<void, AsyncError> {
+    let listener = AsyncTcpListener.bind("0.0.0.0", listenPort)?;
+    let lan = await Async.blocking(() => detectLanIp());
+    let _ = await Async.blocking(() => {
+        var msg = String.create();
+        msg.add().text("Sharing http://").text(lan.view()).text(":").number(listenPort as u64).text("  ->  ").text(
+            targetIp,
+        ).text(":").number(targetPort as u64).text("  (Ctrl+C to stop)").done()!;
+        Console.writeLine(msg.view());
+    });
+    return await Async.tasks(
+        64,
+        AsyncError.Io(IoError.OutOfMemory),
+        async (set) => {
+            loop {
+                let client = await listener.accept()?;
+                let tip = String.from(targetIp)!;
+                let _ = await set.spawn(async move () => {
+                    let _ = await handleShareRelayClient(client, tip.view(), targetPort);
+                    return Ok();
+                });
+            }
+            return Ok();
+        },
+    );
+}
+
+fn resolveShareTarget(backend: borrow ActiveBackend, target: StringView) -> Result<(String, u16), BackendError> {
+    if (isAllDigits(target)) {
+        let p = parseU16(target);
+        if (p == 0) {
+            return Err(BackendError.of(BackendErrorKind.InvalidInput, "Invalid port number"));
+        }
+        return Ok((String.from("127.0.0.1")!, p));
+    }
+    // Look up container by name/ID
+    let info = backend.inspectContainer(target)?;
+    if (info.ports.length > 0 && info.ports[0].hostPort > 0) {
+        return Ok((String.from("127.0.0.1")!, info.ports[0].hostPort));
+    }
+    let ip = stripCidr(info.ipAddress.view());
+    if (ip.length == 0) {
+        return Err(
+            BackendError.of(
+                BackendErrorKind.InvalidInput,
+                "Container has no published host port or reachable IP address",
+            ),
+        );
+    }
+    var port: u16 = 80;
+    let portLbl = info.primaryLabel("ceedocker.port");
+    if (portLbl.length > 0) {
+        let parsed = parseU16(portLbl);
+        if (parsed > 0) {
+            port = parsed;
+        }
+    } else if (info.ports.length > 0 && info.ports[0].containerPort > 0) {
+        port = info.ports[0].containerPort;
+    }
+    return Ok((String.from(ip)!, port));
+}
+
+public fn cmdShare(backend: borrow ActiveBackend) -> i32 {
     let target = Process.argument(2) ?? "";
     if (target.length == 0 || target == "status") {
         let hasCf = toolAvailable("cloudflared");
         let hasSsh = toolAvailable("ssh");
+        let hasBore = toolAvailable("bore");
+        let lan = detectLanIp();
+        if (hasFlag("--json")) {
+            var out = String.create();
+            out.append("{")!;
+            appendJsonKvBool(mut out, "cloudflared", hasCf, false);
+            appendJsonKvBool(mut out, "ssh", hasSsh, true);
+            appendJsonKvBool(mut out, "bore", hasBore, true);
+            appendJsonKvString(mut out, "lanIp", lan.view(), true);
+            out.append("}")!;
+            Console.writeLine(out.view());
+            return 0;
+        }
         let cfStr = if (hasCf) "available" else "not installed (brew install cloudflared)";
         let sshStr = if (hasSsh) "available" else "not installed";
-        Console.writeLine("CeeDocker Share (local port tunneling)");
+        let boreStr = if (hasBore) "available" else "not installed (cargo install bore-cli)";
+        Console.writeLine("CeeDocker Share (local port & container tunneling)");
         Console.writeLine($"  cloudflared: {cfStr}");
         Console.writeLine($"  ssh:         {sshStr}");
+        Console.writeLine($"  bore:        {boreStr}");
+        Console.writeLine($"  lan relay:   built-in (LAN IP: {lan})");
         Console.writeLine("Usage:");
-        Console.writeLine("  ceedocker share <PORT> [--via cloudflared]");
-        Console.writeLine("  ceedocker share <PORT> --to USER@HOST");
+        Console.writeLine("  ceedocker share <PORT|CONTAINER> [--via cloudflared|ssh|bore|lan]");
+        Console.writeLine("  ceedocker share <PORT|CONTAINER> --to USER@HOST [--remote-port 8080]");
+        Console.writeLine("  ceedocker share <PORT|CONTAINER> --via lan [--listen-port PORT]");
         return 0;
     }
+
     var sshHost = String.create();
+    var via = String.create();
+    var remotePort: u16 = 8080;
+    var listenPort: u16 = 0;
     let n = Process.argumentCount();
     var i: usize = 3;
     while (i < n) {
@@ -219,65 +412,308 @@ public fn cmdShare() -> i32 {
         if (a == "--to" && i + 1 < n) {
             sshHost = String.from(Process.argument(i + 1) ?? "")!;
             i += 2;
+        } else if (a == "--via" && i + 1 < n) {
+            via = String.from(Process.argument(i + 1) ?? "")!;
+            i += 2;
+        } else if (a == "--remote-port" && i + 1 < n) {
+            let rp = parseU16(Process.argument(i + 1) ?? "8080");
+            if (rp > 0) {
+                remotePort = rp;
+            }
+            i += 2;
+        } else if (a == "--listen-port" && i + 1 < n) {
+            listenPort = parseU16(Process.argument(i + 1) ?? "0");
+            i += 2;
         } else {
             i += 1;
         }
     }
-    if (sshHost.length > 0) {
-        var fwd = String.create();
-        fwd.add().text("80:127.0.0.1:").text(target).done()!;
-        var args = Vector<StringView>.create();
-        args.push("-N")!;
-        args.push("-R")!;
-        args.push(fwd.view())!;
-        args.push(sshHost.view())!;
-        Console.writeLine($"Starting SSH reverse tunnel: {sshHost}:80 -> 127.0.0.1:{target}");
-        let opts = ChildOptions.inherit();
-        return match (Process.runWith("ssh", args, opts)) {
-            Ok(code) => code,
-            Err(e) => {
-                let msg = e.message();
-                Console.writeErrorLine($"ceedocker share: ssh failed: {msg}");
+
+    let (targetIp, targetPort) = match (resolveShareTarget(backend, target)) {
+        Ok(pair) => pair,
+        Err(e) => { return dieBackend(e); }
+    };
+    var portStr = String.create();
+    portStr.add().number(targetPort as u64).done()!;
+
+    // Explicit LAN TCP relay (built-in, zero external dependencies)
+    if (via.view() == "lan") {
+        let lp = if (listenPort > 0) listenPort else targetPort;
+        return match (Async.run(runShareTcpRelay(lp, targetIp.view(), targetPort))) {
+            Ok(_) => 0,
+            Err(_) => {
+                Console.writeErrorLine($"ceedocker share: failed to bind 0.0.0.0:{lp}");
                 1
             }
         };
     }
+
+    // SSH reverse tunnel
+    if (sshHost.length > 0 || via.view() == "ssh") {
+        if (sshHost.length == 0) {
+            Console.writeErrorLine("ceedocker share --via ssh requires --to USER@HOST");
+            return 1;
+        }
+        var fwd = String.create();
+        fwd.add().number(remotePort as u64).text(":").text(targetIp.view()).text(":").number(targetPort as u64).done()!;
+        var args = Vector<StringView>.create();
+        args.push("-N")!;
+        args.push("-o")!;
+        args.push("ServerAliveInterval=30")!;
+        args.push("-o")!;
+        args.push("ExitOnForwardFailure=yes")!;
+        args.push("-R")!;
+        args.push(fwd.view())!;
+        args.push(sshHost.view())!;
+        var msg = String.create();
+        msg.add().text("Starting SSH reverse tunnel: ").text(sshHost.view()).text(":").number(remotePort as u64).text(
+            " -> ",
+        ).text(targetIp.view()).text(":").number(targetPort as u64).done()!;
+        Console.writeLine(msg.view());
+        return match (Process.runWith("ssh", args, ChildOptions.inherit())) {
+            Ok(code) => code,
+            Err(e) => {
+                let em = e.message();
+                Console.writeErrorLine($"ceedocker share: ssh failed: {em}");
+                1
+            }
+        };
+    }
+
+    // bore tunnel
+    if (via.view() == "bore") {
+        if (!toolAvailable("bore")) {
+            Console.writeErrorLine("ceedocker share: 'bore' not found (install via: cargo install bore-cli)");
+            return 1;
+        }
+        var args = Vector<StringView>.create();
+        args.push("local")!;
+        args.push(portStr.view())!;
+        args.push("--to")!;
+        args.push("bore.pub")!;
+        Console.writeLine($"Starting bore tunnel -> {targetIp}:{portStr}");
+        return match (Process.runWith("bore", args, ChildOptions.inherit())) {
+            Ok(code) => code,
+            Err(e) => {
+                let em = e.message();
+                Console.writeErrorLine($"ceedocker share: bore failed: {em}");
+                1
+            }
+        };
+    }
+
+    // Default / --via cloudflared
     if (toolAvailable("cloudflared")) {
         var url = String.create();
-        url.add().text("http://127.0.0.1:").text(target).done()!;
+        url.add().text("http://").text(targetIp.view()).text(":").number(targetPort as u64).done()!;
         var args = Vector<StringView>.create();
         args.push("tunnel")!;
         args.push("--url")!;
         args.push(url.view())!;
         Console.writeLine($"Starting Cloudflare quick tunnel -> {url}");
-        let opts = ChildOptions.inherit();
-        return match (Process.runWith("cloudflared", args, opts)) {
+        return match (Process.runWith("cloudflared", args, ChildOptions.inherit())) {
             Ok(code) => code,
             Err(e) => {
-                let msg = e.message();
-                Console.writeErrorLine($"ceedocker share: cloudflared failed: {msg}");
+                let em = e.message();
+                Console.writeErrorLine($"ceedocker share: cloudflared failed: {em}");
                 1
             }
         };
     }
-    Console.writeErrorLine("ceedocker share: install 'cloudflared' (brew install cloudflared) or pass --to USER@HOST");
+
+    Console.writeErrorLine(
+        "ceedocker share: install 'cloudflared', pass '--to USER@HOST', or use '--via lan'",
+    );
     return 1;
 }
 
-public fn cmdK8s() -> i32 {
+// --- Local Kubernetes (`kind`, `k3s`, `minikube`, or container-backed `rancher/k3s`) ---
+
+const K8S_CONTAINER_NAME: StringView = "ceedocker-k8s";
+
+fn k8sDir() -> String {
+    let paths = CeeDockerPaths.default();
+    let d = joinPath(paths.root.view(), "k8s");
+    ensureDir(d.view());
+    return d;
+}
+
+fn k8sKubeconfigPath() -> String {
+    let d = k8sDir();
+    return joinPath(d.view(), "kubeconfig.yaml");
+}
+
+fn k8sPidPath() -> String {
+    let paths = CeeDockerPaths.default();
+    paths.ensureDirs();
+    return joinPath(paths.runDir.view(), "k3s.pid");
+}
+
+fn k8sLogPath() -> String {
+    let paths = CeeDockerPaths.default();
+    paths.ensureDirs();
+    return joinPath(paths.logDir.view(), "k3s.log");
+}
+
+fn k8sContainerRunning(backend: borrow ActiveBackend) -> bool => match (backend.inspectContainer(K8S_CONTAINER_NAME)) {
+    Ok(info) => info.isRunning(),
+    Err(_) => false,
+};
+
+fn k8sPidRunning() -> bool {
+    let p = k8sPidPath();
+    let txt = readFileText(p.view()).ok() ?? { return false; };
+    let pid = txt.view().trim();
+    if (pid.length == 0) {
+        return false;
+    }
+    var args = Vector<StringView>.create();
+    args.push("-0")!;
+    args.push(pid)!;
+    return match (Process.capture("kill", args, null)) {
+        Ok(o) => o.status == 0,
+        Err(_) => false,
+    };
+}
+
+fn kubectlCurrentContext() -> String {
+    if (!toolAvailable("kubectl")) {
+        return String.create();
+    }
+    var args = Vector<StringView>.create();
+    args.push("config")!;
+    args.push("current-context")!;
+    return match (Process.capture("kubectl", args, null)) {
+        Ok(o) => {
+            if (o.status == 0) String.from(bytesToString(o.stdout.view()).view().trim())! else String.create()
+        }
+        Err(_) => String.create(),
+    };
+}
+
+fn startK8sContainer(backend: borrow ActiveBackend, apiPort: u16) -> i32 {
+    Console.writeLine($"Starting container-backed k3s ({K8S_CONTAINER_NAME}) on 127.0.0.1:{apiPort}...");
+    var spec = CreateSpec.empty("docker.io/rancher/k3s:latest");
+    spec.name = String.from(K8S_CONTAINER_NAME)!;
+    spec.detach = true;
+    spec.memoryBytes = 2 * 1024 * 1024 * 1024;
+    spec.ports.push(PortMapping {
+        hostIp: String.from("127.0.0.1")!,
+        hostPort: apiPort,
+        containerPort: 6443,
+        protocol: String.from("tcp")!,
+    })!;
+    spec.args.push(String.from("server")!)!;
+    spec.args.push(String.from("--tls-san")!)!;
+    spec.args.push(String.from("127.0.0.1")!)!;
+    spec.args.push(String.from("--disable")!)!;
+    spec.args.push(String.from("traefik")!)!;
+
+    let _ = backend.stopContainer(K8S_CONTAINER_NAME);
+    let _ = backend.removeContainer(K8S_CONTAINER_NAME, true);
+    match (backend.runContainer(spec)) {
+        Ok(_) => {}
+        Err(e) => { return dieBackend(e); }
+    }
+
+    let kcPath = k8sKubeconfigPath();
+    var catCmd = Vector<String>.create();
+    catCmd.push(String.from("cat")!)!;
+    catCmd.push(String.from("/etc/rancher/k3s/k3s.yaml")!)!;
+    var tries: usize = 0;
+    while (tries < 60) {
+        match (backend.execContainerRaw(K8S_CONTAINER_NAME, false, catCmd, null)) {
+            Ok(o) => {
+                if (o.status == 0 && o.stdout.length > 0) {
+                    var kc = bytesToString(o.stdout.view());
+                    if (apiPort != 6443) {
+                        var portTarget = String.create();
+                        portTarget.add().text("127.0.0.1:").number(apiPort as u64).done()!;
+                        kc = replaceAllSimple(kc.view(), "127.0.0.1:6443", portTarget.view());
+                    }
+                    let _ = writeFileText(kcPath.view(), kc.view());
+                    Console.writeLine($"Kubernetes ready! Kubeconfig written to {kcPath}");
+                    Console.writeLine($"Use: export KUBECONFIG=\"{kcPath}\"");
+                    return 0;
+                }
+            }
+            Err(_) => {}
+        }
+        Thread.sleep(1000);
+        tries += 1;
+    }
+    Console.writeErrorLine($"ceedocker k8s: container started, check 'ceedocker logs {K8S_CONTAINER_NAME}'");
+    return 1;
+}
+
+fn replaceAllSimple(src: StringView, needle: StringView, repl: StringView) -> String {
+    if (needle.length == 0) {
+        return String.from(src)!;
+    }
+    var out = String.create();
+    var rest = src;
+    loop {
+        match (rest.indexOf(needle)) {
+            Some(idx) => {
+                out.append(rest[..idx])!;
+                out.append(repl)!;
+                rest = rest[idx + needle.length..];
+            }
+            null => {
+                out.append(rest)!;
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+public fn cmdK8s(backend: borrow ActiveBackend) -> i32 {
     let sub = Process.argument(2) ?? "status";
     let hasKubectl = toolAvailable("kubectl");
     let hasKind = toolAvailable("kind");
     let hasK3s = toolAvailable("k3s");
+    let hasMinikube = toolAvailable("minikube");
+    let kcPath = k8sKubeconfigPath();
+    let hasKc = fileExists(kcPath.view());
+    let ctrUp = k8sContainerRunning(backend);
+    let pidUp = k8sPidRunning();
 
     if (sub == "status") {
+        let curCtx = kubectlCurrentContext();
+        if (hasFlag("--json")) {
+            var out = String.create();
+            out.append("{")!;
+            appendJsonKvBool(mut out, "kubectl", hasKubectl, false);
+            appendJsonKvBool(mut out, "kind", hasKind, true);
+            appendJsonKvBool(mut out, "k3s", hasK3s, true);
+            appendJsonKvBool(mut out, "minikube", hasMinikube, true);
+            appendJsonKvBool(mut out, "k3sProcessRunning", pidUp, true);
+            appendJsonKvBool(mut out, "containerRunning", ctrUp, true);
+            appendJsonKvBool(mut out, "kubeconfigPresent", hasKc, true);
+            appendJsonKvString(mut out, "kubeconfigPath", kcPath.view(), true);
+            appendJsonKvString(mut out, "currentContext", curCtx.view(), true);
+            out.append("}")!;
+            Console.writeLine(out.view());
+            return 0;
+        }
         let kb = if (hasKubectl) "found" else "missing";
         let kd = if (hasKind) "found" else "missing";
         let k3 = if (hasK3s) "found" else "missing";
+        let mk = if (hasMinikube) "found" else "missing";
+        let cs = if (ctrUp) "running" else "stopped";
+        let ps = if (pidUp) "running" else "stopped";
+        let kcMark = if (hasKc) "present" else "none";
         Console.writeLine("CeeDocker Kubernetes");
-        Console.writeLine($"  kubectl: {kb}");
-        Console.writeLine($"  kind:    {kd}");
-        Console.writeLine($"  k3s:     {k3}");
+        Console.writeLine($"  kubectl:        {kb}");
+        Console.writeLine($"  kind:           {kd}");
+        Console.writeLine($"  k3s:            {k3} (daemon: {ps})");
+        Console.writeLine($"  minikube:       {mk}");
+        Console.writeLine($"  k3s container:  {cs} ({K8S_CONTAINER_NAME})");
+        Console.writeLine($"  kubeconfig:     {kcMark} ({kcPath})");
+        if (curCtx.length > 0) {
+            Console.writeLine($"  context:        {curCtx}");
+        }
         if (hasKind) {
             var args = Vector<StringView>.create();
             args.push("get")!;
@@ -286,53 +722,166 @@ public fn cmdK8s() -> i32 {
                 Ok(o) => {
                     let out = bytesToString(o.stdout.view());
                     let trimmed = out.view().trim();
-                    Console.writeLine($"  kind clusters: {trimmed}");
+                    Console.writeLine($"  kind clusters:  {trimmed}");
                 }
                 Err(_) => {}
             }
         }
         return 0;
     }
+
+    if (sub == "kubeconfig") {
+        if (!hasKc) {
+            Console.writeErrorLine($"ceedocker k8s: no kubeconfig at {kcPath} (run 'ceedocker k8s start' first)");
+            return 1;
+        }
+        if (hasFlag("--raw")) {
+            return match (readFileText(kcPath.view())) {
+                Ok(txt) => { Console.write(txt.view()); 0 }
+                Err(e) => { Console.writeErrorLine(e.message()); 1 }
+            };
+        }
+        Console.writeLine($"export KUBECONFIG=\"{kcPath}\"");
+        return 0;
+    }
+
     if (sub == "start") {
-        if (!hasKind) {
-            Console.writeErrorLine("ceedocker k8s start: requires 'kind' (brew install kind) or 'k3s'");
+        var provider = String.from("auto")!;
+        var clusterName = String.from("ceedocker")!;
+        var apiPort: u16 = 6443;
+        let n = Process.argumentCount();
+        var i: usize = 3;
+        while (i < n) {
+            let a = Process.argument(i) ?? "";
+            if (a == "--provider" && i + 1 < n) {
+                provider = String.from(Process.argument(i + 1) ?? "auto")!;
+                i += 2;
+            } else if (a == "--name" && i + 1 < n) {
+                clusterName = String.from(Process.argument(i + 1) ?? "ceedocker")!;
+                i += 2;
+            } else if (a == "--port" && i + 1 < n) {
+                let p = parseU16(Process.argument(i + 1) ?? "6443");
+                if (p > 0) {
+                    apiPort = p;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        var chosen = provider.view();
+        if (chosen == "auto") {
+            chosen = if (hasKind) "kind" else if (hasK3s) "k3s" else "container";
+        }
+        if (chosen == "kind") {
+            if (!hasKind) {
+                Console.writeErrorLine("ceedocker k8s start: 'kind' is not installed");
+                return 1;
+            }
+            var args = Vector<StringView>.create();
+            args.push("create")!;
+            args.push("cluster")!;
+            args.push("--name")!;
+            args.push(clusterName.view())!;
+            return match (Process.runWith("kind", args, ChildOptions.inherit())) {
+                Ok(code) => code,
+                Err(e) => { Console.writeErrorLine(e.message()); 1 }
+            };
+        }
+        if (chosen == "k3s") {
+            if (!hasK3s) {
+                Console.writeErrorLine("ceedocker k8s start: 'k3s' is not installed");
+                return 1;
+            }
+            let pidPath = k8sPidPath();
+            let logPath = k8sLogPath();
+            var shArgs = Vector<StringView>.create();
+            shArgs.push("-c")!;
+            shArgs.push(
+                "k3s server --write-kubeconfig \"$1\" --write-kubeconfig-mode 0644 </dev/null >>\"$2\" 2>&1 & echo $! >\"$3\"",
+            )!;
+            shArgs.push("_")!;
+            shArgs.push(kcPath.view())!;
+            shArgs.push(logPath.view())!;
+            shArgs.push(pidPath.view())!;
+            let _ = Process.capture("sh", shArgs, null);
+            Console.writeLine($"Started local k3s server (kubeconfig: {kcPath}, log: {logPath})");
+            return 0;
+        }
+        if (chosen == "container") {
+            return startK8sContainer(backend, apiPort);
+        }
+        Console.writeErrorLine($"ceedocker k8s start: unknown provider '{chosen}' (use auto|kind|k3s|container)");
+        return 1;
+    }
+
+    if (sub == "stop") {
+        var stopped = false;
+        if (pidUp) {
+            let pidTxt = readFileText(k8sPidPath().view()).ok() ?? String.create();
+            var kArgs = Vector<StringView>.create();
+            kArgs.push(pidTxt.view().trim())!;
+            let _ = Process.capture("kill", kArgs, null);
+            let _ = File.remove(k8sPidPath().view());
+            Console.writeLine("Stopped local k3s daemon.");
+            stopped = true;
+        }
+        if (ctrUp) {
+            let _ = backend.stopContainer(K8S_CONTAINER_NAME);
+            Console.writeLine($"Stopped {K8S_CONTAINER_NAME} container.");
+            stopped = true;
+        }
+        if (!stopped) {
+            Console.writeLine("No running CeeDocker k8s instance found.");
+        }
+        return 0;
+    }
+
+    if (sub == "delete") {
+        if (pidUp) {
+            let pidTxt = readFileText(k8sPidPath().view()).ok() ?? String.create();
+            var kArgs = Vector<StringView>.create();
+            kArgs.push(pidTxt.view().trim())!;
+            let _ = Process.capture("kill", kArgs, null);
+            let _ = File.remove(k8sPidPath().view());
+        }
+        let _ = backend.stopContainer(K8S_CONTAINER_NAME);
+        let _ = backend.removeContainer(K8S_CONTAINER_NAME, true);
+        let _ = File.remove(kcPath.view());
+        if (hasKind) {
+            var args = Vector<StringView>.create();
+            args.push("delete")!;
+            args.push("cluster")!;
+            args.push("--name")!;
+            args.push("ceedocker")!;
+            let _ = Process.runWith("kind", args, ChildOptions.inherit());
+        }
+        Console.writeLine("CeeDocker k8s resources cleaned up.");
+        return 0;
+    }
+
+    if (sub == "apply" || sub == "get") {
+        if (!hasKubectl) {
+            Console.writeErrorLine("ceedocker k8s: 'kubectl' is not installed");
             return 1;
         }
         var args = Vector<StringView>.create();
-        args.push("create")!;
-        args.push("cluster")!;
-        args.push("--name")!;
-        args.push("ceedocker")!;
-        let opts = ChildOptions.inherit();
-        return match (Process.runWith("kind", args, opts)) {
-            Ok(code) => code,
-            Err(e) => {
-                let msg = e.message();
-                Console.writeErrorLine($"ceedocker k8s start: {msg}");
-                1
-            }
-        };
-    }
-    if (sub == "stop" || sub == "delete") {
-        if (!hasKind) {
-            Console.writeErrorLine("ceedocker k8s stop: requires 'kind'");
-            return 1;
+        if (hasKc) {
+            args.push("--kubeconfig")!;
+            args.push(kcPath.view())!;
         }
-        var args = Vector<StringView>.create();
-        args.push("delete")!;
-        args.push("cluster")!;
-        args.push("--name")!;
-        args.push("ceedocker")!;
-        let opts = ChildOptions.inherit();
-        return match (Process.runWith("kind", args, opts)) {
+        args.push(sub)!;
+        for (i in 3..Process.argumentCount()) {
+            args.push(Process.argument(i) ?? "")!;
+        }
+        return match (Process.runWith("kubectl", args, ChildOptions.inherit())) {
             Ok(code) => code,
-            Err(e) => {
-                let msg = e.message();
-                Console.writeErrorLine($"ceedocker k8s {sub}: {msg}");
-                1
-            }
+            Err(e) => { Console.writeErrorLine(e.message()); 1 }
         };
     }
-    Console.writeLine("usage: ceedocker k8s [status|start|stop|delete]");
+
+    Console.writeLine(
+        "usage: ceedocker k8s [status [--json]|start [--provider auto|kind|k3s|container] [--port 6443]|stop|delete|kubeconfig [--raw]|apply|get]",
+    );
     return 1;
 }

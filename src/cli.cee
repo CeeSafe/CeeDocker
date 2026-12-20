@@ -989,6 +989,22 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         }
         return runDaemon(sock.view());
     }
+    if (command == "diag") {
+        let active = ActiveBackend.configured();
+        return cmdDiag(active);
+    }
+    if (command == "import") {
+        let active = ActiveBackend.configured();
+        return cmdImport(active);
+    }
+    if (command == "share") {
+        let active = ActiveBackend.configured();
+        return cmdShare(active);
+    }
+    if (command == "k8s") {
+        let active = ActiveBackend.configured();
+        return cmdK8s(active);
+    }
     if (command == "compose") {
         let active = ActiveBackend.configured();
         return cmdCompose(active);
@@ -1475,16 +1491,20 @@ public fn dispatchCli(command: StringView) -> i32 {
         return cmdEngine(backend);
     }
     if (command == "diag") {
-        return cmdDiag(backend);
+        let active = ActiveBackend.configured();
+        return cmdDiag(active);
     }
     if (command == "import") {
-        return cmdImport(backend);
+        let active = ActiveBackend.configured();
+        return cmdImport(active);
     }
     if (command == "share") {
-        return cmdShare();
+        let active = ActiveBackend.configured();
+        return cmdShare(active);
     }
     if (command == "k8s") {
-        return cmdK8s();
+        let active = ActiveBackend.configured();
+        return cmdK8s(active);
     }
     if (command == "doctor") {
         return cmdDoctor(backend);

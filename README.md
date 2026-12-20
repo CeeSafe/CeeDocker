@@ -51,7 +51,7 @@ flowchart TD
 | `src/compose.cee` | Zero-dependency Compose YAML subset parser & runner (`up`, `build`, `exec`, `stop`, `restart`, `down`, `ps`, `logs`, `--profile`) |
 | `src/proxy.cee` | Dynamic `Host`-routed `*.ceedocker.local` HTTP (`:8080`) and native `ceetls_tls` HTTPS (`:8443`) proxies, lifecycle management, and local Root CA / wildcard cert generator |
 | `src/meta.cee` | Local persistence in `~/.ceedocker/{created,exec}.tsv` for container creation timestamps and Docker exec specs |
-| `src/extras.cee` | `diag report`, `import`, `share`, and `k8s` commands |
+| `src/extras.cee` | Cross-platform `diag report`, `import`, `share` (`cloudflared`/`ssh`/`bore`/built-in LAN TCP relay), and `k8s` (`kind`/`k3s`/`minikube`/container-backed `rancher/k3s` + `kubectl` wrappers) |
 | `src/cli.cee` | CLI command dispatcher, `engine`, `doctor`, `setup`, `machine`, and CRUD commands |
 | `src/desktop.cee` | Native `CeeUI` dark-mode Control Center and `--screenshot` headless renderer |
 | `src/paths.cee` | `~/.ceedocker/{run/, logs/, certs/}` paths, file helpers, and formatting utilities |
@@ -272,8 +272,8 @@ ceedocker domains ca trust-hint
 | Command | Description |
 |---|---|
 | `ceedocker import [kiri\|orbstack\|desktop-linux] [--list]` | Detect local container runtimes and pull tagged images from Docker contexts |
-| `ceedocker share <PORT> [--to USER@HOST]` | Expose a local port using `cloudflared` (quick tunnel) or `ssh -R` |
-| `ceedocker k8s [status\|start\|stop\|delete]` | Detect `kubectl`/`kind`/`k3s`; creates/deletes a `ceedocker` `kind` cluster when `kind` is installed |
+| `ceedocker share [status [--json] \| <PORT\|CONTAINER> [--via cloudflared\|ssh\|bore\|lan] [--to USER@HOST] [--remote-port 8080] [--listen-port PORT]]` | Expose a local port or container via `cloudflared`, `ssh -R`, `bore`, or the built-in CeeSafe LAN TCP relay |
+| `ceedocker k8s [status [--json] \| start [--provider auto\|kind\|k3s\|container] [--port 6443] \| stop \| delete \| kubeconfig [--raw] \| apply \| get]` | Manage local Kubernetes (`kind`, `k3s`, `minikube`, or container-backed `rancher/k3s` with kubeconfig extraction and `kubectl` wrappers) |
 | `ceedocker machine [list\|status\|show\|start\|stop\|kill\|pause\|resume\|suspend\|compact\|logs\|clone\|snapshot\|snapshots\|revert\|snapshot-delete\|resize\|rm NAME]` | Manage **CeeVM** virtual machines right alongside Apple `container` |
 | `ceedocker oci-spec [--rootless] [--no-net] [--name N] [--cpus N] [--memory MEM] [-e K=V] [-v S:D[:ro]] [-w DIR] [-l K=V] [-t] IMAGE [CMD...]` | Generate an OCI Runtime Spec v1.0.2 `config.json` (works on both macOS and Linux) |
 
@@ -390,7 +390,7 @@ It verifies:
 - **Windows native build:** `ceesafec check` passes on `win-x64`, while `ceesafec build` is currently blocked by an upstream `ceesafec 0.95.115` `rt.h` MSVC alignment bug (`ceesafe_u32x4` missing `__declspec(align(16))`). Running inside **WSL2** on Windows 11 works end-to-end.
 - **CeeVM backend:** supports VM lifecycle (`start`, `stop`, `kill`, `pause`, `resume`, `suspend`, `compact`, `resize`, `clone`, `snapshot`, `snapshots`, `revert`, `snapshot-delete`, `rm`), full `inspect` metadata, `logs` (reading `.ceevm/serial.log` with `engine.log` fallback), SSH `exec` over forwarded guest port `22` (`CEEDOCKER_CEEVM_SSH_USER`), and `virtiofs` shared-folder volumes (`~/.ceedocker/ceevm/volumes/` + active VM shares). OCI registry pulls and custom networks remain `Unsupported` (CeeVM uses VM disk images and built-in `ceevm-nat`/`ceevm-shared`).
 - **Image API parity on macOS:** `POST /images/{name}/tag`, `POST /images/{name}/push`, `GET /images/{name}/get`, and `POST /images/load` are currently implemented for `linux-native` only.
-- **Local `k8s` & `share`:** delegate to host tools (`kind`/`kubectl`, `cloudflared`/`ssh`) rather than bundling k3s or hosting a custom tunnel relay.
+- **Local `k8s` & `share`:** `share --via lan` uses a built-in CeeSafe TCP relay; public tunneling delegates to `cloudflared`, `ssh`, or `bore`. `k8s` supports `kind`, `k3s`, `minikube`, and container-backed `docker.io/rancher/k3s:latest` (extracting `~/.ceedocker/k8s/kubeconfig.yaml`). Note: `rancher/k3s` container startup requires a privileged/cgroup-capable container runtime (not yet live-pulled in this session).
 
 ---
 
