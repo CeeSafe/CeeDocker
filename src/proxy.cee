@@ -18,7 +18,7 @@ public struct DomainRoute {
 }
 
 /// Build the live route table from running containers.
-public fn resolveDomainRoutes(backend: borrow AppleContainerBackend) -> Vector<DomainRoute> {
+public fn resolveDomainRoutes(backend: borrow ActiveBackend) -> Vector<DomainRoute> {
     var routes = Vector<DomainRoute>.create();
     let list = backend.listContainers(false).ok() ?? { return routes; };
     for (c in list.view()) {
@@ -144,7 +144,7 @@ async fn handleProxyClient(client: AsyncTcpStream) -> Result<void, AsyncError> {
     let host = String.from(extractHostHeader(headText))!;
 
     let routes = await Async.blocking(() => {
-        let b = AppleContainerBackend.default();
+        let b = ActiveBackend.configured();
         return resolveDomainRoutes(b);
     });
 
@@ -340,7 +340,7 @@ async fn handleHttpsClient(client: AsyncTcpStream, tlsCfg: borrow TlsConfig) -> 
     let host = String.from(extractHostHeader(headText))!;
 
     let routes = await Async.blocking(() => {
-        let b = AppleContainerBackend.default();
+        let b = ActiveBackend.configured();
         return resolveDomainRoutes(b);
     });
 
@@ -665,7 +665,7 @@ fn cmdDomainsCa() -> i32 {
     return 1;
 }
 
-public fn cmdDomains(backend: borrow AppleContainerBackend) -> i32 {
+public fn cmdDomains(backend: borrow ActiveBackend) -> i32 {
     let sub = Process.argument(2) ?? "routes";
     if (sub == "routes" || sub == "list" || sub == "ls") {
         let routes = resolveDomainRoutes(backend);

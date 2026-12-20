@@ -328,7 +328,14 @@ public struct LinuxNativeBackend {
         let _ = writeFileText(this.paths.imagesIndex.view(), out.view());
     }
 
-    fn writeMetaJson(borrow this, id: StringView, spec: borrow CreateSpec) {
+    fn writeMetaJson(
+        borrow this,
+        id: StringView,
+        spec: borrow CreateSpec,
+        networkName: StringView,
+        ipAddress: StringView,
+        netns: StringView,
+    ) {
         var b = String.create();
         b.append("{")!;
         appendJsonKvString(mut b, "id", id, false);
@@ -336,7 +343,39 @@ public struct LinuxNativeBackend {
         appendJsonKvU64(mut b, "created", metaNowUnixSeconds(), true);
         appendJsonKvU64(mut b, "memoryBytes", spec.memoryBytes, true);
         appendJsonKvU64(mut b, "cpus", spec.cpus as u64, true);
-        b.append(",\"labels\":{")!;
+        appendJsonKvString(mut b, "network", networkName, true);
+        appendJsonKvString(mut b, "ipAddress", ipAddress, true);
+        appendJsonKvString(mut b, "netns", netns, true);
+        appendJsonKvString(mut b, "workdir", spec.workdir.view(), true);
+        appendJsonKvBool(mut b, "tty", spec.tty, true);
+        appendJsonKvString(mut b, "entrypoint", spec.entrypoint.view(), true);
+        b.append(",\"args\":[")!;
+        for (i in 0..spec.args.length) {
+            if (i > 0) {
+                b.append(",")!;
+            }
+            appendJsonString(mut b, spec.args[i].view());
+        }
+        b.append("],\"env\":[")!;
+        for (i in 0..spec.env.length) {
+            if (i > 0) {
+                b.append(",")!;
+            }
+            appendJsonString(mut b, spec.env[i].view());
+        }
+        b.append("],\"ports\":[")!;
+        for (i in 0..spec.ports.length) {
+            if (i > 0) {
+                b.append(",")!;
+            }
+            b.append("{")!;
+            appendJsonKvString(mut b, "hostIp", spec.ports[i].hostIp.view(), false);
+            appendJsonKvU64(mut b, "hostPort", spec.ports[i].hostPort as u64, true);
+            appendJsonKvU64(mut b, "containerPort", spec.ports[i].containerPort as u64, true);
+            appendJsonKvString(mut b, "protocol", spec.ports[i].protocol.view(), true);
+            b.append("}")!;
+        }
+        b.append("],\"labels\":{")!;
         for (i in 0..spec.labels.length) {
             appendJsonKvString(mut b, spec.labels[i].key.view(), spec.labels[i].value.view(), i > 0);
         }
@@ -353,6 +392,61 @@ public struct LinuxNativeBackend {
         }
         info.memoryBytes = jsonU64(parsed, "memoryBytes");
         info.cpus = truncate<u32>(jsonU64(parsed, "cpus"));
+        let ip = jsonStr(parsed, "ipAddress");
+        if (ip.length > 0) {
+            info.ipAddress = ip;
+        }
+        let net = jsonStr(parsed, "network");
+        if (net.length > 0) {
+            info.networkNames.push(net)!;
+        }
+        info.workingDir = jsonStr(parsed, "workdir");
+        info.tty = jsonBool(parsed, "tty");
+        info.initExecutable = jsonStr(parsed, "entrypoint");
+        match (parsed.get("args")) {
+            Some(av) => {
+                match (av.asArray()) {
+                    Some(arr) => {
+                        for (item in arr.view()) {
+                            info.initArgs.push(String.from(item.asStr() ?? "")!)!;
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        match (parsed.get("env")) {
+            Some(ev) => {
+                match (ev.asArray()) {
+                    Some(arr) => {
+                        for (item in arr.view()) {
+                            info.env.push(String.from(item.asStr() ?? "")!)!;
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        match (parsed.get("ports")) {
+            Some(pv) => {
+                match (pv.asArray()) {
+                    Some(arr) => {
+                        for (item in arr.view()) {
+                            info.ports.push(PortMapping {
+                                hostIp: jsonStr(item, "hostIp"),
+                                hostPort: truncate<u16>(jsonU64(item, "hostPort")),
+                                containerPort: truncate<u16>(jsonU64(item, "containerPort")),
+                                protocol: jsonStr(item, "protocol"),
+                            })!;
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
         if (info.labels.length == 0) {
             match (parsed.get("labels")) {
                 Some(lv) => {
@@ -373,6 +467,168 @@ public struct LinuxNativeBackend {
         }
     }
 
+    fn readMetaNetns(borrow this, id: StringView) -> String {
+        let meta = readFileText(this.paths.metaJsonPath(id).view()).ok() ?? { return String.create(); };
+        let parsed = Json.parse(meta.view().bytes()).ok() ?? { return String.create(); };
+        return jsonStr(parsed, "netns");
+    }
+
+    fn tryMountOverlay(
+        borrow this,
+        cdir: StringView,
+        bdir: StringView,
+        lowerdir: StringView,
+        merged: StringView,
+    ) -> bool {
+        if (this.rootless) {
+            return false;
+        }
+        let upper = joinPath(cdir, "upper");
+        let work = joinPath(cdir, "work");
+        ensureDir(upper.view());
+        ensureDir(work.view());
+        var opts = String.create();
+        opts.append("lowerdir=")!;
+        opts.append(lowerdir)!;
+        opts.append(",upperdir=")!;
+        opts.append(upper.view())!;
+        opts.append(",workdir=")!;
+        opts.append(work.view())!;
+        var mArgs = Vector<StringView>.create();
+        mArgs.push("-t")!;
+        mArgs.push("overlay")!;
+        mArgs.push("overlay")!;
+        mArgs.push("-o")!;
+        mArgs.push(opts.view())!;
+        mArgs.push(merged)!;
+        match (Process.capture("mount", mArgs, null)) {
+            Ok(o) => {
+                if (o.status == 0) {
+                    let flag = joinPath(bdir, "overlay.flag");
+                    let _ = writeFileText(flag.view(), "overlay");
+                    return true;
+                }
+                return false;
+            }
+            Err(_) => { return false; }
+        }
+    }
+
+    fn unmountOverlayIfActive(borrow this, id: StringView) {
+        let bdir = this.paths.bundleDir(id);
+        let flag = joinPath(bdir.view(), "overlay.flag");
+        if (!fileExists(flag.view())) {
+            return;
+        }
+        let rootfs = this.paths.rootfsPath(id);
+        var uArgs = Vector<StringView>.create();
+        uArgs.push(rootfs.view())!;
+        match (Process.capture("umount", uArgs, null)) {
+            Ok(o) => {
+                if (o.status != 0) {
+                    var lArgs = Vector<StringView>.create();
+                    lArgs.push("-l")!;
+                    lArgs.push(rootfs.view())!;
+                    let _ = Process.capture("umount", lArgs, null);
+                }
+            }
+            Err(_) => {}
+        }
+        let _ = File.remove(flag.view());
+    }
+
+    fn containerPid(borrow this, id: StringView) -> u64 {
+        var args = Vector<StringView>.create();
+        args.push("state")!;
+        args.push(id)!;
+        let raw = this.execRuntimeChecked(args).ok() ?? { return 0; };
+        let parsed = Json.parse(raw.view().bytes()).ok() ?? { return 0; };
+        return jsonU64(parsed, "pid");
+    }
+
+    public fn execContainerRaw(
+        borrow this,
+        id: StringView,
+        interactive: bool,
+        cmd: borrow Vector<String>,
+        input: Slice<u8>?,
+    ) -> Result<ProcessOutput, BackendError> {
+        // Note: crun/runc exec attaches stdin automatically without a `-i` flag.
+        var args = Vector<StringView>.create();
+        args.push("exec")!;
+        args.push(id)!;
+        for (c in cmd.view()) {
+            args.push(c.view())!;
+        }
+        return match (Process.capture(this.runtimePath.view(), args, input)) {
+            Ok(out) => Ok(out),
+            Err(IoError.NotFound) => Err(
+                BackendError.of(
+                    BackendErrorKind.NotInstalled,
+                    "Neither crun nor runc was found. Install crun (preferred) or runc, or set CEEDOCKER_OCI_RUNTIME.",
+                ),
+            ),
+            Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+        };
+    }
+
+    public fn renameContainer(borrow this, oldId: StringView, newName: StringView) -> Result<void, BackendError> {
+        let info = this.inspectContainer(oldId)?;
+        if (info.isRunning()) {
+            return Err(
+                BackendError.of(BackendErrorKind.InvalidInput, "cannot rename a running container; stop it first"),
+            );
+        }
+        let created = lookupContainerCreated(oldId);
+        var spec = CreateSpec.empty(info.image.view());
+        spec.name = String.from(newName)!;
+        spec.detach = true;
+        spec.workdir = String.from(info.workingDir.view())!;
+        spec.tty = info.tty;
+        spec.cpus = info.cpus;
+        spec.memoryBytes = info.memoryBytes;
+        if (info.networkNames.length > 0) {
+            spec.network = String.from(info.networkNames[0].view())!;
+        }
+        if (info.initExecutable.length > 0) {
+            spec.entrypoint = String.from(info.initExecutable.view())!;
+        }
+        for (a in info.initArgs.view()) {
+            spec.args.push(String.from(a.view())!)!;
+        }
+        for (e in info.env.view()) {
+            spec.env.push(String.from(e.view())!)!;
+        }
+        for (p in info.ports.view()) {
+            spec.ports.push(PortMapping {
+                hostIp: String.from(p.hostIp.view())!,
+                hostPort: p.hostPort,
+                containerPort: p.containerPort,
+                protocol: String.from(p.protocol.view())!,
+            })!;
+        }
+        for (l in info.labels.view()) {
+            spec.labels.push(LabelEntry {
+                key: String.from(l.key.view())!,
+                value: String.from(l.value.view())!,
+            })!;
+        }
+        let _ = this.createContainer(spec)?;
+        if (created > 0) {
+            recordContainerCreated(newName);
+        }
+        let _ = this.removeContainer(oldId, true)?;
+        return Ok();
+    }
+
+    public fn buildImageStreaming(borrow this, buildArgs: borrow Vector<StringView>) -> Result<i32, BackendError> =>
+        Err(
+            BackendError.of(
+                BackendErrorKind.Unsupported,
+                "Dockerfile image builds on linux-native are not yet implemented; use a pre-built image or local rootfs tarball",
+            ),
+        );
+
     public fn prepareBundle(borrow this, id: StringView, spec: borrow CreateSpec) -> Result<String, BackendError> {
         this.paths.ensureDirs();
         let cdir = this.paths.containerDir(id);
@@ -391,31 +647,41 @@ public struct LinuxNativeBackend {
             );
         };
 
-        // Copy image rootfs into container bundle (overlayfs can replace this later on root/kernel-enabled hosts).
-        var cpArgs = Vector<StringView>.create();
-        cpArgs.push("-a")!;
-        var srcGlob = String.from(imgRootfs.view())!;
-        srcGlob.append("/.")!;
-        cpArgs.push(srcGlob.view())!;
-        cpArgs.push(rootfsDst.view())!;
-        match (Process.capture("cp", cpArgs, null)) {
-            Ok(o) => {
-                if (o.status != 0) {
-                    return Err(
-                        BackendError.of(
-                            BackendErrorKind.CommandFailed,
-                            bytesToString(o.stderr.view()).view(),
-                        ),
-                    );
+        // Prefer OverlayFS copy-on-write when rootful; fall back to `cp -a` for rootless or unsupported kernels.
+        let usedOverlay = this.tryMountOverlay(cdir.view(), bdir.view(), imgRootfs.view(), rootfsDst.view());
+        if (!usedOverlay) {
+            var cpArgs = Vector<StringView>.create();
+            cpArgs.push("-a")!;
+            var srcGlob = String.from(imgRootfs.view())!;
+            srcGlob.append("/.")!;
+            cpArgs.push(srcGlob.view())!;
+            cpArgs.push(rootfsDst.view())!;
+            match (Process.capture("cp", cpArgs, null)) {
+                Ok(o) => {
+                    if (o.status != 0) {
+                        return Err(
+                            BackendError.of(
+                                BackendErrorKind.CommandFailed,
+                                bytesToString(o.stderr.view()).view(),
+                            ),
+                        );
+                    }
                 }
+                Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
             }
-            Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+        }
+
+        let netName = if (spec.network.length > 0) spec.network.view()
+            else if (this.rootless) "none" else "ceedocker0";
+        let useNetNs = netName != "host";
+        if (useNetNs && netName != "none") {
+            ensureContainerResolvConf(rootfsDst.view());
         }
 
         let opts = OciOptions {
             rootless: this.rootless,
             hostname: String.from(id)!,
-            networkNamespace: true,
+            networkNamespace: useNetNs,
             hostUid: if (this.rootless) currentHostId("-u") else 0,
             hostGid: if (this.rootless) currentHostId("-g") else 0,
         };
@@ -425,7 +691,7 @@ public struct LinuxNativeBackend {
             Ok(_) => {}
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
         }
-        this.writeMetaJson(id, spec);
+        this.writeMetaJson(id, spec, netName, "", "");
         recordContainerCreated(id);
         return Ok(bdir);
     }
@@ -607,12 +873,52 @@ impl RuntimeBackend for LinuxNativeBackend {
             cid.add().text("cee-").number(nanos).done()!;
         }
         let bdir = this.prepareBundle(cid.view(), spec)?;
-        var args = Vector<StringView>.create();
-        args.push("create")!;
-        args.push("--bundle")!;
-        args.push(bdir.view())!;
-        args.push(cid.view())!;
-        let _ = this.execRuntimeChecked(args)?;
+        let logFile = this.paths.logPath(cid.view());
+        let _ = writeFileText(logFile.view(), "");
+
+        // Redirect container stdout/stderr directly to stdio.log (a regular file avoids pipe EOF hangs).
+        var shArgs = Vector<StringView>.create();
+        shArgs.push("-c")!;
+        shArgs.push("exec \"$1\" create --bundle \"$2\" \"$3\" </dev/null >>\"$4\" 2>&1")!;
+        shArgs.push("_")!;
+        shArgs.push(this.runtimePath.view())!;
+        shArgs.push(bdir.view())!;
+        shArgs.push(cid.view())!;
+        shArgs.push(logFile.view())!;
+        match (Process.capture("sh", shArgs, null)) {
+            Ok(o) => {
+                if (o.status != 0) {
+                    let logErr = readFileText(logFile.view()).ok() ?? String.create();
+                    let detail = if (logErr.view().trim().length > 0) logErr.view().trim()
+                        else "OCI runtime create failed";
+                    this.unmountOverlayIfActive(cid.view());
+                    return Err(BackendError.of(BackendErrorKind.CommandFailed, detail));
+                }
+            }
+            Err(e) => {
+                this.unmountOverlayIfActive(cid.view());
+                return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+            }
+        }
+
+        // Attach CNI networking when rootful and not host/none.
+        let netName = if (spec.network.length > 0) spec.network.view()
+            else if (this.rootless) "none" else "ceedocker0";
+        var ipAddr = String.create();
+        var netns = String.create();
+        if (!this.rootless && netName != "host" && netName != "none") {
+            let pid = this.containerPid(cid.view());
+            if (pid > 0) {
+                netns.add().text("/proc/").number(pid).text("/ns/net").done()!;
+                match (cniSetupContainer(this.paths, cid.view(), netName, netns.view(), spec.ports)) {
+                    Ok(ip) => { ipAddr = ip; }
+                    Err(e) => {
+                        Console.writeErrorLine($"ceedocker: CNI setup warning: {e.message}");
+                    }
+                }
+            }
+        }
+        this.writeMetaJson(cid.view(), spec, netName, ipAddr.view(), netns.view());
         return Ok(cid);
     }
 
@@ -642,19 +948,38 @@ impl RuntimeBackend for LinuxNativeBackend {
     }
 
     fn removeContainer(borrow this, id: StringView, force: bool) -> Result<void, BackendError> {
+        let netns = this.readMetaNetns(id);
+        var netName = String.create();
+        var ports = Vector<PortMapping>.create();
+        match (this.inspectContainer(id)) {
+            Ok(info) => {
+                if (info.networkNames.length > 0) {
+                    netName = String.from(info.networkNames[0].view())!;
+                }
+                ports = info.ports;
+            }
+            Err(_) => {}
+        }
+        if (!this.rootless && netns.length > 0) {
+            cniTeardownContainer(this.paths, id, netName.view(), netns.view(), ports);
+        }
         var args = Vector<StringView>.create();
         args.push("delete")!;
         if (force) {
             args.push("--force")!;
         }
         args.push(id)!;
-        let _ = this.execRuntimeChecked(args)?;
+        let delRes = this.execRuntimeChecked(args);
+        this.unmountOverlayIfActive(id);
         let cdir = this.paths.containerDir(id);
         var rmArgs = Vector<StringView>.create();
         rmArgs.push("-rf")!;
         rmArgs.push(cdir.view())!;
         let _ = Process.capture("rm", rmArgs, null);
         removeContainerCreated(id);
+        if (!force) {
+            delRes?;
+        }
         return Ok();
     }
 
@@ -767,6 +1092,14 @@ impl RuntimeBackend for LinuxNativeBackend {
     fn listNetworks(borrow this) -> Result<Vector<NetworkInfo>, BackendError> {
         var list = Vector<NetworkInfo>.create();
         list.push(NetworkInfo {
+            id: String.from("ceedocker0")!,
+            state: String.from("running")!,
+            mode: String.from("bridge")!,
+            subnet: String.from("10.88.0.0/16")!,
+            gateway: String.from("10.88.0.1")!,
+            labels: Vector<LabelEntry>.create(),
+        })!;
+        list.push(NetworkInfo {
             id: String.from("host")!,
             state: String.from("running")!,
             mode: String.from("host")!,
@@ -785,16 +1118,45 @@ impl RuntimeBackend for LinuxNativeBackend {
         match (Directory.entries(this.paths.networksDir.view())) {
             Ok(entries) => {
                 for (ent in entries.view()) {
-                    let name = bytesToString(ent.name.bytes());
-                    if (name.length == 0 || name.view() == "host" || name.view() == "none") {
+                    let raw = bytesToString(ent.name.bytes());
+                    if (raw.length == 0 || raw.view() == "host" || raw.view() == "none" ||
+                        raw.view() == "ceedocker0") {
                         continue;
                     }
+                    let path = joinPath(this.paths.networksDir.view(), raw.view());
+                    let fallbackName = if (raw.view().endsWith(".json")) raw.view()[..raw.view().length - 5]
+                        else raw.view();
+                    var netName = String.from(fallbackName)!;
+                    var subnet = String.from("-")!;
+                    var gateway = String.from("-")!;
+                    match (readFileText(path.view())) {
+                        Ok(txt) => {
+                            match (Json.parse(txt.view().bytes())) {
+                                Ok(parsed) => {
+                                    let n = jsonStr(parsed, "name");
+                                    if (n.length > 0) {
+                                        netName = n;
+                                    }
+                                    let s = jsonStr(parsed, "subnet");
+                                    if (s.length > 0) {
+                                        subnet = s;
+                                    }
+                                    let g = jsonStr(parsed, "gateway");
+                                    if (g.length > 0) {
+                                        gateway = g;
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        Err(_) => {}
+                    }
                     list.push(NetworkInfo {
-                        id: name,
+                        id: netName,
                         state: String.from("created")!,
                         mode: String.from("bridge")!,
-                        subnet: String.from("-")!,
-                        gateway: String.from("-")!,
+                        subnet: subnet,
+                        gateway: gateway,
                         labels: Vector<LabelEntry>.create(),
                     })!;
                 }
@@ -805,15 +1167,12 @@ impl RuntimeBackend for LinuxNativeBackend {
     }
 
     fn createNetwork(borrow this, name: StringView) -> Result<void, BackendError> {
-        this.paths.ensureDirs();
-        let path = joinPath(this.paths.networksDir.view(), name);
-        let _ = writeFileText(path.view(), "{\"mode\":\"bridge\"}");
+        let _ = createLinuxNetworkSpec(this.paths, name)?;
         return Ok();
     }
 
     fn removeNetwork(borrow this, name: StringView) -> Result<void, BackendError> {
-        let path = joinPath(this.paths.networksDir.view(), name);
-        let _ = File.remove(path.view());
+        removeLinuxNetworkSpec(this.paths, name);
         return Ok();
     }
 

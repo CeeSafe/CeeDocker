@@ -550,7 +550,7 @@ fn composeStartOrder(cf: borrow ComposeFile) -> Vector<usize> {
 }
 
 fn buildComposeService(
-    backend: borrow AppleContainerBackend,
+    backend: borrow ActiveBackend,
     project: StringView,
     baseDir: StringView,
     svc: borrow ComposeService,
@@ -577,7 +577,7 @@ fn buildComposeService(
     return Ok();
 }
 
-fn composeUp(backend: borrow AppleContainerBackend, cf: borrow ComposeFile, rebuild: bool) -> i32 {
+fn composeUp(backend: borrow ActiveBackend, cf: borrow ComposeFile, rebuild: bool) -> i32 {
     let projNet = defaultProjectNetwork(cf.project.view());
     let existingNets = backend.listNetworks().ok() ?? Vector<NetworkInfo>.create();
     var hasProjNet = false;
@@ -715,7 +715,7 @@ fn composeUp(backend: borrow AppleContainerBackend, cf: borrow ComposeFile, rebu
     return 0;
 }
 
-fn composeStop(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i32 {
+fn composeStop(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
     let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
     for (c in all.view()) {
         if (c.primaryLabel("com.docker.compose.project") == cf.project.view() && c.isRunning()) {
@@ -728,7 +728,7 @@ fn composeStop(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) ->
     return 0;
 }
 
-fn composeRestart(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i32 {
+fn composeRestart(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
     // Apple container 0.5.0 can reject immediate start after stop while shuttingDown;
     // recreate cleanly in topological depends_on order without rebuilding images.
     let rc = composeUp(backend, cf, false);
@@ -738,7 +738,7 @@ fn composeRestart(backend: borrow AppleContainerBackend, cf: borrow ComposeFile)
     return rc;
 }
 
-fn composeDown(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i32 {
+fn composeDown(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
     let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
     for (c in all.view()) {
         if (c.primaryLabel("com.docker.compose.project") == cf.project.view()) {
@@ -757,7 +757,7 @@ fn composeDown(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) ->
     return 0;
 }
 
-fn composePs(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i32 {
+fn composePs(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
     let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
     Console.writeLine("NAME                   SERVICE        STATUS     IP               IMAGE");
     for (c in all.view()) {
@@ -772,7 +772,7 @@ fn composePs(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i
     return 0;
 }
 
-fn composeLogs(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) -> i32 {
+fn composeLogs(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
     let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
     for (c in all.view()) {
         if (c.primaryLabel("com.docker.compose.project") == cf.project.view()) {
@@ -787,7 +787,7 @@ fn composeLogs(backend: borrow AppleContainerBackend, cf: borrow ComposeFile) ->
     return 0;
 }
 
-public fn cmdCompose(backend: borrow AppleContainerBackend) -> i32 {
+public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
     var fileOverride = String.create();
     var sub = String.create();
     let n = Process.argumentCount();

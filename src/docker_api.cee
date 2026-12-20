@@ -750,7 +750,7 @@ fn writeRawBytesFile(path: StringView, data: Slice<u8>) -> Result<void, IoError>
 }
 
 fn handleArchiveGet(
-    backend: borrow AppleContainerBackend,
+    backend: borrow ActiveBackend,
     id: StringView,
     rawPath: StringView,
     isHead: bool,
@@ -809,7 +809,7 @@ fn handleArchiveGet(
 }
 
 fn handleArchivePut(
-    backend: borrow AppleContainerBackend,
+    backend: borrow ActiveBackend,
     id: StringView,
     rawPath: StringView,
     tarBytes: Slice<u8>,
@@ -833,7 +833,7 @@ fn handleArchivePut(
     return HttpResponse.empty(200, "OK");
 }
 
-fn handleDockerBuild(backend: borrow AppleContainerBackend, query: StringView, tarBytes: Slice<u8>) -> HttpResponse {
+fn handleDockerBuild(backend: borrow ActiveBackend, query: StringView, tarBytes: Slice<u8>) -> HttpResponse {
     if (tarBytes.length == 0) {
         return HttpResponse.badRequest("Empty build context archive");
     }
@@ -883,7 +883,15 @@ fn handleDockerBuild(backend: borrow AppleContainerBackend, query: StringView, t
     bArgs.push("-f")!;
     bArgs.push(dfPath.view())!;
     bArgs.push(workDir.view())!;
-    let out = match (Process.capture(backend.binaryPath.view(), bArgs, null)) {
+    if (backend.isLinuxNative()) {
+        return HttpResponse.error(
+            BackendError.of(
+                BackendErrorKind.Unsupported,
+                "POST /build is not yet implemented on linux-native",
+            ),
+        );
+    }
+    let out = match (Process.capture(backend.binaryPath(), bArgs, null)) {
         Ok(o) => o,
         Err(e) => {
             var rmArgs = Vector<StringView>.create();
@@ -927,7 +935,7 @@ fn handleDockerBuild(backend: borrow AppleContainerBackend, query: StringView, t
 
 /// Route a single Docker Engine API HTTP request (supports raw binary request bodies & exec stdin).
 public fn routeDockerApiBytes(
-    backend: borrow AppleContainerBackend,
+    backend: borrow ActiveBackend,
     method: StringView,
     rawTarget: StringView,
     bodyBytes: Slice<u8>,
@@ -1003,7 +1011,7 @@ public fn routeDockerApiBytes(
 
 /// Route a single Docker Engine API HTTP request.
 public fn routeDockerApi(
-    backend: borrow AppleContainerBackend,
+    backend: borrow ActiveBackend,
     method: StringView,
     rawTarget: StringView,
     body: StringView,

@@ -812,11 +812,40 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
     if (command == "oci-spec") {
         return cmdOciSpec();
     }
+    if (command == "daemon") {
+        var sock = String.create();
+        let n = Process.argumentCount();
+        for (i in 2..n) {
+            let a = Process.argument(i) ?? "";
+            if (a == "--socket" && i + 1 < n) {
+                sock = String.from(Process.argument(i + 1) ?? "")!;
+            }
+        }
+        return runDaemon(sock.view());
+    }
+    if (command == "compose") {
+        let active = ActiveBackend.configured();
+        return cmdCompose(active);
+    }
+    if (command == "domains") {
+        let active = ActiveBackend.configured();
+        return cmdDomains(active);
+    }
+    if (command == "rename") {
+        let oldId = Process.argument(2) ?? { printUsage(); return 1; };
+        let newName = Process.argument(3) ?? { printUsage(); return 1; };
+        return match (backend.renameContainer(oldId, newName)) {
+            Ok(_) => { Console.writeLine(newName); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
     if (command == "engine") {
         let sub = Process.argument(2) ?? "status";
+        let paths = CeeDockerPaths.default();
         if (sub == "status") {
             let st = backend.status();
-            printEngineStatus(st, false, "", hasFlag("--json"));
+            let daemonUp = daemonIsListening(paths.socketPath.view());
+            printEngineStatus(st, daemonUp, paths.socketPath.view(), hasFlag("--json"));
             return if (st.installed && st.running) 0 else 1;
         }
         if (sub == "start") {
@@ -839,6 +868,11 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         let st = backend.status();
         let hasSkopeo = findOnPath("skopeo").isSome();
         let hasUmoci = findOnPath("umoci").isSome();
+        let cniDirOpt = cniPluginsDir();
+        let hasCni = cniDirOpt.isSome();
+        let fsTxt = readFileText("/proc/filesystems").ok() ?? String.create();
+        let hasOverlay = fsTxt.view().indexOf("overlay").isSome();
+        let daemonUp = daemonIsListening(CeeDockerPaths.default().socketPath.view());
         if (hasFlag("--json")) {
             var out = String.create();
             out.append("{")!;
@@ -848,6 +882,9 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             appendJsonKvBool(mut out, "rootless", backend.rootless, true);
             appendJsonKvBool(mut out, "skopeoInstalled", hasSkopeo, true);
             appendJsonKvBool(mut out, "umociInstalled", hasUmoci, true);
+            appendJsonKvBool(mut out, "cniInstalled", hasCni, true);
+            appendJsonKvBool(mut out, "overlaySupported", hasOverlay, true);
+            appendJsonKvBool(mut out, "dockerSocketListening", daemonUp, true);
             appendJsonKvString(mut out, "dataRoot", st.dataRoot.view(), true);
             out.append("}")!;
             Console.writeLine(out.view());
@@ -856,6 +893,9 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         let rMark = if (st.installed) "OK" else "X";
         let sMark = if (hasSkopeo) "OK" else "!";
         let uMark = if (hasUmoci) "OK" else "!";
+        let cMark = if (hasCni) "OK" else "!";
+        let oMark = if (hasOverlay && !backend.rootless) "OK" else "!";
+        let dMark = if (daemonUp) "OK" else "!";
         let modeStr = if (backend.rootless) "rootless" else "root";
         Console.writeLine("CeeDocker Doctor (linux-native)");
         Console.writeLine($"  [{rMark}] OCI runtime ({backend.runtimePath}, {modeStr})");
@@ -864,6 +904,9 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         }
         Console.writeLine($"  [{sMark}] skopeo (registry image pull)");
         Console.writeLine($"  [{uMark}] umoci (OCI image unpack)");
+        Console.writeLine($"  [{cMark}] CNI plugins (bridge/host-local/loopback/portmap)");
+        Console.writeLine($"  [{oMark}] OverlayFS layering (rootful only; falls back to cp -a)");
+        Console.writeLine($"  [{dMark}] CeeDocker API socket");
         Console.writeLine($"  Data root: {st.dataRoot}");
         return if (st.installed) 0 else 1;
     }
@@ -873,15 +916,16 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             Ok(v) => v,
             Err(e) => { return dieBackend(e); }
         };
-        Console.writeLine("CONTAINER ID   IMAGE                                  STATE     MEM");
+        Console.writeLine("CONTAINER ID   IMAGE                                  STATE     IP               MEM");
         for (c in list.view()) {
             let id = padRight(c.shortId(), 14);
             let imgRaw = c.image.view();
             let imgClip = if (imgRaw.length > 37) imgRaw[..37] else imgRaw;
             let img = padRight(imgClip, 38);
             let st = padRight(c.status.view(), 9);
+            let ip = padRight(if (c.ipAddress.length > 0) c.ipAddress.view() else "-", 16);
             let mem = formatBytes(c.memoryBytes);
-            Console.writeLine($"{id} {img} {st} {mem}");
+            Console.writeLine($"{id} {img} {st} {ip} {mem}");
         }
         return 0;
     }
@@ -897,6 +941,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         appendJsonKvString(mut out, "image", c.image.view(), true);
         appendJsonKvString(mut out, "status", c.status.view(), true);
         appendJsonKvString(mut out, "bundle", c.imageDigest.view(), true);
+        appendJsonKvString(mut out, "ipAddress", c.ipAddress.view(), true);
         appendJsonKvU64(mut out, "memoryBytes", c.memoryBytes, true);
         appendJsonKvU64(mut out, "cpus", c.cpus as u64, true);
         out.append("}")!;
@@ -1168,10 +1213,12 @@ public fn dispatchCli(command: StringView) -> i32 {
         return cmdDoctor(backend);
     }
     if (command == "compose") {
-        return cmdCompose(backend);
+        let active = ActiveBackend.configured();
+        return cmdCompose(active);
     }
     if (command == "domains") {
-        return cmdDomains(backend);
+        let active = ActiveBackend.configured();
+        return cmdDomains(active);
     }
     if (command == "build") {
         var bArgs = Vector<StringView>.create();

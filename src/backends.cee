@@ -33,3 +33,115 @@ public fn unsupportedBackendError(kind: BackendKind) -> BackendError => match (k
     ),
     BackendKind.AppleContainer => BackendError.of(BackendErrorKind.Unsupported, "Apple container backend unavailable"),
 };
+
+/// Active runtime backend for shared CLI, Compose, Daemon, Docker API, and Proxy paths.
+public struct ActiveBackend {
+    public isLinux: bool;
+    public apple: AppleContainerBackend;
+    public linux: LinuxNativeBackend;
+
+    public fn configured() -> ActiveBackend {
+        let isLinux = match (configuredBackendKind()) {
+            BackendKind.LinuxNative => true,
+            _ => false,
+        };
+        return ActiveBackend {
+            isLinux: isLinux,
+            apple: AppleContainerBackend.default(),
+            linux: LinuxNativeBackend.default(),
+        };
+    }
+
+    public fn isLinuxNative(borrow this) -> bool => this.isLinux;
+
+    public fn binaryPath(borrow this) -> StringView =>
+        if (this.isLinux) this.linux.runtimePath.view() else this.apple.binaryPath.view();
+
+    public fn backendName(borrow this) -> StringView =>
+        if (this.isLinux) this.linux.backendName() else this.apple.backendName();
+
+    public fn status(borrow this) -> EngineStatus =>
+        if (this.isLinux) this.linux.status() else this.apple.status();
+
+    public fn startEngine(borrow this) -> Result<void, BackendError> =>
+        if (this.isLinux) this.linux.startEngine() else this.apple.startEngine();
+
+    public fn stopEngine(borrow this) -> Result<void, BackendError> =>
+        if (this.isLinux) this.linux.stopEngine() else this.apple.stopEngine();
+
+    public fn listContainers(borrow this, all: bool) -> Result<Vector<ContainerInfo>, BackendError> =>
+        if (this.isLinux) this.linux.listContainers(all) else this.apple.listContainers(all);
+
+    public fn inspectContainer(borrow this, id: StringView) -> Result<ContainerInfo, BackendError> =>
+        if (this.isLinux) this.linux.inspectContainer(id) else this.apple.inspectContainer(id);
+
+    public fn createContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> =>
+        if (this.isLinux) this.linux.createContainer(spec) else this.apple.createContainer(spec);
+
+    public fn runContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> =>
+        if (this.isLinux) this.linux.runContainer(spec) else this.apple.runContainer(spec);
+
+    public fn startContainer(borrow this, id: StringView) -> Result<void, BackendError> =>
+        if (this.isLinux) this.linux.startContainer(id) else this.apple.startContainer(id);
+
+    public fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> =>
+        if (this.isLinux) this.linux.stopContainer(id) else this.apple.stopContainer(id);
+
+    public fn killContainer(borrow this, id: StringView, signal: StringView) -> Result<void, BackendError> =>
+        if (this.isLinux) this.linux.killContainer(id, signal) else this.apple.killContainer(id, signal);
+
+    public fn removeContainer(borrow this, id: StringView, force: bool) -> Result<void, BackendError> =>
+        if (this.isLinux) this.linux.removeContainer(id, force) else this.apple.removeContainer(id, force);
+
+    public fn containerLogs(borrow this, id: StringView, tail: u32) -> Result<String, BackendError> =>
+        if (this.isLinux) this.linux.containerLogs(id, tail) else this.apple.containerLogs(id, tail);
+
+    public fn execContainer(borrow this, id: StringView, cmd: borrow Vector<String>) -> Result<String, BackendError> =>
+        if (this.isLinux) this.linux.execContainer(id, cmd) else this.apple.execContainer(id, cmd);
+
+    public fn execContainerRaw(
+        borrow this,
+        id: StringView,
+        interactive: bool,
+        cmd: borrow Vector<String>,
+        input: Slice<u8>?,
+    ) -> Result<ProcessOutput, BackendError> =>
+        if (this.isLinux) this.linux.execContainerRaw(id, interactive, cmd, input)
+            else this.apple.execContainerRaw(id, interactive, cmd, input);
+
+    public fn renameContainer(borrow this, oldId: StringView, newName: StringView) -> Result<void, BackendError> =>
+        if (this.isLinux) this.linux.renameContainer(oldId, newName) else this.apple.renameContainer(oldId, newName);
+
+    public fn buildImageStreaming(borrow this, buildArgs: borrow Vector<StringView>) -> Result<i32, BackendError> =>
+        if (this.isLinux) this.linux.buildImageStreaming(buildArgs) else this.apple.buildImageStreaming(buildArgs);
+
+    public fn listImages(borrow this) -> Result<Vector<ImageInfo>, BackendError> =>
+        if (this.isLinux) this.linux.listImages() else this.apple.listImages();
+
+    public fn pullImage(borrow this, reference: StringView) -> Result<String, BackendError> =>
+        if (this.isLinux) this.linux.pullImage(reference) else this.apple.pullImage(reference);
+
+    public fn removeImage(borrow this, reference: StringView) -> Result<void, BackendError> =>
+        if (this.isLinux) this.linux.removeImage(reference) else this.apple.removeImage(reference);
+
+    public fn pruneImages(borrow this) -> Result<String, BackendError> =>
+        if (this.isLinux) this.linux.pruneImages() else this.apple.pruneImages();
+
+    public fn listNetworks(borrow this) -> Result<Vector<NetworkInfo>, BackendError> =>
+        if (this.isLinux) this.linux.listNetworks() else this.apple.listNetworks();
+
+    public fn createNetwork(borrow this, name: StringView) -> Result<void, BackendError> =>
+        if (this.isLinux) this.linux.createNetwork(name) else this.apple.createNetwork(name);
+
+    public fn removeNetwork(borrow this, name: StringView) -> Result<void, BackendError> =>
+        if (this.isLinux) this.linux.removeNetwork(name) else this.apple.removeNetwork(name);
+
+    public fn listVolumes(borrow this) -> Result<Vector<VolumeInfo>, BackendError> =>
+        if (this.isLinux) this.linux.listVolumes() else this.apple.listVolumes();
+
+    public fn createVolume(borrow this, name: StringView, sizeBytes: u64) -> Result<void, BackendError> =>
+        if (this.isLinux) this.linux.createVolume(name, sizeBytes) else this.apple.createVolume(name, sizeBytes);
+
+    public fn removeVolume(borrow this, name: StringView) -> Result<void, BackendError> =>
+        if (this.isLinux) this.linux.removeVolume(name) else this.apple.removeVolume(name);
+}

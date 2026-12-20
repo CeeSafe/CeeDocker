@@ -41,7 +41,8 @@ flowchart TD
 | `src/apple_container.cee` | macOS backend wrapping Apple's `container` CLI (`--format json`) |
 | `src/ceevm_backend.cee` | CeeVM backend wrapping `ceevm ctl` virtual machines |
 | `src/oci_spec.cee` | Pure CeeSafe OCI Runtime Specification v1.0.2 (`config.json`) generator for `crun` / `runc` |
-| `src/linux_backend.cee` | Linux native daemonless backend wrapping `crun` (preferred) or `runc` with tarball & optional `skopeo`+`umoci` image unpacking |
+| `src/linux_net.cee` | CNI networking (`loopback`, `bridge` + `host-local`, `portmap`) and deterministic `10.88.x.0/24` subnets for `linux-native` |
+| `src/linux_backend.cee` | Linux native daemonless backend wrapping `crun` (preferred) or `runc` with OverlayFS layering, `stdio.log` capture, CNI networking, and tarball / `skopeo`+`umoci` image unpacking |
 | `src/docker_api.cee` | Docker Engine API v1.45 router (filters, multiplexed logs, `101 UPGRADED` exec, `top`, `stats`, `wait`, `events`, `cp`, `rename`, `POST /build`) |
 | `src/daemon.cee` | Concurrent `AsyncUnixListener` daemon (`Async.tasks`) with binary HTTP/chunked decoding and live bidirectional streaming `exec` relay |
 | `src/compose.cee` | Zero-dependency Compose YAML subset parser & runner (`up`, `stop`, `restart`, `down`, `ps`, `logs`) |
@@ -265,13 +266,21 @@ Set `CEEDOCKER_BACKEND=linux-native` on Linux (override the runtime binary with 
 - Uses `crun` (preferred) or `runc` directly — daemonless, storing state under `~/.ceedocker/linux/{images,containers,volumes,networks}/`.
 - Generates OCI Runtime Spec v1.0.2 bundles via `src/oci_spec.cee`, including rootless user namespaces (`uidMappings`/`gidMappings` using the host UID/GID and omitting unmapped `gid=5` on `/dev/pts`), bind/tmpfs mounts, annotations (`io.ceedocker.image` + labels), and CPU/memory resource limits.
 - `ceedocker pull <path.tar>` unpacks local rootfs tarballs via `tar -xf`; registry pulls (`ceedocker pull docker.io/...`) use optional `skopeo` + `umoci` (`unpack --rootless` when non-root).
-- Supports `engine status|start|stop`, `doctor [--json]`, `ps [-a]`, `inspect`, `create`, `run`, `start`, `stop`, `kill`, `rm [-f]`, `logs [-n N]`, `exec`, `images`, `pull`, `rmi`, `networks`/`network`, and `volumes`/`volume`.
+- Supports `engine status|start|stop`, `doctor [--json]`, `daemon`, `compose`, `domains`, `ps [-a]`, `inspect`, `create`, `run`, `start`, `stop`, `kill`, `rename`, `rm [-f]`, `logs [-n N]`, `exec`, `images`, `pull`, `rmi`, `networks`/`network`, and `volumes`/`volume`.
+- **OverlayFS rootfs layering:** rootful runs automatically mount `overlay` (`lowerdir`/`upperdir`/`workdir` -> `bundle/rootfs`) with clean `umount` on removal; rootless or unsupported kernels fall back cleanly to `cp -a`.
+- **`stdio.log` capture:** `createContainer` redirects container stdout/stderr directly into `~/.ceedocker/linux/containers/<id>/stdio.log` (file-backed to avoid pipe EOF hangs), so `ceedocker logs`, `compose logs`, and `docker logs` all work.
+- **CNI bridge networking & port mapping (`src/linux_net.cee`):** automatically wires `loopback`, `bridge` (`ceedocker0` `10.88.0.0/16` + per-network `10.88.<N>.0/24` subnets), and `portmap` (`-p H:C`) via `/usr/lib/cni` (or `/opt/cni/bin`) using `env` + JSON stdin, plus `--network host` and `--network none`, `/etc/resolv.conf`, and CNI `DEL` teardown on `rm`.
+- **Shared `ActiveBackend` (`src/backends.cee`):** `ceedocker daemon` (Docker Engine API v1.45), `ceedocker compose`, and `ceedocker domains` all route seamlessly to `LinuxNativeBackend` when `CEEDOCKER_BACKEND=linux-native`.
 - **Verified on bare-metal Linux (Debian 13 `trixie`, kernel `6.12.122+deb13-amd64` `x86_64`, `cgroup2fs`):**
-  - Native Linux `x86_64` build with `ceesafec 0.95.115` (`out/ceedocker`, 2.46 MB ELF), including headless `CeeUI` screenshot rendering (`2.4 MB` PPM).
+  - Native Linux `x86_64` build with `ceesafec 0.95.115` (`out/ceedocker`, 2.55 MB ELF), including headless `CeeUI` screenshot rendering (`2.4 MB` PPM).
   - Live `skopeo 1.18.0` + `umoci 0.4.7` pull/unpack of `docker.io/library/alpine:latest` (`3.25.1`, `x86_64`).
-  - Full `ceedocker` `linux-native` lifecycle (`doctor`, `engine status`, `pull`, `images`, `run`, `ps`, `inspect`, `exec`, `kill`, `rm -f`, `network`/`volume` CRUD) with **rootful `crun 1.21`**, **rootful `runc 1.3.6`**, and **rootless `crun 1.21` as non-root `uid=1000`** (verified under `env -i` with container `/usr/bin/id -u` returning `0`).
-  - Host cgroup v2 enforcement verified on a detached `runc 1.3.6` container (`--cpus 1 --memory 128m` → `memory.max = 134217728`, `cpu.max = 100000 100000`), and `runc list --format json` matched `parseOciRuntimeListJson`.
-- **Not yet implemented on `linux-native`:** overlayfs rootfs layering (currently copies unpacked rootfs via `cp -a`), stdout/stderr redirection to `stdio.log`, container bridge networking/CNI wiring, and Docker Engine API daemon routing on Linux.
+  - OverlayFS mount, `upper/` write capture, and clean `umount` on `rm`.
+  - `stdio.log` capture of both stdout and stderr.
+  - CNI `ceedocker0` (`10.88.0.x`), custom bridge (`10.88.1.x`), `--network none` isolation, `domains routes`, and live HTTP `curl` through CNI `portmap` (`127.0.0.1:18089 -> 10.88.0.4:8089`).
+  - Real `docker` CLI (`29.6.1`) over `ceedocker daemon` Unix socket (`version`, `info`, `create`, `rename`, `start`, `ps`, `logs`, `exec -i` live stdin, `top`, `cp` round-trip, `kill`, `rm`).
+  - Built-in `ceedocker compose` (`depends_on`, `env_file`, `mem_limit: 128m`, relative bind mount, `ps`, `logs`, `down`).
+  - Host cgroup v2 enforcement on `runc 1.3.6` (`memory.max = 134217728`, `cpu.max = 100000 100000`) and rootless `crun 1.21` under `env -i` (`uid=1000` -> container `uid=0`).
+- **Still unimplemented on `linux-native`:** Dockerfile image builds (`ceedocker build` / `POST /build`) and rootless user-namespace networking (`slirp4netns`/`pasta`).
 
 ---
 
@@ -348,7 +357,7 @@ It verifies:
 - **Stats:** `GET /containers/{id}/stats` returns a minimal valid payload (`0` metrics) until Apple `container` exposes per-VM live resource stats.
 - **Compose subset:** covers common single-host Compose workflows; features like `healthcheck`, `profiles`, and `configs`/`secrets` are not yet parsed.
 - **CeeVM backend:** supports VM lifecycle, inspection, and listing; container-only operations (OCI pulls, named volumes, stdio logs, exec) return explicit `Unsupported` errors.
-- **Linux native backend:** Verified end-to-end on bare-metal Debian 13 `x86_64` (`crun 1.21`, `runc 1.3.6`, `skopeo 1.18.0`, `umoci 0.4.7`, cgroup v2 `memory.max`/`cpu.max`, and rootless `uid=1000` -> container `uid=0`). Remaining items: overlayfs rootfs layering, `stdio.log` capture redirection, CNI/bridge networking, and wiring `docker_api.cee` / `daemon.cee` to `LinuxNativeBackend`.
+- **Linux native backend:** Verified end-to-end on bare-metal Debian 13 `x86_64` (`crun 1.21`, `runc 1.3.6`, `skopeo 1.18.0`, `umoci 0.4.7`, OverlayFS layering, `stdio.log` capture, CNI bridge + `portmap`, cgroup v2 limits, rootless `uid=1000` -> container `uid=0`, `docker` CLI over `ceedocker daemon`, and `ceedocker compose`). Remaining items: Dockerfile builds (`ceedocker build` / `POST /build`) and rootless user-mode networking (`slirp4netns`/`pasta`).
 - **Local `k8s` & `share`:** delegate to host tools (`kind`/`kubectl`, `cloudflared`/`ssh`) rather than bundling k3s or hosting a custom tunnel relay.
 
 ---

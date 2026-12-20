@@ -1,0 +1,361 @@
+// CNI networking support for LinuxNativeBackend.
+// Uses standard CNI plugins (`loopback`, `bridge` + `host-local` IPAM, optional `portmap`)
+// from /usr/lib/cni or /opt/cni/bin via `env` + stdin JSON (no shell interpolation).
+
+import json;
+
+public struct LinuxNetworkSpec {
+    public name: String;
+    public bridge: String;
+    public subnet: String;
+    public gateway: String;
+}
+
+public fn cniPluginsDir() -> String? {
+    let candidates = ["/usr/lib/cni", "/opt/cni/bin"];
+    for (dir in candidates) {
+        let br = joinPath(dir, "bridge");
+        if (fileExists(br.view())) {
+            return Some(String.from(dir)!);
+        }
+    }
+    return null;
+}
+
+/// Sanitize a network name into a valid Linux bridge interface name (<= 15 chars, IFNAMSIZ).
+public fn safeBridgeName(netName: StringView) -> String {
+    if (netName.length == 0 || netName == "bridge" || netName == "ceedocker0" || netName == "default") {
+        return String.from("ceedocker0")!;
+    }
+    var out = String.from("cd-")!;
+    for (ch in netName.bytes()) {
+        if (out.length >= 14) {
+            break;
+        }
+        if (ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9') {
+            let one = [ch];
+            out.append(StringView.fromUtf8(one[..]) ?? "")!;
+        } else if (ch >= 'A' && ch <= 'Z') {
+            let one = [ch + 32];
+            out.append(StringView.fromUtf8(one[..]) ?? "")!;
+        } else if (ch == '-' || ch == '_') {
+            out.append("-")!;
+        }
+    }
+    if (out.length <= 3) {
+        return String.from("cd-net")!;
+    }
+    return out;
+}
+
+public fn defaultLinuxNetworkSpec() -> LinuxNetworkSpec => LinuxNetworkSpec {
+    name: String.from("ceedocker0")!,
+    bridge: String.from("ceedocker0")!,
+    subnet: String.from("10.88.0.0/16")!,
+    gateway: String.from("10.88.0.1")!,
+};
+
+fn netSpecPath(paths: borrow LinuxNativePaths, name: StringView) -> String {
+    var fname = String.from(safeImageDirName(name))!;
+    if (!fname.view().endsWith(".json")) {
+        fname.append(".json")!;
+    }
+    return joinPath(paths.networksDir.view(), fname.view());
+}
+
+fn subnetOctetUsed(paths: borrow LinuxNativePaths, octet: u32) -> bool {
+    var needle = String.create();
+    needle.add().text("10.88.").number(octet as u64).text(".0/24").done()!;
+    let entries = match (Directory.entries(paths.networksDir.view())) {
+        Ok(e) => e,
+        Err(_) => { return false; }
+    };
+    for (ent in entries.view()) {
+        let name = bytesToString(ent.name.bytes());
+        let p = joinPath(paths.networksDir.view(), name.view());
+        match (readFileText(p.view())) {
+            Ok(txt) => {
+                if (txt.view().indexOf(needle.view()).isSome()) {
+                    return true;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    return false;
+}
+
+public fn createLinuxNetworkSpec(
+    paths: borrow LinuxNativePaths,
+    name: StringView,
+) -> Result<LinuxNetworkSpec, BackendError> {
+    paths.ensureDirs();
+    if (name == "host" || name == "none") {
+        return Err(BackendError.of(BackendErrorKind.InvalidInput, "Cannot create built-in network 'host' or 'none'"));
+    }
+    let path = netSpecPath(paths, name);
+    if (fileExists(path.view())) {
+        return Ok(loadLinuxNetworkSpec(paths, name));
+    }
+    var octet: u32 = 1;
+    while (octet < 250 && subnetOctetUsed(paths, octet)) {
+        octet += 1;
+    }
+    var subnet = String.create();
+    subnet.add().text("10.88.").number(octet as u64).text(".0/24").done()!;
+    var gateway = String.create();
+    gateway.add().text("10.88.").number(octet as u64).text(".1").done()!;
+    let spec = LinuxNetworkSpec {
+        name: String.from(name)!,
+        bridge: safeBridgeName(name),
+        subnet: subnet,
+        gateway: gateway,
+    };
+    var body = String.create();
+    body.append("{")!;
+    appendJsonKvString(mut body, "name", spec.name.view(), false);
+    appendJsonKvString(mut body, "bridge", spec.bridge.view(), true);
+    appendJsonKvString(mut body, "subnet", spec.subnet.view(), true);
+    appendJsonKvString(mut body, "gateway", spec.gateway.view(), true);
+    appendJsonKvString(mut body, "mode", "bridge", true);
+    body.append("}")!;
+    return match (writeFileText(path.view(), body.view())) {
+        Ok(_) => Ok(spec),
+        Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+    };
+}
+
+public fn loadLinuxNetworkSpec(paths: borrow LinuxNativePaths, rawName: StringView) -> LinuxNetworkSpec {
+    if (rawName.length == 0 || rawName == "bridge" || rawName == "default" || rawName == "ceedocker0") {
+        return defaultLinuxNetworkSpec();
+    }
+    let path = netSpecPath(paths, rawName);
+    let txt = match (readFileText(path.view())) {
+        Ok(s) => s,
+        Err(_) => { return defaultLinuxNetworkSpec(); }
+    };
+    let parsed = match (Json.parse(txt.view().bytes())) {
+        Ok(v) => v,
+        Err(_) => { return defaultLinuxNetworkSpec(); }
+    };
+    let nm = jsonStr(parsed, "name");
+    let br = jsonStr(parsed, "bridge");
+    let sn = jsonStr(parsed, "subnet");
+    let gw = jsonStr(parsed, "gateway");
+    if (sn.length == 0) {
+        return defaultLinuxNetworkSpec();
+    }
+    return LinuxNetworkSpec {
+        name: if (nm.length > 0) nm else String.from(rawName)!,
+        bridge: if (br.length > 0) br else safeBridgeName(rawName),
+        subnet: sn,
+        gateway: if (gw.length > 0) gw else String.from("10.88.0.1")!,
+    };
+}
+
+public fn removeLinuxNetworkSpec(paths: borrow LinuxNativePaths, name: StringView) {
+    let path = netSpecPath(paths, name);
+    let _ = File.remove(path.view());
+    // Also remove legacy non-.json file if present
+    let legacy = joinPath(paths.networksDir.view(), name);
+    let _ = File.remove(legacy.view());
+}
+
+fn cniBridgeConfigJson(spec: borrow LinuxNetworkSpec) -> String {
+    var out = String.create();
+    out.append("{\"cniVersion\":\"0.4.0\",")!;
+    appendJsonKvString(mut out, "name", spec.name.view(), false);
+    appendJsonKvString(mut out, "type", "bridge", true);
+    appendJsonKvString(mut out, "bridge", spec.bridge.view(), true);
+    appendJsonKvBool(mut out, "isGateway", true, true);
+    appendJsonKvBool(mut out, "ipMasq", true, true);
+    out.append(",\"ipam\":{\"type\":\"host-local\",")!;
+    appendJsonKvString(mut out, "subnet", spec.subnet.view(), false);
+    out.append(",\"routes\":[{\"dst\":\"0.0.0.0/0\"}]}}")!;
+    return out;
+}
+
+fn cniLoopbackConfigJson() -> String =>
+    String.from("{\"cniVersion\":\"0.4.0\",\"name\":\"lo\",\"type\":\"loopback\"}")!;
+
+fn cniPortmapConfigJson(
+    spec: borrow LinuxNetworkSpec,
+    ports: borrow Vector<PortMapping>,
+    prevResultJson: StringView,
+) -> String {
+    var out = String.create();
+    out.append("{\"cniVersion\":\"0.4.0\",")!;
+    appendJsonKvString(mut out, "name", spec.name.view(), false);
+    appendJsonKvString(mut out, "type", "portmap", true);
+    out.append(",\"capabilities\":{\"portMappings\":true}")!;
+    out.append(",\"snat\":true")!;
+    out.append(",\"runtimeConfig\":{\"portMappings\":[")!;
+    var wrote = false;
+    for (p in ports.view()) {
+        if (p.hostPort == 0 || p.containerPort == 0) {
+            continue;
+        }
+        if (wrote) {
+            out.append(",")!;
+        }
+        out.append("{\"hostPort\":")!;
+        out.add().number(p.hostPort as u64).text(",\"containerPort\":").number(p.containerPort as u64).done()!;
+        let proto = if (p.protocol.length > 0) p.protocol.view() else "tcp";
+        appendJsonKvString(mut out, "protocol", proto, true);
+        if (p.hostIp.length > 0) {
+            appendJsonKvString(mut out, "hostIP", p.hostIp.view(), true);
+        }
+        out.append("}")!;
+        wrote = true;
+    }
+    out.append("]}")!;
+    if (prevResultJson.length > 0) {
+        out.append(",\"prevResult\":")!;
+        out.append(prevResultJson)!;
+    }
+    out.append("}")!;
+    return out;
+}
+
+fn runCniPlugin(
+    cniDir: StringView,
+    plugin: StringView,
+    command: StringView,
+    containerId: StringView,
+    netns: StringView,
+    ifname: StringView,
+    configJson: StringView,
+) -> Result<String, BackendError> {
+    let bin = joinPath(cniDir, plugin);
+    if (!fileExists(bin.view())) {
+        return Err(BackendError.of(BackendErrorKind.NotInstalled, "CNI plugin not found"));
+    }
+    var eCmd = String.from("CNI_COMMAND=")!;
+    eCmd.append(command)!;
+    var eId = String.from("CNI_CONTAINERID=")!;
+    eId.append(containerId)!;
+    var eNs = String.from("CNI_NETNS=")!;
+    eNs.append(netns)!;
+    var eIf = String.from("CNI_IFNAME=")!;
+    eIf.append(ifname)!;
+    var ePath = String.from("CNI_PATH=")!;
+    ePath.append(cniDir)!;
+
+    var args = Vector<StringView>.create();
+    args.push(eCmd.view())!;
+    args.push(eId.view())!;
+    args.push(eNs.view())!;
+    args.push(eIf.view())!;
+    args.push(ePath.view())!;
+    args.push(bin.view())!;
+
+    let out = match (Process.capture("env", args, Some(configJson.bytes()))) {
+        Ok(o) => o,
+        Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+    };
+    let stdout = bytesToString(out.stdout.view());
+    let stderr = bytesToString(out.stderr.view());
+    if (out.status != 0) {
+        let detail = if (stdout.view().trim().length > 0) stdout.view().trim() else stderr.view().trim();
+        return Err(
+            BackendError.of(
+                BackendErrorKind.CommandFailed,
+                if (detail.length > 0) detail else "CNI plugin failed",
+            ),
+        );
+    }
+    return Ok(stdout);
+}
+
+fn parseCniResultIp(resultJson: StringView) -> String {
+    let parsed = match (Json.parse(resultJson.bytes())) {
+        Ok(v) => v,
+        Err(_) => { return String.create(); }
+    };
+    match (parsed.get("ips")) {
+        Some(ipsVal) => {
+            match (ipsVal.asArray()) {
+                Some(arr) => {
+                    if (arr.length > 0) {
+                        let addr = jsonStr(arr[0], "address");
+                        if (addr.length > 0) {
+                            return String.from(stripCidr(addr.view()))!;
+                        }
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    return String.create();
+}
+
+/// Set up loopback + CNI bridge (+ optional portmap) inside a container's network namespace.
+/// Returns the assigned container IPv4 address (empty if CNI skipped or unavailable).
+public fn cniSetupContainer(
+    paths: borrow LinuxNativePaths,
+    containerId: StringView,
+    netName: StringView,
+    netns: StringView,
+    ports: borrow Vector<PortMapping>,
+) -> Result<String, BackendError> {
+    if (netName == "host" || netName == "none") {
+        return Ok(String.create());
+    }
+    let cniDir = cniPluginsDir() ?? { return Ok(String.create()); };
+    let spec = loadLinuxNetworkSpec(paths, netName);
+
+    let loCfg = cniLoopbackConfigJson();
+    let _ = runCniPlugin(cniDir.view(), "loopback", "ADD", containerId, netns, "lo", loCfg.view())?;
+
+    let brCfg = cniBridgeConfigJson(spec);
+    let brResult = runCniPlugin(cniDir.view(), "bridge", "ADD", containerId, netns, "eth0", brCfg.view())?;
+    let ip = parseCniResultIp(brResult.view());
+
+    if (ports.length > 0) {
+        let pmBin = joinPath(cniDir.view(), "portmap");
+        if (fileExists(pmBin.view())) {
+            let pmCfg = cniPortmapConfigJson(spec, ports, brResult.view().trim());
+            let _ = runCniPlugin(cniDir.view(), "portmap", "ADD", containerId, netns, "eth0", pmCfg.view())?;
+        }
+    }
+    return Ok(ip);
+}
+
+/// Best-effort CNI teardown (releases IPAM lease & portmap iptables rules).
+public fn cniTeardownContainer(
+    paths: borrow LinuxNativePaths,
+    containerId: StringView,
+    netName: StringView,
+    netns: StringView,
+    ports: borrow Vector<PortMapping>,
+) {
+    if (netName == "host" || netName == "none" || netns.length == 0) {
+        return;
+    }
+    let cniDir = cniPluginsDir() ?? { return; };
+    let spec = loadLinuxNetworkSpec(paths, netName);
+    if (ports.length > 0) {
+        let pmCfg = cniPortmapConfigJson(spec, ports, "");
+        let _ = runCniPlugin(cniDir.view(), "portmap", "DEL", containerId, netns, "eth0", pmCfg.view());
+    }
+    let brCfg = cniBridgeConfigJson(spec);
+    let _ = runCniPlugin(cniDir.view(), "bridge", "DEL", containerId, netns, "eth0", brCfg.view());
+    let loCfg = cniLoopbackConfigJson();
+    let _ = runCniPlugin(cniDir.view(), "loopback", "DEL", containerId, netns, "lo", loCfg.view());
+}
+
+/// Persist a minimal /etc/resolv.conf into a rootfs if absent so bridge-networked containers can resolve DNS.
+public fn ensureContainerResolvConf(rootfs: StringView) {
+    let etcDir = joinPath(rootfs, "etc");
+    match (File.kind(etcDir.view())) {
+        Ok(Some(PathKind.Directory)) => {
+            let rcPath = joinPath(etcDir.view(), "resolv.conf");
+            if (!fileExists(rcPath.view())) {
+                let _ = writeFileText(rcPath.view(), "nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
+            }
+        }
+        _ => {}
+    }
+}

@@ -227,18 +227,18 @@ fn spawnExecProcess(
     isInteractive: bool,
     cmd: borrow Vector<String>,
 ) -> Result<ChildProcess, IoError> {
-    let backend = AppleContainerBackend.default();
+    let backend = ActiveBackend.configured();
     var args = Vector<StringView>.create();
     var opts = ChildOptions.inherit();
     opts.input = ChildStream.Piped;
     opts.output = ChildStream.Piped;
     opts.error = ChildStream.Piped;
 
-    if (isTty) {
+    if (isTty && !backend.isLinuxNative()) {
         // Wrap with macOS /usr/bin/script so Apple container allocates a real PTY.
         args.push("-q")!;
         args.push("/dev/null")!;
-        args.push(backend.binaryPath.view())!;
+        args.push(backend.binaryPath())!;
         args.push("exec")!;
         if (isInteractive) {
             args.push("-i")!;
@@ -252,14 +252,14 @@ fn spawnExecProcess(
     }
 
     args.push("exec")!;
-    if (isInteractive) {
+    if (!backend.isLinuxNative() && isInteractive) {
         args.push("-i")!;
     }
     args.push(containerId)!;
     for (c in cmd.view()) {
         args.push(c.view())!;
     }
-    return Process.spawn(backend.binaryPath.view(), args, opts);
+    return Process.spawn(backend.binaryPath(), args, opts);
 }
 
 fn pipeReaderWorker(output: ChildOutput, tx: Channel<Vector<u8>>) {
@@ -562,7 +562,7 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
     let isHead = req.method.view() == "HEAD";
     let emptyStdin = Vector<u8>.create();
     let resp = await Async.blocking(move () => {
-        let backend = AppleContainerBackend.default();
+        let backend = ActiveBackend.configured();
         return routeDockerApiBytes(backend, req.method.view(), req.target.view(), req.body.view(), emptyStdin.view());
     });
     let payload = resp.serialize(isHead);
