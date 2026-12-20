@@ -7,6 +7,8 @@ public struct OciOptions {
     public networkNamespace: bool;
     public hostUid: u32;
     public hostGid: u32;
+    public networkNsPath: String;
+    public userNsPath: String;
 
     public fn defaults(hostname: StringView) -> OciOptions => OciOptions {
         rootless: false,
@@ -14,6 +16,8 @@ public struct OciOptions {
         networkNamespace: true,
         hostUid: 1000,
         hostGid: 1000,
+        networkNsPath: String.create(),
+        userNsPath: String.create(),
     };
 }
 
@@ -207,13 +211,25 @@ public fn generateOciConfigJson(spec: borrow CreateSpec, opts: borrow OciOptions
     out.append(",{\"type\":\"uts\"}")!;
     out.append(",{\"type\":\"mount\"}")!;
     if (opts.networkNamespace) {
-        out.append(",{\"type\":\"network\"}")!;
+        if (opts.networkNsPath.length > 0) {
+            out.append(",{\"type\":\"network\",")!;
+            appendJsonKvString(mut out, "path", opts.networkNsPath.view(), false);
+            out.append("}")!;
+        } else {
+            out.append(",{\"type\":\"network\"}")!;
+        }
     }
     if (opts.rootless) {
-        out.append(",{\"type\":\"user\"}")!;
+        if (opts.userNsPath.length > 0) {
+            out.append(",{\"type\":\"user\",")!;
+            appendJsonKvString(mut out, "path", opts.userNsPath.view(), false);
+            out.append("}")!;
+        } else {
+            out.append(",{\"type\":\"user\"}")!;
+        }
     }
     out.append("]")!;
-    if (opts.rootless) {
+    if (opts.rootless && opts.userNsPath.length == 0) {
         out.add().text(",\"uidMappings\":[{\"containerID\":0,\"hostID\":").number(opts.hostUid as u64).text(
             ",\"size\":1}]",
         ).done()!;

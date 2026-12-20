@@ -1,0 +1,523 @@
+// Pure CeeSafe Dockerfile builder for LinuxNativeBackend (zero extra daemons).
+// Supports: FROM, WORKDIR, ENV, LABEL, COPY, ADD, RUN, EXPOSE, ENTRYPOINT, CMD.
+// Reuses LinuxNativeBackend's image store, OverlayFS/cp rootfs, and crun/runc execution.
+
+import json;
+
+public struct LinuxImageConfig {
+    public entrypoint: String;
+    public cmd: Vector<String>;
+    public env: Vector<String>;
+    public workdir: String;
+    public labels: Vector<LabelEntry>;
+}
+
+public fn linuxImageConfigPath(paths: borrow LinuxNativePaths, reference: StringView) -> String {
+    let safeName = safeImageDirName(reference);
+    let imgDir = joinPath(paths.imagesDir.view(), safeName.view());
+    return joinPath(imgDir.view(), "image.json");
+}
+
+public fn saveLinuxImageConfig(paths: borrow LinuxNativePaths, reference: StringView, cfg: borrow LinuxImageConfig) {
+    let path = linuxImageConfigPath(paths, reference);
+    var out = String.create();
+    out.append("{")!;
+    appendJsonKvString(mut out, "entrypoint", cfg.entrypoint.view(), false);
+    appendJsonKvString(mut out, "workdir", cfg.workdir.view(), true);
+    out.append(",\"cmd\":[")!;
+    for (i in 0..cfg.cmd.length) {
+        if (i > 0) {
+            out.append(",")!;
+        }
+        appendJsonString(mut out, cfg.cmd[i].view());
+    }
+    out.append("],\"env\":[")!;
+    for (i in 0..cfg.env.length) {
+        if (i > 0) {
+            out.append(",")!;
+        }
+        appendJsonString(mut out, cfg.env[i].view());
+    }
+    out.append("],\"labels\":{")!;
+    for (i in 0..cfg.labels.length) {
+        appendJsonKvString(mut out, cfg.labels[i].key.view(), cfg.labels[i].value.view(), i > 0);
+    }
+    out.append("}}")!;
+    let _ = writeFileText(path.view(), out.view());
+}
+
+public fn loadLinuxImageConfig(paths: borrow LinuxNativePaths, reference: StringView) -> LinuxImageConfig? {
+    let path = linuxImageConfigPath(paths, reference);
+    let raw = readFileText(path.view()).ok() ?? { return null; };
+    let parsed = Json.parse(raw.view().bytes()).ok() ?? { return null; };
+    var cmd = Vector<String>.create();
+    match (parsed.get("cmd")) {
+        Some(cv) => {
+            match (cv.asArray()) {
+                Some(arr) => {
+                    for (it in arr.view()) {
+                        cmd.push(String.from(it.asStr() ?? "")!)!;
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    var env = Vector<String>.create();
+    match (parsed.get("env")) {
+        Some(ev) => {
+            match (ev.asArray()) {
+                Some(arr) => {
+                    for (it in arr.view()) {
+                        env.push(String.from(it.asStr() ?? "")!)!;
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    var labels = Vector<LabelEntry>.create();
+    match (parsed.get("labels")) {
+        Some(lv) => {
+            match (lv.asObject()) {
+                Some(lo) => {
+                    for (mem in lo.members()) {
+                        labels.push(LabelEntry {
+                            key: String.from(mem.key.view())!,
+                            value: String.from(mem.value.asStr() ?? "")!,
+                        })!;
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+    return Some(LinuxImageConfig {
+        entrypoint: jsonStr(parsed, "entrypoint"),
+        cmd: cmd,
+        env: env,
+        workdir: jsonStr(parsed, "workdir"),
+        labels: labels,
+    });
+}
+
+fn parseDockerfileLines(raw: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
+    var pending = String.create();
+    for (rawLine in raw.split("\n")) {
+        let trimmed = rawLine.trim();
+        if (pending.length == 0 && (trimmed.length == 0 || trimmed.startsWith("#"))) {
+            continue;
+        }
+        if (trimmed.endsWith("\\")) {
+            let chunk = trimmed[..trimmed.length - 1].trim();
+            if (pending.length > 0 && chunk.length > 0) {
+                pending.append(" ")!;
+            }
+            pending.append(chunk)!;
+        } else {
+            if (pending.length > 0 && trimmed.length > 0) {
+                pending.append(" ")!;
+            }
+            pending.append(trimmed)!;
+            if (pending.view().trim().length > 0) {
+                out.push(String.from(pending.view().trim())!)!;
+            }
+            pending = String.create();
+        }
+    }
+    if (pending.view().trim().length > 0) {
+        out.push(String.from(pending.view().trim())!)!;
+    }
+    return out;
+}
+
+fn splitInstruction(line: StringView) -> (String, StringView) {
+    var spaceIdx: usize = line.length;
+    let bytes = line.bytes();
+    for (i in 0..bytes.length) {
+        if (bytes[i] == ' ' || bytes[i] == '\t') {
+            spaceIdx = i;
+            break;
+        }
+    }
+    let kwRaw = line[..spaceIdx];
+    var upper = Vector<u8>.create();
+    for (b in kwRaw.bytes()) {
+        if (b >= 'a' && b <= 'z') {
+            upper.push(b - 32)!;
+        } else {
+            upper.push(b)!;
+        }
+    }
+    let kw = bytesToString(upper.view());
+    let rest = if (spaceIdx < line.length) line[spaceIdx..].trim() else "";
+    return (kw, rest);
+}
+
+fn parseCmdOrEntrypoint(rest: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
+    let trimmed = rest.trim();
+    if (trimmed.startsWith("[")) {
+        match (Json.parse(trimmed.bytes())) {
+            Ok(v) => {
+                match (v.asArray()) {
+                    Some(arr) => {
+                        for (it in arr.view()) {
+                            out.push(String.from(it.asStr() ?? "")!)!;
+                        }
+                        return out;
+                    }
+                    null => {}
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    out.push(String.from("/bin/sh")!)!;
+    out.push(String.from("-c")!)!;
+    out.push(String.from(trimmed)!)!;
+    return out;
+}
+
+fn stripOuterQuotes(s: StringView) -> StringView {
+    if (s.length >= 2 && (s[0] == '"' && s[s.length - 1] == '"' || s[0] == '\'' && s[s.length - 1] == '\'')) {
+        return s[1..s.length - 1];
+    }
+    return s;
+}
+
+fn parseKeyValue(rest: StringView) -> LabelEntry? {
+    let trimmed = rest.trim();
+    if (trimmed.length == 0) {
+        return null;
+    }
+    match (trimmed.indexOf("=")) {
+        Some(eq) => {
+            let k = trimmed[..eq].trim();
+            let v = stripOuterQuotes(trimmed[eq + 1..].trim());
+            return Some(LabelEntry { key: String.from(k)!, value: String.from(v)! });
+        }
+        null => {
+            match (trimmed.indexOf(" ")) {
+                Some(sp) => {
+                    let k = trimmed[..sp].trim();
+                    let v = stripOuterQuotes(trimmed[sp + 1..].trim());
+                    return Some(LabelEntry { key: String.from(k)!, value: String.from(v)! });
+                }
+                null => { return null; }
+            }
+        }
+    }
+}
+
+fn parseTwoTokens(rest: StringView) -> (StringView, StringView) {
+    let trimmed = rest.trim();
+    let bytes = trimmed.bytes();
+    var sp: usize = trimmed.length;
+    for (i in 0..bytes.length) {
+        if (bytes[i] == ' ' || bytes[i] == '\t') {
+            sp = i;
+            break;
+        }
+    }
+    let first = trimmed[..sp].trim();
+    let second = if (sp < trimmed.length) trimmed[sp..].trim() else "";
+    return (first, second);
+}
+
+/// Build an image from a Dockerfile inside `contextDir` using `crun`/`runc`.
+/// Returns build log output and registers the image in `~/.ceedocker/linux/images/index.tsv`.
+public fn buildLinuxImageFromDockerfile(
+    backend: borrow LinuxNativeBackend,
+    tag: StringView,
+    dockerfilePath: StringView,
+    contextDir: StringView,
+    streamOutput: bool,
+) -> Result<String, BackendError> {
+    let dfText = match (readFileText(dockerfilePath)) {
+        Ok(s) => s,
+        Err(e) => { return Err(BackendError.of(BackendErrorKind.NotFound, e.message())); }
+    };
+    let lines = parseDockerfileLines(dfText.view());
+    if (lines.length == 0) {
+        return Err(BackendError.of(BackendErrorKind.InvalidInput, "Dockerfile is empty"));
+    }
+
+    var finalTag = String.from(tag)!;
+    if (finalTag.length == 0) {
+        finalTag.add().text("ceedocker-local:").number(Clock.monotonicNanos()).done()!;
+    }
+
+    backend.paths.ensureDirs();
+    let nanos = Clock.monotonicNanos();
+    var workRoot = String.create();
+    workRoot.add().text("/tmp/ceedocker-build-").number(nanos).done()!;
+    let bundleDir = joinPath(workRoot.view(), "bundle");
+    let buildRootfs = joinPath(bundleDir.view(), "rootfs");
+    ensureDir(workRoot.view());
+    ensureDir(bundleDir.view());
+    ensureDir(buildRootfs.view());
+
+    var logOut = String.create();
+    var cfg = LinuxImageConfig {
+        entrypoint: String.create(),
+        cmd: Vector<String>.create(),
+        env: Vector<String>.create(),
+        workdir: String.create(),
+        labels: Vector<LabelEntry>.create(),
+    };
+    var hasBase = false;
+    var step: u64 = 0;
+
+    for (line in lines.view()) {
+        step += 1;
+        let (kw, rest) = splitInstruction(line.view());
+        var hdr = String.create();
+        hdr.add().text("Step ").number(step).text(" : ").text(line.view()).text("\n").done()!;
+        logOut.append(hdr.view())!;
+        if (streamOutput) {
+            Console.write(hdr.view());
+        }
+
+        if (kw == "FROM") {
+            let (baseImg, _) = parseTwoTokens(rest);
+            if (baseImg.length == 0) {
+                let _ = cleanupDir(workRoot.view());
+                return Err(BackendError.of(BackendErrorKind.InvalidInput, "FROM missing image reference"));
+            }
+            if (baseImg != "scratch") {
+                var imgRootfsOpt = backend.lookupImageRootfs(baseImg);
+                if (imgRootfsOpt.isNull()) {
+                    var msg = String.create();
+                    msg.add().text("Pulling base image ").text(baseImg).text("...\n").done()!;
+                    logOut.append(msg.view())!;
+                    if (streamOutput) {
+                        Console.write(msg.view());
+                    }
+                    let _ = match (backend.pullImage(baseImg)) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let _ = cleanupDir(workRoot.view());
+                            return Err(e);
+                        }
+                    };
+                    imgRootfsOpt = backend.lookupImageRootfs(baseImg);
+                }
+                let baseRootfs = imgRootfsOpt ?? {
+                    let _ = cleanupDir(workRoot.view());
+                    return Err(BackendError.of(BackendErrorKind.NotFound, "Base image rootfs not found after pull"));
+                };
+                match (copyDirContents(baseRootfs.view(), buildRootfs.view())) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = cleanupDir(workRoot.view());
+                        return Err(e);
+                    }
+                }
+                // Inherit base image metadata if present.
+                match (loadLinuxImageConfig(backend.paths, baseImg)) {
+                    Some(baseCfg) => { cfg = baseCfg; }
+                    null => {}
+                }
+            }
+            hasBase = true;
+        } else if (!hasBase) {
+            let _ = cleanupDir(workRoot.view());
+            return Err(BackendError.of(BackendErrorKind.InvalidInput, "Dockerfile must begin with FROM"));
+        } else if (kw == "WORKDIR") {
+            let wd = stripOuterQuotes(rest);
+            if (wd.length > 0) {
+                cfg.workdir = String.from(wd)!;
+                let relWd = if (wd[0] == '/') wd[1..] else wd;
+                let hostWd = joinPath(buildRootfs.view(), relWd);
+                ensureDir(hostWd.view());
+            }
+        } else if (kw == "ENV") {
+            match (parseKeyValue(rest)) {
+                Some(kv) => {
+                    var entry = String.create();
+                    entry.append(kv.key.view())!;
+                    entry.append("=")!;
+                    entry.append(kv.value.view())!;
+                    cfg.env.push(entry)!;
+                }
+                null => {}
+            }
+        } else if (kw == "LABEL") {
+            match (parseKeyValue(rest)) {
+                Some(kv) => { cfg.labels.push(kv)!; }
+                null => {}
+            }
+        } else if (kw == "COPY" || kw == "ADD") {
+            let (srcRel, dstRaw) = parseTwoTokens(rest);
+            if (srcRel.length == 0 || dstRaw.length == 0) {
+                let _ = cleanupDir(workRoot.view());
+                return Err(BackendError.of(BackendErrorKind.InvalidInput, "COPY/ADD requires <src> <dst>"));
+            }
+            let srcPath = joinPath(contextDir, srcRel);
+            var dstOwned = String.create();
+            if (dstRaw == "." || dstRaw == "./") {
+                dstOwned = String.from(if (cfg.workdir.length > 0) cfg.workdir.view() else "/")!;
+            } else if (dstRaw[0] != '/' && cfg.workdir.length > 0) {
+                dstOwned = joinPath(cfg.workdir.view(), dstRaw);
+            } else {
+                dstOwned = String.from(dstRaw)!;
+            }
+            let dstRel = dstOwned.view();
+            let dstSub = if (dstRel.length > 0 && dstRel[0] == '/') dstRel[1..] else dstRel;
+            let dstPath = joinPath(buildRootfs.view(), dstSub);
+            if (dstRaw.endsWith("/") || dstRaw == ".") {
+                ensureDir(dstPath.view());
+            } else {
+                let parent = dirNameOf(dstPath.view());
+                ensureDir(parent);
+            }
+            var cpArgs = Vector<StringView>.create();
+            cpArgs.push("-a")!;
+            cpArgs.push(srcPath.view())!;
+            cpArgs.push(dstPath.view())!;
+            match (Process.capture("cp", cpArgs, null)) {
+                Ok(o) => {
+                    if (o.status != 0) {
+                        let _ = cleanupDir(workRoot.view());
+                        return Err(
+                            BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
+                        );
+                    }
+                }
+                Err(e) => {
+                    let _ = cleanupDir(workRoot.view());
+                    return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+                }
+            }
+        } else if (kw == "RUN") {
+            if (!backend.rootless) {
+                ensureContainerResolvConf(buildRootfs.view());
+            }
+            var runSpec = CreateSpec.empty(finalTag.view());
+            runSpec.workdir = String.from(cfg.workdir.view())!;
+            for (e in cfg.env.view()) {
+                runSpec.env.push(String.from(e.view())!)!;
+            }
+            runSpec.args.push(String.from("/bin/sh")!)!;
+            runSpec.args.push(String.from("-c")!)!;
+            runSpec.args.push(String.from(rest)!)!;
+            let opts = OciOptions {
+                rootless: backend.rootless,
+                hostname: String.from("build")!,
+                networkNamespace: false,
+                hostUid: if (backend.rootless) currentHostId("-u") else 0,
+                hostGid: if (backend.rootless) currentHostId("-g") else 0,
+                networkNsPath: String.create(),
+                userNsPath: String.create(),
+            };
+            let ociJson = generateOciConfigJson(runSpec, opts);
+            let cfgPath = joinPath(bundleDir.view(), "config.json");
+            let _ = writeFileText(cfgPath.view(), ociJson.view());
+
+            var runId = String.create();
+            runId.add().text("ceedocker-build-").number(Clock.monotonicNanos()).done()!;
+            var rArgs = Vector<StringView>.create();
+            rArgs.push("run")!;
+            rArgs.push("--bundle")!;
+            rArgs.push(bundleDir.view())!;
+            rArgs.push(runId.view())!;
+            let res = backend.execRuntime(rArgs)?;
+            let outTxt = bytesToString(res.stdout.view());
+            let errTxt = bytesToString(res.stderr.view());
+            if (outTxt.length > 0) {
+                logOut.append(outTxt.view())!;
+                if (streamOutput) {
+                    Console.write(outTxt.view());
+                }
+            }
+            if (errTxt.length > 0) {
+                logOut.append(errTxt.view())!;
+                if (streamOutput) {
+                    Console.writeError(errTxt.view());
+                }
+            }
+            if (res.status != 0) {
+                let _ = cleanupDir(workRoot.view());
+                return Err(
+                    BackendError.of(
+                        BackendErrorKind.CommandFailed,
+                        if (errTxt.view().trim().length > 0) errTxt.view().trim() else "RUN instruction failed",
+                    ),
+                );
+            }
+        } else if (kw == "CMD") {
+            cfg.cmd = parseCmdOrEntrypoint(rest);
+        } else if (kw == "ENTRYPOINT") {
+            let parts = parseCmdOrEntrypoint(rest);
+            if (parts.length > 0) {
+                cfg.entrypoint = String.from(parts[0].view())!;
+                if (parts.length > 1) {
+                    var restArgs = Vector<String>.create();
+                    for (i in 1..parts.length) {
+                        restArgs.push(String.from(parts[i].view())!)!;
+                    }
+                    cfg.cmd = restArgs;
+                }
+            }
+        }
+        // EXPOSE / ARG / USER / VOLUME are accepted as no-ops in this minimal builder.
+    }
+
+    // Install resulting rootfs into ~/.ceedocker/linux/images/<safeTag>/rootfs
+    let safeName = safeImageDirName(finalTag.view());
+    let imgDir = joinPath(backend.paths.imagesDir.view(), safeName.view());
+    let finalRootfs = joinPath(imgDir.view(), "rootfs");
+    let _ = cleanupDir(finalRootfs.view());
+    ensureDir(imgDir.view());
+    ensureDir(finalRootfs.view());
+    match (copyDirContents(buildRootfs.view(), finalRootfs.view())) {
+        Ok(_) => {}
+        Err(e) => {
+            let _ = cleanupDir(workRoot.view());
+            return Err(e);
+        }
+    }
+    saveLinuxImageConfig(backend.paths, finalTag.view(), cfg);
+    backend.recordImage(finalTag.view(), "local-build", 0, finalRootfs.view());
+    let _ = cleanupDir(workRoot.view());
+
+    var doneLine = String.create();
+    doneLine.add().text("Successfully built ").text(finalTag.view()).text("\n").done()!;
+    logOut.append(doneLine.view())!;
+    if (streamOutput) {
+        Console.write(doneLine.view());
+    }
+    return Ok(logOut);
+}
+
+fn copyDirContents(srcDir: StringView, dstDir: StringView) -> Result<void, BackendError> {
+    var cpArgs = Vector<StringView>.create();
+    cpArgs.push("-a")!;
+    var srcGlob = String.from(srcDir)!;
+    srcGlob.append("/.")!;
+    cpArgs.push(srcGlob.view())!;
+    cpArgs.push(dstDir)!;
+    return match (Process.capture("cp", cpArgs, null)) {
+        Ok(o) => {
+            if (o.status != 0) {
+                Err(BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()))
+            } else {
+                Ok()
+            }
+        }
+        Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+    };
+}
+
+fn cleanupDir(path: StringView) -> Result<void, BackendError> {
+    var args = Vector<StringView>.create();
+    args.push("-rf")!;
+    args.push(path)!;
+    let _ = Process.capture("rm", args, null);
+    return Ok();
+}

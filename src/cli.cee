@@ -827,6 +827,16 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         let active = ActiveBackend.configured();
         return cmdCompose(active);
     }
+    if (command == "build") {
+        var bArgs = Vector<StringView>.create();
+        for (i in 2..Process.argumentCount()) {
+            bArgs.push(Process.argument(i) ?? "")!;
+        }
+        return match (backend.buildImageStreaming(bArgs)) {
+            Ok(code) => code,
+            Err(e) => dieBackend(e),
+        };
+    }
     if (command == "domains") {
         let active = ActiveBackend.configured();
         return cmdDomains(active);
@@ -870,6 +880,8 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         let hasUmoci = findOnPath("umoci").isSome();
         let cniDirOpt = cniPluginsDir();
         let hasCni = cniDirOpt.isSome();
+        let rlNetOpt = rootlessNetTool();
+        let hasRlNet = rlNetOpt.isSome();
         let fsTxt = readFileText("/proc/filesystems").ok() ?? String.create();
         let hasOverlay = fsTxt.view().indexOf("overlay").isSome();
         let daemonUp = daemonIsListening(CeeDockerPaths.default().socketPath.view());
@@ -883,6 +895,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             appendJsonKvBool(mut out, "skopeoInstalled", hasSkopeo, true);
             appendJsonKvBool(mut out, "umociInstalled", hasUmoci, true);
             appendJsonKvBool(mut out, "cniInstalled", hasCni, true);
+            appendJsonKvBool(mut out, "rootlessNetInstalled", hasRlNet, true);
             appendJsonKvBool(mut out, "overlaySupported", hasOverlay, true);
             appendJsonKvBool(mut out, "dockerSocketListening", daemonUp, true);
             appendJsonKvString(mut out, "dataRoot", st.dataRoot.view(), true);
@@ -894,6 +907,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         let sMark = if (hasSkopeo) "OK" else "!";
         let uMark = if (hasUmoci) "OK" else "!";
         let cMark = if (hasCni) "OK" else "!";
+        let rlMark = if (hasRlNet) "OK" else "!";
         let oMark = if (hasOverlay && !backend.rootless) "OK" else "!";
         let dMark = if (daemonUp) "OK" else "!";
         let modeStr = if (backend.rootless) "rootless" else "root";
@@ -905,6 +919,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         Console.writeLine($"  [{sMark}] skopeo (registry image pull)");
         Console.writeLine($"  [{uMark}] umoci (OCI image unpack)");
         Console.writeLine($"  [{cMark}] CNI plugins (bridge/host-local/loopback/portmap)");
+        Console.writeLine($"  [{rlMark}] Rootless net (pasta/slirp4netns)");
         Console.writeLine($"  [{oMark}] OverlayFS layering (rootful only; falls back to cp -a)");
         Console.writeLine($"  [{dMark}] CeeDocker API socket");
         Console.writeLine($"  Data root: {st.dataRoot}");
@@ -1215,6 +1230,16 @@ public fn dispatchCli(command: StringView) -> i32 {
     if (command == "compose") {
         let active = ActiveBackend.configured();
         return cmdCompose(active);
+    }
+    if (command == "build") {
+        var bArgs = Vector<StringView>.create();
+        for (i in 2..Process.argumentCount()) {
+            bArgs.push(Process.argument(i) ?? "")!;
+        }
+        return match (backend.buildImageStreaming(bArgs)) {
+            Ok(code) => code,
+            Err(e) => dieBackend(e),
+        };
     }
     if (command == "domains") {
         let active = ActiveBackend.configured();

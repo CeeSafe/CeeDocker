@@ -246,7 +246,7 @@ public struct LinuxNativeBackend {
         };
     }
 
-    fn execRuntime(borrow this, args: borrow Vector<StringView>) -> Result<ProcessOutput, BackendError> {
+    public fn execRuntime(borrow this, args: borrow Vector<StringView>) -> Result<ProcessOutput, BackendError> {
         return match (Process.capture(this.runtimePath.view(), args, null)) {
             Ok(out) => Ok(out),
             Err(IoError.NotFound) => Err(
@@ -275,7 +275,7 @@ public struct LinuxNativeBackend {
         return Ok(stdout);
     }
 
-    fn lookupImageRootfs(borrow this, reference: StringView) -> String? {
+    public fn lookupImageRootfs(borrow this, reference: StringView) -> String? {
         let content = readFileText(this.paths.imagesIndex.view()).ok() ?? { return null; };
         for (rawLine in content.view().split("\n")) {
             let line = rawLine.trim();
@@ -300,7 +300,7 @@ public struct LinuxNativeBackend {
         return null;
     }
 
-    fn recordImage(borrow this, reference: StringView, digest: StringView, sizeBytes: u64, rootfs: StringView) {
+    public fn recordImage(borrow this, reference: StringView, digest: StringView, sizeBytes: u64, rootfs: StringView) {
         this.paths.ensureDirs();
         var out = String.create();
         match (readFileText(this.paths.imagesIndex.view())) {
@@ -621,13 +621,30 @@ public struct LinuxNativeBackend {
         return Ok();
     }
 
-    public fn buildImageStreaming(borrow this, buildArgs: borrow Vector<StringView>) -> Result<i32, BackendError> =>
-        Err(
-            BackendError.of(
-                BackendErrorKind.Unsupported,
-                "Dockerfile image builds on linux-native are not yet implemented; use a pre-built image or local rootfs tarball",
-            ),
-        );
+    public fn buildImageStreaming(borrow this, buildArgs: borrow Vector<StringView>) -> Result<i32, BackendError> {
+        var tag = String.create();
+        var dockerfile = String.create();
+        var ctx = String.from(".")!;
+        var i: usize = 0;
+        while (i < buildArgs.length) {
+            let a = buildArgs[i];
+            if ((a == "-t" || a == "--tag") && i + 1 < buildArgs.length) {
+                tag = String.from(buildArgs[i + 1])!;
+                i += 2;
+            } else if ((a == "-f" || a == "--file") && i + 1 < buildArgs.length) {
+                dockerfile = String.from(buildArgs[i + 1])!;
+                i += 2;
+            } else if (a.startsWith("-")) {
+                i += 1;
+            } else {
+                ctx = String.from(a)!;
+                i += 1;
+            }
+        }
+        let dfPath = if (dockerfile.length > 0) dockerfile else joinPath(ctx.view(), "Dockerfile");
+        let _ = buildLinuxImageFromDockerfile(this, tag.view(), dfPath.view(), ctx.view(), true)?;
+        return Ok(0);
+    }
 
     public fn prepareBundle(borrow this, id: StringView, spec: borrow CreateSpec) -> Result<String, BackendError> {
         this.paths.ensureDirs();
@@ -672,10 +689,95 @@ public struct LinuxNativeBackend {
         }
 
         let netName = if (spec.network.length > 0) spec.network.view()
-            else if (this.rootless) "none" else "ceedocker0";
+            else if (this.rootless) {
+                if (rootlessNetTool().isSome()) "slirp" else "none"
+            } else "ceedocker0";
         let useNetNs = netName != "host";
         if (useNetNs && netName != "none") {
             ensureContainerResolvConf(rootfsDst.view());
+        }
+
+        // Apply built-image metadata defaults (entrypoint/cmd/env/workdir/labels) if present.
+        var effSpec = CreateSpec.empty(spec.image.view());
+        effSpec.name = String.from(spec.name.view())!;
+        effSpec.entrypoint = String.from(spec.entrypoint.view())!;
+        effSpec.workdir = String.from(spec.workdir.view())!;
+        effSpec.network = String.from(netName)!;
+        effSpec.platform = String.from(spec.platform.view())!;
+        effSpec.cpus = spec.cpus;
+        effSpec.memoryBytes = spec.memoryBytes;
+        effSpec.tty = spec.tty;
+        effSpec.interactive = spec.interactive;
+        effSpec.removeAfter = spec.removeAfter;
+        effSpec.detach = spec.detach;
+        for (a in spec.args.view()) {
+            effSpec.args.push(String.from(a.view())!)!;
+        }
+        for (e in spec.env.view()) {
+            effSpec.env.push(String.from(e.view())!)!;
+        }
+        for (p in spec.ports.view()) {
+            effSpec.ports.push(PortMapping {
+                hostIp: String.from(p.hostIp.view())!,
+                hostPort: p.hostPort,
+                containerPort: p.containerPort,
+                protocol: String.from(p.protocol.view())!,
+            })!;
+        }
+        for (m in spec.mounts.view()) {
+            effSpec.mounts.push(MountInfo {
+                source: String.from(m.source.view())!,
+                destination: String.from(m.destination.view())!,
+                mountType: String.from(m.mountType.view())!,
+                readOnly: m.readOnly,
+            })!;
+        }
+        for (l in spec.labels.view()) {
+            effSpec.labels.push(LabelEntry {
+                key: String.from(l.key.view())!,
+                value: String.from(l.value.view())!,
+            })!;
+        }
+        match (loadLinuxImageConfig(this.paths, spec.image.view())) {
+            Some(imgCfg) => {
+                if (effSpec.entrypoint.length == 0 && imgCfg.entrypoint.length > 0) {
+                    effSpec.entrypoint = imgCfg.entrypoint;
+                }
+                if (effSpec.args.length == 0 && imgCfg.cmd.length > 0) {
+                    for (c in imgCfg.cmd.view()) {
+                        effSpec.args.push(String.from(c.view())!)!;
+                    }
+                }
+                if (effSpec.workdir.length == 0 && imgCfg.workdir.length > 0) {
+                    effSpec.workdir = imgCfg.workdir;
+                }
+                for (ie in imgCfg.env.view()) {
+                    effSpec.env.push(String.from(ie.view())!)!;
+                }
+                for (il in imgCfg.labels.view()) {
+                    effSpec.labels.push(LabelEntry {
+                        key: String.from(il.key.view())!,
+                        value: String.from(il.value.view())!,
+                    })!;
+                }
+            }
+            null => {}
+        }
+
+        var rlIp = String.create();
+        var rlNetNs = String.create();
+        var rlUserNs = String.create();
+        if (this.rootless && netName != "host" && netName != "none" && rootlessNetTool().isSome()) {
+            match (setupRootlessNet(cdir.view(), spec.ports)) {
+                Ok(st) => {
+                    rlIp = st.ip;
+                    rlNetNs = st.netNsPath;
+                    rlUserNs = st.userNsPath;
+                }
+                Err(e) => {
+                    Console.writeErrorLine($"ceedocker: rootless net warning: {e.message}");
+                }
+            }
         }
 
         let opts = OciOptions {
@@ -684,14 +786,16 @@ public struct LinuxNativeBackend {
             networkNamespace: useNetNs,
             hostUid: if (this.rootless) currentHostId("-u") else 0,
             hostGid: if (this.rootless) currentHostId("-g") else 0,
+            networkNsPath: rlNetNs,
+            userNsPath: rlUserNs,
         };
-        let configJson = generateOciConfigJson(spec, opts);
+        let configJson = generateOciConfigJson(effSpec, opts);
         let cfgPath = this.paths.configJsonPath(id);
         match (writeFileText(cfgPath.view(), configJson.view())) {
             Ok(_) => {}
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
         }
-        this.writeMetaJson(id, spec, netName, "", "");
+        this.writeMetaJson(id, spec, netName, rlIp.view(), "");
         recordContainerCreated(id);
         return Ok(bdir);
     }
@@ -892,21 +996,35 @@ impl RuntimeBackend for LinuxNativeBackend {
                     let detail = if (logErr.view().trim().length > 0) logErr.view().trim()
                         else "OCI runtime create failed";
                     this.unmountOverlayIfActive(cid.view());
+                    if (this.rootless) {
+                        teardownRootlessNet(this.paths.containerDir(cid.view()).view(), 0);
+                    }
                     return Err(BackendError.of(BackendErrorKind.CommandFailed, detail));
                 }
             }
             Err(e) => {
                 this.unmountOverlayIfActive(cid.view());
+                if (this.rootless) {
+                    teardownRootlessNet(this.paths.containerDir(cid.view()).view(), 0);
+                }
                 return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
             }
         }
 
-        // Attach CNI networking when rootful and not host/none.
+        // Attach CNI networking when rootful and not host/none (rootless pasta/slirp4netns was set up in prepareBundle).
         let netName = if (spec.network.length > 0) spec.network.view()
-            else if (this.rootless) "none" else "ceedocker0";
+            else if (this.rootless) {
+                if (rootlessNetTool().isSome()) "slirp" else "none"
+            } else "ceedocker0";
         var ipAddr = String.create();
         var netns = String.create();
-        if (!this.rootless && netName != "host" && netName != "none") {
+        if (this.rootless) {
+            let meta = readFileText(this.paths.metaJsonPath(cid.view()).view()).ok() ?? String.create();
+            match (Json.parse(meta.view().bytes())) {
+                Ok(parsed) => { ipAddr = jsonStr(parsed, "ipAddress"); }
+                Err(_) => {}
+            }
+        } else if (netName != "host" && netName != "none") {
             let pid = this.containerPid(cid.view());
             if (pid > 0) {
                 netns.add().text("/proc/").number(pid).text("/ns/net").done()!;
@@ -960,7 +1078,9 @@ impl RuntimeBackend for LinuxNativeBackend {
             }
             Err(_) => {}
         }
-        if (!this.rootless && netns.length > 0) {
+        if (this.rootless) {
+            teardownRootlessNet(this.paths.containerDir(id).view(), 0);
+        } else if (netns.length > 0) {
             cniTeardownContainer(this.paths, id, netName.view(), netns.view(), ports);
         }
         var args = Vector<StringView>.create();

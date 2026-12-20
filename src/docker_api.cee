@@ -884,12 +884,31 @@ fn handleDockerBuild(backend: borrow ActiveBackend, query: StringView, tarBytes:
     bArgs.push(dfPath.view())!;
     bArgs.push(workDir.view())!;
     if (backend.isLinuxNative()) {
-        return HttpResponse.error(
-            BackendError.of(
-                BackendErrorKind.Unsupported,
-                "POST /build is not yet implemented on linux-native",
-            ),
-        );
+        let res = buildLinuxImageFromDockerfile(backend.linux, tag.view(), dfPath.view(), workDir.view(), false);
+        var rmArgs = Vector<StringView>.create();
+        rmArgs.push("-rf")!;
+        rmArgs.push(workDir.view())!;
+        let _ = Process.capture("rm", rmArgs, null);
+        return match (res) {
+            Ok(logText) => {
+                var body = String.create();
+                for (ln in logText.view().split("\n")) {
+                    if (ln.trim().length > 0) {
+                        body.append("{\"stream\":")!;
+                        appendJsonString(mut body, ln);
+                        body.append("}\n")!;
+                    }
+                }
+                HttpResponse.json(200, "OK", body)
+            }
+            Err(e) => {
+                var body = String.create();
+                body.append("{\"error\":")!;
+                appendJsonString(mut body, e.message.view());
+                body.append("}\n")!;
+                HttpResponse.json(500, "Internal Server Error", body)
+            }
+        };
     }
     let out = match (Process.capture(backend.binaryPath(), bArgs, null)) {
         Ok(o) => o,

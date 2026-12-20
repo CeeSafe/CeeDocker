@@ -359,3 +359,225 @@ public fn ensureContainerResolvConf(rootfs: StringView) {
         _ => {}
     }
 }
+
+/// Detect rootless user-mode networking helper (`pasta` preferred, `slirp4netns` fallback).
+public fn rootlessNetTool() -> String? {
+    match (findOnPath("pasta")) {
+        Some(p) => { return Some(p); }
+        null => {}
+    }
+    return findOnPath("slirp4netns");
+}
+
+fn configureSlirpHostFwd(sockPath: StringView, ports: borrow Vector<PortMapping>) {
+    if (ports.length == 0) {
+        return;
+    }
+    for (p in ports.view()) {
+        if (p.hostPort == 0 || p.containerPort == 0) {
+            continue;
+        }
+        let proto = if (p.protocol.length > 0) p.protocol.view() else "tcp";
+        var payload = String.create();
+        payload.append("{\"execute\":\"add_hostfwd\",\"arguments\":{")!;
+        appendJsonKvString(mut payload, "proto", proto, false);
+        appendJsonKvString(mut payload, "host_addr", "0.0.0.0", true);
+        appendJsonKvU64(mut payload, "host_port", p.hostPort as u64, true);
+        appendJsonKvString(mut payload, "guest_addr", "10.0.2.100", true);
+        appendJsonKvU64(mut payload, "guest_port", p.containerPort as u64, true);
+        payload.append("}}")!;
+        var pyArgs = Vector<StringView>.create();
+        pyArgs.push("-c")!;
+        pyArgs.push(
+            "import socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect(sys.argv[1]); s.sendall(sys.argv[2].encode()); s.recv(4096); s.close()",
+        )!;
+        pyArgs.push(sockPath)!;
+        pyArgs.push(payload.view())!;
+        let _ = Process.capture("python3", pyArgs, null);
+    }
+}
+
+public struct RootlessNetState {
+    public ip: String;
+    public netNsPath: String;
+    public userNsPath: String;
+    public holderPid: u64;
+    public helperPid: u64;
+}
+
+/// Set up rootless user-mode networking (`pasta` or `slirp4netns`) via a persistent `unshare -Urn` holder
+/// so `/proc/<holderPid>/ns/{net,user}` remain readable by the same non-root user.
+public fn setupRootlessNet(
+    cdir: StringView,
+    ports: borrow Vector<PortMapping>,
+) -> Result<RootlessNetState, BackendError> {
+    let tool = rootlessNetTool() ?? {
+        return Ok(RootlessNetState {
+            ip: String.create(),
+            netNsPath: String.create(),
+            userNsPath: String.create(),
+            holderPid: 0,
+            helperPid: 0,
+        });
+    };
+    let toolName = baseNameOf(tool.view());
+    let holderPidFile = joinPath(cdir, "holder.pid");
+    let pidFile = joinPath(cdir, "net.pid");
+    let logFile = joinPath(cdir, "net.log");
+    let _ = File.remove(holderPidFile.view());
+
+    // 1. Spawn persistent unshare -Urn holder process owned by current non-root user.
+    var hArgs = Vector<StringView>.create();
+    hArgs.push("-c")!;
+    hArgs.push("unshare -Urn sh -c 'echo $$ >\"$1\"; exec sleep 86400' _ \"$1\" </dev/null >/dev/null 2>&1 &")!;
+    hArgs.push("_")!;
+    hArgs.push(holderPidFile.view())!;
+    let _ = Process.capture("sh", hArgs, null);
+
+    var holderPid: u64 = 0;
+    var tries: usize = 0;
+    while (tries < 30 && holderPid == 0) {
+        if (fileExists(holderPidFile.view())) {
+            let txt = readFileText(holderPidFile.view()).ok() ?? String.create();
+            holderPid = parseU64Simple(txt.view().trim());
+            if (holderPid > 0) {
+                break;
+            }
+        }
+        Thread.sleep(50);
+        tries += 1;
+    }
+    if (holderPid == 0) {
+        return Err(BackendError.of(BackendErrorKind.CommandFailed, "Failed to create rootless user/net namespace"));
+    }
+
+    var pidStr = String.create();
+    pidStr.add().number(holderPid).done()!;
+    var netNsPath = String.create();
+    netNsPath.add().text("/proc/").number(holderPid).text("/ns/net").done()!;
+    var userNsPath = String.create();
+    userNsPath.add().text("/proc/").number(holderPid).text("/ns/user").done()!;
+
+    // 2. Attach pasta (preferred) or slirp4netns to holderPid.
+    if (toolName == "pasta") {
+        var portSpecs = Vector<String>.create();
+        for (p in ports.view()) {
+            if (p.hostPort == 0 || p.containerPort == 0) {
+                continue;
+            }
+            var mapping = String.create();
+            mapping.add().number(p.hostPort as u64).text(":").number(p.containerPort as u64).done()!;
+            portSpecs.push(mapping)!;
+        }
+        var finalArgs = Vector<StringView>.create();
+        finalArgs.push("--config-net")!;
+        finalArgs.push("--pid")!;
+        finalArgs.push(pidFile.view())!;
+        finalArgs.push("--log-file")!;
+        finalArgs.push(logFile.view())!;
+        var psIdx: usize = 0;
+        for (p in ports.view()) {
+            if (p.hostPort == 0 || p.containerPort == 0) {
+                continue;
+            }
+            let flag = if (p.protocol.view() == "udp") "-u" else "-t";
+            finalArgs.push(flag)!;
+            finalArgs.push(portSpecs[psIdx].view())!;
+            psIdx += 1;
+        }
+        finalArgs.push(pidStr.view())!;
+        let out = match (Process.capture(tool.view(), finalArgs, null)) {
+            Ok(o) => o,
+            Err(e) => {
+                teardownRootlessNet(cdir, 0);
+                return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+            }
+        };
+        if (out.status != 0) {
+            let errText = bytesToString(out.stderr.view());
+            teardownRootlessNet(cdir, 0);
+            return Err(
+                BackendError.of(
+                    BackendErrorKind.CommandFailed,
+                    if (errText.view().trim().length > 0) errText.view().trim() else "pasta networking failed",
+                ),
+            );
+        }
+        let hpidTxt = readFileText(pidFile.view()).ok() ?? String.create();
+        let hpid = parseU64Simple(hpidTxt.view().trim());
+        return Ok(RootlessNetState {
+            ip: String.from("pasta")!,
+            netNsPath: netNsPath,
+            userNsPath: userNsPath,
+            holderPid: holderPid,
+            helperPid: hpid,
+        });
+    }
+
+    // slirp4netns fallback
+    let sockPath = joinPath(cdir, "slirp.sock");
+    let _ = File.remove(sockPath.view());
+    var shArgs = Vector<StringView>.create();
+    shArgs.push("-c")!;
+    shArgs.push(
+        "\"$1\" --configure --mtu=65520 --disable-host-loopback --api-socket \"$2\" \"$3\" tap0 </dev/null >>\"$4\" 2>&1 & echo $! >\"$5\"",
+    )!;
+    shArgs.push("_")!;
+    shArgs.push(tool.view())!;
+    shArgs.push(sockPath.view())!;
+    shArgs.push(pidStr.view())!;
+    shArgs.push(logFile.view())!;
+    shArgs.push(pidFile.view())!;
+    let _ = Process.capture("sh", shArgs, null);
+
+    var sTries: usize = 0;
+    while (sTries < 30 && !fileExists(sockPath.view())) {
+        Thread.sleep(50);
+        sTries += 1;
+    }
+    if (fileExists(sockPath.view())) {
+        configureSlirpHostFwd(sockPath.view(), ports);
+    }
+    let hpidTxt = readFileText(pidFile.view()).ok() ?? String.create();
+    let hpid = parseU64Simple(hpidTxt.view().trim());
+    return Ok(RootlessNetState {
+        ip: String.from("10.0.2.100")!,
+        netNsPath: netNsPath,
+        userNsPath: userNsPath,
+        holderPid: holderPid,
+        helperPid: hpid,
+    });
+}
+
+fn killPidSimple(pid: u64) {
+    if (pid == 0) {
+        return;
+    }
+    var pidStr = String.create();
+    pidStr.add().number(pid).done()!;
+    var kArgs = Vector<StringView>.create();
+    kArgs.push(pidStr.view())!;
+    let _ = Process.capture("kill", kArgs, null);
+}
+
+/// Stop rootless user-mode networking helper (`pasta` / `slirp4netns`) and `unshare` holder PID.
+public fn teardownRootlessNet(cdir: StringView, netPid: u64) {
+    let pidFile = joinPath(cdir, "net.pid");
+    var pid = netPid;
+    if (pid == 0 && fileExists(pidFile.view())) {
+        let txt = readFileText(pidFile.view()).ok() ?? String.create();
+        pid = parseU64Simple(txt.view().trim());
+    }
+    killPidSimple(pid);
+    let _ = File.remove(pidFile.view());
+
+    let holderPidFile = joinPath(cdir, "holder.pid");
+    if (fileExists(holderPidFile.view())) {
+        let htxt = readFileText(holderPidFile.view()).ok() ?? String.create();
+        killPidSimple(parseU64Simple(htxt.view().trim()));
+        let _ = File.remove(holderPidFile.view());
+    }
+
+    let sockPath = joinPath(cdir, "slirp.sock");
+    let _ = File.remove(sockPath.view());
+}
