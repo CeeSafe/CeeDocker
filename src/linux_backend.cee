@@ -158,6 +158,34 @@ public fn parseOciRuntimeListJson(rawJson: StringView, all: bool) -> Result<Vect
     return Ok(list);
 }
 
+fn dirSizeBytes(path: StringView) -> u64 {
+    var args = Vector<StringView>.create();
+    args.push("-sb")!;
+    args.push(path)!;
+    match (Process.capture("du", args, null)) {
+        Ok(o) => {
+            if (o.status == 0) {
+                let s = bytesToString(o.stdout.view());
+                return parseU64Simple(s.view().trim());
+            }
+        }
+        Err(_) => {}
+    }
+    var kArgs = Vector<StringView>.create();
+    kArgs.push("-sk")!;
+    kArgs.push(path)!;
+    match (Process.capture("du", kArgs, null)) {
+        Ok(o) => {
+            if (o.status == 0) {
+                let s = bytesToString(o.stdout.view());
+                return parseU64Simple(s.view().trim()) * 1024;
+            }
+        }
+        Err(_) => {}
+    }
+    return 0;
+}
+
 fn findOnPath(bin: StringView) -> String? {
     var args = Vector<StringView>.create();
     args.push(bin)!;
@@ -546,6 +574,88 @@ public struct LinuxNativeBackend {
         return jsonU64(parsed, "pid");
     }
 
+    /// Read live cgroup v2 CPU, memory, and block I/O metrics for a running container.
+    public fn containerStatsJson(borrow this, id: StringView) -> Result<String, BackendError> {
+        let info = this.inspectContainer(id)?;
+        var memUsage: u64 = 0;
+        var memLimit: u64 = info.memoryBytes;
+        var cpuUsageNs: u64 = 0;
+        var readBytes: u64 = 0;
+        var writeBytes: u64 = 0;
+
+        let pid = this.containerPid(id);
+        if (pid > 0) {
+            var cgProcPath = String.create();
+            cgProcPath.add().text("/proc/").number(pid).text("/cgroup").done()!;
+            match (readFileText(cgProcPath.view())) {
+                Ok(cgRaw) => {
+                    var cgRel = String.create();
+                    for (ln in cgRaw.view().split("\n")) {
+                        if (ln.startsWith("0::")) {
+                            cgRel = String.from(ln[3..].trim())!;
+                            break;
+                        }
+                    }
+                    if (cgRel.length > 0) {
+                        var cgDir = String.from("/sys/fs/cgroup")!;
+                        cgDir.append(cgRel.view())!;
+                        let mcPath = joinPath(cgDir.view(), "memory.current");
+                        match (readFileText(mcPath.view())) {
+                            Ok(s) => { memUsage = parseU64Simple(s.view().trim()); }
+                            Err(_) => {}
+                        }
+                        let mmPath = joinPath(cgDir.view(), "memory.max");
+                        match (readFileText(mmPath.view())) {
+                            Ok(s) => {
+                                let t = s.view().trim();
+                                if (t != "max" && t.length > 0 && t[0] >= '0' && t[0] <= '9') {
+                                    memLimit = parseU64Simple(t);
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                        let csPath = joinPath(cgDir.view(), "cpu.stat");
+                        match (readFileText(csPath.view())) {
+                            Ok(s) => {
+                                for (ln in s.view().split("\n")) {
+                                    let t = ln.trim();
+                                    if (t.startsWith("usage_usec ")) {
+                                        cpuUsageNs = parseU64Simple(t[11..].trim()) * 1000;
+                                    }
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                        let ioPath = joinPath(cgDir.view(), "io.stat");
+                        match (readFileText(ioPath.view())) {
+                            Ok(s) => {
+                                for (ln in s.view().split("\n")) {
+                                    for (tok in ln.split(" ")) {
+                                        if (tok.startsWith("rbytes=")) {
+                                            readBytes += parseU64Simple(tok[7..]);
+                                        } else if (tok.startsWith("wbytes=")) {
+                                            writeBytes += parseU64Simple(tok[7..]);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+
+        var b = String.create();
+        b.add().text("{\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":").number(cpuUsageNs).text(
+            "}},\"memory_stats\":{\"usage\":",
+        ).number(memUsage).text(",\"limit\":").number(memLimit).text(
+            "},\"blkio_stats\":{\"io_service_bytes_recursive\":[{\"op\":\"Read\",\"value\":",
+        ).number(readBytes).text("},{\"op\":\"Write\",\"value\":").number(writeBytes).text("}]}}").done()!;
+        return Ok(b);
+    }
+
     public fn execContainerRaw(
         borrow this,
         id: StringView,
@@ -823,7 +933,7 @@ public struct LinuxNativeBackend {
             }
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
         }
-        this.recordImage(reference, "local-tar", 0, rootfs.view());
+        this.recordImage(reference, "local-tar", dirSizeBytes(rootfs.view()), rootfs.view());
         return Ok(String.from(rootfs.view())!);
     }
 
@@ -894,7 +1004,7 @@ public struct LinuxNativeBackend {
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
         }
 
-        this.recordImage(reference, "oci-unpacked", 0, rootfs.view());
+        this.recordImage(reference, "oci-unpacked", dirSizeBytes(rootfs.view()), rootfs.view());
         return Ok(String.from(rootfs.view())!);
     }
 }
@@ -1037,6 +1147,16 @@ impl RuntimeBackend for LinuxNativeBackend {
             }
         }
         this.writeMetaJson(cid.view(), spec, netName, ipAddr.view(), netns.view());
+        if (!this.rootless && netName != "host" && netName != "none" && ipAddr.length > 0) {
+            var svcAlias = String.create();
+            for (l in spec.labels.view()) {
+                if (l.key.view() == "com.docker.compose.service") {
+                    svcAlias = String.from(l.value.view())!;
+                    break;
+                }
+            }
+            syncBridgeHosts(this.paths, cid.view(), netName, ipAddr.view(), svcAlias.view());
+        }
         return Ok(cid);
     }
 
@@ -1054,7 +1174,24 @@ impl RuntimeBackend for LinuxNativeBackend {
         return Ok();
     }
 
-    fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> => this.killContainer(id, "TERM");
+    fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> {
+        let _ = this.killContainer(id, "TERM")?;
+        var tries: usize = 0;
+        while (tries < 100) {
+            match (this.inspectContainer(id)) {
+                Ok(info) => {
+                    if (!info.isRunning()) {
+                        return Ok();
+                    }
+                }
+                Err(_) => { return Ok(); }
+            }
+            Thread.sleep(100);
+            tries += 1;
+        }
+        let _ = this.killContainer(id, "KILL");
+        return Ok();
+    }
 
     fn killContainer(borrow this, id: StringView, signal: StringView) -> Result<void, BackendError> {
         var args = Vector<StringView>.create();
@@ -1081,6 +1218,7 @@ impl RuntimeBackend for LinuxNativeBackend {
         if (this.rootless) {
             teardownRootlessNet(this.paths.containerDir(id).view(), 0);
         } else if (netns.length > 0) {
+            removeBridgeHostsPeer(this.paths, id, netName.view());
             cniTeardownContainer(this.paths, id, netName.view(), netns.view(), ports);
         }
         var args = Vector<StringView>.create();
@@ -1207,7 +1345,44 @@ impl RuntimeBackend for LinuxNativeBackend {
         return Ok();
     }
 
-    fn pruneImages(borrow this) -> Result<String, BackendError> => Ok(String.from("Nothing to prune")!);
+    fn pruneImages(borrow this) -> Result<String, BackendError> {
+        var used = Vector<String>.create();
+        match (Directory.entries(this.paths.containersDir.view())) {
+            Ok(entries) => {
+                for (ent in entries.view()) {
+                    let cid = bytesToString(ent.name.bytes());
+                    let metaTxt = readFileText(this.paths.metaJsonPath(cid.view()).view()).ok() ?? { continue; };
+                    let parsed = Json.parse(metaTxt.view().bytes()).ok() ?? { continue; };
+                    let img = jsonStr(parsed, "image");
+                    if (img.length > 0) {
+                        used.push(img)!;
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        let imgs = this.listImages()?;
+        var deleted: u64 = 0;
+        var reclaimed: u64 = 0;
+        for (img in imgs.view()) {
+            var inUse = false;
+            for (u in used.view()) {
+                if (u.view() == img.reference.view()) {
+                    inUse = true;
+                    break;
+                }
+            }
+            if (!inUse) {
+                reclaimed += img.sizeBytes;
+                let _ = this.removeImage(img.reference.view());
+                deleted += 1;
+            }
+        }
+        var msg = String.create();
+        let sz = formatBytes(reclaimed);
+        msg.add().text("Deleted ").number(deleted).text(" unused image(s), reclaimed ").text(sz.view()).done()!;
+        return Ok(msg);
+    }
 
     fn listNetworks(borrow this) -> Result<Vector<NetworkInfo>, BackendError> {
         var list = Vector<NetworkInfo>.create();

@@ -8,14 +8,23 @@ public enum BackendKind {
 }
 
 public fn configuredBackendKind() -> BackendKind {
-    let raw = Environment.variable("CEEDOCKER_BACKEND") ?? "apple-container";
-    if (raw == "ceevm") {
-        return BackendKind.CeeVm;
+    match (Environment.variable("CEEDOCKER_BACKEND")) {
+        Some(raw) => {
+            if (raw == "ceevm") {
+                return BackendKind.CeeVm;
+            }
+            if (raw == "linux" || raw == "linux-native") {
+                return BackendKind.LinuxNative;
+            }
+            return BackendKind.AppleContainer;
+        }
+        null => {
+            if (fileExists("/proc/version")) {
+                return BackendKind.LinuxNative;
+            }
+            return BackendKind.AppleContainer;
+        }
     }
-    if (raw == "linux" || raw == "linux-native") {
-        return BackendKind.LinuxNative;
-    }
-    return BackendKind.AppleContainer;
 }
 
 public fn backendKindName(kind: BackendKind) -> StringView => match (kind) {
@@ -144,4 +153,39 @@ public struct ActiveBackend {
 
     public fn removeVolume(borrow this, name: StringView) -> Result<void, BackendError> =>
         if (this.isLinux) this.linux.removeVolume(name) else this.apple.removeVolume(name);
+
+    public fn snapshot(borrow this) -> RuntimeSnapshot {
+        var snap = RuntimeSnapshot.empty();
+        snap.engine = this.status();
+        snap.refreshedAtNanos = Clock.monotonicNanos();
+        match (this.listContainers(true)) {
+            Ok(v) => { snap.containers = v; }
+            Err(e) => { snap.error = e.message; }
+        }
+        match (this.listImages()) {
+            Ok(v) => { snap.images = v; }
+            Err(e) => {
+                if (snap.error.length == 0) {
+                    snap.error = e.message;
+                }
+            }
+        }
+        match (this.listNetworks()) {
+            Ok(v) => { snap.networks = v; }
+            Err(e) => {
+                if (snap.error.length == 0) {
+                    snap.error = e.message;
+                }
+            }
+        }
+        match (this.listVolumes()) {
+            Ok(v) => { snap.volumes = v; }
+            Err(e) => {
+                if (snap.error.length == 0) {
+                    snap.error = e.message;
+                }
+            }
+        }
+        return snap;
+    }
 }

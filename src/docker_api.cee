@@ -1234,6 +1234,12 @@ public fn routeDockerApi(
             return HttpResponse.json(200, "OK", String.from("{\"StatusCode\":0}")!);
         }
         if (sub == "/stats" && method == "GET") {
+            if (backend.isLinuxNative()) {
+                return match (backend.linux.containerStatsJson(id)) {
+                    Ok(statsJson) => HttpResponse.json(200, "OK", statsJson),
+                    Err(e) => HttpResponse.error(e),
+                };
+            }
             let emptyStats = String.from(
                 "{\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":0}},\"memory_stats\":{\"usage\":0,\"limit\":0}}",
             )!;
@@ -1388,10 +1394,36 @@ public fn routeDockerApi(
 
     // POST /images/prune
     if (cleanPath == "/images/prune" && method == "POST") {
-        return match (backend.pruneImages()) {
-            Ok(_) => HttpResponse.json(200, "OK", String.from("{\"ImagesDeleted\":[],\"SpaceReclaimed\":0}")!),
-            Err(e) => HttpResponse.error(e),
-        };
+        let before = backend.listImages().ok() ?? Vector<ImageInfo>.create();
+        match (backend.pruneImages()) {
+            Ok(_) => {}
+            Err(e) => { return HttpResponse.error(e); }
+        }
+        let after = backend.listImages().ok() ?? Vector<ImageInfo>.create();
+        var reclaimed: u64 = 0;
+        var out = String.from("{\"ImagesDeleted\":[")!;
+        var wrote = false;
+        for (bi in before.view()) {
+            var stillThere = false;
+            for (ai in after.view()) {
+                if (ai.reference.view() == bi.reference.view()) {
+                    stillThere = true;
+                    break;
+                }
+            }
+            if (!stillThere) {
+                if (wrote) {
+                    out.append(",")!;
+                }
+                out.append("{\"Deleted\":")!;
+                appendJsonString(mut out, bi.reference.view());
+                out.append("}")!;
+                reclaimed += bi.sizeBytes;
+                wrote = true;
+            }
+        }
+        out.add().text("],\"SpaceReclaimed\":").number(reclaimed).text("}").done()!;
+        return HttpResponse.json(200, "OK", out);
     }
 
     // /exec/{execId}/start & /exec/{execId}/json
@@ -1451,12 +1483,30 @@ public fn routeDockerApi(
         );
     }
 
-    // GET /events (emits snapshot JSON event lines for running containers)
     if (cleanPath == "/events" && method == "GET") {
         let running = backend.listContainers(false).ok() ?? Vector<ContainerInfo>.create();
+        let filtersJson = queryParam(query, "filters");
+        let parsedFilters = if (filtersJson.length > 0) Json.parse(filtersJson.view().bytes()).ok() else null;
         let nowSec = metaNowUnixSeconds();
         var b = String.create();
         for (c in running.view()) {
+            var keep = true;
+            match (parsedFilters.asBorrow()) {
+                Some(fobj) => {
+                    if (!matchesFilterValues(fobj, "type", "container", false)) {
+                        keep = false;
+                    } else if (!matchesFilterValues(fobj, "container", c.id.view(), true) &&
+                        !matchesFilterValues(fobj, "container", c.name.view(), true)) {
+                        keep = false;
+                    } else if (!matchesFilterValues(fobj, "event", "start", false)) {
+                        keep = false;
+                    }
+                }
+                null => {}
+            }
+            if (!keep) {
+                continue;
+            }
             b.append("{\"Type\":\"container\",\"Action\":\"start\",\"Actor\":{")!;
             appendJsonKvString(mut b, "ID", c.id.view(), false);
             b.append(",\"Attributes\":{")!;

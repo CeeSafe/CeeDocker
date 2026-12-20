@@ -581,3 +581,147 @@ public fn teardownRootlessNet(cdir: StringView, netPid: u64) {
     let sockPath = joinPath(cdir, "slirp.sock");
     let _ = File.remove(sockPath.view());
 }
+
+fn isIpv4Like(s: StringView) -> bool {
+    if (s.length == 0 || s.indexOf(".").isNull()) {
+        return false;
+    }
+    for (b in s.bytes()) {
+        if (!(b >= '0' && b <= '9' || b == '.')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn appendHostsLine(out: borrow mut String, ip: StringView, name: StringView, alias: StringView) {
+    out.append(ip)!;
+    out.append("\t")!;
+    out.append(name)!;
+    if (alias.length > 0 && alias != name) {
+        out.append(" ")!;
+        out.append(alias)!;
+    }
+    out.append("\n")!;
+}
+
+fn updatePeerHostsFile(hostsPath: StringView, peerIp: StringView, peerName: StringView, peerAlias: StringView) {
+    let existing = readFileText(hostsPath).ok() ?? String.from("127.0.0.1\tlocalhost\n::1\tlocalhost\n")!;
+    var out = String.create();
+    var marker = String.from("# ceedocker:")!;
+    marker.append(peerName)!;
+    var skipNext = false;
+    for (rawLine in existing.view().split("\n")) {
+        let ln = rawLine.trim();
+        if (ln == marker.view()) {
+            skipNext = true;
+            continue;
+        }
+        if (skipNext) {
+            skipNext = false;
+            continue;
+        }
+        if (rawLine.length > 0) {
+            out.append(rawLine)!;
+            out.append("\n")!;
+        }
+    }
+    if (peerIp.length > 0) {
+        out.append(marker.view())!;
+        out.append("\n")!;
+        appendHostsLine(mut out, peerIp, peerName, peerAlias);
+    }
+    let _ = writeFileText(hostsPath, out.view());
+}
+
+/// Synchronize /etc/hosts entries across containers on the same bridge network
+/// so services can resolve each other by container name or `com.docker.compose.service`.
+public fn syncBridgeHosts(
+    paths: borrow LinuxNativePaths,
+    selfId: StringView,
+    selfNet: StringView,
+    selfIp: StringView,
+    selfAlias: StringView,
+) {
+    if (selfNet == "host" || selfNet == "none" || !isIpv4Like(selfIp)) {
+        return;
+    }
+    let selfRootfs = paths.rootfsPath(selfId);
+    let selfEtc = joinPath(selfRootfs.view(), "etc");
+    match (File.kind(selfEtc.view())) {
+        Ok(Some(PathKind.Directory)) => {}
+        _ => { return; }
+    }
+    let selfHostsPath = joinPath(selfEtc.view(), "hosts");
+    var selfHosts = String.from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n")!;
+    selfHosts.append("# ceedocker:")!;
+    selfHosts.append(selfId)!;
+    selfHosts.append("\n")!;
+    appendHostsLine(mut selfHosts, selfIp, selfId, selfAlias);
+
+    let entries = match (Directory.entries(paths.containersDir.view())) {
+        Ok(e) => e,
+        Err(_) => {
+            let _ = writeFileText(selfHostsPath.view(), selfHosts.view());
+            return;
+        }
+    };
+    for (ent in entries.view()) {
+        let peerId = bytesToString(ent.name.bytes());
+        if (peerId.length == 0 || peerId.view() == selfId) {
+            continue;
+        }
+        let metaPath = paths.metaJsonPath(peerId.view());
+        let metaTxt = readFileText(metaPath.view()).ok() ?? { continue; };
+        let parsed = Json.parse(metaTxt.view().bytes()).ok() ?? { continue; };
+        let peerNet = jsonStr(parsed, "network");
+        let peerIp = jsonStr(parsed, "ipAddress");
+        if (peerNet.view() != selfNet || !isIpv4Like(peerIp.view())) {
+            continue;
+        }
+        var peerAlias = String.create();
+        match (parsed.get("labels")) {
+            Some(lv) => {
+                peerAlias = jsonStr(lv, "com.docker.compose.service");
+            }
+            null => {}
+        }
+        selfHosts.append("# ceedocker:")!;
+        selfHosts.append(peerId.view())!;
+        selfHosts.append("\n")!;
+        appendHostsLine(mut selfHosts, peerIp.view(), peerId.view(), peerAlias.view());
+
+        let peerRootfs = paths.rootfsPath(peerId.view());
+        let peerEtc = joinPath(peerRootfs.view(), "etc");
+        match (File.kind(peerEtc.view())) {
+            Ok(Some(PathKind.Directory)) => {
+                let peerHostsPath = joinPath(peerEtc.view(), "hosts");
+                updatePeerHostsFile(peerHostsPath.view(), selfIp, selfId, selfAlias);
+            }
+            _ => {}
+        }
+    }
+    let _ = writeFileText(selfHostsPath.view(), selfHosts.view());
+}
+
+/// Remove a container's /etc/hosts marker entry from peer containers on the same network.
+public fn removeBridgeHostsPeer(paths: borrow LinuxNativePaths, selfId: StringView, selfNet: StringView) {
+    if (selfNet.length == 0 || selfNet == "host" || selfNet == "none") {
+        return;
+    }
+    let entries = match (Directory.entries(paths.containersDir.view())) {
+        Ok(e) => e,
+        Err(_) => { return; }
+    };
+    for (ent in entries.view()) {
+        let peerId = bytesToString(ent.name.bytes());
+        if (peerId.length == 0 || peerId.view() == selfId) {
+            continue;
+        }
+        let peerRootfs = paths.rootfsPath(peerId.view());
+        let peerHostsPath = joinPath(peerRootfs.view(), "etc/hosts");
+        if (fileExists(peerHostsPath.view())) {
+            updatePeerHostsFile(peerHostsPath.view(), "", selfId, "");
+        }
+    }
+}

@@ -687,7 +687,7 @@ fn spawnRefresh() -> Thread<RefreshResult>? {
     let paths = CeeDockerPaths.default();
     let sock = String.from(paths.socketPath.view())!;
     return Thread.spawn(move () => {
-        let backend = AppleContainerBackend.default();
+        let backend = ActiveBackend.configured();
         let snap = backend.snapshot();
         let daemonUp = daemonIsListening(sock.view());
         let proxyUp = proxyIsListening(DEFAULT_PROXY_PORT);
@@ -758,7 +758,7 @@ public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
         return 1;
     }
 
-    let backend = AppleContainerBackend.default();
+    let backend = ActiveBackend.configured();
     let paths = CeeDockerPaths.default();
     let snap = backend.snapshot();
     let daemonUp = daemonIsListening(paths.socketPath.view());
@@ -1027,7 +1027,7 @@ public fn runDesktopUi() -> i32 {
             if (a.startEngine) {
                 statusMsg = String.from("Starting Apple container engine…")!;
                 match (Thread.spawn(move () => {
-                    let b = AppleContainerBackend.default();
+                    let b = ActiveBackend.configured();
                     return match (b.startEngine()) {
                         Ok(_) => {
                             let _ = startDaemonBackground();
@@ -1053,7 +1053,7 @@ public fn runDesktopUi() -> i32 {
                 statusMsg = String.from("Stopping Apple container engine…")!;
                 match (Thread.spawn(move () => {
                     let _ = stopDaemonBackground();
-                    let b = AppleContainerBackend.default();
+                    let b = ActiveBackend.configured();
                     return match (b.stopEngine()) {
                         Ok(_) => ActionResult {
                             ok: true,
@@ -1211,7 +1211,7 @@ public fn runDesktopUi() -> i32 {
                 let id = a.startContainer;
                 statusMsg = String.from("Starting container…")!;
                 match (Thread.spawn(move () => {
-                    let b = AppleContainerBackend.default();
+                    let b = ActiveBackend.configured();
                     return match (b.startContainer(id.view())) {
                         Ok(_) => ActionResult {
                             ok: true,
@@ -1234,7 +1234,7 @@ public fn runDesktopUi() -> i32 {
                 let id = a.stopContainer;
                 statusMsg = String.from("Stopping container…")!;
                 match (Thread.spawn(move () => {
-                    let b = AppleContainerBackend.default();
+                    let b = ActiveBackend.configured();
                     return match (b.stopContainer(id.view())) {
                         Ok(_) => ActionResult {
                             ok: true,
@@ -1257,7 +1257,7 @@ public fn runDesktopUi() -> i32 {
                 let id = a.killContainer;
                 statusMsg = String.from("Killing container…")!;
                 match (Thread.spawn(move () => {
-                    let b = AppleContainerBackend.default();
+                    let b = ActiveBackend.configured();
                     return match (b.killContainer(id.view(), "")) {
                         Ok(_) => ActionResult {
                             ok: true,
@@ -1280,7 +1280,7 @@ public fn runDesktopUi() -> i32 {
                 let id = a.removeContainer;
                 statusMsg = String.from("Removing container…")!;
                 match (Thread.spawn(move () => {
-                    let b = AppleContainerBackend.default();
+                    let b = ActiveBackend.configured();
                     return match (b.removeContainer(id.view(), false)) {
                         Ok(_) => ActionResult {
                             ok: true,
@@ -1303,7 +1303,7 @@ public fn runDesktopUi() -> i32 {
                 let id = a.loadLogs;
                 statusMsg = String.from("Fetching logs…")!;
                 match (Thread.spawn(move () => {
-                    let b = AppleContainerBackend.default();
+                    let b = ActiveBackend.configured();
                     return match (b.containerLogs(id.view(), 100)) {
                         Ok(txt) => ActionResult {
                             ok: true,
@@ -1337,7 +1337,7 @@ public fn runDesktopUi() -> i32 {
                     runNameLen = 0;
                     statusMsg = String.from("Starting new container…")!;
                     match (Thread.spawn(move () => {
-                        let b = AppleContainerBackend.default();
+                        let b = ActiveBackend.configured();
                         return match (b.runContainer(spec)) {
                             Ok(_) => ActionResult {
                                 ok: true,
@@ -1364,7 +1364,7 @@ public fn runDesktopUi() -> i32 {
                     var cmdParts = splitCommandWords(cmdRaw);
                     statusMsg = String.from("Running exec command…")!;
                     match (Thread.spawn(move () => {
-                        let b = AppleContainerBackend.default();
+                        let b = ActiveBackend.configured();
                         return match (b.execContainer(id.view(), cmdParts)) {
                             Ok(txt) => ActionResult {
                                 ok: true,
@@ -1390,7 +1390,7 @@ public fn runDesktopUi() -> i32 {
                 if (ctx.length > 0 && tag.length > 0) {
                     statusMsg = String.from("Building image…")!;
                     match (Thread.spawn(move () => {
-                        let b = AppleContainerBackend.default();
+                        let b = ActiveBackend.configured();
                         var bArgs = Vector<StringView>.create();
                         let df = resolveRelativePath(ctx.view(), "Dockerfile");
                         bArgs.push("-t")!;
@@ -1425,7 +1425,7 @@ public fn runDesktopUi() -> i32 {
                     pullLen = 0;
                     statusMsg = String.from("Pulling image…")!;
                     match (Thread.spawn(move () => {
-                        let b = AppleContainerBackend.default();
+                        let b = ActiveBackend.configured();
                         return match (b.pullImage(imgRef.view())) {
                             Ok(_) => ActionResult {
                                 ok: true,
@@ -1449,7 +1449,7 @@ public fn runDesktopUi() -> i32 {
                 let imgRef = a.removeImage;
                 statusMsg = String.from("Deleting image…")!;
                 match (Thread.spawn(move () => {
-                    let b = AppleContainerBackend.default();
+                    let b = ActiveBackend.configured();
                     return match (b.removeImage(imgRef.view())) {
                         Ok(_) => ActionResult {
                             ok: true,
@@ -1474,7 +1474,7 @@ public fn runDesktopUi() -> i32 {
                     volLen = 0;
                     statusMsg = String.from("Creating volume…")!;
                     match (Thread.spawn(move () => {
-                        let b = AppleContainerBackend.default();
+                        let b = ActiveBackend.configured();
                         return match (b.createVolume(vname.view(), 0)) {
                             Ok(_) => ActionResult {
                                 ok: true,
@@ -1498,7 +1498,7 @@ public fn runDesktopUi() -> i32 {
                 let vname = a.removeVolume;
                 statusMsg = String.from("Deleting volume…")!;
                 match (Thread.spawn(move () => {
-                    let b = AppleContainerBackend.default();
+                    let b = ActiveBackend.configured();
                     return match (b.removeVolume(vname.view())) {
                         Ok(_) => ActionResult {
                             ok: true,
@@ -1523,7 +1523,7 @@ public fn runDesktopUi() -> i32 {
                     netLen = 0;
                     statusMsg = String.from("Creating network…")!;
                     match (Thread.spawn(move () => {
-                        let b = AppleContainerBackend.default();
+                        let b = ActiveBackend.configured();
                         return match (b.createNetwork(nname.view())) {
                             Ok(_) => ActionResult {
                                 ok: true,
@@ -1547,7 +1547,7 @@ public fn runDesktopUi() -> i32 {
                 let nname = a.removeNetwork;
                 statusMsg = String.from("Deleting network…")!;
                 match (Thread.spawn(move () => {
-                    let b = AppleContainerBackend.default();
+                    let b = ActiveBackend.configured();
                     return match (b.removeNetwork(nname.view())) {
                         Ok(_) => ActionResult {
                             ok: true,

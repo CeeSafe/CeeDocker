@@ -255,6 +255,9 @@ fn spawnExecProcess(
     if (!backend.isLinuxNative() && isInteractive) {
         args.push("-i")!;
     }
+    if (backend.isLinuxNative() && isTty) {
+        args.push("-t")!;
+    }
     args.push(containerId)!;
     for (c in cmd.view()) {
         args.push(c.view())!;
