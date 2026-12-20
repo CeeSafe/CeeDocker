@@ -86,13 +86,13 @@ fn uiTitle(ui: borrow mut Ui, text: StringView) {
 }
 
 fn uiHeading(ui: borrow mut Ui, text: StringView) {
-    ui.label(text, TextStyle.of().bold().size(14.0));
+    ui.label(text, TextStyle.of().bold().size(16.0));
 }
 
 fn uiField(ui: borrow mut Ui, label: StringView, value: StringView) {
-    ui.open(Style.row().gap(8.0));
+    ui.open(Style.row().gap(10.0));
     let c = ui.tone(SLATE_400);
-    ui.open(Style.box().w(Size.fixed(130.0)));
+    ui.open(Style.box().w(Size.fixed(120.0)));
     ui.label(label, TextStyle.of().color(c));
     ui.close();
     ui.label(value, TextStyle.of());
@@ -126,7 +126,7 @@ fn sidebar(
     a: borrow mut UiActions,
 ) {
     ui.open(
-        Style.column().w(Size.fixed(210.0)).h(Size.grow()).p(16.0).gap(8.0).bg(SLATE_950),
+        Style.column().w(Size.fixed(220.0)).h(Size.grow()).p(16.0).gap(8.0).bg(SLATE_950),
     );
     ui.label("CeeDocker", TextStyle.of().bold().size(18.0));
     uiDim(ui, "Apple container runtime");
@@ -145,7 +145,7 @@ fn sidebar(
     if (navButton(mut ui, "nav-networks", "Networks", nav == NAV_NETWORKS, Some(snap.networks.length))) {
         a.nav = Some(NAV_NETWORKS);
     }
-    if (navButton(mut ui, "nav-engine", "Engine & Socket", nav == NAV_ENGINE, null)) {
+    if (navButton(mut ui, "nav-engine", "Engine", nav == NAV_ENGINE, null)) {
         a.nav = Some(NAV_ENGINE);
     }
 
@@ -327,8 +327,8 @@ fn imagesView(
     }
     for (i in 0..snap.images.length) {
         let img = borrow snap.images[i];
-        ui.open(Style.row().w(Size.grow()).p(8.0).gap(12.0).items(Items.Center).bg(SLATE_950));
-        ui.open(Style.box().w(Size.fixed(110.0)));
+        ui.open(Style.row().w(Size.grow()).p(10.0).gap(14.0).items(Items.Center).bg(SLATE_950));
+        ui.open(Style.box().w(Size.fixed(136.0)));
         uiDim(mut ui, img.shortId());
         ui.close();
         ui.open(Style.box().w(Size.grow()));
@@ -505,6 +505,137 @@ fn spawnRefresh() -> Thread<RefreshResult>? {
         let proxyUp = proxyIsListening(DEFAULT_PROXY_PORT);
         return RefreshResult { snap: snap, daemonUp: daemonUp, proxyUp: proxyUp };
     }).ok();
+}
+
+fn writePpm(path: StringView, pixels: Slice<u32>, w: usize, h: usize) -> Result<void, IoError> {
+    var out = Vector<u8>.create();
+    var header = String.create();
+    header.add().text("P6\n").number(w as u64).text(" ").number(h as u64).text("\n255\n").done()!;
+    let _ = out.extend(header.view().bytes());
+    let total = w * h;
+    let take = if (pixels.length < total) pixels.length else total;
+    for (i in 0..take) {
+        let p = pixels[i];
+        out.push(truncate<u8>(p & 0xFF))!;
+        out.push(truncate<u8>((p >> 8) & 0xFF))!;
+        out.push(truncate<u8>((p >> 16) & 0xFF))!;
+    }
+    var f = File.create(path)?;
+    f.write(out.view())?;
+    return Ok();
+}
+
+/// Render CeeDocker's UI headlessly with the CeeUI software renderer and write a P6 PPM screenshot.
+public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
+    let w: usize = 1120;
+    let h: usize = 720;
+    var nav: usize = NAV_CONTAINERS;
+    if (tabName == "images") {
+        nav = NAV_IMAGES;
+    } else if (tabName == "volumes") {
+        nav = NAV_VOLUMES;
+    } else if (tabName == "networks") {
+        nav = NAV_NETWORKS;
+    } else if (tabName == "engine") {
+        nav = NAV_ENGINE;
+    }
+
+    var uiStorage = zeros(16777216);
+    var rasterCap = RasterCapacity.of(w, h);
+    rasterCap.layerPixels = w * h;
+    rasterCap.imagePixels = 262144;
+    rasterCap.fontBytes = 41943040;
+    var rasterStorage = zeros(rasterCap.bytes());
+    let uiArena = FixedBufferAllocator.over(mut uiStorage.viewMut());
+    let rasterArena = FixedBufferAllocator.over(mut rasterStorage.viewMut());
+    var ui = match (Ui.create(uiArena, UiCapacity.of(2048))) {
+        Ok(u) => u,
+        Err(_) => {
+            Console.writeErrorLine("ceedocker headless: not enough memory for UI");
+            return 1;
+        }
+    };
+    var raster = match (Raster.create(rasterArena, rasterCap)) {
+        Ok(r) => r,
+        Err(_) => {
+            Console.writeErrorLine("ceedocker headless: not enough memory for raster");
+            return 1;
+        }
+    };
+    if (!loadSystemFonts(mut raster)) {
+        Console.writeErrorLine("ceedocker headless: cannot load system fonts");
+        return 1;
+    }
+
+    let backend = AppleContainerBackend.default();
+    let paths = CeeDockerPaths.default();
+    let snap = backend.snapshot();
+    let daemonUp = daemonIsListening(paths.socketPath.view());
+    let proxyUp = proxyIsListening(DEFAULT_PROXY_PORT);
+
+    var runImage = [0u8; 160];
+    var runImageLen: usize = 0;
+    var runName = [0u8; 80];
+    var runNameLen: usize = 0;
+    var runPort = [0u8; 32];
+    var runPortLen: usize = 0;
+    var pullBuf = [0u8; 200];
+    var pullLen: usize = 0;
+    var volBuf = [0u8; 100];
+    var volLen: usize = 0;
+    var netBuf = [0u8; 100];
+    var netLen: usize = 0;
+    var emptyLogs = String.create();
+    var emptyLogsFor = String.create();
+
+    var platform = DesktopPlatform.create(Dims { w: round<f32>(w), h: round<f32>(h) });
+    ui.setDarkMode(true);
+
+    // Run 3 frames so layout & scrolling settle cleanly.
+    for (_ in 0..3) {
+        ui.begin(mut platform);
+        ui.open(Style.row().w(Size.grow()).h(Size.grow()));
+        var a = emptyActions();
+        sidebar(mut ui, nav, snap, daemonUp, proxyUp, mut a);
+        ui.open(
+            Style.column().id("main").w(Size.grow()).h(Size.grow()).p(24.0).gap(12.0).scroll(
+                ScrollAxis.Vertical,
+            ).noDragScroll(),
+        );
+        if (nav == NAV_CONTAINERS) {
+            containersView(
+                mut ui, snap, 0, emptyLogs.view(), emptyLogsFor.view(), mut runImage, mut runImageLen, mut runName,
+                mut runNameLen, mut runPort, mut runPortLen, mut a,
+            );
+        } else if (nav == NAV_IMAGES) {
+            imagesView(mut ui, snap, mut pullBuf, mut pullLen, mut a);
+        } else if (nav == NAV_VOLUMES) {
+            volumesView(mut ui, snap, mut volBuf, mut volLen, mut a);
+        } else if (nav == NAV_NETWORKS) {
+            networksView(mut ui, snap, mut netBuf, mut netLen, mut a);
+        } else {
+            engineView(mut ui, snap, daemonUp, proxyUp, paths.socketPath.view(), mut a);
+        }
+        ui.close();
+        ui.close();
+        let _ = ui.endFrame(mut platform, raster);
+        raster.begin(Color.hex(SLATE_900));
+        ui.renderInto(mut raster);
+        raster.finish();
+        platform.endFrame();
+    }
+
+    return match (writePpm(outPath, raster.pixels(), w, h)) {
+        Ok(_) => {
+            Console.writeLine($"Saved headless screenshot to {outPath}");
+            0
+        }
+        Err(e) => {
+            let msg = e.message();
+            Console.writeErrorLine($"ceedocker headless: failed to write {outPath}: {msg}");
+            1
+        }
+    };
 }
 
 public fn runDesktopUi() -> i32 {

@@ -10,6 +10,25 @@
 fn main() -> i32 {
     let command = Process.argument(1) ?? { return runDesktopUi(); };
     if (command == "ui") {
+        var shot = String.create();
+        var tab = String.from("containers")!;
+        let n = Process.argumentCount();
+        var i: usize = 2;
+        while (i < n) {
+            let a = Process.argument(i) ?? "";
+            if (a == "--screenshot" && i + 1 < n) {
+                shot = String.from(Process.argument(i + 1) ?? "")!;
+                i += 2;
+            } else if (a == "--tab" && i + 1 < n) {
+                tab = String.from(Process.argument(i + 1) ?? "containers")!;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if (shot.length > 0) {
+            return runDesktopHeadless(shot.view(), tab.view());
+        }
         return runDesktopUi();
     }
     return dispatchCli(command);
