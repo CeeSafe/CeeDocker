@@ -1,0 +1,83 @@
+// Small JSON extraction and encoding helpers built on CeeSafeLibs/json.
+
+import json;
+
+public fn jsonStr(obj: borrow JsonValue, key: StringView) -> String {
+    return match (obj.get(key)) {
+        Some(v) => match (v.asStr()) {
+            Some(s) => String.from(s)!,
+            null => String.create(),
+        },
+        null => String.create(),
+    };
+}
+
+public fn jsonU64(obj: borrow JsonValue, key: StringView) -> u64 {
+    return match (obj.get(key)) {
+        Some(v) => v.asU64() ?? 0,
+        null => 0,
+    };
+}
+
+public fn jsonI64(obj: borrow JsonValue, key: StringView) -> i64 {
+    return match (obj.get(key)) {
+        Some(v) => v.asI64() ?? 0,
+        null => 0,
+    };
+}
+
+public fn jsonBool(obj: borrow JsonValue, key: StringView) -> bool {
+    return match (obj.get(key)) {
+        Some(v) => v.asBool() ?? false,
+        null => false,
+    };
+}
+
+/// Append a JSON-escaped string including surrounding double quotes.
+public fn appendJsonString(out: borrow mut String, text: StringView) {
+    out.append("\"")!;
+    for (b in text.bytes()) {
+        if (b == '"') {
+            out.append("\\\"")!;
+        } else if (b == '\\') {
+            out.append("\\\\")!;
+        } else if (b == '\n') {
+            out.append("\\n")!;
+        } else if (b == '\r') {
+            out.append("\\r")!;
+        } else if (b == '\t') {
+            out.append("\\t")!;
+        } else if (b < 32) {
+            out.append(" ")!;
+        } else {
+            let one = [b];
+            out.append(StringView.fromUtf8(one[..]) ?? "")!;
+        }
+    }
+    out.append("\"")!;
+}
+
+public fn appendJsonKvString(out: borrow mut String, key: StringView, val: StringView, comma: bool) {
+    if (comma) {
+        out.append(",")!;
+    }
+    appendJsonString(mut out, key);
+    out.append(":")!;
+    appendJsonString(mut out, val);
+}
+
+public fn appendJsonKvBool(out: borrow mut String, key: StringView, val: bool, comma: bool) {
+    if (comma) {
+        out.append(",")!;
+    }
+    appendJsonString(mut out, key);
+    out.append(if (val) ":true" else ":false")!;
+}
+
+public fn appendJsonKvU64(out: borrow mut String, key: StringView, val: u64, comma: bool) {
+    if (comma) {
+        out.append(",")!;
+    }
+    appendJsonString(mut out, key);
+    out.add().text(":").number(val).done()!;
+}

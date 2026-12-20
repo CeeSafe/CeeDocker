@@ -1,0 +1,291 @@
+// Local dev domains (*.ceedocker.local) HTTP reverse proxy inspired by Kiri.
+// Routes HTTP requests by Host header to running Apple container IPs dynamically.
+// Optional container labels:
+//   ceedocker.domain=myapp.ceedocker.local
+//   ceedocker.port=3000
+
+public const DEFAULT_DOMAIN_SUFFIX: StringView = "ceedocker.local";
+public const DEFAULT_PROXY_PORT: u16 = 8080;
+
+public struct DomainRoute {
+    public host: String;
+    public containerId: String;
+    public targetIp: String;
+    public targetPort: u16;
+}
+
+/// Build the live route table from running containers.
+public fn resolveDomainRoutes(backend: borrow AppleContainerBackend) -> Vector<DomainRoute> {
+    var routes = Vector<DomainRoute>.create();
+    let list = backend.listContainers(false).ok() ?? { return routes; };
+    for (c in list.view()) {
+        let ip = stripCidr(c.ipAddress.view());
+        if (ip.length == 0) {
+            continue;
+        }
+        var port: u16 = 80;
+        let portLabel = c.primaryLabel("ceedocker.port");
+        if (portLabel.length > 0) {
+            let parsed = parseU16(portLabel);
+            if (parsed > 0) {
+                port = parsed;
+            }
+        } else if (c.ports.length > 0 && c.ports[0].containerPort > 0) {
+            port = c.ports[0].containerPort;
+        }
+
+        let customDomain = c.primaryLabel("ceedocker.domain");
+        if (customDomain.length > 0) {
+            routes.push(DomainRoute {
+                host: String.from(customDomain)!,
+                containerId: String.from(c.id.view())!,
+                targetIp: String.from(ip)!,
+                targetPort: port,
+            })!;
+        }
+
+        var autoHost = String.create();
+        autoHost.append(c.name.view())!;
+        autoHost.append(".")!;
+        autoHost.append(DEFAULT_DOMAIN_SUFFIX)!;
+        routes.push(DomainRoute {
+            host: autoHost,
+            containerId: String.from(c.id.view())!,
+            targetIp: String.from(ip)!,
+            targetPort: port,
+        })!;
+    }
+    return routes;
+}
+
+fn stripHostPort(host: StringView) -> StringView => match (host.indexOf(":")) {
+    Some(idx) => host[..idx],
+    null => host,
+};
+
+fn extractHostHeader(headText: StringView) -> StringView {
+    for (line in headText.split("\r\n")) {
+        let trimmed = line.trim();
+        if (startsWithIgnoreCase(trimmed, "host:")) {
+            return stripHostPort(trimmed[5..].trim());
+        }
+    }
+    return "";
+}
+
+fn findRoute(routes: borrow Vector<DomainRoute>, host: StringView) -> borrow(routes) DomainRoute? {
+    for (i in 0..routes.length) {
+        if (startsWithIgnoreCase(routes[i].host.view(), host) && routes[i].host.length == host.length) {
+            return Some(borrow routes[i]);
+        }
+    }
+    return null;
+}
+
+fn buildDirectoryJson(routes: borrow Vector<DomainRoute>) -> String {
+    var out = String.create();
+    out.append("{\"domain\":\"")!;
+    out.append(DEFAULT_DOMAIN_SUFFIX)!;
+    out.append("\",\"routes\":[")!;
+    for (i in 0..routes.length) {
+        if (i > 0) {
+            out.append(",")!;
+        }
+        let r = borrow routes[i];
+        out.append("{")!;
+        appendJsonKvString(mut out, "host", r.host.view(), false);
+        appendJsonKvString(mut out, "container", r.containerId.view(), true);
+        appendJsonKvString(mut out, "targetIp", r.targetIp.view(), true);
+        appendJsonKvU64(mut out, "targetPort", r.targetPort as u64, true);
+        out.append("}")!;
+    }
+    out.append("]}")!;
+    return out;
+}
+
+fn sendSimpleHttp(
+    stream: borrow AsyncTcpStream,
+    status: u16,
+    reason: StringView,
+    body: StringView,
+) -> Result<Vector<u8>, AsyncError> {
+    var out = String.create();
+    out.add().text("HTTP/1.1 ").number(status as u64).text(" ").text(reason).text("\r\n").done()!;
+    out.append("Content-Type: application/json\r\n")!;
+    out.add().text("Content-Length: ").number(body.length as u64).text("\r\n").done()!;
+    out.append("Connection: close\r\n\r\n")!;
+    out.append(body)!;
+    var bytes = Vector<u8>.create();
+    let _ = bytes.extend(out.view().bytes());
+    return Ok(bytes);
+}
+
+async fn handleProxyClient(client: AsyncTcpStream) -> Result<void, AsyncError> {
+    var req = Vector<u8>.create();
+    var buf = [0u8; 4096];
+    var headerEnd: usize? = null;
+    while (headerEnd.isNull() && req.length < 65536) {
+        let n = await client.read(mut buf[..])?;
+        if (n == 0) {
+            break;
+        }
+        let _ = req.extend(buf[..n]);
+        let view = StringView.fromUtf8(req.view()) ?? "";
+        match (view.indexOf("\r\n\r\n")) {
+            Some(idx) => { headerEnd = Some(idx); }
+            null => {}
+        }
+    }
+    let hdrEnd = headerEnd ?? { return Ok(); };
+    let headText = StringView.fromUtf8(req.view()[..hdrEnd]) ?? "";
+    let host = String.from(extractHostHeader(headText))!;
+
+    let routes = await Async.blocking(() => {
+        let b = AppleContainerBackend.default();
+        return resolveDomainRoutes(b);
+    });
+
+    if (host.length == 0 || host.view() == "localhost" || host.view() == "127.0.0.1" ||
+        host.view() == DEFAULT_DOMAIN_SUFFIX) {
+        let body = buildDirectoryJson(routes);
+        let resp = sendSimpleHttp(client, 200, "OK", body.view())?;
+        await client.write(resp.view())?;
+        let _ = client.shutdownWrite();
+        return Ok();
+    }
+
+    var targetIp = String.create();
+    var targetPort: u16 = 80;
+    match (findRoute(routes, host.view())) {
+        Some(r) => {
+            targetIp = String.from(r.targetIp.view())!;
+            targetPort = r.targetPort;
+        }
+        null => {
+            var msg = String.create();
+            msg.append("{\"error\":\"no running container matches host\",\"host\":")!;
+            appendJsonString(mut msg, host.view());
+            msg.append("}")!;
+            let resp = sendSimpleHttp(client, 404, "Not Found", msg.view())?;
+            await client.write(resp.view())?;
+            let _ = client.shutdownWrite();
+            return Ok();
+        }
+    }
+
+    let upstream = match (await AsyncTcpStream.connect(targetIp.view(), targetPort)) {
+        Ok(u) => u,
+        Err(_) => {
+            var msg = String.create();
+            msg.append("{\"error\":\"upstream unreachable\",\"target\":")!;
+            var t = String.create();
+            t.add().text(targetIp.view()).text(":").number(targetPort as u64).done()!;
+            appendJsonString(mut msg, t.view());
+            msg.append("}")!;
+            let resp = sendSimpleHttp(client, 502, "Bad Gateway", msg.view())?;
+            await client.write(resp.view())?;
+            let _ = client.shutdownWrite();
+            return Ok();
+        }
+    };
+
+    // Rewrite Connection header to close for clean single-request relay; preserve everything else.
+    await upstream.write(req.view())?;
+    let _ = upstream.shutdownWrite();
+
+    var respBuf = [0u8; 8192];
+    loop {
+        let n = match (await upstream.read(mut respBuf[..])) {
+            Ok(c) => c,
+            Err(_) => 0,
+        };
+        if (n == 0) {
+            break;
+        }
+        await client.write(respBuf[..n])?;
+    }
+    let _ = client.shutdownWrite();
+    return Ok();
+}
+
+async fn serveProxy(port: u16) -> Result<void, AsyncError> {
+    let listener = match (AsyncTcpListener.bind("127.0.0.1", port)) {
+        Ok(l) => l,
+        Err(e) => {
+            let msg = e.message();
+            let _ = await Async.blocking(() => {
+                Console.writeErrorLine($"ceedocker domains: failed to bind 127.0.0.1:{port}: {msg}");
+            });
+            return Err(AsyncError.Io(e));
+        }
+    };
+    let _ = await Async.blocking(() => {
+        Console.writeLine($"ceedocker domains proxy listening on http://127.0.0.1:{port} (*.{DEFAULT_DOMAIN_SUFFIX})");
+    });
+    return await Async.tasks(
+        64,
+        AsyncError.Io(IoError.OutOfMemory),
+        async (set) => {
+            loop {
+                let client = await listener.accept()?;
+                let _ = await set.spawn(async move () => {
+                    let _ = await handleProxyClient(client);
+                    return Ok();
+                });
+            }
+            return Ok();
+        },
+    );
+}
+
+public fn cmdDomains(backend: borrow AppleContainerBackend) -> i32 {
+    let sub = Process.argument(2) ?? "routes";
+    if (sub == "routes" || sub == "list" || sub == "ls") {
+        let routes = resolveDomainRoutes(backend);
+        if (hasFlag("--json")) {
+            Console.writeLine(buildDirectoryJson(routes).view());
+            return 0;
+        }
+        Console.writeLine($"Local dev domains (*.{DEFAULT_DOMAIN_SUFFIX}):");
+        if (routes.length == 0) {
+            Console.writeLine("  (no running containers with IPs)");
+            return 0;
+        }
+        for (r in routes.view()) {
+            Console.writeLine($"  http://{r.host}:8080  ->  {r.targetIp}:{r.targetPort}  ({r.containerId})");
+        }
+        return 0;
+    }
+    if (sub == "serve") {
+        var port = DEFAULT_PROXY_PORT;
+        let n = Process.argumentCount();
+        var i: usize = 3;
+        while (i < n) {
+            let a = Process.argument(i) ?? "";
+            if (a == "--port" && i + 1 < n) {
+                let p = parseU16(Process.argument(i + 1) ?? "");
+                if (p > 0) {
+                    port = p;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        return match (Async.run(serveProxy(port))) {
+            Ok() => 0,
+            Err(_) => 1,
+        };
+    }
+    if (sub == "dns-hint") {
+        Console.writeLine("Optional macOS DNS setup for *.ceedocker.local (requires sudo):");
+        Console.writeLine("  sudo container system dns create ceedocker.local");
+        Console.writeLine("  container system dns list");
+        Console.writeLine("Or run the HTTP reverse proxy without sudo:");
+        Console.writeLine("  ceedocker domains serve --port 8080");
+        Console.writeLine("  curl -H 'Host: myapp.ceedocker.local' http://127.0.0.1:8080/");
+        return 0;
+    }
+    Console.writeLine("usage: ceedocker domains [routes [--json] | serve [--port N] | dns-hint]");
+    return 1;
+}

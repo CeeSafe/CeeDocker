@@ -1,0 +1,16 @@
+// CeeDocker: Kiri-inspired container platform in CeeSafe, backed by Apple `container` on macOS.
+//
+//   ceedocker              launch the native CeeUI desktop app
+//   ceedocker daemon       serve the Docker Engine API on ~/.ceedocker/run/docker.sock
+//   ceedocker engine …     start, stop, restart, or inspect the engine & socket
+//   ceedocker doctor       check runtime & socket health
+//   ceedocker ps|images|volumes|networks|run|start|stop|kill|rm|logs|exec|pull|rmi …
+//   ceedocker setup        register the `ceedocker` docker CLI context
+
+fn main() -> i32 {
+    let command = Process.argument(1) ?? { return runDesktopUi(); };
+    if (command == "ui") {
+        return runDesktopUi();
+    }
+    return dispatchCli(command);
+}

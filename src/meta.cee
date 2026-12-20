@@ -1,0 +1,117 @@
+// Lightweight local metadata store (~/.ceedocker/created.tsv) for fields Apple `container` 0.5.0
+// does not currently expose in JSON, notably container creation Unix timestamps.
+
+public fn metaNowUnixSeconds() -> u64 {
+    let t = Clock.now().seconds;
+    return if (t > 0) truncate<u64>(t) else 0;
+}
+
+fn metaCreatedPath() -> String {
+    let paths = CeeDockerPaths.default();
+    paths.ensureDirs();
+    return joinPath(paths.root.view(), "created.tsv");
+}
+
+fn parseU64Simple(text: StringView) -> u64 {
+    var v: u64 = 0;
+    for (b in text.bytes()) {
+        if (b >= '0' && b <= '9') {
+            v = v * 10 + ((b - '0') as u64);
+        } else {
+            break;
+        }
+    }
+    return v;
+}
+
+/// Record the creation timestamp for container `id` (overwrites any previous entry for `id`).
+public fn recordContainerCreated(id: StringView) {
+    if (id.length == 0) {
+        return;
+    }
+    let path = metaCreatedPath();
+    let now = metaNowUnixSeconds();
+    var out = String.create();
+    match (readFileText(path.view())) {
+        Ok(existing) => {
+            for (line in existing.view().split("\n")) {
+                let trimmed = line.trim();
+                if (trimmed.length == 0) {
+                    continue;
+                }
+                match (trimmed.indexOf("\t")) {
+                    Some(tab) => {
+                        let key = trimmed[..tab];
+                        if (key != id) {
+                            out.append(trimmed)!;
+                            out.append("\n")!;
+                        }
+                    }
+                    null => {}
+                }
+            }
+        }
+        Err(_) => {}
+    }
+    out.append(id)!;
+    out.add().text("\t").number(now).text("\n").done()!;
+    let _ = writeFileText(path.view(), out.view());
+}
+
+/// Return the stored Unix timestamp (seconds) for container `id`, or 0 if unknown.
+public fn lookupContainerCreated(id: StringView) -> u64 {
+    if (id.length == 0) {
+        return 0;
+    }
+    let path = metaCreatedPath();
+    let existing = match (readFileText(path.view())) {
+        Ok(s) => s,
+        Err(_) => { return 0; }
+    };
+    for (line in existing.view().split("\n")) {
+        let trimmed = line.trim();
+        match (trimmed.indexOf("\t")) {
+            Some(tab) => {
+                if (trimmed[..tab] == id) {
+                    return parseU64Simple(trimmed[tab + 1..]);
+                }
+            }
+            null => {}
+        }
+    }
+    return 0;
+}
+
+/// Remove stored metadata for container `id` when deleted.
+public fn removeContainerCreated(id: StringView) {
+    if (id.length == 0) {
+        return;
+    }
+    let path = metaCreatedPath();
+    let existing = match (readFileText(path.view())) {
+        Ok(s) => s,
+        Err(_) => { return; }
+    };
+    var out = String.create();
+    var changed = false;
+    for (line in existing.view().split("\n")) {
+        let trimmed = line.trim();
+        if (trimmed.length == 0) {
+            continue;
+        }
+        match (trimmed.indexOf("\t")) {
+            Some(tab) => {
+                if (trimmed[..tab] == id) {
+                    changed = true;
+                } else {
+                    out.append(trimmed)!;
+                    out.append("\n")!;
+                }
+            }
+            null => {}
+        }
+    }
+    if (changed) {
+        let _ = writeFileText(path.view(), out.view());
+    }
+}

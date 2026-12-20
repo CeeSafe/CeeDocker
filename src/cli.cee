@@ -1,0 +1,663 @@
+// Kiri-style CLI for CeeDocker.
+
+fn printUsage() {
+    Console.writeLine(
+        """
+        usage: ceedocker                       launch the native CeeUI desktop app
+               ceedocker ui                    launch the native CeeUI desktop app
+               ceedocker daemon [--socket PATH]  serve Docker Engine API on unix socket
+               ceedocker engine start|stop|restart|status [--json]
+               ceedocker doctor [--json]       check Apple container runtime & socket health
+               ceedocker build [OPTIONS] [CONTEXT]  build an image via Apple container build
+        ceedocker domains [routes|serve|dns-hint]  local *.ceedocker.local dev proxy
+        ceedocker setup [--use]         register docker context 'ceedocker'
+               ceedocker ps [-a|--all]         list containers
+               ceedocker inspect ID            inspect a container (JSON)
+               ceedocker run [-d] [--rm] [--name N] [-p H:C] [-v S:D] [-e K=V] [--network NET] IMAGE [CMD...]
+               ceedocker start|stop|kill|rm [-f] ID
+               ceedocker logs [-n N] ID        fetch container logs
+               ceedocker exec ID CMD...        run a command in a running container
+               ceedocker images                list images
+               ceedocker pull IMAGE            pull an image
+               ceedocker rmi IMAGE             remove an image
+               ceedocker networks              list networks
+               ceedocker network create|rm NAME
+               ceedocker volumes               list volumes
+               ceedocker volume create|rm NAME
+        """,
+    );
+}
+
+fn dieBackend(err: borrow BackendError) -> i32 {
+    Console.writeError("ceedocker: ");
+    Console.writeErrorLine(err.message.view());
+    return 1;
+}
+
+fn printEngineStatus(st: borrow EngineStatus, daemonUp: bool, sock: StringView, asJson: bool) {
+    if (asJson) {
+        var out = String.create();
+        out.append("{")!;
+        appendJsonKvString(mut out, "backend", st.backendName.view(), false);
+        appendJsonKvBool(mut out, "installed", st.installed, true);
+        appendJsonKvBool(mut out, "running", st.running, true);
+        appendJsonKvBool(mut out, "daemonRunning", daemonUp, true);
+        appendJsonKvString(mut out, "socket", sock, true);
+        appendJsonKvString(mut out, "cliVersion", st.cliVersion.view(), true);
+        appendJsonKvString(mut out, "serverVersion", st.serverVersion.view(), true);
+        appendJsonKvString(mut out, "dataRoot", st.dataRoot.view(), true);
+        out.append("}")!;
+        Console.writeLine(out.view());
+        return;
+    }
+    let instStr = if (st.installed) "yes" else "no";
+    let runStr = if (st.running) "running" else "stopped";
+    let sockStr = if (daemonUp) "listening" else "stopped";
+    Console.writeLine($"Backend:       {st.backendName}");
+    Console.writeLine($"Installed:     {instStr}");
+    Console.writeLine($"Engine:        {runStr}");
+    Console.writeLine($"Docker socket: {sockStr} ({sock})");
+    if (st.cliVersion.length > 0) {
+        Console.writeLine($"CLI version:   {st.cliVersion}");
+    }
+    if (st.serverVersion.length > 0) {
+        Console.writeLine($"Server:        {st.serverVersion}");
+    }
+    if (st.dataRoot.length > 0) {
+        Console.writeLine($"Data root:     {st.dataRoot}");
+    }
+}
+
+fn cmdEngine(backend: borrow AppleContainerBackend) -> i32 {
+    let sub = Process.argument(2) ?? "status";
+    let asJson = hasFlag("--json");
+    let paths = CeeDockerPaths.default();
+    if (sub == "status") {
+        let st = backend.status();
+        let daemonUp = daemonIsListening(paths.socketPath.view());
+        printEngineStatus(st, daemonUp, paths.socketPath.view(), asJson);
+        return if (st.running) 0 else 1;
+    }
+    if (sub == "start") {
+        match (backend.startEngine()) {
+            Ok(_) => {}
+            Err(e) => { return dieBackend(e); }
+        }
+        match (startDaemonBackground()) {
+            Ok(_) => {}
+            Err(msg) => { Console.writeErrorLine($"ceedocker: daemon warning: {msg}"); }
+        }
+        Console.writeLine($"CeeDocker engine started (socket: unix://{paths.socketPath})");
+        return 0;
+    }
+    if (sub == "stop") {
+        let _ = stopDaemonBackground();
+        match (backend.stopEngine()) {
+            Ok(_) => {
+                Console.writeLine("CeeDocker engine stopped.");
+                return 0;
+            }
+            Err(e) => { return dieBackend(e); }
+        }
+    }
+    if (sub == "restart") {
+        let _ = stopDaemonBackground();
+        let _ = backend.stopEngine();
+        match (backend.startEngine()) {
+            Ok(_) => {}
+            Err(e) => { return dieBackend(e); }
+        }
+        let _ = startDaemonBackground();
+        Console.writeLine($"CeeDocker engine restarted (socket: unix://{paths.socketPath})");
+        return 0;
+    }
+    printUsage();
+    return 1;
+}
+
+fn cmdDoctor(backend: borrow AppleContainerBackend) -> i32 {
+    let asJson = hasFlag("--json");
+    let paths = CeeDockerPaths.default();
+    let st = backend.status();
+    let daemonUp = daemonIsListening(paths.socketPath.view());
+    var hasDocker = false;
+    var dArgs = Vector<StringView>.create();
+    dArgs.push("--version")!;
+    match (Process.capture("docker", dArgs, null)) {
+        Ok(o) => { hasDocker = o.status == 0; }
+        Err(_) => {}
+    }
+
+    if (asJson) {
+        var out = String.create();
+        out.append("{")!;
+        appendJsonKvBool(mut out, "containerCliInstalled", st.installed, false);
+        appendJsonKvBool(mut out, "apiserverRunning", st.running, true);
+        appendJsonKvBool(mut out, "dockerSocketListening", daemonUp, true);
+        appendJsonKvBool(mut out, "dockerCliFound", hasDocker, true);
+        appendJsonKvString(mut out, "socketPath", paths.socketPath.view(), true);
+        appendJsonKvString(mut out, "backend", st.backendName.view(), true);
+        out.append("}")!;
+        Console.writeLine(out.view());
+        return if (st.installed && st.running) 0 else 1;
+    }
+
+    let cMark = if (st.installed) "OK" else "X";
+    let eMark = if (st.running) "OK" else "X";
+    let sMark = if (daemonUp) "OK" else "!";
+    let dMark = if (hasDocker) "OK" else "!";
+    Console.writeLine("CeeDocker Doctor");
+    Console.writeLine($"  [{cMark}] Apple container CLI ({backend.binaryPath})");
+    if (!st.installed) {
+        Console.writeLine("      Install: https://github.com/apple/container/releases");
+    }
+    Console.writeLine($"  [{eMark}] Apple container apiserver");
+    if (!st.running) {
+        Console.writeLine("      Fix: ceedocker engine start");
+    }
+    Console.writeLine($"  [{sMark}] CeeDocker API socket ({paths.socketPath})");
+    if (!daemonUp) {
+        Console.writeLine("      Start: ceedocker daemon   (or ceedocker engine start)");
+    }
+    Console.writeLine($"  [{dMark}] docker CLI on PATH");
+    if (hasDocker) {
+        Console.writeLine("      Register context: ceedocker setup --use");
+    }
+    return if (st.installed && st.running) 0 else 1;
+}
+
+fn cmdSetup() -> i32 {
+    let paths = CeeDockerPaths.default();
+    let useCtx = hasFlag("--use");
+    var hostArg = String.create();
+    hostArg.append("host=unix://")!;
+    hostArg.append(paths.socketPath.view())!;
+
+    var args = Vector<StringView>.create();
+    args.push("context")!;
+    args.push("create")!;
+    args.push("ceedocker")!;
+    args.push("--docker")!;
+    args.push(hostArg.view())!;
+    match (Process.capture("docker", args, null)) {
+        Ok(o) => {
+            if (o.status != 0) {
+                // Maybe it already exists; try update
+                var uArgs = Vector<StringView>.create();
+                uArgs.push("context")!;
+                uArgs.push("update")!;
+                uArgs.push("ceedocker")!;
+                uArgs.push("--docker")!;
+                uArgs.push(hostArg.view())!;
+                let uo = Process.capture("docker", uArgs, null);
+                match (uo) {
+                    Ok(uo2) => {
+                        if (uo2.status != 0) {
+                            Console.writeErrorLine(bytesToString(uo2.stderr.view()).view());
+                            return 1;
+                        }
+                    }
+                    Err(e) => {
+                        Console.writeErrorLine(e.message());
+                        return 1;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            let msg = e.message();
+            Console.writeErrorLine($"ceedocker setup: could not run docker CLI: {msg}");
+            return 1;
+        }
+    }
+    Console.writeLine($"Docker context 'ceedocker' -> {hostArg}");
+    if (useCtx) {
+        var useArgs = Vector<StringView>.create();
+        useArgs.push("context")!;
+        useArgs.push("use")!;
+        useArgs.push("ceedocker")!;
+        let _ = Process.capture("docker", useArgs, null);
+        Console.writeLine("Switched active docker context to 'ceedocker'.");
+    } else {
+        Console.writeLine("Use with: docker --context ceedocker ps   (or: ceedocker setup --use)");
+    }
+    return 0;
+}
+
+fn hasFlag(flag: StringView) -> bool {
+    let n = Process.argumentCount();
+    for (i in 1..n) {
+        let a = Process.argument(i) ?? "";
+        if (a == flag) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn padRight(text: StringView, width: usize) -> String {
+    var out = String.from(text)!;
+    var cur = text.length;
+    while (cur < width) {
+        out.append(" ")!;
+        cur += 1;
+    }
+    return out;
+}
+
+fn cmdPs(backend: borrow AppleContainerBackend) -> i32 {
+    let all = hasFlag("-a") || hasFlag("--all");
+    let list = match (backend.listContainers(all)) {
+        Ok(v) => v,
+        Err(e) => { return dieBackend(e); }
+    };
+    Console.writeLine("CONTAINER ID   IMAGE                                  STATE     IP               MEM");
+    for (c in list.view()) {
+        let id = padRight(c.shortId(), 14);
+        let imgRaw = c.image.view();
+        let imgClip = if (imgRaw.length > 37) imgRaw[..37] else imgRaw;
+        let img = padRight(imgClip, 38);
+        let st = padRight(c.status.view(), 9);
+        let ip = padRight(if (c.ipAddress.length > 0) c.ipAddress.view() else "-", 16);
+        let mem = formatBytes(c.memoryBytes);
+        Console.writeLine($"{id} {img} {st} {ip} {mem}");
+    }
+    return 0;
+}
+
+fn cmdImages(backend: borrow AppleContainerBackend) -> i32 {
+    let list = match (backend.listImages()) {
+        Ok(v) => v,
+        Err(e) => { return dieBackend(e); }
+    };
+    Console.writeLine("IMAGE ID       REPOSITORY:TAG                                 INDEX SIZE");
+    for (img in list.view()) {
+        let id = padRight(img.shortId(), 14);
+        let refRaw = img.reference.view();
+        let refClip = if (refRaw.length > 45) refRaw[..45] else refRaw;
+        let r = padRight(refClip, 46);
+        let sz = formatBytes(img.sizeBytes);
+        Console.writeLine($"{id} {r} {sz}");
+    }
+    return 0;
+}
+
+fn cmdNetworks(backend: borrow AppleContainerBackend) -> i32 {
+    let list = match (backend.listNetworks()) {
+        Ok(v) => v,
+        Err(e) => { return dieBackend(e); }
+    };
+    Console.writeLine("NAME                 MODE     STATE     SUBNET              GATEWAY");
+    for (n in list.view()) {
+        let nm = padRight(n.id.view(), 20);
+        let md = padRight(n.mode.view(), 8);
+        let st = padRight(n.state.view(), 9);
+        let sn = padRight(n.subnet.view(), 19);
+        Console.writeLine($"{nm} {md} {st} {sn} {n.gateway}");
+    }
+    return 0;
+}
+
+fn cmdVolumes(backend: borrow AppleContainerBackend) -> i32 {
+    let list = match (backend.listVolumes()) {
+        Ok(v) => v,
+        Err(e) => { return dieBackend(e); }
+    };
+    Console.writeLine("NAME                 DRIVER   SIZE       MOUNTPOINT");
+    for (v in list.view()) {
+        let nm = padRight(v.name.view(), 20);
+        let dr = padRight(v.driver.view(), 8);
+        let sz = padRight(formatBytes(v.sizeBytes).view(), 10);
+        Console.writeLine($"{nm} {dr} {sz} {v.mountpoint}");
+    }
+    return 0;
+}
+
+fn parsePortSpec(raw: StringView) -> PortMapping? {
+    var proto: StringView = "tcp";
+    var body = raw;
+    match (raw.indexOf("/")) {
+        Some(idx) => {
+            body = raw[..idx];
+            proto = raw[idx + 1..];
+        }
+        null => {}
+    }
+    match (body.indexOf(":")) {
+        Some(c) => {
+            let hp = parseU16(body[..c]);
+            let cp = parseU16(body[c + 1..]);
+            if (hp > 0 && cp > 0) {
+                return Some(PortMapping {
+                    hostIp: String.create(),
+                    hostPort: hp,
+                    containerPort: cp,
+                    protocol: String.from(proto)!,
+                });
+            }
+        }
+        null => {}
+    }
+    return null;
+}
+
+fn parseMountSpec(raw: StringView) -> MountInfo? {
+    match (raw.indexOf(":")) {
+        Some(first) => {
+            let src = raw[..first];
+            let rest = raw[first + 1..];
+            match (rest.indexOf(":")) {
+                Some(second) => {
+                    return Some(MountInfo {
+                        source: String.from(src)!,
+                        destination: String.from(rest[..second])!,
+                        mountType: String.from("bind")!,
+                        readOnly: rest[second + 1..] == "ro",
+                    });
+                }
+                null => {
+                    return Some(MountInfo {
+                        source: String.from(src)!,
+                        destination: String.from(rest)!,
+                        mountType: String.from("bind")!,
+                        readOnly: false,
+                    });
+                }
+            }
+        }
+        null => {}
+    }
+    return null;
+}
+
+fn cmdRun(backend: borrow AppleContainerBackend) -> i32 {
+    let n = Process.argumentCount();
+    var i: usize = 2;
+    var spec = CreateSpec.empty("");
+    spec.detach = false;
+    var imageFound = false;
+
+    while (i < n) {
+        let a = Process.argument(i) ?? "";
+        if (!imageFound && a == "-d" || !imageFound && a == "--detach") {
+            spec.detach = true;
+            i += 1;
+        } else if (!imageFound && a == "--rm") {
+            spec.removeAfter = true;
+            i += 1;
+        } else if (!imageFound && a == "-i") {
+            spec.interactive = true;
+            i += 1;
+        } else if (!imageFound && a == "-t") {
+            spec.tty = true;
+            i += 1;
+        } else if (!imageFound && a == "-it" || !imageFound && a == "-ti") {
+            spec.interactive = true;
+            spec.tty = true;
+            i += 1;
+        } else if (!imageFound && a == "--name" && i + 1 < n) {
+            spec.name = String.from(Process.argument(i + 1) ?? "")!;
+            i += 2;
+        } else if (!imageFound && a == "--network" && i + 1 < n) {
+            spec.network = String.from(Process.argument(i + 1) ?? "")!;
+            i += 2;
+        } else if (!imageFound && (a == "-e" || a == "--env") && i + 1 < n) {
+            spec.env.push(String.from(Process.argument(i + 1) ?? "")!)!;
+            i += 2;
+        } else if (!imageFound && (a == "-p" || a == "--publish") && i + 1 < n) {
+            match (parsePortSpec(Process.argument(i + 1) ?? "")) {
+                Some(p) => { spec.ports.push(p)!; }
+                null => {}
+            }
+            i += 2;
+        } else if (!imageFound && (a == "-v" || a == "--volume") && i + 1 < n) {
+            match (parseMountSpec(Process.argument(i + 1) ?? "")) {
+                Some(m) => { spec.mounts.push(m)!; }
+                null => {}
+            }
+            i += 2;
+        } else if (!imageFound) {
+            spec.image = String.from(a)!;
+            imageFound = true;
+            i += 1;
+        } else {
+            spec.args.push(String.from(a)!)!;
+            i += 1;
+        }
+    }
+
+    if (!imageFound) {
+        Console.writeErrorLine("ceedocker run: missing IMAGE");
+        return 1;
+    }
+    match (backend.runContainer(spec)) {
+        Ok(out) => {
+            if (out.length > 0) {
+                Console.writeLine(out.view());
+            }
+            return 0;
+        }
+        Err(e) => { return dieBackend(e); }
+    }
+}
+
+public fn dispatchCli(command: StringView) -> i32 {
+    let backend = AppleContainerBackend.default();
+
+    if (command == "help" || command == "--help" || command == "-h") {
+        printUsage();
+        return 0;
+    }
+    if (command == "daemon") {
+        var sock = String.create();
+        let n = Process.argumentCount();
+        for (i in 2..n) {
+            let a = Process.argument(i) ?? "";
+            if (a == "--socket" && i + 1 < n) {
+                sock = String.from(Process.argument(i + 1) ?? "")!;
+            }
+        }
+        return runDaemon(sock.view());
+    }
+    if (command == "engine") {
+        return cmdEngine(backend);
+    }
+    if (command == "doctor") {
+        return cmdDoctor(backend);
+    }
+    if (command == "domains") {
+        return cmdDomains(backend);
+    }
+    if (command == "build") {
+        var bArgs = Vector<StringView>.create();
+        for (i in 2..Process.argumentCount()) {
+            bArgs.push(Process.argument(i) ?? "")!;
+        }
+        return match (backend.buildImageStreaming(bArgs)) {
+            Ok(code) => code,
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "setup") {
+        return cmdSetup();
+    }
+    if (command == "ps" || command == "ls") {
+        return cmdPs(backend);
+    }
+    if (command == "images") {
+        return cmdImages(backend);
+    }
+    if (command == "networks") {
+        return cmdNetworks(backend);
+    }
+    if (command == "volumes") {
+        return cmdVolumes(backend);
+    }
+    if (command == "inspect") {
+        let id = Process.argument(2) ?? { printUsage(); return 1; };
+        var args = Vector<StringView>.create();
+        args.push("inspect")!;
+        args.push(id)!;
+        match (Process.capture(backend.binaryPath.view(), args, null)) {
+            Ok(out) => {
+                Console.write(bytesToString(out.stdout.view()).view());
+                if (out.status != 0) {
+                    Console.writeError(bytesToString(out.stderr.view()).view());
+                    return 1;
+                }
+                return 0;
+            }
+            Err(e) => {
+                Console.writeErrorLine(e.message());
+                return 1;
+            }
+        }
+    }
+    if (command == "run") {
+        return cmdRun(backend);
+    }
+    if (command == "start") {
+        let id = Process.argument(2) ?? { printUsage(); return 1; };
+        return match (backend.startContainer(id)) {
+            Ok(_) => { Console.writeLine(id); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "stop") {
+        let id = Process.argument(2) ?? { printUsage(); return 1; };
+        return match (backend.stopContainer(id)) {
+            Ok(_) => { Console.writeLine(id); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "kill") {
+        let id = Process.argument(2) ?? { printUsage(); return 1; };
+        return match (backend.killContainer(id, "")) {
+            Ok(_) => { Console.writeLine(id); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "rm" || command == "delete") {
+        let force = hasFlag("-f") || hasFlag("--force");
+        var id: StringView = "";
+        for (i in 2..Process.argumentCount()) {
+            let a = Process.argument(i) ?? "";
+            if (!a.startsWith("-")) {
+                id = a;
+                break;
+            }
+        }
+        if (id.length == 0) {
+            printUsage();
+            return 1;
+        }
+        return match (backend.removeContainer(id, force)) {
+            Ok(_) => { Console.writeLine(id); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "logs") {
+        var tail: u32 = 200;
+        var id: StringView = "";
+        let n = Process.argumentCount();
+        var i: usize = 2;
+        while (i < n) {
+            let a = Process.argument(i) ?? "";
+            if (a == "-n" && i + 1 < n) {
+                tail = parseU32(Process.argument(i + 1) ?? "200");
+                i += 2;
+            } else {
+                id = a;
+                i += 1;
+            }
+        }
+        if (id.length == 0) {
+            printUsage();
+            return 1;
+        }
+        return match (backend.containerLogs(id, tail)) {
+            Ok(text) => { Console.write(text.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "exec") {
+        let id = Process.argument(2) ?? { printUsage(); return 1; };
+        var cmd = Vector<String>.create();
+        for (i in 3..Process.argumentCount()) {
+            cmd.push(String.from(Process.argument(i) ?? "")!)!;
+        }
+        if (cmd.length == 0) {
+            printUsage();
+            return 1;
+        }
+        return match (backend.execContainer(id, cmd)) {
+            Ok(out) => { Console.write(out.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "pull") {
+        let img = Process.argument(2) ?? { printUsage(); return 1; };
+        return match (backend.pullImage(img)) {
+            Ok(out) => {
+                if (out.length > 0) {
+                    Console.write(out.view());
+                }
+                0
+            }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "rmi") {
+        let img = Process.argument(2) ?? { printUsage(); return 1; };
+        return match (backend.removeImage(img)) {
+            Ok(_) => { Console.writeLine(img); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "network") {
+        let sub = Process.argument(2) ?? "list";
+        if (sub == "list" || sub == "ls") {
+            return cmdNetworks(backend);
+        }
+        let name = Process.argument(3) ?? { printUsage(); return 1; };
+        if (sub == "create") {
+            return match (backend.createNetwork(name)) {
+                Ok(_) => { Console.writeLine(name); 0 }
+                Err(e) => dieBackend(e),
+            };
+        }
+        if (sub == "rm" || sub == "delete") {
+            return match (backend.removeNetwork(name)) {
+                Ok(_) => { Console.writeLine(name); 0 }
+                Err(e) => dieBackend(e),
+            };
+        }
+        printUsage();
+        return 1;
+    }
+    if (command == "volume") {
+        let sub = Process.argument(2) ?? "list";
+        if (sub == "list" || sub == "ls") {
+            return cmdVolumes(backend);
+        }
+        let name = Process.argument(3) ?? { printUsage(); return 1; };
+        if (sub == "create") {
+            return match (backend.createVolume(name, 0)) {
+                Ok(_) => { Console.writeLine(name); 0 }
+                Err(e) => dieBackend(e),
+            };
+        }
+        if (sub == "rm" || sub == "delete") {
+            return match (backend.removeVolume(name)) {
+                Ok(_) => { Console.writeLine(name); 0 }
+                Err(e) => dieBackend(e),
+            };
+        }
+        printUsage();
+        return 1;
+    }
+
+    Console.writeErrorLine($"ceedocker: unknown command '{command}'");
+    printUsage();
+    return 1;
+}

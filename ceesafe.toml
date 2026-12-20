@@ -1,0 +1,14 @@
+[package]
+name = "ceedocker"
+version = "0.1.0"
+kind = "executable"
+out-of-memory = "panic"
+
+[target.macos]
+frameworks = ["CoreGraphics", "CoreFoundation"]
+
+[dependencies]
+json = { path = "../../CeeSafeLibs/json" }
+ceeui = { path = "../CeeUI/ceeui" }
+ceeui_desktop = { path = "../CeeUI/ceeui-desktop" }
+ceeui_fonts = { path = "../CeeUI/ceeui-fonts" }

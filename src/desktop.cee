@@ -1,0 +1,1021 @@
+// Native CeeUI desktop app for CeeDocker (Containers, Images, Volumes, Networks, Engine & Logs).
+// Follows CeeVM's Control Center conventions with background polling so the UI stays responsive.
+
+import ceeui;
+import ceeui_desktop;
+import ceeui_fonts;
+
+const NAV_CONTAINERS: usize = 0;
+const NAV_IMAGES: usize = 1;
+const NAV_VOLUMES: usize = 2;
+const NAV_NETWORKS: usize = 3;
+const NAV_ENGINE: usize = 4;
+
+struct RefreshResult {
+    snap: RuntimeSnapshot;
+    daemonUp: bool;
+}
+
+struct ActionResult {
+    ok: bool;
+    message: String;
+    logs: String;
+    logsFor: String;
+}
+
+struct UiActions {
+    refreshNow: bool;
+    nav: usize?;
+    selectContainer: usize?;
+    startEngine: bool;
+    stopEngine: bool;
+    startDaemon: bool;
+    stopDaemon: bool;
+    startContainer: String;
+    stopContainer: String;
+    killContainer: String;
+    removeContainer: String;
+    loadLogs: String;
+    pullImage: bool;
+    removeImage: String;
+    createNetwork: bool;
+    removeNetwork: String;
+    createVolume: bool;
+    removeVolume: String;
+    runNewContainer: bool;
+}
+
+fn emptyActions() -> UiActions => UiActions {
+    refreshNow: false,
+    nav: null,
+    selectContainer: null,
+    startEngine: false,
+    stopEngine: false,
+    startDaemon: false,
+    stopDaemon: false,
+    startContainer: String.create(),
+    stopContainer: String.create(),
+    killContainer: String.create(),
+    removeContainer: String.create(),
+    loadLogs: String.create(),
+    pullImage: false,
+    removeImage: String.create(),
+    createNetwork: false,
+    removeNetwork: String.create(),
+    createVolume: false,
+    removeVolume: String.create(),
+    runNewContainer: false,
+};
+
+fn uiLine(ui: borrow mut Ui, text: StringView) {
+    ui.label(text, TextStyle.of());
+}
+
+fn uiDim(ui: borrow mut Ui, text: StringView) {
+    let c = ui.tone(SLATE_400);
+    ui.label(text, TextStyle.of().color(c));
+}
+
+fn uiTitle(ui: borrow mut Ui, text: StringView) {
+    ui.label(text, TextStyle.of().bold().size(20.0));
+}
+
+fn uiHeading(ui: borrow mut Ui, text: StringView) {
+    ui.label(text, TextStyle.of().bold().size(14.0));
+}
+
+fn uiField(ui: borrow mut Ui, label: StringView, value: StringView) {
+    ui.open(Style.row().gap(8.0));
+    let c = ui.tone(SLATE_400);
+    ui.open(Style.box().w(Size.fixed(130.0)));
+    ui.label(label, TextStyle.of().color(c));
+    ui.close();
+    ui.label(value, TextStyle.of());
+    ui.close();
+}
+
+fn inputTextOf(buf: Slice<u8>, len: usize) -> StringView {
+    let n = if (len > buf.length) buf.length else len;
+    return (StringView.fromUtf8(buf[..n]) ?? "").trim();
+}
+
+fn navButton(ui: borrow mut Ui, id: StringView, label: StringView, active: bool, count: usize?) -> bool {
+    var display = String.from(label)!;
+    match (count) {
+        Some(n) => { display.add().text(" (").number(n as u64).text(")").done()!; }
+        null => {}
+    }
+    let bg = if (active) SLATE_700 else SLATE_950;
+    ui.open(Style.row().w(Size.grow()).px(8.0).py(4.0).bg(bg));
+    let clicked = Controls.button(mut ui, id, display.view());
+    ui.close();
+    return clicked;
+}
+
+fn sidebar(
+    ui: borrow mut Ui,
+    nav: usize,
+    snap: borrow RuntimeSnapshot,
+    daemonUp: bool,
+    a: borrow mut UiActions,
+) {
+    ui.open(
+        Style.column().w(Size.fixed(210.0)).h(Size.grow()).p(16.0).gap(8.0).bg(SLATE_950),
+    );
+    ui.label("CeeDocker", TextStyle.of().bold().size(18.0));
+    uiDim(ui, "Apple container runtime");
+    ui.open(Style.box().h(Size.fixed(8.0)));
+    ui.close();
+
+    if (navButton(mut ui, "nav-containers", "Containers", nav == NAV_CONTAINERS, Some(snap.containers.length))) {
+        a.nav = Some(NAV_CONTAINERS);
+    }
+    if (navButton(mut ui, "nav-images", "Images", nav == NAV_IMAGES, Some(snap.images.length))) {
+        a.nav = Some(NAV_IMAGES);
+    }
+    if (navButton(mut ui, "nav-volumes", "Volumes", nav == NAV_VOLUMES, Some(snap.volumes.length))) {
+        a.nav = Some(NAV_VOLUMES);
+    }
+    if (navButton(mut ui, "nav-networks", "Networks", nav == NAV_NETWORKS, Some(snap.networks.length))) {
+        a.nav = Some(NAV_NETWORKS);
+    }
+    if (navButton(mut ui, "nav-engine", "Engine & Socket", nav == NAV_ENGINE, null)) {
+        a.nav = Some(NAV_ENGINE);
+    }
+
+    ui.open(Style.box().h(Size.grow()));
+    ui.close();
+
+    let engineColor = if (snap.engine.running) GREEN_400 else AMBER_400;
+    ui.label(
+        if (snap.engine.running) "● Engine running" else "○ Engine stopped",
+        TextStyle.of().color(engineColor),
+    );
+    let sockColor = if (daemonUp) GREEN_400 else SLATE_400;
+    ui.label(
+        if (daemonUp) "● Docker socket live" else "○ Docker socket off",
+        TextStyle.of().color(sockColor),
+    );
+    a.refreshNow = Controls.button(mut ui, "refresh-btn", "Refresh");
+    ui.close();
+}
+
+fn containersView(
+    ui: borrow mut Ui,
+    snap: borrow RuntimeSnapshot,
+    selected: usize,
+    logsText: StringView,
+    logsFor: StringView,
+    runImage: borrow mut [u8; 160],
+    runImageLen: borrow mut usize,
+    runName: borrow mut [u8; 80],
+    runNameLen: borrow mut usize,
+    runPort: borrow mut [u8; 32],
+    runPortLen: borrow mut usize,
+    a: borrow mut UiActions,
+) {
+    uiTitle(mut ui, "Containers");
+    if (!snap.engine.running) {
+        ui.label("Apple container engine is stopped.", TextStyle.of().color(AMBER_400));
+        a.startEngine = Controls.button(mut ui, "start-engine-inline", "Start Engine");
+        return;
+    }
+
+    // Quick-run form
+    ui.open(Style.row().gap(8.0).items(Items.Center));
+    uiDim(mut ui, "Image");
+    ui.open(Style.box().w(Size.fixed(180.0)));
+    let _ = Controls.textInput(mut ui, "run-image", mut (*runImage)[..], mut *runImageLen);
+    ui.close();
+    uiDim(mut ui, "Name");
+    ui.open(Style.box().w(Size.fixed(120.0)));
+    let _ = Controls.textInput(mut ui, "run-name", mut (*runName)[..], mut *runNameLen);
+    ui.close();
+    uiDim(mut ui, "Port");
+    ui.open(Style.box().w(Size.fixed(90.0)));
+    let _ = Controls.textInput(mut ui, "run-port", mut (*runPort)[..], mut *runPortLen);
+    ui.close();
+    a.runNewContainer = Controls.button(mut ui, "run-btn", "Run");
+    ui.close();
+
+    if (snap.containers.length == 0) {
+        uiDim(mut ui, "No containers yet. Enter an image above and click Run.");
+        return;
+    }
+
+    // Table header / rows
+    for (i in 0..snap.containers.length) {
+        let c = borrow snap.containers[i];
+        let isSel = i == selected;
+        let rowBg = if (isSel) SLATE_800 else SLATE_900;
+        ui.open(Style.row().w(Size.grow()).p(8.0).gap(10.0).items(Items.Center).bg(rowBg));
+
+        var selId = String.create();
+        selId.add().text("sel-").number(i as u64).done()!;
+        if (Controls.button(mut ui, selId.view(), c.shortId())) {
+            a.selectContainer = Some(i);
+        }
+        let stColor = if (c.isRunning()) GREEN_400 else SLATE_400;
+        ui.open(Style.box().w(Size.fixed(72.0)));
+        ui.label(c.status.view(), TextStyle.of().color(stColor));
+        ui.close();
+
+        ui.open(Style.box().w(Size.grow()));
+        uiLine(mut ui, c.image.view());
+        ui.close();
+
+        if (c.isRunning()) {
+            var stopId = String.create();
+            stopId.add().text("stop-").number(i as u64).done()!;
+            if (Controls.button(mut ui, stopId.view(), "Stop")) {
+                a.stopContainer = String.from(c.id.view())!;
+            }
+            var killId = String.create();
+            killId.add().text("kill-").number(i as u64).done()!;
+            if (Controls.button(mut ui, killId.view(), "Kill")) {
+                a.killContainer = String.from(c.id.view())!;
+            }
+        } else {
+            var startId = String.create();
+            startId.add().text("start-").number(i as u64).done()!;
+            if (Controls.button(mut ui, startId.view(), "Start")) {
+                a.startContainer = String.from(c.id.view())!;
+            }
+        }
+        var rmId = String.create();
+        rmId.add().text("rm-").number(i as u64).done()!;
+        if (Controls.button(mut ui, rmId.view(), "Remove")) {
+            a.removeContainer = String.from(c.id.view())!;
+        }
+        ui.close();
+    }
+
+    // Selected container details & logs
+    if (selected < snap.containers.length) {
+        let c = borrow snap.containers[selected];
+        ui.open(Style.column().w(Size.grow()).p(14.0).gap(6.0).bg(SLATE_950));
+        uiHeading(mut ui, "Container Details");
+        uiField(mut ui, "ID", c.id.view());
+        uiField(mut ui, "Image", c.image.view());
+        uiField(mut ui, "Command", c.command.view());
+        uiField(mut ui, "State", c.status.view());
+        uiField(mut ui, "IP Address", if (c.ipAddress.length > 0) c.ipAddress.view() else "-");
+        if (c.isRunning() && c.ipAddress.length > 0) {
+            var dom = String.create();
+            dom.append("http://")!;
+            dom.append(c.name.view())!;
+            dom.append(".ceedocker.local:8080")!;
+            uiField(mut ui, "Dev Domain", dom.view());
+        }
+        uiField(mut ui, "Memory", formatBytes(c.memoryBytes).view());
+        if (c.mounts.length > 0) {
+            for (m in c.mounts.view()) {
+                var mText = String.create();
+                mText.append(m.source.view())!;
+                mText.append(" -> ")!;
+                mText.append(m.destination.view())!;
+                uiField(mut ui, "Mount", mText.view());
+            }
+        }
+        ui.open(Style.row().gap(8.0));
+        if (Controls.button(mut ui, "load-logs", "Fetch Logs")) {
+            a.loadLogs = String.from(c.id.view())!;
+        }
+        ui.close();
+        if (logsFor == c.id.view()) {
+            uiDim(mut ui, "Logs:");
+            uiLine(mut ui, if (logsText.length > 0) logsText else "(empty)");
+        }
+        ui.close();
+    }
+}
+
+fn imagesView(
+    ui: borrow mut Ui,
+    snap: borrow RuntimeSnapshot,
+    pullBuf: borrow mut [u8; 200],
+    pullLen: borrow mut usize,
+    a: borrow mut UiActions,
+) {
+    uiTitle(mut ui, "Images");
+    if (!snap.engine.running) {
+        uiDim(mut ui, "Start the engine to manage images.");
+        return;
+    }
+    ui.open(Style.row().gap(8.0).items(Items.Center));
+    uiDim(mut ui, "Pull image");
+    ui.open(Style.box().w(Size.fixed(280.0)));
+    let _ = Controls.textInput(mut ui, "pull-ref", mut (*pullBuf)[..], mut *pullLen);
+    ui.close();
+    a.pullImage = Controls.button(mut ui, "pull-btn", "Pull");
+    ui.close();
+
+    if (snap.images.length == 0) {
+        uiDim(mut ui, "No images cached.");
+        return;
+    }
+    for (i in 0..snap.images.length) {
+        let img = borrow snap.images[i];
+        ui.open(Style.row().w(Size.grow()).p(8.0).gap(12.0).items(Items.Center).bg(SLATE_950));
+        ui.open(Style.box().w(Size.fixed(110.0)));
+        uiDim(mut ui, img.shortId());
+        ui.close();
+        ui.open(Style.box().w(Size.grow()));
+        uiLine(mut ui, img.reference.view());
+        ui.close();
+        ui.open(Style.box().w(Size.fixed(90.0)));
+        uiDim(mut ui, formatBytes(img.sizeBytes).view());
+        ui.close();
+        var rmId = String.create();
+        rmId.add().text("rmi-").number(i as u64).done()!;
+        if (Controls.button(mut ui, rmId.view(), "Delete")) {
+            a.removeImage = String.from(img.reference.view())!;
+        }
+        ui.close();
+    }
+}
+
+fn volumesView(
+    ui: borrow mut Ui,
+    snap: borrow RuntimeSnapshot,
+    volBuf: borrow mut [u8; 100],
+    volLen: borrow mut usize,
+    a: borrow mut UiActions,
+) {
+    uiTitle(mut ui, "Volumes");
+    if (!snap.engine.running) {
+        uiDim(mut ui, "Start the engine to manage volumes.");
+        return;
+    }
+    ui.open(Style.row().gap(8.0).items(Items.Center));
+    uiDim(mut ui, "New volume");
+    ui.open(Style.box().w(Size.fixed(220.0)));
+    let _ = Controls.textInput(mut ui, "vol-name", mut (*volBuf)[..], mut *volLen);
+    ui.close();
+    a.createVolume = Controls.button(mut ui, "vol-create", "Create");
+    ui.close();
+
+    if (snap.volumes.length == 0) {
+        uiDim(mut ui, "No volumes created yet.");
+        return;
+    }
+    for (i in 0..snap.volumes.length) {
+        let v = borrow snap.volumes[i];
+        ui.open(Style.row().w(Size.grow()).p(8.0).gap(12.0).items(Items.Center).bg(SLATE_950));
+        ui.open(Style.box().w(Size.fixed(160.0)));
+        uiLine(mut ui, v.name.view());
+        ui.close();
+        ui.open(Style.box().w(Size.grow()));
+        uiDim(mut ui, v.mountpoint.view());
+        ui.close();
+        var rmId = String.create();
+        rmId.add().text("vol-rm-").number(i as u64).done()!;
+        if (Controls.button(mut ui, rmId.view(), "Delete")) {
+            a.removeVolume = String.from(v.name.view())!;
+        }
+        ui.close();
+    }
+}
+
+fn networksView(
+    ui: borrow mut Ui,
+    snap: borrow RuntimeSnapshot,
+    netBuf: borrow mut [u8; 100],
+    netLen: borrow mut usize,
+    a: borrow mut UiActions,
+) {
+    uiTitle(mut ui, "Networks");
+    if (!snap.engine.running) {
+        uiDim(mut ui, "Start the engine to manage networks.");
+        return;
+    }
+    ui.open(Style.row().gap(8.0).items(Items.Center));
+    uiDim(mut ui, "New network");
+    ui.open(Style.box().w(Size.fixed(220.0)));
+    let _ = Controls.textInput(mut ui, "net-name", mut (*netBuf)[..], mut *netLen);
+    ui.close();
+    a.createNetwork = Controls.button(mut ui, "net-create", "Create");
+    ui.close();
+
+    for (i in 0..snap.networks.length) {
+        let n = borrow snap.networks[i];
+        ui.open(Style.row().w(Size.grow()).p(8.0).gap(12.0).items(Items.Center).bg(SLATE_950));
+        ui.open(Style.box().w(Size.fixed(140.0)));
+        uiLine(mut ui, n.id.view());
+        ui.close();
+        ui.open(Style.box().w(Size.fixed(80.0)));
+        uiDim(mut ui, n.mode.view());
+        ui.close();
+        ui.open(Style.box().w(Size.fixed(140.0)));
+        uiDim(mut ui, n.subnet.view());
+        ui.close();
+        ui.open(Style.box().w(Size.grow()));
+        uiDim(mut ui, n.gateway.view());
+        ui.close();
+        if (n.id.view() != "default") {
+            var rmId = String.create();
+            rmId.add().text("net-rm-").number(i as u64).done()!;
+            if (Controls.button(mut ui, rmId.view(), "Delete")) {
+                a.removeNetwork = String.from(n.id.view())!;
+            }
+        }
+        ui.close();
+    }
+}
+
+fn engineView(
+    ui: borrow mut Ui,
+    snap: borrow RuntimeSnapshot,
+    daemonUp: bool,
+    socketPath: StringView,
+    a: borrow mut UiActions,
+) {
+    uiTitle(mut ui, "Engine & Docker Socket");
+    ui.open(Style.column().w(Size.grow()).p(14.0).gap(6.0).bg(SLATE_950));
+    uiHeading(mut ui, "Apple container runtime");
+    uiField(mut ui, "Backend", snap.engine.backendName.view());
+    uiField(mut ui, "Installed", if (snap.engine.installed) "Yes" else "No");
+    uiField(mut ui, "Status", if (snap.engine.running) "Running" else "Stopped");
+    if (snap.engine.cliVersion.length > 0) {
+        uiField(mut ui, "CLI", snap.engine.cliVersion.view());
+    }
+    if (snap.engine.serverVersion.length > 0) {
+        uiField(mut ui, "API Server", snap.engine.serverVersion.view());
+    }
+    if (snap.engine.dataRoot.length > 0) {
+        uiField(mut ui, "Data Root", snap.engine.dataRoot.view());
+    }
+    ui.open(Style.row().gap(8.0));
+    if (snap.engine.running) {
+        a.stopEngine = Controls.button(mut ui, "eng-stop", "Stop Engine");
+    } else {
+        a.startEngine = Controls.button(mut ui, "eng-start", "Start Engine");
+    }
+    ui.close();
+    ui.close();
+
+    ui.open(Style.column().w(Size.grow()).p(14.0).gap(6.0).bg(SLATE_950));
+    uiHeading(mut ui, "Docker Engine API Socket");
+    uiField(mut ui, "Socket", socketPath);
+    uiField(mut ui, "Daemon", if (daemonUp) "Listening" else "Stopped");
+    uiDim(mut ui, "Connect docker CLI:  ceedocker setup --use");
+    ui.open(Style.row().gap(8.0));
+    if (daemonUp) {
+        a.stopDaemon = Controls.button(mut ui, "daemon-stop", "Stop Socket Daemon");
+    } else {
+        a.startDaemon = Controls.button(mut ui, "daemon-start", "Start Socket Daemon");
+    }
+    ui.close();
+    ui.close();
+}
+
+fn spawnRefresh() -> Thread<RefreshResult>? {
+    let paths = CeeDockerPaths.default();
+    let sock = String.from(paths.socketPath.view())!;
+    return Thread.spawn(move () => {
+        let backend = AppleContainerBackend.default();
+        let snap = backend.snapshot();
+        let daemonUp = daemonIsListening(sock.view());
+        return RefreshResult { snap: snap, daemonUp: daemonUp };
+    }).ok();
+}
+
+public fn runDesktopUi() -> i32 {
+    var window = match (Window.open("CeeDocker", 1120, 720)) {
+        Ok(w) => w,
+        Err(_) => {
+            Console.writeErrorLine("ceedocker: cannot open desktop window");
+            return 1;
+        }
+    };
+    var storage = zeros(33554432);
+    var pixels = zeros(301989888);
+    let arena = FixedBufferAllocator.over(mut storage.viewMut());
+    let rasterArena = FixedBufferAllocator.over(mut pixels.viewMut());
+    var pane = Pane.create(arena, 1, 4096, 16384, MAX_PIXELS_WIDTH * MAX_PIXELS_HEIGHT, window.size())!;
+    var raster = Raster.create(rasterArena, desktopRasterCapacity())!;
+    if (!loadSystemFonts(mut raster)) {
+        Console.writeErrorLine("ceedocker: cannot load system fonts");
+        return 1;
+    }
+    var share = RasterShare.create();
+    let paths = CeeDockerPaths.default();
+
+    var snap = RuntimeSnapshot.empty();
+    var daemonUp = false;
+    var nav = NAV_CONTAINERS;
+    var selected: usize = 0;
+    var statusMsg = String.from("Refreshing runtime status…")!;
+    var logsText = String.create();
+    var logsFor = String.create();
+
+    var runImage = [0u8; 160];
+    var runImageLen: usize = 0;
+    var runName = [0u8; 80];
+    var runNameLen: usize = 0;
+    var runPort = [0u8; 32];
+    var runPortLen: usize = 0;
+
+    var pullBuf = [0u8; 200];
+    var pullLen: usize = 0;
+    var volBuf = [0u8; 100];
+    var volLen: usize = 0;
+    var netBuf = [0u8; 100];
+    var netLen: usize = 0;
+
+    var refreshWorkers = Vector<Thread<RefreshResult>>.create();
+    var actionWorkers = Vector<Thread<ActionResult>>.create();
+    var lastRefresh: u64 = 0;
+
+    match (spawnRefresh()) {
+        Some(t) => { refreshWorkers.push(t)!; }
+        null => {}
+    }
+
+    loop {
+        // Collect completed background refresh
+        if (refreshWorkers.length > 0 && refreshWorkers[0].isFinished()) {
+            let t = refreshWorkers.pop()!;
+            let r = t.join();
+            snap = r.snap;
+            daemonUp = r.daemonUp;
+            if (snap.error.length > 0) {
+                statusMsg = String.from(snap.error.view())!;
+            } else if (statusMsg.view() == "Refreshing runtime status…") {
+                statusMsg.clear();
+            }
+            if (selected >= snap.containers.length && snap.containers.length > 0) {
+                selected = snap.containers.length - 1;
+            }
+            lastRefresh = Clock.monotonicNanos();
+        }
+
+        // Collect completed action worker
+        if (actionWorkers.length > 0 && actionWorkers[0].isFinished()) {
+            let t = actionWorkers.pop()!;
+            let ar = t.join();
+            statusMsg = ar.message;
+            if (ar.logsFor.length > 0) {
+                logsFor = ar.logsFor;
+                logsText = ar.logs;
+            }
+            // Trigger immediate refresh after mutating action
+            if (refreshWorkers.length == 0) {
+                match (spawnRefresh()) {
+                    Some(rt) => { refreshWorkers.push(rt)!; }
+                    null => {}
+                }
+            }
+        }
+
+        // Periodic auto-refresh every 3s
+        let now = Clock.monotonicNanos();
+        if (refreshWorkers.length == 0 && lastRefresh > 0 && now - lastRefresh > 3000000000) {
+            match (spawnRefresh()) {
+                Some(rt) => { refreshWorkers.push(rt)!; }
+                null => {}
+            }
+        }
+
+        if (pane.takeEvents(mut window)) {
+            return 0;
+        }
+        pane.begin(mut window);
+        pane.ui.setDarkMode(true);
+        pane.ui.open(Style.row().w(Size.grow()).h(Size.grow()));
+
+        var a = emptyActions();
+        sidebar(mut pane.ui, nav, snap, daemonUp, mut a);
+
+        pane.ui.open(
+            Style.column().id("main").w(Size.grow()).h(Size.grow()).p(24.0).gap(12.0).scroll(
+                ScrollAxis.Vertical,
+            ).noDragScroll(),
+        );
+        if (nav == NAV_CONTAINERS) {
+            containersView(
+                mut pane.ui, snap, selected, logsText.view(), logsFor.view(), mut runImage, mut runImageLen, mut runName,
+                mut runNameLen, mut runPort, mut runPortLen, mut a,
+            );
+        } else if (nav == NAV_IMAGES) {
+            imagesView(mut pane.ui, snap, mut pullBuf, mut pullLen, mut a);
+        } else if (nav == NAV_VOLUMES) {
+            volumesView(mut pane.ui, snap, mut volBuf, mut volLen, mut a);
+        } else if (nav == NAV_NETWORKS) {
+            networksView(mut pane.ui, snap, mut netBuf, mut netLen, mut a);
+        } else {
+            engineView(mut pane.ui, snap, daemonUp, paths.socketPath.view(), mut a);
+        }
+
+        if (statusMsg.length > 0) {
+            uiDim(mut pane.ui, statusMsg.view());
+        }
+        pane.ui.close();
+        pane.ui.close();
+
+        if (!pane.end(mut window, raster) || !pane.draw(mut raster, mut share, mut window, Color.hex(SLATE_900))) {
+            return 1;
+        }
+        pane.platform.endFrame();
+
+        // Dispatch UI actions
+        match (a.nav) {
+            Some(n) => { nav = n; }
+            null => {}
+        }
+        match (a.selectContainer) {
+            Some(idx) => { selected = idx; }
+            null => {}
+        }
+        if (a.refreshNow && refreshWorkers.length == 0) {
+            statusMsg = String.from("Refreshing…")!;
+            match (spawnRefresh()) {
+                Some(rt) => { refreshWorkers.push(rt)!; }
+                null => {}
+            }
+        }
+        if (actionWorkers.length == 0) {
+            if (a.startEngine) {
+                statusMsg = String.from("Starting Apple container engine…")!;
+                match (Thread.spawn(move () => {
+                    let b = AppleContainerBackend.default();
+                    return match (b.startEngine()) {
+                        Ok(_) => {
+                            let _ = startDaemonBackground();
+                            ActionResult {
+                                ok: true,
+                                message: String.from("Engine started.")!,
+                                logs: String.create(),
+                                logsFor: String.create(),
+                            }
+                        }
+                        Err(e) => ActionResult {
+                            ok: false,
+                            message: e.message,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.stopEngine) {
+                statusMsg = String.from("Stopping Apple container engine…")!;
+                match (Thread.spawn(move () => {
+                    let _ = stopDaemonBackground();
+                    let b = AppleContainerBackend.default();
+                    return match (b.stopEngine()) {
+                        Ok(_) => ActionResult {
+                            ok: true,
+                            message: String.from("Engine stopped.")!,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                        Err(e) => ActionResult {
+                            ok: false,
+                            message: e.message,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.startDaemon) {
+                statusMsg = String.from("Starting Docker API socket daemon…")!;
+                match (Thread.spawn(move () => match (startDaemonBackground()) {
+                    Ok(_) => ActionResult {
+                        ok: true,
+                        message: String.from("Docker API socket daemon started.")!,
+                        logs: String.create(),
+                        logsFor: String.create(),
+                    },
+                    Err(m) => ActionResult {
+                        ok: false,
+                        message: m,
+                        logs: String.create(),
+                        logsFor: String.create(),
+                    },
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.stopDaemon) {
+                statusMsg = String.from("Stopping Docker API socket daemon…")!;
+                match (Thread.spawn(move () => {
+                    let _ = stopDaemonBackground();
+                    return ActionResult {
+                        ok: true,
+                        message: String.from("Docker API socket daemon stopped.")!,
+                        logs: String.create(),
+                        logsFor: String.create(),
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.startContainer.length > 0) {
+                let id = a.startContainer;
+                statusMsg = String.from("Starting container…")!;
+                match (Thread.spawn(move () => {
+                    let b = AppleContainerBackend.default();
+                    return match (b.startContainer(id.view())) {
+                        Ok(_) => ActionResult {
+                            ok: true,
+                            message: String.from("Container started.")!,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                        Err(e) => ActionResult {
+                            ok: false,
+                            message: e.message,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.stopContainer.length > 0) {
+                let id = a.stopContainer;
+                statusMsg = String.from("Stopping container…")!;
+                match (Thread.spawn(move () => {
+                    let b = AppleContainerBackend.default();
+                    return match (b.stopContainer(id.view())) {
+                        Ok(_) => ActionResult {
+                            ok: true,
+                            message: String.from("Container stopped.")!,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                        Err(e) => ActionResult {
+                            ok: false,
+                            message: e.message,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.killContainer.length > 0) {
+                let id = a.killContainer;
+                statusMsg = String.from("Killing container…")!;
+                match (Thread.spawn(move () => {
+                    let b = AppleContainerBackend.default();
+                    return match (b.killContainer(id.view(), "")) {
+                        Ok(_) => ActionResult {
+                            ok: true,
+                            message: String.from("Container killed.")!,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                        Err(e) => ActionResult {
+                            ok: false,
+                            message: e.message,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.removeContainer.length > 0) {
+                let id = a.removeContainer;
+                statusMsg = String.from("Removing container…")!;
+                match (Thread.spawn(move () => {
+                    let b = AppleContainerBackend.default();
+                    return match (b.removeContainer(id.view(), false)) {
+                        Ok(_) => ActionResult {
+                            ok: true,
+                            message: String.from("Container removed.")!,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                        Err(e) => ActionResult {
+                            ok: false,
+                            message: e.message,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.loadLogs.length > 0) {
+                let id = a.loadLogs;
+                statusMsg = String.from("Fetching logs…")!;
+                match (Thread.spawn(move () => {
+                    let b = AppleContainerBackend.default();
+                    return match (b.containerLogs(id.view(), 100)) {
+                        Ok(txt) => ActionResult {
+                            ok: true,
+                            message: String.from("Logs updated.")!,
+                            logs: txt,
+                            logsFor: id,
+                        },
+                        Err(e) => ActionResult {
+                            ok: false,
+                            message: e.message,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.runNewContainer) {
+                let img = inputTextOf(runImage[..], runImageLen);
+                let cname = inputTextOf(runName[..], runNameLen);
+                let port = inputTextOf(runPort[..], runPortLen);
+                if (img.length > 0) {
+                    var spec = CreateSpec.empty(img);
+                    spec.name = String.from(cname)!;
+                    spec.detach = true;
+                    match (parsePortSpec(port)) {
+                        Some(p) => { spec.ports.push(p)!; }
+                        null => {}
+                    }
+                    runNameLen = 0;
+                    statusMsg = String.from("Starting new container…")!;
+                    match (Thread.spawn(move () => {
+                        let b = AppleContainerBackend.default();
+                        return match (b.runContainer(spec)) {
+                            Ok(_) => ActionResult {
+                                ok: true,
+                                message: String.from("Container created and started.")!,
+                                logs: String.create(),
+                                logsFor: String.create(),
+                            },
+                            Err(e) => ActionResult {
+                                ok: false,
+                                message: e.message,
+                                logs: String.create(),
+                                logsFor: String.create(),
+                            },
+                        };
+                    })) {
+                        Ok(t) => { actionWorkers.push(t)!; }
+                        Err(_) => {}
+                    }
+                }
+            } else if (a.pullImage) {
+                let imgRef = String.from(inputTextOf(pullBuf[..], pullLen))!;
+                if (imgRef.length > 0) {
+                    pullLen = 0;
+                    statusMsg = String.from("Pulling image…")!;
+                    match (Thread.spawn(move () => {
+                        let b = AppleContainerBackend.default();
+                        return match (b.pullImage(imgRef.view())) {
+                            Ok(_) => ActionResult {
+                                ok: true,
+                                message: String.from("Image pulled.")!,
+                                logs: String.create(),
+                                logsFor: String.create(),
+                            },
+                            Err(e) => ActionResult {
+                                ok: false,
+                                message: e.message,
+                                logs: String.create(),
+                                logsFor: String.create(),
+                            },
+                        };
+                    })) {
+                        Ok(t) => { actionWorkers.push(t)!; }
+                        Err(_) => {}
+                    }
+                }
+            } else if (a.removeImage.length > 0) {
+                let imgRef = a.removeImage;
+                statusMsg = String.from("Deleting image…")!;
+                match (Thread.spawn(move () => {
+                    let b = AppleContainerBackend.default();
+                    return match (b.removeImage(imgRef.view())) {
+                        Ok(_) => ActionResult {
+                            ok: true,
+                            message: String.from("Image deleted.")!,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                        Err(e) => ActionResult {
+                            ok: false,
+                            message: e.message,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.createVolume) {
+                let vname = String.from(inputTextOf(volBuf[..], volLen))!;
+                if (vname.length > 0) {
+                    volLen = 0;
+                    statusMsg = String.from("Creating volume…")!;
+                    match (Thread.spawn(move () => {
+                        let b = AppleContainerBackend.default();
+                        return match (b.createVolume(vname.view(), 0)) {
+                            Ok(_) => ActionResult {
+                                ok: true,
+                                message: String.from("Volume created.")!,
+                                logs: String.create(),
+                                logsFor: String.create(),
+                            },
+                            Err(e) => ActionResult {
+                                ok: false,
+                                message: e.message,
+                                logs: String.create(),
+                                logsFor: String.create(),
+                            },
+                        };
+                    })) {
+                        Ok(t) => { actionWorkers.push(t)!; }
+                        Err(_) => {}
+                    }
+                }
+            } else if (a.removeVolume.length > 0) {
+                let vname = a.removeVolume;
+                statusMsg = String.from("Deleting volume…")!;
+                match (Thread.spawn(move () => {
+                    let b = AppleContainerBackend.default();
+                    return match (b.removeVolume(vname.view())) {
+                        Ok(_) => ActionResult {
+                            ok: true,
+                            message: String.from("Volume deleted.")!,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                        Err(e) => ActionResult {
+                            ok: false,
+                            message: e.message,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.createNetwork) {
+                let nname = String.from(inputTextOf(netBuf[..], netLen))!;
+                if (nname.length > 0) {
+                    netLen = 0;
+                    statusMsg = String.from("Creating network…")!;
+                    match (Thread.spawn(move () => {
+                        let b = AppleContainerBackend.default();
+                        return match (b.createNetwork(nname.view())) {
+                            Ok(_) => ActionResult {
+                                ok: true,
+                                message: String.from("Network created.")!,
+                                logs: String.create(),
+                                logsFor: String.create(),
+                            },
+                            Err(e) => ActionResult {
+                                ok: false,
+                                message: e.message,
+                                logs: String.create(),
+                                logsFor: String.create(),
+                            },
+                        };
+                    })) {
+                        Ok(t) => { actionWorkers.push(t)!; }
+                        Err(_) => {}
+                    }
+                }
+            } else if (a.removeNetwork.length > 0) {
+                let nname = a.removeNetwork;
+                statusMsg = String.from("Deleting network…")!;
+                match (Thread.spawn(move () => {
+                    let b = AppleContainerBackend.default();
+                    return match (b.removeNetwork(nname.view())) {
+                        Ok(_) => ActionResult {
+                            ok: true,
+                            message: String.from("Network deleted.")!,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                        Err(e) => ActionResult {
+                            ok: false,
+                            message: e.message,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                        },
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        window.waitFrame();
+    }
+}

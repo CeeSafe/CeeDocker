@@ -1,0 +1,1191 @@
+// Docker Engine API router (v1.45 compatible subset) translating HTTP requests over
+// ~/.ceedocker/run/docker.sock onto the RuntimeBackend (Apple container on macOS).
+
+import json;
+
+public struct HttpResponse {
+    public status: u16;
+    public reason: String;
+    public contentType: String;
+    public body: Vector<u8>;
+
+    public fn json(status: u16, reason: StringView, body: String) -> HttpResponse {
+        var bytes = Vector<u8>.create();
+        let _ = bytes.extend(body.view().bytes());
+        return HttpResponse {
+            status: status,
+            reason: String.from(reason)!,
+            contentType: String.from("application/json")!,
+            body: bytes,
+        };
+    }
+
+    public fn text(status: u16, reason: StringView, body: StringView) -> HttpResponse {
+        var bytes = Vector<u8>.create();
+        let _ = bytes.extend(body.bytes());
+        return HttpResponse {
+            status: status,
+            reason: String.from(reason)!,
+            contentType: String.from("text/plain; charset=utf-8")!,
+            body: bytes,
+        };
+    }
+
+    public fn raw(status: u16, reason: StringView, contentType: StringView, bytes: Vector<u8>) -> HttpResponse =>
+        HttpResponse {
+            status: status,
+            reason: String.from(reason)!,
+            contentType: String.from(contentType)!,
+            body: bytes,
+        };
+
+    public fn empty(status: u16, reason: StringView) -> HttpResponse => HttpResponse {
+        status: status,
+        reason: String.from(reason)!,
+        contentType: String.from("application/json")!,
+        body: Vector<u8>.create(),
+    };
+
+    public fn error(err: borrow BackendError) -> HttpResponse {
+        var b = String.create();
+        b.append("{")!;
+        appendJsonKvString(mut b, "message", err.message.view(), false);
+        b.append("}")!;
+        let code = err.httpStatus();
+        let reason: StringView = match (code) {
+            400 => "Bad Request",
+            404 => "Not Found",
+            501 => "Not Implemented",
+            503 => "Service Unavailable",
+            _ => "Internal Server Error",
+        };
+        return HttpResponse.json(code, reason, b);
+    }
+
+    public fn badRequest(msg: StringView) -> HttpResponse {
+        var b = String.create();
+        b.append("{")!;
+        appendJsonKvString(mut b, "message", msg, false);
+        b.append("}")!;
+        return HttpResponse.json(400, "Bad Request", b);
+    }
+
+    public fn notFound(msg: StringView) -> HttpResponse {
+        var b = String.create();
+        b.append("{")!;
+        appendJsonKvString(mut b, "message", msg, false);
+        b.append("}")!;
+        return HttpResponse.json(404, "Not Found", b);
+    }
+
+    public fn serialize(borrow this, isHead: bool) -> Vector<u8> {
+        var head = String.create();
+        head.add().text("HTTP/1.1 ").number(this.status as u64).text(" ").text(this.reason.view()).text("\r\n").done()!;
+        head.add().text("Content-Type: ").text(this.contentType.view()).text("\r\n").done()!;
+        head.append("Api-Version: 1.45\r\n")!;
+        head.append("Server: CeeDocker/0.1.0 (apple-container)\r\n")!;
+        head.append("Ostype: linux\r\n")!;
+        head.append("Docker-Experimental: false\r\n")!;
+        head.add().text("Content-Length: ").number(this.body.length as u64).text("\r\n").done()!;
+        head.append("Connection: close\r\n\r\n")!;
+        var out = Vector<u8>.create();
+        let _ = out.extend(head.view().bytes());
+        if (!isHead && this.body.length > 0) {
+            let _ = out.extend(this.body.view());
+        }
+        return out;
+    }
+}
+
+/// Encode stdout bytes as a Docker Engine API v1.x multiplexed stream frame:
+/// [stream_type(1=stdout), 0, 0, 0, big_endian_u32(len)] + payload.
+fn dockerMultiplexFrame(streamType: u8, payload: Slice<u8>) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    if (payload.length == 0) {
+        return out;
+    }
+    let n: u64 = payload.length as u64;
+    out.push(streamType)!;
+    out.push(0)!;
+    out.push(0)!;
+    out.push(0)!;
+    out.push(truncate<u8>((n >> 24) & 0xFF))!;
+    out.push(truncate<u8>((n >> 16) & 0xFF))!;
+    out.push(truncate<u8>((n >> 8) & 0xFF))!;
+    out.push(truncate<u8>(n & 0xFF))!;
+    let _ = out.extend(payload);
+    return out;
+}
+
+/// Strip optional Docker API version prefix like `/v1.45` from a path.
+fn stripApiVersion(path: StringView) -> StringView {
+    if (path.length > 2 && path[0] == '/' && path[1] == 'v' && path[2] >= '0' && path[2] <= '9') {
+        var i: usize = 2;
+        while (i < path.length && path[i] != '/') {
+            i += 1;
+        }
+        if (i < path.length) {
+            return path[i..];
+        }
+        return "/";
+    }
+    return path;
+}
+
+/// Extract a query parameter value from `a=1&b=2` (minimal percent-decoding for `%3A`, `%2F`, `%20`).
+fn queryParam(query: StringView, name: StringView) -> String {
+    if (query.length == 0) {
+        return String.create();
+    }
+    for (pair in query.split("&")) {
+        match (pair.indexOf("=")) {
+            Some(eq) => {
+                let k = pair[..eq];
+                if (k == name) {
+                    return urlDecode(pair[eq + 1..]);
+                }
+            }
+            null => {
+                if (pair == name) {
+                    return String.from("1")!;
+                }
+            }
+        }
+    }
+    return String.create();
+}
+
+fn hexVal(b: u8) -> u8 {
+    if (b >= '0' && b <= '9') {
+        return b - '0';
+    }
+    if (b >= 'a' && b <= 'f') {
+        return 10 + (b - 'a');
+    }
+    if (b >= 'A' && b <= 'F') {
+        return 10 + (b - 'A');
+    }
+    return 0;
+}
+
+fn isHex(b: u8) -> bool =>
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+
+fn urlDecode(s: StringView) -> String {
+    var out = Vector<u8>.create();
+    var i: usize = 0;
+    let b = s.bytes();
+    while (i < b.length) {
+        if (b[i] == '%' && i + 2 < b.length && isHex(b[i + 1]) && isHex(b[i + 2])) {
+            let v = (hexVal(b[i + 1]) << 4) | hexVal(b[i + 2]);
+            out.push(v)!;
+            i += 3;
+        } else if (b[i] == '+') {
+            out.push(' ')!;
+            i += 1;
+        } else {
+            out.push(b[i])!;
+            i += 1;
+        }
+    }
+    return bytesToString(out.view());
+}
+
+fn isTruthy(val: StringView) -> bool =>
+    val == "1" || val == "true" || val == "True" || val == "yes";
+
+fn parseU32(s: StringView) -> u32 {
+    var v: u64 = 0;
+    for (b in s.bytes()) {
+        if (b >= '0' && b <= '9') {
+            v = v * 10 + ((b - '0') as u64);
+        } else {
+            break;
+        }
+    }
+    return truncate<u32>(v);
+}
+
+fn parseU16(s: StringView) -> u16 => truncate<u16>(parseU32(s) as u64);
+
+fn dockerState(status: StringView) -> StringView =>
+    if (status == "running") "running" else if (status == "stopped") "exited" else status;
+
+fn appendContainerSummaryJson(out: borrow mut String, c: borrow ContainerInfo) {
+    out.append("{")!;
+    appendJsonKvString(mut out, "Id", c.id.view(), false);
+    out.append(",\"Names\":[")!;
+    var slashName = String.create();
+    slashName.append("/")!;
+    slashName.append(c.name.view())!;
+    appendJsonString(mut out, slashName.view());
+    out.append("]")!;
+    appendJsonKvString(mut out, "Image", c.image.view(), true);
+    appendJsonKvString(mut out, "ImageID", c.imageDigest.view(), true);
+    appendJsonKvString(mut out, "Command", c.command.view(), true);
+    appendJsonKvU64(mut out, "Created", lookupContainerCreated(c.id.view()), true);
+    appendJsonKvString(mut out, "State", dockerState(c.status.view()), true);
+    appendJsonKvString(mut out, "Status", if (c.isRunning()) "Up" else "Exited (0)", true);
+
+    out.append(",\"Ports\":[")!;
+    for (i in 0..c.ports.length) {
+        if (i > 0) {
+            out.append(",")!;
+        }
+        let p = borrow c.ports[i];
+        out.append("{")!;
+        appendJsonKvString(mut out, "IP", if (p.hostIp.length > 0) p.hostIp.view() else "0.0.0.0", false);
+        appendJsonKvU64(mut out, "PrivatePort", p.containerPort as u64, true);
+        appendJsonKvU64(mut out, "PublicPort", p.hostPort as u64, true);
+        appendJsonKvString(mut out, "Type", if (p.protocol.length > 0) p.protocol.view() else "tcp", true);
+        out.append("}")!;
+    }
+    out.append("]")!;
+
+    out.append(",\"Labels\":{")!;
+    for (i in 0..c.labels.length) {
+        appendJsonKvString(mut out, c.labels[i].key.view(), c.labels[i].value.view(), i > 0);
+    }
+    out.append("}")!;
+
+    out.append(",\"NetworkSettings\":{\"Networks\":{")!;
+    for (i in 0..c.networkNames.length) {
+        if (i > 0) {
+            out.append(",")!;
+        }
+        appendJsonString(mut out, c.networkNames[i].view());
+        out.append(":{")!;
+        appendJsonKvString(mut out, "IPAddress", stripCidr(c.ipAddress.view()), false);
+        out.append("}")!;
+    }
+    out.append("}}")!;
+
+    out.append(",\"Mounts\":[")!;
+    for (i in 0..c.mounts.length) {
+        if (i > 0) {
+            out.append(",")!;
+        }
+        let m = borrow c.mounts[i];
+        out.append("{")!;
+        appendJsonKvString(mut out, "Type", m.mountType.view(), false);
+        appendJsonKvString(mut out, "Source", m.source.view(), true);
+        appendJsonKvString(mut out, "Destination", m.destination.view(), true);
+        appendJsonKvBool(mut out, "RW", !m.readOnly, true);
+        out.append("}")!;
+    }
+    out.append("]}")!;
+}
+
+fn stripCidr(ip: StringView) -> StringView => match (ip.indexOf("/")) {
+    Some(slash) => ip[..slash],
+    null => ip,
+};
+
+fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo) {
+    out.append("{")!;
+    appendJsonKvString(mut out, "Id", c.id.view(), false);
+    var slashName = String.create();
+    slashName.append("/")!;
+    slashName.append(c.name.view())!;
+    appendJsonKvString(mut out, "Name", slashName.view(), true);
+    appendJsonKvString(mut out, "Image", c.imageDigest.view(), true);
+    appendJsonKvString(mut out, "Platform", if (c.platformOs.length > 0) c.platformOs.view() else "linux", true);
+    out.append(",\"State\":{")!;
+    appendJsonKvString(mut out, "Status", dockerState(c.status.view()), false);
+    appendJsonKvBool(mut out, "Running", c.isRunning(), true);
+    appendJsonKvBool(mut out, "Paused", false, true);
+    appendJsonKvBool(mut out, "Restarting", false, true);
+    appendJsonKvBool(mut out, "Dead", false, true);
+    appendJsonKvU64(mut out, "ExitCode", 0, true);
+    out.append("}")!;
+    out.append(",\"Config\":{")!;
+    appendJsonKvString(mut out, "Hostname", if (c.hostname.length > 0) c.hostname.view() else c.id.view(), false);
+    appendJsonKvString(mut out, "Image", c.image.view(), true);
+    appendJsonKvString(mut out, "WorkingDir", c.workingDir.view(), true);
+    appendJsonKvBool(mut out, "Tty", c.tty, true);
+    out.append(",\"Env\":[")!;
+    for (i in 0..c.env.length) {
+        if (i > 0) {
+            out.append(",")!;
+        }
+        appendJsonString(mut out, c.env[i].view());
+    }
+    out.append("],\"Labels\":{")!;
+    for (i in 0..c.labels.length) {
+        appendJsonKvString(mut out, c.labels[i].key.view(), c.labels[i].value.view(), i > 0);
+    }
+    out.append("}}")!;
+    out.append(",\"HostConfig\":{")!;
+    appendJsonKvU64(mut out, "Memory", c.memoryBytes, false);
+    appendJsonKvU64(mut out, "NanoCpus", (c.cpus as u64) * 1000000000, true);
+    out.append(",\"Binds\":[")!;
+    for (i in 0..c.mounts.length) {
+        if (i > 0) {
+            out.append(",")!;
+        }
+        var bind = String.create();
+        bind.append(c.mounts[i].source.view())!;
+        bind.append(":")!;
+        bind.append(c.mounts[i].destination.view())!;
+        if (c.mounts[i].readOnly) {
+            bind.append(":ro")!;
+        }
+        appendJsonString(mut out, bind.view());
+    }
+    out.append("]}")!;
+    out.append(",\"NetworkSettings\":{\"IPAddress\":")!;
+    appendJsonString(mut out, stripCidr(c.ipAddress.view()));
+    out.append(",\"Networks\":{")!;
+    for (i in 0..c.networkNames.length) {
+        if (i > 0) {
+            out.append(",")!;
+        }
+        appendJsonString(mut out, c.networkNames[i].view());
+        out.append(":{")!;
+        appendJsonKvString(mut out, "IPAddress", stripCidr(c.ipAddress.view()), false);
+        out.append("}")!;
+    }
+    out.append("}}}")!;
+}
+
+fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, String> {
+    let parsed = match (Json.parse(body.bytes())) {
+        Ok(v) => v,
+        Err(_) => { return Err(String.from("Invalid JSON body")!); }
+    };
+    let image = jsonStr(parsed, "Image");
+    if (image.length == 0) {
+        return Err(String.from("Missing Image field")!);
+    }
+    var spec = CreateSpec.empty(image.view());
+    spec.name = String.from(name)!;
+    spec.workdir = jsonStr(parsed, "WorkingDir");
+    spec.tty = jsonBool(parsed, "Tty");
+    spec.interactive = jsonBool(parsed, "OpenStdin");
+    spec.detach = true;
+
+    match (parsed.get("Entrypoint")) {
+        Some(ep) => {
+            match (ep.asStr()) {
+                Some(s) => { spec.entrypoint = String.from(s)!; }
+                null => {
+                    match (ep.asArray()) {
+                        Some(arr) => {
+                            if (arr.length > 0) {
+                                spec.entrypoint = String.from(arr[0].asStr() ?? "")!;
+                            }
+                        }
+                        null => {}
+                    }
+                }
+            }
+        }
+        null => {}
+    }
+
+    match (parsed.get("Cmd")) {
+        Some(cmd) => {
+            match (cmd.asArray()) {
+                Some(arr) => {
+                    for (a in arr.view()) {
+                        let s = a.asStr() ?? "";
+                        spec.args.push(String.from(s)!)!;
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+
+    match (parsed.get("Env")) {
+        Some(envVal) => {
+            match (envVal.asArray()) {
+                Some(arr) => {
+                    for (e in arr.view()) {
+                        let s = e.asStr() ?? "";
+                        if (s.length > 0) {
+                            spec.env.push(String.from(s)!)!;
+                        }
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+
+    match (parsed.get("Labels")) {
+        Some(lblVal) => {
+            match (lblVal.asObject()) {
+                Some(obj) => {
+                    for (mem in obj.members()) {
+                        spec.labels.push(LabelEntry {
+                            key: String.from(mem.key.view())!,
+                            value: String.from(mem.value.asStr() ?? "")!,
+                        })!;
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+
+    match (parsed.get("HostConfig")) {
+        Some(hc) => {
+            spec.removeAfter = jsonBool(hc, "AutoRemove");
+            spec.memoryBytes = jsonU64(hc, "Memory");
+            let nanoCpus = jsonU64(hc, "NanoCpus");
+            if (nanoCpus >= 1000000000) {
+                spec.cpus = truncate<u32>(nanoCpus / 1000000000);
+            }
+            let netMode = jsonStr(hc, "NetworkMode");
+            if (netMode.length > 0 && netMode.view() != "default") {
+                spec.network = netMode;
+            }
+            match (hc.get("Binds")) {
+                Some(bindsVal) => {
+                    match (bindsVal.asArray()) {
+                        Some(arr) => {
+                            for (b in arr.view()) {
+                                let s = b.asStr() ?? "";
+                                match (s.indexOf(":")) {
+                                    Some(first) => {
+                                        let src = s[..first];
+                                        let rest = s[first + 1..];
+                                        match (rest.indexOf(":")) {
+                                            Some(second) => {
+                                                let dst = rest[..second];
+                                                let mode = rest[second + 1..];
+                                                spec.mounts.push(MountInfo {
+                                                    source: String.from(src)!,
+                                                    destination: String.from(dst)!,
+                                                    mountType: String.from("bind")!,
+                                                    readOnly: mode == "ro",
+                                                })!;
+                                            }
+                                            null => {
+                                                spec.mounts.push(MountInfo {
+                                                    source: String.from(src)!,
+                                                    destination: String.from(rest)!,
+                                                    mountType: String.from("bind")!,
+                                                    readOnly: false,
+                                                })!;
+                                            }
+                                        }
+                                    }
+                                    null => {}
+                                }
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+            match (hc.get("PortBindings")) {
+                Some(pbVal) => {
+                    match (pbVal.asObject()) {
+                        Some(obj) => {
+                            for (mem in obj.members()) {
+                                let key = mem.key.view();
+                                let slash = key.indexOf("/");
+                                let cport = match (slash) {
+                                    Some(idx) => parseU16(key[..idx]),
+                                    null => parseU16(key),
+                                };
+                                let proto = match (slash) {
+                                    Some(idx) => key[idx + 1..],
+                                    null => "tcp",
+                                };
+                                match (mem.value.asArray()) {
+                                    Some(bindings) => {
+                                        for (bnd in bindings.view()) {
+                                            let hpStr = jsonStr(bnd, "HostPort");
+                                            let hp = parseU16(hpStr.view());
+                                            if (cport > 0 && hp > 0) {
+                                                spec.ports.push(PortMapping {
+                                                    hostIp: jsonStr(bnd, "HostIp"),
+                                                    hostPort: hp,
+                                                    containerPort: cport,
+                                                    protocol: String.from(proto)!,
+                                                })!;
+                                            }
+                                        }
+                                    }
+                                    null => {}
+                                }
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+
+    return Ok(spec);
+}
+
+fn matchesFilterValues(
+    filtersObj: borrow JsonValue,
+    key: StringView,
+    candidate: StringView,
+    substr: bool,
+) -> bool {
+    let fVal = match (filtersObj.get(key)) {
+        Some(v) => v,
+        null => { return true; }
+    };
+    match (fVal.asArray()) {
+        Some(arr) => {
+            if (arr.length == 0) {
+                return true;
+            }
+            for (item in arr.view()) {
+                let want = item.asStr() ?? "";
+                if (want.length == 0) {
+                    return true;
+                }
+                if (substr) {
+                    if (candidate.indexOf(want).isSome()) {
+                        return true;
+                    }
+                } else if (candidate == want) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        null => {}
+    }
+    match (fVal.asObject()) {
+        Some(obj) => {
+            if (obj.length() == 0) {
+                return true;
+            }
+            for (mem in obj.members()) {
+                let enabled = mem.value.asBool() ?? true;
+                if (!enabled) {
+                    continue;
+                }
+                let want = mem.key.view();
+                if (substr) {
+                    if (candidate.indexOf(want).isSome()) {
+                        return true;
+                    }
+                } else if (candidate == want) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        null => {}
+    }
+    return true;
+}
+
+fn labelMatchesExpr(labels: borrow Vector<LabelEntry>, expr: StringView) -> bool {
+    if (expr.length == 0) {
+        return true;
+    }
+    match (expr.indexOf("=")) {
+        Some(eq) => {
+            let wantKey = expr[..eq];
+            let wantVal = expr[eq + 1..];
+            for (l in labels.view()) {
+                if (l.key.view() == wantKey && l.value.view() == wantVal) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        null => {
+            for (l in labels.view()) {
+                if (l.key.view() == expr) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+}
+
+fn matchesLabelFilters(filtersObj: borrow JsonValue, labels: borrow Vector<LabelEntry>) -> bool {
+    let fVal = match (filtersObj.get("label")) {
+        Some(v) => v,
+        null => { return true; }
+    };
+    match (fVal.asArray()) {
+        Some(arr) => {
+            for (item in arr.view()) {
+                if (!labelMatchesExpr(labels, item.asStr() ?? "")) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        null => {}
+    }
+    match (fVal.asObject()) {
+        Some(obj) => {
+            for (mem in obj.members()) {
+                let enabled = mem.value.asBool() ?? true;
+                if (enabled && !labelMatchesExpr(labels, mem.key.view())) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        null => {}
+    }
+    return true;
+}
+
+fn containerMatchesFilters(c: borrow ContainerInfo, filtersJson: StringView) -> bool {
+    if (filtersJson.length == 0) {
+        return true;
+    }
+    let parsed = match (Json.parse(filtersJson.bytes())) {
+        Ok(v) => v,
+        Err(_) => { return true; }
+    };
+    if (!matchesFilterValues(parsed, "id", c.id.view(), true)) {
+        return false;
+    }
+    if (!matchesFilterValues(parsed, "name", c.name.view(), true)) {
+        return false;
+    }
+    if (!matchesFilterValues(parsed, "status", dockerState(c.status.view()), false)) {
+        return false;
+    }
+    return matchesLabelFilters(parsed, c.labels);
+}
+
+fn networkMatchesFilters(n: borrow NetworkInfo, filtersJson: StringView) -> bool {
+    if (filtersJson.length == 0) {
+        return true;
+    }
+    let parsed = match (Json.parse(filtersJson.bytes())) {
+        Ok(v) => v,
+        Err(_) => { return true; }
+    };
+    if (!matchesFilterValues(parsed, "id", n.id.view(), true)) {
+        return false;
+    }
+    if (!matchesFilterValues(parsed, "name", n.id.view(), true)) {
+        return false;
+    }
+    return matchesLabelFilters(parsed, n.labels);
+}
+
+fn volumeMatchesFilters(v: borrow VolumeInfo, filtersJson: StringView) -> bool {
+    if (filtersJson.length == 0) {
+        return true;
+    }
+    let parsed = match (Json.parse(filtersJson.bytes())) {
+        Ok(val) => val,
+        Err(_) => { return true; }
+    };
+    if (!matchesFilterValues(parsed, "name", v.name.view(), true)) {
+        return false;
+    }
+    return matchesLabelFilters(parsed, v.labels);
+}
+
+/// Route a single Docker Engine API HTTP request.
+public fn routeDockerApi(
+    backend: borrow AppleContainerBackend,
+    method: StringView,
+    rawTarget: StringView,
+    body: StringView,
+) -> HttpResponse {
+    var path = rawTarget;
+    var query: StringView = "";
+    match (rawTarget.indexOf("?")) {
+        Some(q) => {
+            path = rawTarget[..q];
+            query = rawTarget[q + 1..];
+        }
+        null => {}
+    }
+    let cleanPath = stripApiVersion(path);
+
+    // Ping
+    if (cleanPath == "/_ping" && (method == "GET" || method == "HEAD")) {
+        let st = backend.status();
+        if (!st.running) {
+            return HttpResponse.error(
+                BackendError.of(BackendErrorKind.NotRunning, "Apple container apiserver is not running"),
+            );
+        }
+        return HttpResponse.text(200, "OK", "OK");
+    }
+
+    // Version
+    if (cleanPath == "/version" && method == "GET") {
+        let st = backend.status();
+        var b = String.create();
+        b.append("{\"Platform\":{\"Name\":\"CeeDocker (apple-container)\"}")!;
+        appendJsonKvString(mut b, "Version", "27.0.0-ceedocker", true);
+        appendJsonKvString(mut b, "ApiVersion", "1.45", true);
+        appendJsonKvString(mut b, "MinAPIVersion", "1.24", true);
+        appendJsonKvString(mut b, "Os", "linux", true);
+        appendJsonKvString(mut b, "Arch", "arm64", true);
+        appendJsonKvString(mut b, "KernelVersion", st.serverVersion.view(), true);
+        b.append("}")!;
+        return HttpResponse.json(200, "OK", b);
+    }
+
+    // Info
+    if (cleanPath == "/info" && method == "GET") {
+        let st = backend.status();
+        let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
+        let imgs = backend.listImages().ok() ?? Vector<ImageInfo>.create();
+        var runningCount: u64 = 0;
+        var stoppedCount: u64 = 0;
+        for (c in all.view()) {
+            if (c.isRunning()) {
+                runningCount += 1;
+            } else {
+                stoppedCount += 1;
+            }
+        }
+        var b = String.create();
+        b.append("{")!;
+        appendJsonKvU64(mut b, "Containers", all.length as u64, false);
+        appendJsonKvU64(mut b, "ContainersRunning", runningCount, true);
+        appendJsonKvU64(mut b, "ContainersPaused", 0, true);
+        appendJsonKvU64(mut b, "ContainersStopped", stoppedCount, true);
+        appendJsonKvU64(mut b, "Images", imgs.length as u64, true);
+        appendJsonKvString(mut b, "Driver", "apple-container", true);
+        appendJsonKvString(mut b, "ServerVersion", "27.0.0-ceedocker", true);
+        appendJsonKvString(mut b, "OSType", "linux", true);
+        appendJsonKvString(mut b, "Architecture", "aarch64", true);
+        appendJsonKvString(mut b, "OperatingSystem", "macOS (Apple Virtualization)", true);
+        appendJsonKvString(mut b, "Name", "ceedocker", true);
+        appendJsonKvString(mut b, "DockerRootDir", st.dataRoot.view(), true);
+        b.append("}")!;
+        return HttpResponse.json(200, "OK", b);
+    }
+
+    // GET /containers/json
+    if (cleanPath == "/containers/json" && method == "GET") {
+        let all = isTruthy(queryParam(query, "all").view());
+        let filtersRaw = queryParam(query, "filters");
+        let list = match (backend.listContainers(all)) {
+            Ok(v) => v,
+            Err(e) => { return HttpResponse.error(e); }
+        };
+        var b = String.create();
+        b.append("[")!;
+        var wrote = false;
+        for (i in 0..list.length) {
+            if (!containerMatchesFilters(list[i], filtersRaw.view())) {
+                continue;
+            }
+            if (wrote) {
+                b.append(",")!;
+            }
+            appendContainerSummaryJson(mut b, list[i]);
+            wrote = true;
+        }
+        b.append("]")!;
+        return HttpResponse.json(200, "OK", b);
+    }
+
+    // POST /containers/create
+    if (cleanPath == "/containers/create" && method == "POST") {
+        let name = queryParam(query, "name");
+        let spec = match (parseCreateSpec(name.view(), body)) {
+            Ok(s) => s,
+            Err(msg) => { return HttpResponse.badRequest(msg.view()); }
+        };
+        let id = match (backend.createContainer(spec)) {
+            Ok(v) => v,
+            Err(e) => { return HttpResponse.error(e); }
+        };
+        var b = String.create();
+        b.append("{")!;
+        appendJsonKvString(mut b, "Id", if (id.length > 0) id.view() else spec.name.view(), false);
+        b.append(",\"Warnings\":[]}")!;
+        return HttpResponse.json(201, "Created", b);
+    }
+
+    // /containers/{id}/...
+    if (cleanPath.startsWith("/containers/")) {
+        let rest = cleanPath[12..];
+        var idEnc = rest;
+        var sub: StringView = "";
+        match (rest.indexOf("/")) {
+            Some(idx) => {
+                idEnc = rest[..idx];
+                sub = rest[idx..];
+            }
+            null => {}
+        }
+        let id = urlDecode(idEnc);
+        if (id.length == 0) {
+            return HttpResponse.notFound("Container ID missing");
+        }
+        if (sub == "/json" && method == "GET") {
+            let info = match (backend.inspectContainer(id.view())) {
+                Ok(v) => v,
+                Err(e) => { return HttpResponse.error(e); }
+            };
+            var b = String.create();
+            appendContainerInspectJson(mut b, info);
+            return HttpResponse.json(200, "OK", b);
+        }
+        if (sub == "/start" && method == "POST") {
+            return match (backend.startContainer(id.view())) {
+                Ok(_) => HttpResponse.empty(204, "No Content"),
+                Err(e) => HttpResponse.error(e),
+            };
+        }
+        if (sub == "/stop" && method == "POST") {
+            return match (backend.stopContainer(id.view())) {
+                Ok(_) => HttpResponse.empty(204, "No Content"),
+                Err(e) => HttpResponse.error(e),
+            };
+        }
+        if (sub == "/restart" && method == "POST") {
+            let _ = backend.stopContainer(id.view());
+            return match (backend.startContainer(id.view())) {
+                Ok(_) => HttpResponse.empty(204, "No Content"),
+                Err(e) => HttpResponse.error(e),
+            };
+        }
+        if (sub == "/kill" && method == "POST") {
+            let sig = queryParam(query, "signal");
+            return match (backend.killContainer(id.view(), sig.view())) {
+                Ok(_) => HttpResponse.empty(204, "No Content"),
+                Err(e) => HttpResponse.error(e),
+            };
+        }
+        if (sub == "/logs" && method == "GET") {
+            let tail = parseU32(queryParam(query, "tail").view());
+            let info = match (backend.inspectContainer(id.view())) {
+                Ok(v) => v,
+                Err(e) => { return HttpResponse.error(e); }
+            };
+            let logs = match (backend.containerLogs(id.view(), tail)) {
+                Ok(v) => v,
+                Err(e) => { return HttpResponse.error(e); }
+            };
+            if (info.tty) {
+                return HttpResponse.text(200, "OK", logs.view());
+            }
+            let framed = dockerMultiplexFrame(1, logs.view().bytes());
+            return HttpResponse.raw(200, "OK", "application/vnd.docker.raw-stream", framed);
+        }
+        if (sub == "/wait" && method == "POST") {
+            // Best-effort wait: poll briefly if still running
+            for (_ in 0..30) {
+                match (backend.inspectContainer(id.view())) {
+                    Ok(info) => {
+                        if (!info.isRunning()) {
+                            return HttpResponse.json(200, "OK", String.from("{\"StatusCode\":0}")!);
+                        }
+                    }
+                    Err(e) => { return HttpResponse.error(e); }
+                }
+                Thread.sleep(250);
+            }
+            return HttpResponse.json(200, "OK", String.from("{\"StatusCode\":0}")!);
+        }
+        if (sub == "/stats" && method == "GET") {
+            let emptyStats = String.from(
+                "{\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":0}},\"memory_stats\":{\"usage\":0,\"limit\":0}}",
+            )!;
+            return HttpResponse.json(200, "OK", emptyStats);
+        }
+        if (sub == "/archive" && (method == "HEAD" || method == "GET")) {
+            return HttpResponse.notFound("Container archive endpoint not implemented");
+        }
+        if (sub == "" && method == "DELETE") {
+            let force = isTruthy(queryParam(query, "force").view());
+            return match (backend.removeContainer(id.view(), force)) {
+                Ok(_) => HttpResponse.empty(204, "No Content"),
+                Err(e) => HttpResponse.error(e),
+            };
+        }
+    }
+
+    // GET /images/json
+    if (cleanPath == "/images/json" && method == "GET") {
+        let imgs = match (backend.listImages()) {
+            Ok(v) => v,
+            Err(e) => { return HttpResponse.error(e); }
+        };
+        var b = String.create();
+        b.append("[")!;
+        for (i in 0..imgs.length) {
+            if (i > 0) {
+                b.append(",")!;
+            }
+            let img = borrow imgs[i];
+            b.append("{")!;
+            appendJsonKvString(mut b, "Id", img.digest.view(), false);
+            b.append(",\"RepoTags\":[")!;
+            appendJsonString(mut b, img.reference.view());
+            b.append("]")!;
+            appendJsonKvU64(mut b, "Created", 0, true);
+            appendJsonKvU64(mut b, "Size", img.sizeBytes, true);
+            appendJsonKvU64(mut b, "VirtualSize", img.sizeBytes, true);
+            b.append("}")!;
+        }
+        b.append("]")!;
+        return HttpResponse.json(200, "OK", b);
+    }
+
+    // POST /images/create (pull)
+    if (cleanPath == "/images/create" && method == "POST") {
+        let fromImage = queryParam(query, "fromImage");
+        let tag = queryParam(query, "tag");
+        if (fromImage.length == 0) {
+            return HttpResponse.badRequest("Missing fromImage parameter");
+        }
+        var refStr = String.from(fromImage.view())!;
+        if (tag.length > 0 && fromImage.view().indexOf(":").isNull()) {
+            refStr.append(":")!;
+            refStr.append(tag.view())!;
+        }
+        match (backend.pullImage(refStr.view())) {
+            Ok(_) => {
+                var b = String.create();
+                b.append("{")!;
+                appendJsonKvString(mut b, "status", "Pull complete", false);
+                appendJsonKvString(mut b, "id", refStr.view(), true);
+                b.append("}\n")!;
+                return HttpResponse.json(200, "OK", b);
+            }
+            Err(e) => { return HttpResponse.error(e); }
+        }
+    }
+
+    // POST /images/prune
+    if (cleanPath == "/images/prune" && method == "POST") {
+        return match (backend.pruneImages()) {
+            Ok(_) => HttpResponse.json(200, "OK", String.from("{\"ImagesDeleted\":[],\"SpaceReclaimed\":0}")!),
+            Err(e) => HttpResponse.error(e),
+        };
+    }
+
+    // GET /events (returns cleanly for Compose/CLI probes)
+    if (cleanPath == "/events" && method == "GET") {
+        return HttpResponse.json(200, "OK", String.create());
+    }
+
+    // GET /images/{name}/json
+    if (cleanPath.startsWith("/images/") && cleanPath.endsWith("/json") && method == "GET") {
+        let imgRef = urlDecode(cleanPath[8..cleanPath.length - 5]);
+        let imgs = match (backend.listImages()) {
+            Ok(v) => v,
+            Err(e) => { return HttpResponse.error(e); }
+        };
+        for (img in imgs.view()) {
+            if (img.reference.view() == imgRef.view() || img.digest.view() == imgRef.view() ||
+                img.shortId() == imgRef.view()) {
+                var b = String.create();
+                b.append("{")!;
+                appendJsonKvString(mut b, "Id", img.digest.view(), false);
+                b.append(",\"RepoTags\":[")!;
+                appendJsonString(mut b, img.reference.view());
+                b.append("]")!;
+                appendJsonKvString(mut b, "Os", "linux", true);
+                appendJsonKvString(mut b, "Architecture", "arm64", true);
+                appendJsonKvU64(mut b, "Size", img.sizeBytes, true);
+                b.append("}")!;
+                return HttpResponse.json(200, "OK", b);
+            }
+        }
+        return HttpResponse.notFound("Image not found");
+    }
+
+    // DELETE /images/{name}
+    if (cleanPath.startsWith("/images/") && method == "DELETE") {
+        let imgRef = urlDecode(cleanPath[8..]);
+        return match (backend.removeImage(imgRef.view())) {
+            Ok(_) => HttpResponse.json(200, "OK", String.from("[]")!),
+            Err(e) => HttpResponse.error(e),
+        };
+    }
+
+    // GET /networks
+    if (cleanPath == "/networks" && method == "GET") {
+        let filtersRaw = queryParam(query, "filters");
+        let nets = match (backend.listNetworks()) {
+            Ok(v) => v,
+            Err(e) => { return HttpResponse.error(e); }
+        };
+        var b = String.create();
+        b.append("[")!;
+        var wrote = false;
+        for (i in 0..nets.length) {
+            let n = borrow nets[i];
+            if (!networkMatchesFilters(n, filtersRaw.view())) {
+                continue;
+            }
+            if (wrote) {
+                b.append(",")!;
+            }
+            b.append("{")!;
+            appendJsonKvString(mut b, "Name", n.id.view(), false);
+            appendJsonKvString(mut b, "Id", n.id.view(), true);
+            appendJsonKvString(mut b, "Driver", if (n.mode.length > 0) n.mode.view() else "nat", true);
+            appendJsonKvString(mut b, "Scope", "local", true);
+            b.append(",\"IPAM\":{\"Config\":[{")!;
+            appendJsonKvString(mut b, "Subnet", n.subnet.view(), false);
+            appendJsonKvString(mut b, "Gateway", n.gateway.view(), true);
+            b.append("}]}}")!;
+            wrote = true;
+        }
+        b.append("]")!;
+        return HttpResponse.json(200, "OK", b);
+    }
+
+    // POST /networks/create
+    if (cleanPath == "/networks/create" && method == "POST") {
+        let parsed = match (Json.parse(body.bytes())) {
+            Ok(v) => v,
+            Err(_) => { return HttpResponse.badRequest("Invalid JSON body"); }
+        };
+        let name = jsonStr(parsed, "Name");
+        if (name.length == 0) {
+            return HttpResponse.badRequest("Missing Name field");
+        }
+        return match (backend.createNetwork(name.view())) {
+            Ok(_) => {
+                var b = String.create();
+                b.append("{")!;
+                appendJsonKvString(mut b, "Id", name.view(), false);
+                appendJsonKvString(mut b, "Warning", "", true);
+                b.append("}")!;
+                HttpResponse.json(201, "Created", b)
+            }
+            Err(e) => HttpResponse.error(e),
+        };
+    }
+
+    // GET /networks/{id}
+    if (cleanPath.startsWith("/networks/") && method == "GET") {
+        let netId = urlDecode(cleanPath[10..]);
+        let nets = match (backend.listNetworks()) {
+            Ok(v) => v,
+            Err(e) => { return HttpResponse.error(e); }
+        };
+        for (n in nets.view()) {
+            if (n.id.view() == netId.view()) {
+                var b = String.create();
+                b.append("{")!;
+                appendJsonKvString(mut b, "Name", n.id.view(), false);
+                appendJsonKvString(mut b, "Id", n.id.view(), true);
+                appendJsonKvString(mut b, "Driver", if (n.mode.length > 0) n.mode.view() else "nat", true);
+                appendJsonKvString(mut b, "Scope", "local", true);
+                b.append(",\"IPAM\":{\"Config\":[{")!;
+                appendJsonKvString(mut b, "Subnet", n.subnet.view(), false);
+                appendJsonKvString(mut b, "Gateway", n.gateway.view(), true);
+                b.append("}]}}")!;
+                return HttpResponse.json(200, "OK", b);
+            }
+        }
+        return HttpResponse.notFound("Network not found");
+    }
+
+    // DELETE /networks/{id}
+    if (cleanPath.startsWith("/networks/") && method == "DELETE") {
+        let netId = urlDecode(cleanPath[10..]);
+        return match (backend.removeNetwork(netId.view())) {
+            Ok(_) => HttpResponse.empty(204, "No Content"),
+            Err(e) => HttpResponse.error(e),
+        };
+    }
+
+    // GET /volumes
+    if (cleanPath == "/volumes" && method == "GET") {
+        let filtersRaw = queryParam(query, "filters");
+        let vols = match (backend.listVolumes()) {
+            Ok(v) => v,
+            Err(e) => { return HttpResponse.error(e); }
+        };
+        var b = String.create();
+        b.append("{\"Volumes\":[")!;
+        var wrote = false;
+        for (i in 0..vols.length) {
+            let v = borrow vols[i];
+            if (!volumeMatchesFilters(v, filtersRaw.view())) {
+                continue;
+            }
+            if (wrote) {
+                b.append(",")!;
+            }
+            b.append("{")!;
+            appendJsonKvString(mut b, "Name", v.name.view(), false);
+            appendJsonKvString(mut b, "Driver", v.driver.view(), true);
+            appendJsonKvString(mut b, "Mountpoint", v.mountpoint.view(), true);
+            b.append("}")!;
+            wrote = true;
+        }
+        b.append("],\"Warnings\":[]}")!;
+        return HttpResponse.json(200, "OK", b);
+    }
+
+    // POST /volumes/create
+    if (cleanPath == "/volumes/create" && method == "POST") {
+        let parsed = match (Json.parse(body.bytes())) {
+            Ok(v) => v,
+            Err(_) => { return HttpResponse.badRequest("Invalid JSON body"); }
+        };
+        let name = jsonStr(parsed, "Name");
+        if (name.length == 0) {
+            return HttpResponse.badRequest("Missing Name field");
+        }
+        return match (backend.createVolume(name.view(), 0)) {
+            Ok(_) => {
+                var b = String.create();
+                b.append("{")!;
+                appendJsonKvString(mut b, "Name", name.view(), false);
+                appendJsonKvString(mut b, "Driver", "local", true);
+                b.append("}")!;
+                HttpResponse.json(201, "Created", b)
+            }
+            Err(e) => HttpResponse.error(e),
+        };
+    }
+
+    // GET /volumes/{name}
+    if (cleanPath.startsWith("/volumes/") && method == "GET") {
+        let vname = urlDecode(cleanPath[9..]);
+        let vols = match (backend.listVolumes()) {
+            Ok(v) => v,
+            Err(e) => { return HttpResponse.error(e); }
+        };
+        for (v in vols.view()) {
+            if (v.name.view() == vname.view()) {
+                var b = String.create();
+                b.append("{")!;
+                appendJsonKvString(mut b, "Name", v.name.view(), false);
+                appendJsonKvString(mut b, "Driver", v.driver.view(), true);
+                appendJsonKvString(mut b, "Mountpoint", v.mountpoint.view(), true);
+                b.append("}")!;
+                return HttpResponse.json(200, "OK", b);
+            }
+        }
+        return HttpResponse.notFound("Volume not found");
+    }
+
+    // DELETE /volumes/{name}
+    if (cleanPath.startsWith("/volumes/") && method == "DELETE") {
+        let vname = urlDecode(cleanPath[9..]);
+        return match (backend.removeVolume(vname.view())) {
+            Ok(_) => HttpResponse.empty(204, "No Content"),
+            Err(e) => HttpResponse.error(e),
+        };
+    }
+
+    return HttpResponse.notFound("Endpoint not supported by CeeDocker yet");
+}

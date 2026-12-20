@@ -1,0 +1,122 @@
+// Filesystem paths for CeeDocker state: ~/.ceedocker/{run/docker.sock, logs/, daemon.pid}.
+
+public struct CeeDockerPaths {
+    public root: String;
+    public runDir: String;
+    public logDir: String;
+    public socketPath: String;
+    public pidPath: String;
+    public daemonLogPath: String;
+
+    public fn default() -> CeeDockerPaths {
+        let home = Environment.variable("HOME") ?? "/tmp";
+        let root = joinPath(home, ".ceedocker");
+        let runDir = joinPath(root.view(), "run");
+        let logDir = joinPath(root.view(), "logs");
+        let socketPath = joinPath(runDir.view(), "docker.sock");
+        let pidPath = joinPath(runDir.view(), "daemon.pid");
+        let daemonLogPath = joinPath(logDir.view(), "daemon.log");
+        return CeeDockerPaths {
+            root: root,
+            runDir: runDir,
+            logDir: logDir,
+            socketPath: socketPath,
+            pidPath: pidPath,
+            daemonLogPath: daemonLogPath,
+        };
+    }
+
+    public fn ensureDirs(borrow this) {
+        ensureDir(this.root.view());
+        ensureDir(this.runDir.view());
+        ensureDir(this.logDir.view());
+    }
+}
+
+public fn joinPath(base: StringView, leaf: StringView) -> String {
+    var out = String.create();
+    out.append(base)!;
+    if (base.length > 0 && base[base.length - 1] != '/') {
+        out.append("/")!;
+    }
+    out.append(leaf)!;
+    return out;
+}
+
+public fn ensureDir(path: StringView) {
+    match (File.kind(path)) {
+        Ok(Some(PathKind.Directory)) => {}
+        _ => { let _ = Directory.createWith(path, 493); }
+    }
+}
+
+public fn fileExists(path: StringView) -> bool => match (File.kind(path)) {
+    Ok(Some(_)) => true,
+    _ => false,
+};
+
+public fn readFileText(path: StringView) -> Result<String, IoError> {
+    var file = File.open(path)?;
+    var out = Vector<u8>.create();
+    var buf = [0u8; 4096];
+    loop {
+        let n = file.read(mut buf[..])?;
+        if (n == 0) {
+            break;
+        }
+        let _ = out.extend(buf[..n]);
+    }
+    return Ok(String.from(StringView.fromUtf8(out.view()) ?? "")!);
+}
+
+public fn writeFileText(path: StringView, content: StringView) -> Result<void, IoError> {
+    var file = File.create(path)?;
+    file.write(content.bytes())?;
+    return Ok();
+}
+
+/// Format bytes in a compact human-readable form (e.g. "1.0 GiB", "6.5 KiB").
+public fn formatBytes(bytes: u64) -> String {
+    var out = String.create();
+    let gib: u64 = 1024 * 1024 * 1024;
+    let mib: u64 = 1024 * 1024;
+    let kib: u64 = 1024;
+    if (bytes >= gib) {
+        let whole = bytes / gib;
+        let tenth = ((bytes % gib) * 10) / gib;
+        out.add().number(whole).text(".").number(tenth).text(" GiB").done()!;
+    } else if (bytes >= mib) {
+        let whole = bytes / mib;
+        let tenth = ((bytes % mib) * 10) / mib;
+        out.add().number(whole).text(".").number(tenth).text(" MiB").done()!;
+    } else if (bytes >= kib) {
+        let whole = bytes / kib;
+        let tenth = ((bytes % kib) * 10) / kib;
+        out.add().number(whole).text(".").number(tenth).text(" KiB").done()!;
+    } else {
+        out.add().number(bytes).text(" B").done()!;
+    }
+    return out;
+}
+
+/// Trim trailing whitespace and newlines (useful for CLI stdout).
+public fn trimOutput(text: StringView) -> StringView => text.trim();
+
+/// Return the bytes as UTF-8 String (lossy fallback stops at invalid UTF-8).
+public fn bytesToString(bytes: Slice<u8>) -> String {
+    return match (StringView.fromUtf8(bytes)) {
+        Some(v) => String.from(v)!,
+        null => {
+            var out = String.create();
+            for (b in bytes) {
+                if (b >= 32 && b < 127 || b == '\n' || b == '\r' || b == '\t') {
+                    let ch = [b];
+                    out.append(StringView.fromUtf8(ch[..]) ?? "?")!;
+                } else {
+                    out.append("?")!;
+                }
+            }
+            out
+        }
+    };
+}

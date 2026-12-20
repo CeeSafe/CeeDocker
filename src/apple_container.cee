@@ -1,0 +1,905 @@
+// macOS runtime backend wrapping Apple's `container` CLI (`/usr/local/bin/container`).
+// Parses the exact JSON schema produced by `container` 0.5.0 (`--format json`).
+
+import json;
+
+public struct AppleContainerBackend {
+    public binaryPath: String;
+
+    public fn default() -> AppleContainerBackend {
+        let envPath = Environment.variable("CEEDOCKER_CONTAINER_BIN");
+        if (envPath.isSome()) {
+            return AppleContainerBackend { binaryPath: String.from(envPath ?? "")! };
+        }
+        if (fileExists("/usr/local/bin/container")) {
+            return AppleContainerBackend { binaryPath: String.from("/usr/local/bin/container")! };
+        }
+        if (fileExists("/opt/homebrew/bin/container")) {
+            return AppleContainerBackend { binaryPath: String.from("/opt/homebrew/bin/container")! };
+        }
+        return AppleContainerBackend { binaryPath: String.from("container")! };
+    }
+
+    fn exec(borrow this, args: borrow Vector<StringView>) -> Result<ProcessOutput, BackendError> {
+        return match (Process.capture(this.binaryPath.view(), args, null)) {
+            Ok(out) => Ok(out),
+            Err(IoError.NotFound) => Err(
+                BackendError.of(
+                    BackendErrorKind.NotInstalled,
+                    "Apple container CLI not found. Install it from https://github.com/apple/container",
+                ),
+            ),
+            Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+        };
+    }
+
+    fn execChecked(borrow this, args: borrow Vector<StringView>) -> Result<String, BackendError> {
+        let out = this.exec(args)?;
+        let stdout = bytesToString(out.stdout.view());
+        let stderr = bytesToString(out.stderr.view());
+        if (out.status != 0) {
+            let detail = if (stderr.view().trim().length > 0) stderr.view().trim() else stdout.view().trim();
+            let lower = detail;
+            let kind = if (lower.indexOf("not found").isSome() || lower.indexOf("does not exist").isSome() ||
+                lower.indexOf("no such").isSome()) {
+                BackendErrorKind.NotFound
+            } else if (lower.indexOf("apiserver is not running").isSome() ||
+                lower.indexOf("not running").isSome() && lower.indexOf("apiserver").isSome()) {
+                BackendErrorKind.NotRunning
+            } else {
+                BackendErrorKind.CommandFailed
+            };
+            return Err(BackendError.of(kind, if (detail.length > 0) detail else "container command failed"));
+        }
+        return Ok(stdout);
+    }
+
+    fn parseContainerObject(borrow this, obj: borrow JsonValue) -> ContainerInfo {
+        var info = ContainerInfo {
+            id: String.create(),
+            name: String.create(),
+            image: String.create(),
+            imageDigest: String.create(),
+            status: jsonStr(obj, "status"),
+            command: String.create(),
+            workingDir: String.create(),
+            cpus: 0,
+            memoryBytes: 0,
+            platformOs: String.create(),
+            platformArch: String.create(),
+            ipAddress: String.create(),
+            networkNames: Vector<String>.create(),
+            env: Vector<String>.create(),
+            ports: Vector<PortMapping>.create(),
+            mounts: Vector<MountInfo>.create(),
+            labels: Vector<LabelEntry>.create(),
+            tty: false,
+            hostname: String.create(),
+        };
+
+        // Attached runtime networks (carry IP addresses when running)
+        match (obj.get("networks")) {
+            Some(netsVal) => {
+                match (netsVal.asArray()) {
+                    Some(nets) => {
+                        for (n in nets.view()) {
+                            let addr = jsonStr(n, "address");
+                            if (addr.length > 0 && info.ipAddress.length == 0) {
+                                info.ipAddress = addr;
+                            }
+                            let nname = jsonStr(n, "network");
+                            if (nname.length > 0) {
+                                info.networkNames.push(nname)!;
+                            }
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+
+        match (obj.get("configuration")) {
+            Some(cfg) => {
+                info.id = jsonStr(cfg, "id");
+                info.name = String.from(info.id.view())!;
+
+                match (cfg.get("image")) {
+                    Some(img) => {
+                        info.image = jsonStr(img, "reference");
+                        match (img.get("descriptor")) {
+                            Some(desc) => {
+                                info.imageDigest = jsonStr(desc, "digest");
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+
+                match (cfg.get("resources")) {
+                    Some(res) => {
+                        info.cpus = truncate<u32>(jsonU64(res, "cpus"));
+                        info.memoryBytes = jsonU64(res, "memoryInBytes");
+                    }
+                    null => {}
+                }
+
+                match (cfg.get("platform")) {
+                    Some(plat) => {
+                        info.platformOs = jsonStr(plat, "os");
+                        info.platformArch = jsonStr(plat, "architecture");
+                    }
+                    null => {}
+                }
+
+                match (cfg.get("initProcess")) {
+                    Some(proc) => {
+                        var cmd = jsonStr(proc, "executable");
+                        match (proc.get("arguments")) {
+                            Some(argsVal) => {
+                                match (argsVal.asArray()) {
+                                    Some(args) => {
+                                        for (a in args.view()) {
+                                            let s = a.asStr() ?? "";
+                                            if (s.length > 0) {
+                                                if (cmd.length > 0) {
+                                                    cmd.append(" ")!;
+                                                }
+                                                cmd.append(s)!;
+                                            }
+                                        }
+                                    }
+                                    null => {}
+                                }
+                            }
+                            null => {}
+                        }
+                        info.command = cmd;
+                        info.workingDir = jsonStr(proc, "workingDirectory");
+                        info.tty = jsonBool(proc, "terminal");
+                        match (proc.get("environment")) {
+                            Some(envVal) => {
+                                match (envVal.asArray()) {
+                                    Some(envs) => {
+                                        for (e in envs.view()) {
+                                            let s = e.asStr() ?? "";
+                                            if (s.length > 0) {
+                                                info.env.push(String.from(s)!)!;
+                                            }
+                                        }
+                                    }
+                                    null => {}
+                                }
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+
+                match (cfg.get("mounts")) {
+                    Some(mountsVal) => {
+                        match (mountsVal.asArray()) {
+                            Some(mounts) => {
+                                for (m in mounts.view()) {
+                                    var mtype = String.from("bind")!;
+                                    match (m.get("type")) {
+                                        Some(tObj) => {
+                                            if (tObj.get("virtiofs").isSome()) {
+                                                mtype = String.from("virtiofs")!;
+                                            } else if (tObj.get("tmpfs").isSome()) {
+                                                mtype = String.from("tmpfs")!;
+                                            } else if (tObj.get("volume").isSome()) {
+                                                mtype = String.from("volume")!;
+                                            }
+                                        }
+                                        null => {}
+                                    }
+                                    var ro = false;
+                                    match (m.get("options")) {
+                                        Some(optsVal) => {
+                                            match (optsVal.asArray()) {
+                                                Some(opts) => {
+                                                    for (o in opts.view()) {
+                                                        let os = o.asStr() ?? "";
+                                                        if (os == "ro" || os == "readonly") {
+                                                            ro = true;
+                                                        }
+                                                    }
+                                                }
+                                                null => {}
+                                            }
+                                        }
+                                        null => {}
+                                    }
+                                    info.mounts.push(MountInfo {
+                                        source: jsonStr(m, "source"),
+                                        destination: jsonStr(m, "destination"),
+                                        mountType: mtype,
+                                        readOnly: ro,
+                                    })!;
+                                }
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+
+                match (cfg.get("publishedPorts")) {
+                    Some(portsVal) => {
+                        match (portsVal.asArray()) {
+                            Some(ports) => {
+                                for (p in ports.view()) {
+                                    let proto = jsonStr(p, "proto");
+                                    info.ports.push(PortMapping {
+                                        hostIp: jsonStr(p, "hostAddress"),
+                                        hostPort: truncate<u16>(jsonU64(p, "hostPort")),
+                                        containerPort: truncate<u16>(jsonU64(p, "containerPort")),
+                                        protocol: if (proto.length > 0) proto else String.from("tcp")!,
+                                    })!;
+                                }
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+
+                match (cfg.get("networks")) {
+                    Some(cfgNetsVal) => {
+                        match (cfgNetsVal.asArray()) {
+                            Some(cfgNets) => {
+                                for (n in cfgNets.view()) {
+                                    let nname = jsonStr(n, "network");
+                                    if (nname.length > 0) {
+                                        var seen = false;
+                                        for (existing in info.networkNames.view()) {
+                                            if (existing.view() == nname.view()) {
+                                                seen = true;
+                                            }
+                                        }
+                                        if (!seen) {
+                                            info.networkNames.push(nname)!;
+                                        }
+                                    }
+                                    match (n.get("options")) {
+                                        Some(opts) => {
+                                            let hn = jsonStr(opts, "hostname");
+                                            if (hn.length > 0 && info.hostname.length == 0) {
+                                                info.hostname = hn;
+                                            }
+                                        }
+                                        null => {}
+                                    }
+                                }
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+
+                match (cfg.get("labels")) {
+                    Some(lblVal) => {
+                        match (lblVal.asObject()) {
+                            Some(lblObj) => {
+                                for (mem in lblObj.members()) {
+                                    let val = mem.value.asStr() ?? "";
+                                    info.labels.push(LabelEntry {
+                                        key: String.from(mem.key.view())!,
+                                        value: String.from(val)!,
+                                    })!;
+                                }
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+
+        return info;
+    }
+
+    fn execOwned(borrow this, ownedArgs: borrow Vector<String>) -> Result<String, BackendError> {
+        var views = Vector<StringView>.create();
+        for (a in ownedArgs.view()) {
+            views.push(a.view())!;
+        }
+        return this.execChecked(views);
+    }
+
+    fn buildContainerArgs(borrow this, subcmd: StringView, spec: borrow CreateSpec) -> Vector<String> {
+        var args = Vector<String>.create();
+        args.push(String.from(subcmd)!)!;
+        if (spec.name.length > 0) {
+            args.push(String.from("--name")!)!;
+            args.push(String.from(spec.name.view())!)!;
+        }
+        if (spec.detach && subcmd == "run") {
+            args.push(String.from("--detach")!)!;
+        }
+        if (spec.removeAfter && subcmd == "run") {
+            args.push(String.from("--rm")!)!;
+        }
+        if (spec.interactive) {
+            args.push(String.from("-i")!)!;
+        }
+        if (spec.tty) {
+            args.push(String.from("-t")!)!;
+        }
+        if (spec.workdir.length > 0) {
+            args.push(String.from("--workdir")!)!;
+            args.push(String.from(spec.workdir.view())!)!;
+        }
+        if (spec.entrypoint.length > 0) {
+            args.push(String.from("--entrypoint")!)!;
+            args.push(String.from(spec.entrypoint.view())!)!;
+        }
+        if (spec.network.length > 0) {
+            args.push(String.from("--network")!)!;
+            args.push(String.from(spec.network.view())!)!;
+        }
+        if (spec.cpus > 0) {
+            var cs = String.create();
+            cs.add().number(spec.cpus as u64).done()!;
+            args.push(String.from("--cpus")!)!;
+            args.push(cs)!;
+        }
+        if (spec.memoryBytes >= 1024 * 1024) {
+            let mib = spec.memoryBytes / (1024 * 1024);
+            var ms = String.create();
+            ms.add().number(mib).text("M").done()!;
+            args.push(String.from("--memory")!)!;
+            args.push(ms)!;
+        }
+        for (e in spec.env.view()) {
+            args.push(String.from("--env")!)!;
+            args.push(String.from(e.view())!)!;
+        }
+        for (p in spec.ports.view()) {
+            var ps = String.create();
+            if (p.hostIp.length > 0) {
+                ps.append(p.hostIp.view())!;
+                ps.append(":")!;
+            }
+            ps.add().number(p.hostPort as u64).text(":").number(p.containerPort as u64).done()!;
+            if (p.protocol.length > 0 && p.protocol.view() != "tcp") {
+                ps.append("/")!;
+                ps.append(p.protocol.view())!;
+            }
+            args.push(String.from("--publish")!)!;
+            args.push(ps)!;
+        }
+        for (m in spec.mounts.view()) {
+            if (m.source.length > 0 && m.destination.length > 0) {
+                var ms = String.create();
+                ms.append(m.source.view())!;
+                ms.append(":")!;
+                ms.append(m.destination.view())!;
+                if (m.readOnly) {
+                    ms.append(":ro")!;
+                }
+                args.push(String.from("--volume")!)!;
+                args.push(ms)!;
+            }
+        }
+        for (l in spec.labels.view()) {
+            var ls = String.create();
+            ls.append(l.key.view())!;
+            ls.append("=")!;
+            ls.append(l.value.view())!;
+            args.push(String.from("--label")!)!;
+            args.push(ls)!;
+        }
+        args.push(String.from(spec.image.view())!)!;
+        for (a in spec.args.view()) {
+            args.push(String.from(a.view())!)!;
+        }
+        return args;
+    }
+
+    public fn buildImageStreaming(borrow this, buildArgs: borrow Vector<StringView>) -> Result<i32, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("build")!;
+        for (a in buildArgs.view()) {
+            args.push(a)!;
+        }
+        let opts = ChildOptions.inherit();
+        return match (Process.runWith(this.binaryPath.view(), args, opts)) {
+            Ok(code) => Ok(code),
+            Err(IoError.NotFound) => Err(
+                BackendError.of(
+                    BackendErrorKind.NotInstalled,
+                    "Apple container CLI not found. Install it from https://github.com/apple/container",
+                ),
+            ),
+            Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+        };
+    }
+
+    public fn snapshot(borrow this) -> RuntimeSnapshot {
+        var snap = RuntimeSnapshot.empty();
+        snap.refreshedAtNanos = Clock.monotonicNanos();
+        snap.engine = this.status();
+        if (!snap.engine.installed || !snap.engine.running) {
+            return snap;
+        }
+        match (this.listContainers(true)) {
+            Ok(c) => { snap.containers = c; }
+            Err(e) => { snap.error = String.from(e.message.view())!; }
+        }
+        match (this.listImages()) {
+            Ok(imgs) => { snap.images = imgs; }
+            Err(e) => {
+                if (snap.error.length == 0) {
+                    snap.error = String.from(e.message.view())!;
+                }
+            }
+        }
+        match (this.listNetworks()) {
+            Ok(nets) => { snap.networks = nets; }
+            Err(e) => {
+                if (snap.error.length == 0) {
+                    snap.error = String.from(e.message.view())!;
+                }
+            }
+        }
+        match (this.listVolumes()) {
+            Ok(vols) => { snap.volumes = vols; }
+            Err(e) => {
+                if (snap.error.length == 0) {
+                    snap.error = String.from(e.message.view())!;
+                }
+            }
+        }
+        return snap;
+    }
+}
+
+impl RuntimeBackend for AppleContainerBackend {
+    fn backendName(borrow this) -> StringView => "apple-container";
+
+    fn status(borrow this) -> EngineStatus {
+        var st = EngineStatus {
+            backendName: String.from("apple-container")!,
+            installed: false,
+            running: false,
+            cliVersion: String.create(),
+            serverVersion: String.create(),
+            dataRoot: String.create(),
+            installRoot: String.create(),
+            rawStatus: String.create(),
+        };
+
+        var vArgs = Vector<StringView>.create();
+        vArgs.push("--version")!;
+        match (this.exec(vArgs)) {
+            Ok(out) => {
+                st.installed = out.status == 0;
+                st.cliVersion = String.from(bytesToString(out.stdout.view()).view().trim())!;
+            }
+            Err(_) => {
+                st.rawStatus = String.from("Apple container CLI not found")!;
+                return st;
+            }
+        }
+
+        var sArgs = Vector<StringView>.create();
+        sArgs.push("system")!;
+        sArgs.push("status")!;
+        match (this.exec(sArgs)) {
+            Ok(out) => {
+                let text = bytesToString(out.stdout.view());
+                let errText = bytesToString(out.stderr.view());
+                let combined = if (text.view().trim().length > 0) text else errText;
+                st.rawStatus = String.from(combined.view().trim())!;
+                st.running = out.status == 0 && combined.view().indexOf("apiserver is running").isSome();
+                for (rawLine in combined.view().split("\n")) {
+                    let line = rawLine.trim();
+                    if (line.startsWith("application data root: ")) {
+                        st.dataRoot = String.from(line[23..].trim())!;
+                    } else if (line.startsWith("application install root: ")) {
+                        st.installRoot = String.from(line[26..].trim())!;
+                    } else if (line.startsWith("container-apiserver version: ")) {
+                        st.serverVersion = String.from(line[29..].trim())!;
+                    }
+                }
+            }
+            Err(e) => {
+                st.rawStatus = String.from(e.message.view())!;
+            }
+        }
+        return st;
+    }
+
+    fn startEngine(borrow this) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("system")!;
+        args.push("start")!;
+        let _ = this.execChecked(args)?;
+        return Ok();
+    }
+
+    fn stopEngine(borrow this) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("system")!;
+        args.push("stop")!;
+        let _ = this.execChecked(args)?;
+        return Ok();
+    }
+
+    fn listContainers(borrow this, all: bool) -> Result<Vector<ContainerInfo>, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("list")!;
+        if (all) {
+            args.push("--all")!;
+        }
+        args.push("--format")!;
+        args.push("json")!;
+        let raw = this.execChecked(args)?;
+        let trimmed = raw.view().trim();
+        var list = Vector<ContainerInfo>.create();
+        if (trimmed.length == 0 || trimmed == "[]") {
+            return Ok(list);
+        }
+        let parsed = match (Json.parse(trimmed.bytes())) {
+            Ok(v) => v,
+            Err(_) => {
+                return Err(BackendError.of(BackendErrorKind.ParseError, "Failed to parse container list JSON"));
+            }
+        };
+        match (parsed.asArray()) {
+            Some(arr) => {
+                for (item in arr.view()) {
+                    let info = this.parseContainerObject(item);
+                    if (all || info.isRunning()) {
+                        list.push(info)!;
+                    }
+                }
+            }
+            null => {}
+        }
+        return Ok(list);
+    }
+
+    fn inspectContainer(borrow this, id: StringView) -> Result<ContainerInfo, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("inspect")!;
+        args.push(id)!;
+        let raw = this.execChecked(args)?;
+        let trimmed = raw.view().trim();
+        let parsed = match (Json.parse(trimmed.bytes())) {
+            Ok(v) => v,
+            Err(_) => {
+                return Err(BackendError.of(BackendErrorKind.ParseError, "Failed to parse container inspect JSON"));
+            }
+        };
+        match (parsed.asArray()) {
+            Some(arr) => {
+                if (arr.length == 0) {
+                    return Err(BackendError.of(BackendErrorKind.NotFound, "Container not found"));
+                }
+                return Ok(this.parseContainerObject(arr[0]));
+            }
+            null => {
+                return Ok(this.parseContainerObject(parsed));
+            }
+        }
+    }
+
+    fn createContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> {
+        let args = this.buildContainerArgs("create", spec);
+        let raw = this.execOwned(args)?;
+        let outId = String.from(raw.view().trim())!;
+        let metaId = if (outId.length > 0) outId.view() else spec.name.view();
+        recordContainerCreated(metaId);
+        return Ok(outId);
+    }
+
+    fn runContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> {
+        let args = this.buildContainerArgs("run", spec);
+        let raw = this.execOwned(args)?;
+        let outId = String.from(raw.view().trim())!;
+        let metaId = if (spec.name.length > 0) spec.name.view() else outId.view();
+        recordContainerCreated(metaId);
+        return Ok(outId);
+    }
+
+    fn startContainer(borrow this, id: StringView) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("start")!;
+        args.push(id)!;
+        let _ = this.execChecked(args)?;
+        return Ok();
+    }
+
+    fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("stop")!;
+        args.push(id)!;
+        let _ = this.execChecked(args)?;
+        return Ok();
+    }
+
+    fn killContainer(borrow this, id: StringView, signal: StringView) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("kill")!;
+        if (signal.length > 0) {
+            args.push("--signal")!;
+            args.push(signal)!;
+        }
+        args.push(id)!;
+        let _ = this.execChecked(args)?;
+        return Ok();
+    }
+
+    fn removeContainer(borrow this, id: StringView, force: bool) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("delete")!;
+        if (force) {
+            args.push("--force")!;
+        }
+        args.push(id)!;
+        let _ = this.execChecked(args)?;
+        removeContainerCreated(id);
+        return Ok();
+    }
+
+    fn containerLogs(borrow this, id: StringView, tail: u32) -> Result<String, BackendError> {
+        var args = Vector<StringView>.create();
+        var tailStr = String.create();
+        args.push("logs")!;
+        if (tail > 0) {
+            tailStr.add().number(tail as u64).done()!;
+            args.push("-n")!;
+            args.push(tailStr.view())!;
+        }
+        args.push(id)!;
+        let out = this.exec(args)?;
+        let stdout = bytesToString(out.stdout.view());
+        let stderr = bytesToString(out.stderr.view());
+        if (out.status != 0 && stdout.length == 0) {
+            return Err(
+                BackendError.of(
+                    BackendErrorKind.CommandFailed,
+                    if (stderr.view().trim().length > 0) stderr.view().trim() else "failed to fetch logs",
+                ),
+            );
+        }
+        var combined = String.create();
+        combined.append(stdout.view())!;
+        if (stderr.length > 0 && stdout.length == 0) {
+            combined.append(stderr.view())!;
+        }
+        return Ok(combined);
+    }
+
+    fn execContainer(borrow this, id: StringView, cmd: borrow Vector<String>) -> Result<String, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("exec")!;
+        args.push(id)!;
+        for (c in cmd.view()) {
+            args.push(c.view())!;
+        }
+        return this.execChecked(args);
+    }
+
+    fn listImages(borrow this) -> Result<Vector<ImageInfo>, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("image")!;
+        args.push("list")!;
+        args.push("--format")!;
+        args.push("json")!;
+        let raw = this.execChecked(args)?;
+        let trimmed = raw.view().trim();
+        var list = Vector<ImageInfo>.create();
+        if (trimmed.length == 0 || trimmed == "[]") {
+            return Ok(list);
+        }
+        let parsed = match (Json.parse(trimmed.bytes())) {
+            Ok(v) => v,
+            Err(_) => {
+                return Err(BackendError.of(BackendErrorKind.ParseError, "Failed to parse image list JSON"));
+            }
+        };
+        match (parsed.asArray()) {
+            Some(arr) => {
+                for (item in arr.view()) {
+                    var img = ImageInfo {
+                        reference: jsonStr(item, "reference"),
+                        digest: String.create(),
+                        mediaType: String.create(),
+                        sizeBytes: 0,
+                    };
+                    match (item.get("descriptor")) {
+                        Some(desc) => {
+                            img.digest = jsonStr(desc, "digest");
+                            img.mediaType = jsonStr(desc, "mediaType");
+                            img.sizeBytes = jsonU64(desc, "size");
+                        }
+                        null => {}
+                    }
+                    list.push(img)!;
+                }
+            }
+            null => {}
+        }
+        return Ok(list);
+    }
+
+    fn pullImage(borrow this, reference: StringView) -> Result<String, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("image")!;
+        args.push("pull")!;
+        args.push(reference)!;
+        return this.execChecked(args);
+    }
+
+    fn removeImage(borrow this, reference: StringView) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("image")!;
+        args.push("delete")!;
+        args.push(reference)!;
+        let _ = this.execChecked(args)?;
+        return Ok();
+    }
+
+    fn pruneImages(borrow this) -> Result<String, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("image")!;
+        args.push("prune")!;
+        return this.execChecked(args);
+    }
+
+    fn listNetworks(borrow this) -> Result<Vector<NetworkInfo>, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("network")!;
+        args.push("list")!;
+        args.push("--format")!;
+        args.push("json")!;
+        let raw = this.execChecked(args)?;
+        let trimmed = raw.view().trim();
+        var list = Vector<NetworkInfo>.create();
+        if (trimmed.length == 0 || trimmed == "[]") {
+            return Ok(list);
+        }
+        let parsed = match (Json.parse(trimmed.bytes())) {
+            Ok(v) => v,
+            Err(_) => {
+                return Err(BackendError.of(BackendErrorKind.ParseError, "Failed to parse network list JSON"));
+            }
+        };
+        match (parsed.asArray()) {
+            Some(arr) => {
+                for (item in arr.view()) {
+                    var net = NetworkInfo {
+                        id: jsonStr(item, "id"),
+                        state: jsonStr(item, "state"),
+                        mode: String.create(),
+                        subnet: String.create(),
+                        gateway: String.create(),
+                        labels: Vector<LabelEntry>.create(),
+                    };
+                    match (item.get("config")) {
+                        Some(cfg) => {
+                            net.mode = jsonStr(cfg, "mode");
+                            match (cfg.get("labels")) {
+                                Some(lblVal) => {
+                                    match (lblVal.asObject()) {
+                                        Some(lblObj) => {
+                                            for (mem in lblObj.members()) {
+                                                net.labels.push(LabelEntry {
+                                                    key: String.from(mem.key.view())!,
+                                                    value: String.from(mem.value.asStr() ?? "")!,
+                                                })!;
+                                            }
+                                        }
+                                        null => {}
+                                    }
+                                }
+                                null => {}
+                            }
+                        }
+                        null => {}
+                    }
+                    match (item.get("status")) {
+                        Some(st) => {
+                            net.subnet = jsonStr(st, "address");
+                            net.gateway = jsonStr(st, "gateway");
+                        }
+                        null => {}
+                    }
+                    list.push(net)!;
+                }
+            }
+            null => {}
+        }
+        return Ok(list);
+    }
+
+    fn createNetwork(borrow this, name: StringView) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("network")!;
+        args.push("create")!;
+        args.push(name)!;
+        let _ = this.execChecked(args)?;
+        return Ok();
+    }
+
+    fn removeNetwork(borrow this, name: StringView) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("network")!;
+        args.push("delete")!;
+        args.push(name)!;
+        let _ = this.execChecked(args)?;
+        return Ok();
+    }
+
+    fn listVolumes(borrow this) -> Result<Vector<VolumeInfo>, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("volume")!;
+        args.push("list")!;
+        args.push("--format")!;
+        args.push("json")!;
+        let raw = this.execChecked(args)?;
+        let trimmed = raw.view().trim();
+        var list = Vector<VolumeInfo>.create();
+        if (trimmed.length == 0 || trimmed == "[]") {
+            return Ok(list);
+        }
+        let parsed = match (Json.parse(trimmed.bytes())) {
+            Ok(v) => v,
+            Err(_) => {
+                return Err(BackendError.of(BackendErrorKind.ParseError, "Failed to parse volume list JSON"));
+            }
+        };
+        match (parsed.asArray()) {
+            Some(arr) => {
+                for (item in arr.view()) {
+                    var name = jsonStr(item, "name");
+                    if (name.length == 0) {
+                        name = jsonStr(item, "id");
+                    }
+                    list.push(VolumeInfo {
+                        name: name,
+                        driver: String.from("local")!,
+                        mountpoint: jsonStr(item, "source"),
+                        sizeBytes: jsonU64(item, "sizeInBytes"),
+                        labels: Vector<LabelEntry>.create(),
+                    })!;
+                }
+            }
+            null => {}
+        }
+        return Ok(list);
+    }
+
+    fn createVolume(borrow this, name: StringView, sizeBytes: u64) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        var sizeStr = String.create();
+        args.push("volume")!;
+        args.push("create")!;
+        if (sizeBytes >= 1024 * 1024) {
+            sizeStr.add().number(sizeBytes / (1024 * 1024)).text("M").done()!;
+            args.push("-s")!;
+            args.push(sizeStr.view())!;
+        }
+        args.push(name)!;
+        let _ = this.execChecked(args)?;
+        return Ok();
+    }
+
+    fn removeVolume(borrow this, name: StringView) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("volume")!;
+        args.push("delete")!;
+        args.push(name)!;
+        let _ = this.execChecked(args)?;
+        return Ok();
+    }
+}

@@ -1,0 +1,338 @@
+// CeeDocker Unix socket daemon serving the Docker Engine API on ~/.ceedocker/run/docker.sock.
+// Handles concurrent connections via structured Async.tasks and supports Content-Length & chunked requests.
+
+fn asciiLower(b: u8) -> u8 => if (b >= 'A' && b <= 'Z') b + 32 else b;
+
+fn startsWithIgnoreCase(haystack: StringView, needle: StringView) -> bool {
+    let hb = haystack.bytes();
+    let nb = needle.bytes();
+    if (hb.length < nb.length) {
+        return false;
+    }
+    for (i in 0..nb.length) {
+        if (asciiLower(hb[i]) != asciiLower(nb[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn containsIgnoreCase(haystack: StringView, needle: StringView) -> bool {
+    let hb = haystack.bytes();
+    let nb = needle.bytes();
+    if (nb.length == 0) {
+        return true;
+    }
+    if (hb.length < nb.length) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i + nb.length <= hb.length) {
+        var matched = true;
+        for (j in 0..nb.length) {
+            if (asciiLower(hb[i + j]) != asciiLower(nb[j])) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Decode an HTTP/1.1 Transfer-Encoding: chunked body.
+fn decodeChunkedBody(raw: Slice<u8>) -> String {
+    var out = Vector<u8>.create();
+    var pos: usize = 0;
+    while (pos < raw.length) {
+        var lineEnd: usize = pos;
+        while (lineEnd + 1 < raw.length && !(raw[lineEnd] == '\r' && raw[lineEnd + 1] == '\n')) {
+            lineEnd += 1;
+        }
+        if (lineEnd + 1 >= raw.length) {
+            break;
+        }
+        var size: usize = 0;
+        var i = pos;
+        while (i < lineEnd) {
+            let c = raw[i];
+            if (c >= '0' && c <= '9') {
+                size = size * 16 + ((c - '0') as usize);
+            } else if (c >= 'a' && c <= 'f') {
+                size = size * 16 + (10 + (c - 'a') as usize);
+            } else if (c >= 'A' && c <= 'F') {
+                size = size * 16 + (10 + (c - 'A') as usize);
+            } else {
+                break;
+            }
+            i += 1;
+        }
+        pos = lineEnd + 2;
+        if (size == 0) {
+            break;
+        }
+        let end = if (pos + size <= raw.length) pos + size else raw.length;
+        let _ = out.extend(raw[pos..end]);
+        pos = end;
+        if (pos + 1 < raw.length && raw[pos] == '\r' && raw[pos + 1] == '\n') {
+            pos += 2;
+        }
+    }
+    return bytesToString(out.view());
+}
+
+fn hasChunkedTerminator(raw: Slice<u8>) -> bool {
+    let v = StringView.fromUtf8(raw) ?? "";
+    return v.indexOf("\r\n0\r\n\r\n").isSome() || v.startsWith("0\r\n\r\n");
+}
+
+/// Read a single HTTP/1.1 request (headers + optional Content-Length or chunked body) from a Unix stream.
+async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<(String, String, String), AsyncError> {
+    var raw = Vector<u8>.create();
+    var buf = [0u8; 4096];
+    var headerEnd: usize? = null;
+
+    while (headerEnd.isNull() && raw.length < 65536) {
+        let n = await stream.read(mut buf[..])?;
+        if (n == 0) {
+            break;
+        }
+        let _ = raw.extend(buf[..n]);
+        let view = StringView.fromUtf8(raw.view()) ?? "";
+        match (view.indexOf("\r\n\r\n")) {
+            Some(idx) => { headerEnd = Some(idx); }
+            null => {}
+        }
+    }
+
+    let hdrEnd = headerEnd ?? {
+        return Ok((String.create(), String.create(), String.create()));
+    };
+    let headText = StringView.fromUtf8(raw.view()[..hdrEnd]) ?? "";
+    var method = String.create();
+    var target = String.create();
+    var contentLength: usize = 0;
+    var chunked = false;
+
+    var first = true;
+    for (line in headText.split("\r\n")) {
+        if (first) {
+            first = false;
+            var partIdx: usize = 0;
+            for (part in line.split(" ")) {
+                if (partIdx == 0) {
+                    method = String.from(part)!;
+                } else if (partIdx == 1) {
+                    target = String.from(part)!;
+                }
+                partIdx += 1;
+            }
+        } else {
+            let trimmed = line.trim();
+            if (startsWithIgnoreCase(trimmed, "content-length:")) {
+                let numStr = trimmed[15..].trim();
+                var v: usize = 0;
+                for (ch in numStr.bytes()) {
+                    if (ch >= '0' && ch <= '9') {
+                        v = v * 10 + ((ch - '0') as usize);
+                    } else {
+                        break;
+                    }
+                }
+                contentLength = v;
+            } else if (startsWithIgnoreCase(trimmed, "transfer-encoding:") &&
+                containsIgnoreCase(trimmed, "chunked")) {
+                chunked = true;
+            }
+        }
+    }
+
+    let bodyStart = hdrEnd + 4;
+    if (chunked) {
+        while (!hasChunkedTerminator(raw.view()[bodyStart..]) && raw.length < 1048576) {
+            let n = await stream.read(mut buf[..])?;
+            if (n == 0) {
+                break;
+            }
+            let _ = raw.extend(buf[..n]);
+        }
+        let body = decodeChunkedBody(raw.view()[bodyStart..]);
+        return Ok((method, target, body));
+    }
+
+    if (contentLength > 1048576) {
+        contentLength = 1048576;
+    }
+    while (raw.length < bodyStart + contentLength) {
+        let n = await stream.read(mut buf[..])?;
+        if (n == 0) {
+            break;
+        }
+        let _ = raw.extend(buf[..n]);
+    }
+    let available = if (raw.length > bodyStart) raw.length - bodyStart else 0;
+    let take = if (available < contentLength) available else contentLength;
+    let body = bytesToString(raw.view()[bodyStart..bodyStart + take]);
+    return Ok((method, target, body));
+}
+
+async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
+    let (method, target, body) = await readHttpRequest(stream)?;
+    if (method.length == 0 || target.length == 0) {
+        return Ok();
+    }
+    let isHead = method.view() == "HEAD";
+    let resp = await Async.blocking(move () => {
+        let backend = AppleContainerBackend.default();
+        return routeDockerApi(backend, method.view(), target.view(), body.view());
+    });
+    let payload = resp.serialize(isHead);
+    await stream.write(payload.view())?;
+    let _ = stream.shutdownWrite();
+    return Ok();
+}
+
+async fn serveSocket(socketPath: StringView) -> Result<void, AsyncError> {
+    // Remove stale socket file if present and nobody is listening
+    let exists = await Async.blocking(() => fileExists(socketPath));
+    if (exists) {
+        match (await AsyncUnixStream.connect(socketPath)) {
+            Ok(_) => {
+                let _ = await Async.blocking(() => {
+                    Console.writeErrorLine($"ceedocker daemon: already listening on {socketPath}");
+                });
+                return Ok();
+            }
+            Err(_) => {
+                let _ = await Async.blocking(() => {
+                    let _ = File.remove(socketPath);
+                });
+            }
+        }
+    }
+
+    let listener = match (AsyncUnixListener.bind(socketPath)) {
+        Ok(l) => l,
+        Err(e) => {
+            let msg = e.message();
+            let _ = await Async.blocking(() => {
+                Console.writeErrorLine($"ceedocker daemon: failed to bind {socketPath}: {msg}");
+            });
+            return Err(AsyncError.Io(e));
+        }
+    };
+
+    let _ = await Async.blocking(() => {
+        Console.writeLine($"ceedocker daemon listening on unix://{socketPath}");
+    });
+    return await Async.tasks(
+        64,
+        AsyncError.Io(IoError.OutOfMemory),
+        async (set) => {
+            loop {
+                let client = await listener.accept()?;
+                let _ = await set.spawn(async move () => {
+                    let _ = await handleConnection(client);
+                    return Ok();
+                });
+            }
+            return Ok();
+        },
+    );
+}
+
+/// Run the Docker Engine API Unix socket daemon in the foreground.
+public fn runDaemon(socketOverride: StringView) -> i32 {
+    let paths = CeeDockerPaths.default();
+    paths.ensureDirs();
+    let sock = if (socketOverride.length > 0) socketOverride else paths.socketPath.view();
+    let pid = Process.id();
+    var pidText = String.create();
+    pidText.add().number(pid as u64).text("\n").done()!;
+    let _ = writeFileText(paths.pidPath.view(), pidText.view());
+
+    let res = Async.run(serveSocket(sock));
+    let _ = File.remove(paths.pidPath.view());
+    return match (res) {
+        Ok() => 0,
+        Err(_) => 1,
+    };
+}
+
+async fn pingSocket(path: StringView) -> Result<bool, AsyncError> {
+    let s = await AsyncUnixStream.connect(path)?;
+    await s.write("GET /_ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".bytes())?;
+    var buf = [0u8; 64];
+    let n = await s.read(mut buf[..])?;
+    return Ok(n > 0);
+}
+
+/// Check if the CeeDocker daemon socket is accepting connections.
+public fn daemonIsListening(socketPath: StringView) -> bool {
+    if (!fileExists(socketPath)) {
+        return false;
+    }
+    let res = Async.run(pingSocket(socketPath));
+    return match (res) {
+        Ok(ok) => ok,
+        Err(_) => false,
+    };
+}
+
+/// Spawn `ceedocker daemon` in the background (detached) so closing the UI leaves it running.
+public fn startDaemonBackground() -> Result<void, String> {
+    let paths = CeeDockerPaths.default();
+    paths.ensureDirs();
+    if (daemonIsListening(paths.socketPath.view())) {
+        return Ok();
+    }
+    let exe = match (Process.executable()) {
+        Ok(p) => p,
+        Err(e) => { return Err(String.from(e.message())!); }
+    };
+    var args = Vector<StringView>.create();
+    args.push("daemon")!;
+    var opts = ChildOptions.inherit();
+    opts.input = ChildStream.Null;
+    opts.output = ChildStream.Null;
+    opts.error = ChildStream.Null;
+    return match (Process.spawn(exe.view(), args, opts)) {
+        Ok(_) => {
+            // Give the socket a moment to bind
+            for (_ in 0..10) {
+                Thread.sleep(100);
+                if (daemonIsListening(paths.socketPath.view())) {
+                    return Ok();
+                }
+            }
+            return Ok();
+        }
+        Err(e) => Err(String.from(e.message())!),
+    };
+}
+
+/// Stop the background daemon using its PID file (best effort).
+public fn stopDaemonBackground() -> Result<void, String> {
+    let paths = CeeDockerPaths.default();
+    let pidStr = match (readFileText(paths.pidPath.view())) {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = File.remove(paths.socketPath.view());
+            return Ok();
+        }
+    };
+    let pid = pidStr.view().trim();
+    if (pid.length > 0) {
+        var args = Vector<StringView>.create();
+        args.push("-TERM")!;
+        args.push(pid)!;
+        let _ = Process.capture("kill", args, null);
+        Thread.sleep(200);
+    }
+    let _ = File.remove(paths.pidPath.view());
+    let _ = File.remove(paths.socketPath.view());
+    return Ok();
+}

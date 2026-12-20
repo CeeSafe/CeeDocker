@@ -1,0 +1,239 @@
+// Runtime-agnostic container engine model and backend interface for CeeDocker.
+// On macOS the default backend is AppleContainerBackend (wrapping /usr/local/bin/container).
+// Future backends (e.g. CeeVM-hosted Linux VM or native Linux namespaces) implement RuntimeBackend.
+
+/// Why a backend operation failed.
+public enum BackendErrorKind {
+    NotInstalled,
+    NotRunning,
+    NotFound,
+    InvalidInput,
+    CommandFailed,
+    ParseError,
+    IoError,
+    Unsupported,
+}
+
+public struct BackendError {
+    public kind: BackendErrorKind;
+    public message: String;
+
+    public fn of(kind: BackendErrorKind, msg: StringView) -> BackendError =>
+        BackendError { kind: kind, message: String.from(msg)! };
+
+    public fn httpStatus(borrow this) -> u16 => match (this.kind) {
+        BackendErrorKind.NotFound => 404,
+        BackendErrorKind.InvalidInput => 400,
+        BackendErrorKind.NotRunning => 503,
+        BackendErrorKind.NotInstalled => 503,
+        BackendErrorKind.Unsupported => 501,
+        _ => 500,
+    };
+}
+
+/// Engine runtime health and metadata.
+public struct EngineStatus {
+    public backendName: String;
+    public installed: bool;
+    public running: bool;
+    public cliVersion: String;
+    public serverVersion: String;
+    public dataRoot: String;
+    public installRoot: String;
+    public rawStatus: String;
+}
+
+/// A port publication mapping hostPort -> containerPort/protocol.
+public struct PortMapping {
+    public hostIp: String;
+    public hostPort: u16;
+    public containerPort: u16;
+    public protocol: String;
+}
+
+/// A volume/bind mount attached to a container.
+public struct MountInfo {
+    public source: String;
+    public destination: String;
+    public mountType: String;
+    public readOnly: bool;
+}
+
+/// A key-value label.
+public struct LabelEntry {
+    public key: String;
+    public value: String;
+}
+
+/// A container summary/detail record.
+public struct ContainerInfo {
+    public id: String;
+    public name: String;
+    public image: String;
+    public imageDigest: String;
+    public status: String;
+    public command: String;
+    public workingDir: String;
+    public cpus: u32;
+    public memoryBytes: u64;
+    public platformOs: String;
+    public platformArch: String;
+    public ipAddress: String;
+    public networkNames: Vector<String>;
+    public env: Vector<String>;
+    public ports: Vector<PortMapping>;
+    public mounts: Vector<MountInfo>;
+    public labels: Vector<LabelEntry>;
+    public tty: bool;
+    public hostname: String;
+
+    public fn isRunning(borrow this) -> bool => this.status == "running";
+
+    public fn shortId(borrow this) -> StringView {
+        let v = this.id.view();
+        return if (v.length > 12) v[..12] else v;
+    }
+
+    public fn primaryLabel(borrow this, key: StringView) -> StringView {
+        for (l in this.labels.view()) {
+            if (l.key.view() == key) {
+                return l.value.view();
+            }
+        }
+        return "";
+    }
+}
+
+/// An OCI image record.
+public struct ImageInfo {
+    public reference: String;
+    public digest: String;
+    public mediaType: String;
+    public sizeBytes: u64;
+
+    public fn shortId(borrow this) -> StringView {
+        let d = this.digest.view();
+        let trimmed = if (d.startsWith("sha256:")) d[7..] else d;
+        return if (trimmed.length > 12) trimmed[..12] else trimmed;
+    }
+}
+
+/// A container network record.
+public struct NetworkInfo {
+    public id: String;
+    public state: String;
+    public mode: String;
+    public subnet: String;
+    public gateway: String;
+    public labels: Vector<LabelEntry>;
+}
+
+/// A persistent volume record.
+public struct VolumeInfo {
+    public name: String;
+    public driver: String;
+    public mountpoint: String;
+    public sizeBytes: u64;
+    public labels: Vector<LabelEntry>;
+}
+
+/// Options for creating/running a container.
+public struct CreateSpec {
+    public name: String;
+    public image: String;
+    public entrypoint: String;
+    public args: Vector<String>;
+    public env: Vector<String>;
+    public workdir: String;
+    public ports: Vector<PortMapping>;
+    public mounts: Vector<MountInfo>;
+    public labels: Vector<LabelEntry>;
+    public network: String;
+    public cpus: u32;
+    public memoryBytes: u64;
+    public tty: bool;
+    public interactive: bool;
+    public removeAfter: bool;
+    public detach: bool;
+
+    public fn empty(image: StringView) -> CreateSpec => CreateSpec {
+        name: String.create(),
+        image: String.from(image)!,
+        entrypoint: String.create(),
+        args: Vector<String>.create(),
+        env: Vector<String>.create(),
+        workdir: String.create(),
+        ports: Vector<PortMapping>.create(),
+        mounts: Vector<MountInfo>.create(),
+        labels: Vector<LabelEntry>.create(),
+        network: String.create(),
+        cpus: 0,
+        memoryBytes: 0,
+        tty: false,
+        interactive: false,
+        removeAfter: false,
+        detach: true,
+    };
+}
+
+/// Abstraction over a container runtime backend (Apple container on macOS today; Linux/CeeVM later).
+public interface RuntimeBackend {
+    fn backendName(borrow this) -> StringView;
+    fn status(borrow this) -> EngineStatus;
+    fn startEngine(borrow this) -> Result<void, BackendError>;
+    fn stopEngine(borrow this) -> Result<void, BackendError>;
+
+    fn listContainers(borrow this, all: bool) -> Result<Vector<ContainerInfo>, BackendError>;
+    fn inspectContainer(borrow this, id: StringView) -> Result<ContainerInfo, BackendError>;
+    fn createContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError>;
+    fn runContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError>;
+    fn startContainer(borrow this, id: StringView) -> Result<void, BackendError>;
+    fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError>;
+    fn killContainer(borrow this, id: StringView, signal: StringView) -> Result<void, BackendError>;
+    fn removeContainer(borrow this, id: StringView, force: bool) -> Result<void, BackendError>;
+    fn containerLogs(borrow this, id: StringView, tail: u32) -> Result<String, BackendError>;
+    fn execContainer(borrow this, id: StringView, cmd: borrow Vector<String>) -> Result<String, BackendError>;
+
+    fn listImages(borrow this) -> Result<Vector<ImageInfo>, BackendError>;
+    fn pullImage(borrow this, reference: StringView) -> Result<String, BackendError>;
+    fn removeImage(borrow this, reference: StringView) -> Result<void, BackendError>;
+    fn pruneImages(borrow this) -> Result<String, BackendError>;
+
+    fn listNetworks(borrow this) -> Result<Vector<NetworkInfo>, BackendError>;
+    fn createNetwork(borrow this, name: StringView) -> Result<void, BackendError>;
+    fn removeNetwork(borrow this, name: StringView) -> Result<void, BackendError>;
+
+    fn listVolumes(borrow this) -> Result<Vector<VolumeInfo>, BackendError>;
+    fn createVolume(borrow this, name: StringView, sizeBytes: u64) -> Result<void, BackendError>;
+    fn removeVolume(borrow this, name: StringView) -> Result<void, BackendError>;
+}
+
+/// Small snapshot of the entire runtime state used by the Desktop UI refresh worker.
+public struct RuntimeSnapshot {
+    public engine: EngineStatus;
+    public containers: Vector<ContainerInfo>;
+    public images: Vector<ImageInfo>;
+    public networks: Vector<NetworkInfo>;
+    public volumes: Vector<VolumeInfo>;
+    public error: String;
+    public refreshedAtNanos: u64;
+
+    public fn empty() -> RuntimeSnapshot => RuntimeSnapshot {
+        engine: EngineStatus {
+            backendName: String.from("apple-container")!,
+            installed: false,
+            running: false,
+            cliVersion: String.create(),
+            serverVersion: String.create(),
+            dataRoot: String.create(),
+            installRoot: String.create(),
+            rawStatus: String.create(),
+        },
+        containers: Vector<ContainerInfo>.create(),
+        images: Vector<ImageInfo>.create(),
+        networks: Vector<NetworkInfo>.create(),
+        volumes: Vector<VolumeInfo>.create(),
+        error: String.create(),
+        refreshedAtNanos: 0,
+    };
+}
