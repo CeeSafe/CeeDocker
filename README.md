@@ -260,7 +260,7 @@ ceedocker domains ca trust-hint
 | `ceedocker import [kiri\|orbstack\|desktop-linux] [--list]` | Detect local container runtimes and pull tagged images from Docker contexts |
 | `ceedocker share <PORT> [--to USER@HOST]` | Expose a local port using `cloudflared` (quick tunnel) or `ssh -R` |
 | `ceedocker k8s [status\|start\|stop\|delete]` | Detect `kubectl`/`kind`/`k3s`; creates/deletes a `ceedocker` `kind` cluster when `kind` is installed |
-| `ceedocker machine [list\|status\|show\|start\|stop\|kill\|rm NAME]` | Manage **CeeVM** virtual machines right alongside Apple `container` |
+| `ceedocker machine [list\|status\|show\|start\|stop\|kill\|pause\|resume\|suspend\|compact\|logs\|clone\|snapshot\|snapshots\|revert\|snapshot-delete\|resize\|rm NAME]` | Manage **CeeVM** virtual machines right alongside Apple `container` |
 | `ceedocker oci-spec [--rootless] [--no-net] [--name N] [--cpus N] [--memory MEM] [-e K=V] [-v S:D[:ro]] [-w DIR] [-l K=V] [-t] IMAGE [CMD...]` | Generate an OCI Runtime Spec v1.0.2 `config.json` (works on both macOS and Linux) |
 
 ### Linux Native Backend (`crun` / `runc`)
@@ -370,7 +370,7 @@ It verifies:
 - **Events stream:** `GET /events` returns a snapshot of running containers rather than a long-lived event stream.
 - **Real stats & events:** `GET /containers/{id}/stats` reads live cgroup v2 (`memory.current`/`memory.max`, `cpu.stat`, `io.stat`) on `linux-native`; `GET /events` supports `?filters=` (`type`, `container`, `event`).
 - **Compose subset:** covers common single-host Compose workflows; features like `healthcheck`, `profiles`, and `configs`/`secrets` are not yet parsed.
-- **CeeVM backend:** supports VM lifecycle, inspection, and listing; container-only operations (OCI pulls, named volumes, stdio logs, exec) return explicit `Unsupported` errors.
+- **CeeVM backend:** supports VM lifecycle (`start`, `stop`, `kill`, `pause`, `resume`, `suspend`, `compact`, `resize`, `clone`, `snapshot`, `snapshots`, `revert`, `snapshot-delete`, `rm`), full `inspect` metadata, `logs` (reading `.ceevm/serial.log` with `engine.log` fallback), SSH `exec` over forwarded guest port `22` (`CEEDOCKER_CEEVM_SSH_USER`), and `virtiofs` shared-folder volumes (`~/.ceedocker/ceevm/volumes/` + active VM shares). OCI registry pulls and custom networks remain `Unsupported` (CeeVM uses VM disk images and built-in `ceevm-nat`/`ceevm-shared`).
 - **Linux native backend:** Full parity verified on bare-metal Debian 13 `x86_64` (`crun 1.21`, `runc 1.3.6`, `skopeo 1.18.0`, `umoci 0.4.7`, OverlayFS layering, `stdio.log` capture, CNI bridge + `portmap`, bridge `/etc/hosts` peer discovery, live cgroup v2 `stats`, rootless `pasta` & native-Unix-socket `slirp4netns` port forwarding, multi-stage Dockerfile builds + `ARG`/`USER`/`.dockerignore` + `POST /build`, image `tag`/`save`/`load` CLI & API, `pruneImages`, cgroup v2 limits, rootless `uid=1000` -> container `uid=0`, `docker` CLI over `ceedocker daemon`, and `ceedocker compose` including `build` & `exec`).
 - **Local `k8s` & `share`:** delegate to host tools (`kind`/`kubectl`, `cloudflared`/`ssh`) rather than bundling k3s or hosting a custom tunnel relay.
 

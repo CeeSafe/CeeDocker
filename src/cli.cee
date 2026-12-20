@@ -545,7 +545,92 @@ fn cmdMachine() -> i32 {
             Err(e) => dieBackend(e),
         };
     }
-    Console.writeLine("usage: ceedocker machine [list|status|show|start|stop|kill|rm NAME]");
+    if (sub == "pause") {
+        return match (vm.pauseVm(name)) {
+            Ok(_) => { Console.writeLine(name); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (sub == "resume") {
+        return match (vm.resumeVm(name)) {
+            Ok(_) => { Console.writeLine(name); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (sub == "suspend") {
+        return match (vm.suspendVm(name)) {
+            Ok(_) => { Console.writeLine(name); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (sub == "compact") {
+        return match (vm.compactVm(name)) {
+            Ok(out) => { Console.write(out.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (sub == "snapshots") {
+        return match (vm.listSnapshots(name)) {
+            Ok(out) => { Console.write(out.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (sub == "snapshot") {
+        let label = Process.argument(4) ?? "";
+        return match (vm.snapshotVm(name, label)) {
+            Ok(out) => { Console.write(out.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (sub == "clone") {
+        let dst = Process.argument(4) ?? {
+            Console.writeLine("usage: ceedocker machine clone SRC DST");
+            return 1;
+        };
+        return match (vm.cloneVm(name, dst)) {
+            Ok(out) => { Console.write(out.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (sub == "revert") {
+        let snapId = Process.argument(4) ?? {
+            Console.writeLine("usage: ceedocker machine revert NAME SNAPSHOT_ID");
+            return 1;
+        };
+        return match (vm.revertSnapshot(name, snapId)) {
+            Ok(out) => { Console.write(out.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (sub == "snapshot-delete") {
+        let snapId = Process.argument(4) ?? {
+            Console.writeLine("usage: ceedocker machine snapshot-delete NAME SNAPSHOT_ID");
+            return 1;
+        };
+        return match (vm.deleteSnapshot(name, snapId)) {
+            Ok(out) => { Console.write(out.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (sub == "resize") {
+        let gib = Process.argument(4) ?? {
+            Console.writeLine("usage: ceedocker machine resize NAME GIB");
+            return 1;
+        };
+        return match (vm.resizeVm(name, gib)) {
+            Ok(out) => { Console.write(out.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (sub == "logs") {
+        return match (vm.containerLogs(name, 200)) {
+            Ok(text) => { Console.write(text.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    Console.writeLine(
+        "usage: ceedocker machine [list|status|show|start|stop|kill|pause|resume|suspend|compact|logs|clone|snapshot|snapshots|revert|snapshot-delete|resize|rm NAME]",
+    );
     return 1;
 }
 
@@ -640,6 +725,87 @@ fn dispatchCeeVm(command: StringView) -> i32 {
             Ok(_) => { Console.writeLine(name); 0 }
             Err(e) => dieBackend(e),
         };
+    }
+    if (command == "logs") {
+        var tail: u32 = 200;
+        var name: StringView = "";
+        let n = Process.argumentCount();
+        var i: usize = 2;
+        while (i < n) {
+            let a = Process.argument(i) ?? "";
+            if (a == "-n" && i + 1 < n) {
+                tail = parseU32(Process.argument(i + 1) ?? "200");
+                i += 2;
+            } else {
+                name = a;
+                i += 1;
+            }
+        }
+        if (name.length == 0) {
+            printUsage();
+            return 1;
+        }
+        return match (vm.containerLogs(name, tail)) {
+            Ok(text) => { Console.write(text.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "exec") {
+        let name = Process.argument(2) ?? { printUsage(); return 1; };
+        var cmd = Vector<String>.create();
+        for (i in 3..Process.argumentCount()) {
+            cmd.push(String.from(Process.argument(i) ?? "")!)!;
+        }
+        if (cmd.length == 0) {
+            printUsage();
+            return 1;
+        }
+        return match (vm.execContainer(name, cmd)) {
+            Ok(out) => { Console.write(out.view()); 0 }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "volumes") {
+        let list = match (vm.listVolumes()) {
+            Ok(v) => v,
+            Err(e) => { return dieBackend(e); }
+        };
+        Console.writeLine("NAME                 DRIVER   SIZE       MOUNTPOINT");
+        for (v in list.view()) {
+            let nm = padRight(v.name.view(), 20);
+            let dr = padRight(v.driver.view(), 8);
+            let sz = padRight(formatBytes(v.sizeBytes).view(), 10);
+            Console.writeLine($"{nm} {dr} {sz} {v.mountpoint}");
+        }
+        return 0;
+    }
+    if (command == "volume") {
+        let sub = Process.argument(2) ?? "list";
+        if (sub == "list" || sub == "ls") {
+            let list = match (vm.listVolumes()) {
+                Ok(v) => v,
+                Err(e) => { return dieBackend(e); }
+            };
+            for (v in list.view()) {
+                Console.writeLine(v.name.view());
+            }
+            return 0;
+        }
+        let name = Process.argument(3) ?? { printUsage(); return 1; };
+        if (sub == "create") {
+            return match (vm.createVolume(name, 0)) {
+                Ok(_) => { Console.writeLine(name); 0 }
+                Err(e) => dieBackend(e),
+            };
+        }
+        if (sub == "rm" || sub == "delete") {
+            return match (vm.removeVolume(name)) {
+                Ok(_) => { Console.writeLine(name); 0 }
+                Err(e) => dieBackend(e),
+            };
+        }
+        printUsage();
+        return 1;
     }
     if (command == "machine") {
         return cmdMachine();
