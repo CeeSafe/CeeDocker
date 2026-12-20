@@ -43,8 +43,8 @@ fn containsIgnoreCase(haystack: StringView, needle: StringView) -> bool {
     return false;
 }
 
-/// Decode an HTTP/1.1 Transfer-Encoding: chunked body.
-fn decodeChunkedBody(raw: Slice<u8>) -> String {
+/// Decode an HTTP/1.1 Transfer-Encoding: chunked body into raw bytes (safe for binary tar uploads).
+fn decodeChunkedBytes(raw: Slice<u8>) -> Vector<u8> {
     var out = Vector<u8>.create();
     var pos: usize = 0;
     while (pos < raw.length) {
@@ -81,18 +81,52 @@ fn decodeChunkedBody(raw: Slice<u8>) -> String {
             pos += 2;
         }
     }
-    return bytesToString(out.view());
+    return out;
+}
+
+fn findHeaderEnd(raw: Slice<u8>) -> usize? {
+    if (raw.length < 4) {
+        return null;
+    }
+    var i: usize = 0;
+    while (i + 3 < raw.length) {
+        if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n') {
+            return Some(i);
+        }
+        i += 1;
+    }
+    return null;
 }
 
 fn hasChunkedTerminator(raw: Slice<u8>) -> bool {
-    let v = StringView.fromUtf8(raw) ?? "";
-    return v.indexOf("\r\n0\r\n\r\n").isSome() || v.startsWith("0\r\n\r\n");
+    if (raw.length >= 5 && raw[0] == '0' && raw[1] == '\r' && raw[2] == '\n' && raw[3] == '\r' && raw[4] == '\n') {
+        return true;
+    }
+    if (raw.length < 7) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i + 6 < raw.length) {
+        if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '0' && raw[i + 3] == '\r' && raw[i + 4] == '\n' &&
+            raw[i + 5] == '\r' && raw[i + 6] == '\n') {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
 }
 
-/// Read a single HTTP/1.1 request (headers + optional Content-Length or chunked body) from a Unix stream.
-async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<(String, String, String), AsyncError> {
+struct ParsedHttpRequest {
+    method: String;
+    target: String;
+    body: Vector<u8>;
+    upgrade: bool;
+}
+
+/// Read a single HTTP/1.1 request (headers + raw binary Content-Length or chunked body) from a Unix stream.
+async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpRequest, AsyncError> {
     var raw = Vector<u8>.create();
-    var buf = [0u8; 4096];
+    var buf = [0u8; 8192];
     var headerEnd: usize? = null;
 
     while (headerEnd.isNull() && raw.length < 65536) {
@@ -101,21 +135,23 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<(String, Stri
             break;
         }
         let _ = raw.extend(buf[..n]);
-        let view = StringView.fromUtf8(raw.view()) ?? "";
-        match (view.indexOf("\r\n\r\n")) {
-            Some(idx) => { headerEnd = Some(idx); }
-            null => {}
-        }
+        headerEnd = findHeaderEnd(raw.view());
     }
 
     let hdrEnd = headerEnd ?? {
-        return Ok((String.create(), String.create(), String.create()));
+        return Ok(ParsedHttpRequest {
+            method: String.create(),
+            target: String.create(),
+            body: Vector<u8>.create(),
+            upgrade: false,
+        });
     };
     let headText = StringView.fromUtf8(raw.view()[..hdrEnd]) ?? "";
     var method = String.create();
     var target = String.create();
     var contentLength: usize = 0;
     var chunked = false;
+    var upgrade = false;
 
     var first = true;
     for (line in headText.split("\r\n")) {
@@ -146,25 +182,28 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<(String, Stri
             } else if (startsWithIgnoreCase(trimmed, "transfer-encoding:") &&
                 containsIgnoreCase(trimmed, "chunked")) {
                 chunked = true;
+            } else if (startsWithIgnoreCase(trimmed, "upgrade:") && containsIgnoreCase(trimmed, "tcp")) {
+                upgrade = true;
             }
         }
     }
 
+    let maxBody: usize = 67108864; // 64 MiB cap for tar build contexts & docker cp
     let bodyStart = hdrEnd + 4;
     if (chunked) {
-        while (!hasChunkedTerminator(raw.view()[bodyStart..]) && raw.length < 1048576) {
+        while (!hasChunkedTerminator(raw.view()[bodyStart..]) && raw.length < maxBody) {
             let n = await stream.read(mut buf[..])?;
             if (n == 0) {
                 break;
             }
             let _ = raw.extend(buf[..n]);
         }
-        let body = decodeChunkedBody(raw.view()[bodyStart..]);
-        return Ok((method, target, body));
+        let body = decodeChunkedBytes(raw.view()[bodyStart..]);
+        return Ok(ParsedHttpRequest { method: method, target: target, body: body, upgrade: upgrade });
     }
 
-    if (contentLength > 1048576) {
-        contentLength = 1048576;
+    if (contentLength > maxBody) {
+        contentLength = maxBody;
     }
     while (raw.length < bodyStart + contentLength) {
         let n = await stream.read(mut buf[..])?;
@@ -175,19 +214,113 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<(String, Stri
     }
     let available = if (raw.length > bodyStart) raw.length - bodyStart else 0;
     let take = if (available < contentLength) available else contentLength;
-    let body = bytesToString(raw.view()[bodyStart..bodyStart + take]);
-    return Ok((method, target, body));
+    var body = Vector<u8>.create();
+    if (take > 0) {
+        let _ = body.extend(raw.view()[bodyStart..bodyStart + take]);
+    }
+    return Ok(ParsedHttpRequest { method: method, target: target, body: body, upgrade: upgrade });
+}
+
+async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Result<void, AsyncError> {
+    var path = target;
+    match (target.indexOf("?")) {
+        Some(q) => { path = target[..q]; }
+        null => {}
+    }
+    let cleanPath = stripApiVersion(path);
+    if (!(cleanPath.startsWith("/exec/") && cleanPath.endsWith("/start"))) {
+        return Ok();
+    }
+    let execId = String.from(cleanPath[6..cleanPath.length - 6])!;
+    let recOpt = await Async.blocking(move () => loadExecRecord(execId.view()));
+    let rec = match (recOpt) {
+        Some(r) => r,
+        null => {
+            let nf = HttpResponse.notFound("Exec instance not found").serialize(false);
+            await stream.write(nf.view())?;
+            let _ = stream.shutdownWrite();
+            return Ok();
+        }
+    };
+
+    // Send 101 UPGRADED headers FIRST so the docker CLI proceeds to send stdin bytes.
+    let ctype = if (rec.tty) "application/vnd.docker.raw-stream" else "application/vnd.docker.multiplexed-stream";
+    var hdr = String.create();
+    hdr.append("HTTP/1.1 101 UPGRADED\r\nContent-Type: ")!;
+    hdr.append(ctype)!;
+    hdr.append("\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nApi-Version: 1.45\r\n\r\n")!;
+    await stream.write(hdr.view().bytes())?;
+
+    var stdinData = Vector<u8>.create();
+    if (rec.interactive) {
+        var inBuf = [0u8; 4096];
+        for (_ in 0..32) {
+            let got: Result<usize, AsyncError> = await Async.timeout(
+                150,
+                AsyncError.TimedOut,
+                async () => await stream.read(mut inBuf[..]),
+            );
+            match (got) {
+                Ok(n) => {
+                    if (n == 0) {
+                        break;
+                    }
+                    let _ = stdinData.extend(inBuf[..n]);
+                }
+                Err(_) => { break; }
+            }
+        }
+    }
+
+    let containerId = rec.containerId;
+    let cmd = rec.cmd;
+    let isTty = rec.tty;
+    let isInteractive = rec.interactive || stdinData.length > 0;
+    let res = await Async.blocking(move () => {
+        let backend = AppleContainerBackend.default();
+        let inputOpt: Slice<u8>? = if (stdinData.length > 0) Some(stdinData.view()) else null;
+        return backend.execContainerRaw(containerId.view(), isInteractive, cmd, inputOpt);
+    });
+    match (res) {
+        Ok(out) => {
+            if (isTty) {
+                await stream.write(out.stdout.view())?;
+                await stream.write(out.stderr.view())?;
+            } else {
+                let sf = dockerMultiplexFrame(1, out.stdout.view());
+                if (sf.length > 0) {
+                    await stream.write(sf.view())?;
+                }
+                let ef = dockerMultiplexFrame(2, out.stderr.view());
+                if (ef.length > 0) {
+                    await stream.write(ef.view())?;
+                }
+            }
+        }
+        Err(e) => {
+            let ef = dockerMultiplexFrame(2, e.message.view().bytes());
+            if (ef.length > 0) {
+                await stream.write(ef.view())?;
+            }
+        }
+    }
+    let _ = stream.shutdownWrite();
+    return Ok();
 }
 
 async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
-    let (method, target, body) = await readHttpRequest(stream)?;
-    if (method.length == 0 || target.length == 0) {
+    let req = await readHttpRequest(stream)?;
+    if (req.method.length == 0 || req.target.length == 0) {
         return Ok();
     }
-    let isHead = method.view() == "HEAD";
+    if (req.upgrade && req.target.view().indexOf("/exec/").isSome() && req.target.view().indexOf("/start").isSome()) {
+        return await handleExecUpgrade(stream, req.target.view());
+    }
+    let isHead = req.method.view() == "HEAD";
+    let emptyStdin = Vector<u8>.create();
     let resp = await Async.blocking(move () => {
         let backend = AppleContainerBackend.default();
-        return routeDockerApi(backend, method.view(), target.view(), body.view());
+        return routeDockerApiBytes(backend, req.method.view(), req.target.view(), req.body.view(), emptyStdin.view());
     });
     let payload = resp.serialize(isHead);
     await stream.write(payload.view())?;

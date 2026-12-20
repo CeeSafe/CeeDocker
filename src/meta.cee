@@ -120,6 +120,8 @@ public fn removeContainerCreated(id: StringView) {
 public struct ExecRecord {
     public id: String;
     public containerId: String;
+    public tty: bool;
+    public interactive: bool;
     public cmd: Vector<String>;
 }
 
@@ -129,7 +131,12 @@ fn metaExecPath() -> String {
     return joinPath(paths.root.view(), "exec.tsv");
 }
 
-public fn saveExecRecord(containerId: StringView, cmd: borrow Vector<String>) -> String {
+public fn saveExecRecord(
+    containerId: StringView,
+    tty: bool,
+    interactive: bool,
+    cmd: borrow Vector<String>,
+) -> String {
     let nanos = Clock.monotonicNanos();
     var execId = String.create();
     execId.add().text("exec-").number(nanos).done()!;
@@ -137,6 +144,8 @@ public fn saveExecRecord(containerId: StringView, cmd: borrow Vector<String>) ->
     line.append(execId.view())!;
     line.append("\t")!;
     line.append(containerId)!;
+    line.append(if (tty) "\t1" else "\t0")!;
+    line.append(if (interactive) "\t1" else "\t0")!;
     for (part in cmd.view()) {
         line.append("\t")!;
         line.append(part.view())!;
@@ -163,6 +172,8 @@ public fn loadExecRecord(execId: StringView) -> ExecRecord? {
         var idx: usize = 0;
         var matched = false;
         var containerId = String.create();
+        var tty = false;
+        var interactive = false;
         var cmd = Vector<String>.create();
         for (part in line.split("\t")) {
             if (idx == 0) {
@@ -173,13 +184,23 @@ public fn loadExecRecord(execId: StringView) -> ExecRecord? {
                 }
             } else if (idx == 1) {
                 containerId = String.from(part)!;
+            } else if (idx == 2) {
+                tty = part == "1";
+            } else if (idx == 3) {
+                interactive = part == "1";
             } else {
                 cmd.push(String.from(part)!)!;
             }
             idx += 1;
         }
         if (matched) {
-            return Some(ExecRecord { id: String.from(execId)!, containerId: containerId, cmd: cmd });
+            return Some(ExecRecord {
+                id: String.from(execId)!,
+                containerId: containerId,
+                tty: tty,
+                interactive: interactive,
+                cmd: cmd,
+            });
         }
     }
     return null;

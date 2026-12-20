@@ -73,6 +73,8 @@ public struct ContainerInfo {
     public imageDigest: String;
     public status: String;
     public command: String;
+    public initExecutable: String;
+    public initArgs: Vector<String>;
     public workingDir: String;
     public cpus: u32;
     public memoryBytes: u64;

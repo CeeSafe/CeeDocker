@@ -62,6 +62,8 @@ public struct AppleContainerBackend {
             imageDigest: String.create(),
             status: jsonStr(obj, "status"),
             command: String.create(),
+            initExecutable: String.create(),
+            initArgs: Vector<String>.create(),
             workingDir: String.create(),
             cpus: 0,
             memoryBytes: 0,
@@ -135,13 +137,16 @@ public struct AppleContainerBackend {
 
                 match (cfg.get("initProcess")) {
                     Some(proc) => {
-                        var cmd = jsonStr(proc, "executable");
+                        let exe = jsonStr(proc, "executable");
+                        info.initExecutable = String.from(exe.view())!;
+                        var cmd = exe;
                         match (proc.get("arguments")) {
                             Some(argsVal) => {
                                 match (argsVal.asArray()) {
                                     Some(args) => {
                                         for (a in args.view()) {
                                             let s = a.asStr() ?? "";
+                                            info.initArgs.push(String.from(s)!)!;
                                             if (s.length > 0) {
                                                 if (cmd.length > 0) {
                                                     cmd.append(" ")!;
@@ -405,6 +410,98 @@ public struct AppleContainerBackend {
             args.push(String.from(a.view())!)!;
         }
         return args;
+    }
+
+    public fn execContainerRaw(
+        borrow this,
+        id: StringView,
+        interactive: bool,
+        cmd: borrow Vector<String>,
+        input: Slice<u8>?,
+    ) -> Result<ProcessOutput, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("exec")!;
+        if (interactive) {
+            args.push("-i")!;
+        }
+        args.push(id)!;
+        for (c in cmd.view()) {
+            args.push(c.view())!;
+        }
+        return match (Process.capture(this.binaryPath.view(), args, input)) {
+            Ok(out) => Ok(out),
+            Err(IoError.NotFound) => Err(
+                BackendError.of(
+                    BackendErrorKind.NotInstalled,
+                    "Apple container CLI not found. Install it from https://github.com/apple/container",
+                ),
+            ),
+            Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+        };
+    }
+
+    public fn renameContainer(borrow this, oldId: StringView, newName: StringView) -> Result<void, BackendError> {
+        let info = this.inspectContainer(oldId)?;
+        if (info.isRunning()) {
+            return Err(
+                BackendError.of(BackendErrorKind.InvalidInput, "cannot rename a running container; stop it first"),
+            );
+        }
+        let created = lookupContainerCreated(oldId);
+        var spec = CreateSpec.empty(info.image.view());
+        spec.name = String.from(newName)!;
+        spec.detach = true;
+        spec.workdir = String.from(info.workingDir.view())!;
+        spec.tty = info.tty;
+        spec.cpus = info.cpus;
+        spec.memoryBytes = info.memoryBytes;
+        if (info.platformOs.length > 0 && info.platformArch.length > 0) {
+            var plat = String.create();
+            plat.append(info.platformOs.view())!;
+            plat.append("/")!;
+            plat.append(info.platformArch.view())!;
+            spec.platform = plat;
+        }
+        if (info.networkNames.length > 0) {
+            spec.network = String.from(info.networkNames[0].view())!;
+        }
+        if (info.initExecutable.length > 0) {
+            spec.entrypoint = String.from(info.initExecutable.view())!;
+        }
+        for (a in info.initArgs.view()) {
+            spec.args.push(String.from(a.view())!)!;
+        }
+        for (e in info.env.view()) {
+            spec.env.push(String.from(e.view())!)!;
+        }
+        for (p in info.ports.view()) {
+            spec.ports.push(PortMapping {
+                hostIp: String.from(p.hostIp.view())!,
+                hostPort: p.hostPort,
+                containerPort: p.containerPort,
+                protocol: String.from(p.protocol.view())!,
+            })!;
+        }
+        for (m in info.mounts.view()) {
+            spec.mounts.push(MountInfo {
+                source: String.from(m.source.view())!,
+                destination: String.from(m.destination.view())!,
+                mountType: String.from(m.mountType.view())!,
+                readOnly: m.readOnly,
+            })!;
+        }
+        for (l in info.labels.view()) {
+            spec.labels.push(LabelEntry {
+                key: String.from(l.key.view())!,
+                value: String.from(l.value.view())!,
+            })!;
+        }
+        let _ = this.createContainer(spec)?;
+        if (created > 0) {
+            recordContainerCreated(newName);
+        }
+        let _ = this.removeContainer(oldId, true)?;
+        return Ok();
     }
 
     public fn buildImageStreaming(borrow this, buildArgs: borrow Vector<StringView>) -> Result<i32, BackendError> {
