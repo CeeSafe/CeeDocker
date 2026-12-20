@@ -1,63 +1,344 @@
 # CeeDocker
 
-A Kiri-inspired container & VM runtime manager written in **CeeSafe**. On macOS it wraps Apple's native [`container`](https://github.com/apple/container) platform by default **and** supports **CeeVM** virtual machines via `CEEDOCKER_BACKEND=ceevm` or `ceedocker machine` (`linux-native` extension point included).
+A lightweight, Kiri-inspired container and VM runtime manager written in pure **[CeeSafe](https://github.com/CeeSafe/CeeSafe)** (zero `unsafe`, no garbage collector).
 
-## Features
+On macOS, **CeeDocker** wraps Apple's native **[`apple/container`](https://github.com/apple/container)** runtime (lightweight per-container Linux VMs via `Virtualization.framework`) behind a runtime-agnostic `RuntimeBackend` interface, and also integrates **[CeeVM](https://github.com/CeeSafe/CeeVM)** virtual machines via `CEEDOCKER_BACKEND=ceevm` or `ceedocker machine`.
 
-- **Native CeeUI desktop app & macOS bundle** (`ceedocker`, `ceedocker ui`, `tools/make-app.sh` -> `out/CeeDocker.app` with `assets/CeeDocker.icns`)
-  - Tabs: **Containers** (quick-run, Start/Stop/Kill/Remove, Details, Dev Domain, Logs & Exec), **Compose** (grouped by project), **Images** (Pull & Build Dockerfile), **Volumes**, **Networks**, and **Engine** (Apple runtime, Docker socket daemon, HTTP & HTTPS proxy toggles).
-  - Headless rendering: `ceedocker ui --tab <name> --screenshot <path.ppm>`.
-- **Docker Engine API v1.45 Unix socket daemon** (`ceedocker daemon`)
-  - Concurrent `Async.tasks` server on `~/.ceedocker/run/docker.sock`.
-  - Supports `docker` CLI: `version`, `info`, `ps` (`?filters=` array & v1.45+ object formats), `inspect`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `logs` (multiplexed 8-byte frames), **`exec` (`HTTP/1.1 101 UPGRADED` hijack)**, `top`, `stats`, `wait`, `events`, `images`, `pull`, `rmi`, `networks`, `volumes`, chunked HTTP/1.1 requests, and persisted `Created` timestamps (`~/.ceedocker/created.tsv`).
-  - Clean `501` JSON responses for `POST /containers/{id}/rename` (unsupported by Apple `container 0.5.0`) and streaming-tar `POST /build` (use `ceedocker build` instead).
-- **Built-in `ceedocker compose`** (pure CeeSafe, zero external plugin required)
-  - `up [-d]`, `stop`, `restart`, `down`, `ps`, `logs` (`-f FILE`).
-  - Supports `depends_on` (topological order + cycle guard), `env_file`, `build:` (via Apple BuildKit), `environment`, `labels`, `ports`, `volumes`, `networks`, and auto `ceedocker.port`.
-- **Local dev domains & automatic HTTPS (`*.ceedocker.local`)**
-  - `ceedocker domains routes [--json]` / `start|stop|status|serve [--port 8080]`
-  - `ceedocker domains ca init|status|trust-hint` (Root CA + named-curve wildcard leaf cert in `~/.ceedocker/certs/`)
-  - `ceedocker domains start-https|stop-https|status-https|serve-https [--port 8443]` (native TLS via `ceetls_tls`)
-- **Kiri-style operations CLI**
-  - `engine start|stop|restart|status [--json]`
-  - `doctor [--json]` (checks Apple `container`, apiserver, socket, HTTP/HTTPS proxies, Local CA, `docker`)
-  - `diag report [--out PATH]` (token-redacted diagnostic snapshot)
-  - `import [kiri|orbstack|desktop-linux] [--list]` (imports tagged images from existing Docker contexts)
-  - `share <PORT> [--to USER@HOST]` (exposes a local port via `cloudflared` or `ssh -R`)
-  - `k8s status|start|stop|delete` (detects `kubectl`/`kind`/`k3s`; manages `kind` cluster if installed)
-  - `machine [list|status|show|start|stop|kill|rm NAME]` (manages **CeeVM** virtual machines right alongside Apple `container`)
-  - `CEEDOCKER_BACKEND=ceevm ceedocker engine|ps|images|networks|inspect|start|stop|kill|rm` (routes the CLI through `CeeVmBackend`)
-  - `setup [--use]`, `build [OPTIONS] [CONTEXT]`, plus full CRUD (`ps`, `images`, `pull`, `rmi`, `networks`, `volumes`, `run`, `start`, `stop`, `kill`, `rm`, `logs`, `exec [-i] [-t] [-it]`, `inspect`).
+It ships as a single native binary (`out/ceedocker`) and a signed macOS app bundle (`out/CeeDocker.app`) combining:
+
+- **Native desktop UI** built with **CeeUI** (plus headless screenshot rendering)
+- **Docker Engine API v1.45 Unix socket daemon** (`~/.ceedocker/run/docker.sock`) with live bidirectional streaming `docker exec -i/-it`
+- **Built-in `ceedocker compose`** YAML runner (no external Compose plugin required)
+- **Local dev domains (`*.ceedocker.local`)** HTTP & **native `ceetls_tls` HTTPS** reverse proxies with local CA management
+- **Kiri-style CLI** (`engine`, `doctor`, `diag`, `setup`, `build`, `compose`, `domains`, `import`, `share`, `k8s`, `machine`, and container/image/network/volume CRUD)
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    UI["CeeUI Desktop App<br/>(src/desktop.cee)"] --> BE
+    CLI["ceedocker CLI<br/>(src/cli.cee, src/extras.cee)"] --> BE
+    CMP["Built-in Compose<br/>(src/compose.cee)"] --> BE
+    DKR["docker CLI"] --> SOCK["Unix Socket Daemon<br/>~/.ceedocker/run/docker.sock<br/>(src/daemon.cee)"]
+    SOCK --> API["Docker Engine API v1.45 Router<br/>(src/docker_api.cee)"]
+    API --> BE
+    HTTP["HTTP / HTTPS Reverse Proxy<br/>:8080 / :8443 via ceetls_tls<br/>(src/proxy.cee)"] --> BE
+    BE{"RuntimeBackend<br/>(src/model.cee, src/backends.cee)"}
+    BE --> AC["AppleContainerBackend<br/>/usr/local/bin/container<br/>(src/apple_container.cee)"]
+    BE --> CV["CeeVmBackend<br/>ceevm ctl<br/>(src/ceevm_backend.cee)"]
+    BE -.-> LX["linux-native<br/>(planned)"]
+```
+
+### Source Layout
+
+| Path | Responsibility |
+|---|---|
+| `src/main.cee` | Entry point: launches desktop UI (no args), headless screenshot mode, or CLI dispatcher |
+| `src/model.cee` | Runtime-agnostic domain types (`ContainerInfo`, `ImageInfo`, `NetworkInfo`, `VolumeInfo`, `EngineStatus`, `CreateSpec`, `RuntimeSnapshot`) and the `RuntimeBackend` interface |
+| `src/backends.cee` | `CEEDOCKER_BACKEND` selection (`apple-container`, `ceevm`, planned `linux-native`) |
+| `src/apple_container.cee` | macOS backend wrapping Apple's `container` CLI (`--format json`) |
+| `src/ceevm_backend.cee` | CeeVM backend wrapping `ceevm ctl` virtual machines |
+| `src/docker_api.cee` | Docker Engine API v1.45 router (filters, multiplexed logs, `101 UPGRADED` exec, `top`, `stats`, `wait`, `events`, `cp`, `rename`, `POST /build`) |
+| `src/daemon.cee` | Concurrent `AsyncUnixListener` daemon (`Async.tasks`) with binary HTTP/chunked decoding and live bidirectional streaming `exec` relay |
+| `src/compose.cee` | Zero-dependency Compose YAML subset parser & runner (`up`, `stop`, `restart`, `down`, `ps`, `logs`) |
+| `src/proxy.cee` | Dynamic `Host`-routed `*.ceedocker.local` HTTP (`:8080`) and native `ceetls_tls` HTTPS (`:8443`) proxies, lifecycle management, and local Root CA / wildcard cert generator |
+| `src/meta.cee` | Local persistence in `~/.ceedocker/{created,exec}.tsv` for container creation timestamps and Docker exec specs |
+| `src/extras.cee` | `diag report`, `import`, `share`, and `k8s` commands |
+| `src/cli.cee` | CLI command dispatcher, `engine`, `doctor`, `setup`, `machine`, and CRUD commands |
+| `src/desktop.cee` | Native `CeeUI` dark-mode Control Center and `--screenshot` headless renderer |
+| `src/paths.cee` | `~/.ceedocker/{run/, logs/, certs/}` paths, file helpers, and formatting utilities |
+| `src/json_helpers.cee` | Safe JSON read/encode helpers built on `CeeSafeLibs/json` |
+| `assets/CeeDocker.icns` | macOS application icon |
+| `tools/make-app.sh` | Assembles and signs `out/CeeDocker.app` |
+| `tools/smoke-test.sh` | Repeatable end-to-end verification suite with automatic cleanup |
+
+---
+
+## Prerequisites
+
+- **macOS** on Apple Silicon (macOS 15+ recommended for Apple `container`)
+- **[CeeSafe](https://github.com/CeeSafe/CeeSafe)** compiler (`ceesafec >= 0.95.113`)
+- **[Apple `container`](https://github.com/apple/container)** CLI installed at `/usr/local/bin/container` (tested with `0.5.0`; override via `CEEDOCKER_CONTAINER_BIN`)
+- **Sibling CeeSafe packages** matching the relative paths in `ceesafe.toml`:
+  ```text
+  <root>/
+  ├── CeeSafeLibs/json
+  └── CeeSafeApps/
+      ├── CeeDocker/     # this repo
+      ├── CeeUI/         # ceeui, ceeui-desktop, ceeui-fonts
+      ├── ceetls/        # ceetls/tls
+      └── CeeVM/         # optional, for CeeVmBackend / `ceedocker machine`
+  ```
+- **Optional host tools:**
+  - `docker` CLI (for using `~/.ceedocker/run/docker.sock` via a Docker context)
+  - `openssl` / LibreSSL (for `ceedocker domains ca init`)
+  - `cloudflared` or `ssh` (for `ceedocker share`)
+  - `kind` and `kubectl` (for `ceedocker k8s`)
+
+---
+
+## Building from Source
+
+```sh
+cd ~/dev/CeeSafeApps/CeeDocker
+ceesafec fetch
+ceesafec check
+ceesafec build            # produces out/ceedocker
+```
+
+Optional — bundle & sign the macOS `.app` (defaults to ad-hoc signing; set `CEEDOCKER_SIGN_IDENTITY` for a Developer ID certificate):
+
+```sh
+./tools/make-app.sh --no-build     # produces out/CeeDocker.app
+```
+
+Optional — put `ceedocker` on your `PATH` (stays automatically up to date after rebuilds):
+
+```sh
+ln -sf "$(pwd)/out/ceedocker" ~/.local/bin/ceedocker
+```
+
+---
 
 ## Quickstart
 
 ```sh
-ceesafec build
-./tools/make-app.sh --no-build        # assembles & signs out/CeeDocker.app
-./out/ceedocker doctor
-./out/ceedocker engine start          # starts Apple container + Docker socket daemon
-./out/ceedocker setup --use           # optional: points docker CLI at ~/.ceedocker/run/docker.sock
-./out/ceedocker domains ca init       # creates local Root CA & *.ceedocker.local cert
-./out/ceedocker domains start         # HTTP proxy:  http://127.0.0.1:8080
-./out/ceedocker domains start-https   # HTTPS proxy: https://127.0.0.1:8443
-./out/ceedocker compose up -d         # runs compose.yml / docker-compose.yml
-./out/ceedocker                       # opens the CeeUI desktop app
+# 1. Check host runtime, socket, proxies, CA, and tools
+ceedocker doctor
+
+# 2. Start Apple container + the Docker Engine API Unix socket daemon
+ceedocker engine start
+
+# 3. (Optional) Register the `ceedocker` Docker CLI context
+ceedocker setup            # use with: docker --context ceedocker ps
+ceedocker setup --use      # or make it your active default context
+
+# 4. (Optional) Initialize local Root CA + wildcard *.ceedocker.local cert
+ceedocker domains ca init
+ceedocker domains start            # HTTP:  http://127.0.0.1:8080
+ceedocker domains start-https      # HTTPS: https://127.0.0.1:8443
+
+# 5. Open the native CeeUI desktop app
+open out/CeeDocker.app             # or run: ceedocker
 ```
 
-## Architecture
+---
 
-| File | Responsibility |
+## Desktop UI
+
+Launch with `ceedocker`, `ceedocker ui`, or `open out/CeeDocker.app`.
+
+| Tab | Capabilities |
 |---|---|
-| `src/model.cee` | Runtime-agnostic domain types and `RuntimeBackend` interface |
-| `src/backends.cee` | `CEEDOCKER_BACKEND` selector & `ceevm`/`linux-native` extension points |
-| `src/apple_container.cee` | macOS backend wrapping `/usr/local/bin/container` (`--format json`) |
-| `src/ceevm_backend.cee` | CeeVM backend wrapping `~/dev/CeeSafeApps/CeeVM/out/ceevm` (`RuntimeBackend`) |
-| `src/compose.cee` | Built-in Compose YAML parser & runner |
-| `src/proxy.cee` | HTTP/HTTPS `*.ceedocker.local` reverse proxy (`ceetls_tls`) & local CA helper |
-| `src/docker_api.cee` | Docker Engine API v1.45 router (incl. `101 UPGRADED` exec, `top`, `events`, filters) |
-| `src/daemon.cee` | Concurrent `AsyncUnixListener` daemon serving `~/.ceedocker/run/docker.sock` |
-| `src/meta.cee` | Local `~/.ceedocker/{created,exec}.tsv` persistence |
-| `src/extras.cee` | `diag report`, `import`, `share`, and `k8s` commands |
-| `src/cli.cee` | Terminal CLI dispatcher & `doctor` |
-| `src/desktop.cee` | Native `CeeUI` desktop app & headless screenshot renderer |
-| `src/paths.cee` / `src/json_helpers.cee` / `src/main.cee` | Paths, JSON helpers, entry point |
+| **Containers** | Quick-run form (`Image`, `Name`, `Port`), Start/Stop/Kill/Remove, **`Show system (buildkit)`** filter (off by default; badges system containers `[sys]`), Details card with live **Dev Domain** URL, **Fetch Logs**, and quick **Exec** command input for running containers |
+| **Compose** | Groups containers automatically by `com.docker.compose.project` with per-service state, IP, and Start/Stop controls |
+| **Images** | List cached OCI images, **Pull image**, **Build dir + Tag + Build** (via Apple BuildKit), Delete |
+| **Volumes** | List, Create, and Delete volumes |
+| **Networks** | List (mode, subnet, gateway), Create, and Delete networks |
+| **Engine** | Apple `container` status + Start/Stop, Docker API socket daemon toggle, HTTP & HTTPS proxy toggles, and **Start All Services** / **Stop All Services** |
+
+The sidebar shows live status indicators for the engine, Docker socket daemon, HTTP proxy, and HTTPS proxy, refreshing automatically every 3 seconds via background threads.
+
+### Headless Screenshot Rendering
+
+CeeUI's software renderer runs with no window required:
+
+```sh
+ceedocker ui --tab containers --screenshot containers.ppm
+ceedocker ui --tab compose    --screenshot compose.ppm
+ceedocker ui --tab images     --screenshot images.ppm
+ceedocker ui --tab volumes    --screenshot volumes.ppm
+ceedocker ui --tab networks   --screenshot networks.ppm
+ceedocker ui --tab engine     --screenshot engine.ppm
+```
+
+Convert to PNG on macOS with `sips -s format png containers.ppm --out containers.png`.
+
+---
+
+## CLI Reference
+
+### Engine, Diagnostics & Setup
+
+| Command | Description |
+|---|---|
+| `ceedocker engine start\|stop\|restart\|status [--json]` | Manage Apple `container` and the Docker API socket daemon |
+| `ceedocker daemon [--socket PATH]` | Run the Docker Engine API Unix socket daemon in the foreground |
+| `ceedocker doctor [--json]` | Check Apple `container`, apiserver, socket, HTTP/HTTPS proxies, Local CA, and `docker` CLI |
+| `ceedocker diag report [--out PATH]` | Generate a token-redacted diagnostic report (no private keys, tokens, or container env secrets) |
+| `ceedocker setup [--use]` | Create/update the `ceedocker` Docker CLI context pointing at `~/.ceedocker/run/docker.sock` |
+
+### Containers, Images, Networks & Volumes
+
+| Command | Description |
+|---|---|
+| `ceedocker ps [-a\|--all]` | List running (or all) containers |
+| `ceedocker inspect ID` | Inspect a container (raw JSON) |
+| `ceedocker run [-d] [--rm] [--name N] [-p H:C] [-v S:D] [-e K=V] [--network NET] [--platform P] [-m MEM] IMAGE [CMD...]` | Create and run a container |
+| `ceedocker start\|stop\|kill\|rm [-f] ID` | Manage container lifecycle |
+| `ceedocker logs [-n N] ID` | Fetch container logs |
+| `ceedocker exec [-i] [-t] [-it] ID CMD...` | Run commands or an interactive shell inside a running container |
+| `ceedocker build [OPTIONS] [CONTEXT]` | Build an image from a Dockerfile via Apple `container build` |
+| `ceedocker images` / `pull IMAGE` / `rmi IMAGE` | List, pull, and remove OCI images |
+| `ceedocker networks` / `network create\|rm NAME` | Manage container networks |
+| `ceedocker volumes` / `volume create\|rm NAME` | Manage container volumes |
+
+### Built-in Compose
+
+Pure CeeSafe YAML runner — works without installing Docker Desktop or any external Compose plugin:
+
+```sh
+ceedocker compose [-f compose.yml] up [-d]
+ceedocker compose [-f compose.yml] stop
+ceedocker compose [-f compose.yml] restart
+ceedocker compose [-f compose.yml] ps
+ceedocker compose [-f compose.yml] logs
+ceedocker compose [-f compose.yml] down
+```
+
+Supported keys:
+- `services.<name>.image`
+- `services.<name>.build` (string context or `{ context, dockerfile }`; automatically passes `-f <context>/Dockerfile` so builds work from any CWD)
+- `services.<name>.container_name`
+- `services.<name>.platform` (e.g. `linux/amd64` under Rosetta on Apple Silicon, `linux/arm64`)
+- `services.<name>.mem_limit` and `deploy.resources.limits.memory` (e.g. `2g`, `4G`, `2048m`, `4096MiB`)
+- `services.<name>.command` (string or list)
+- `services.<name>.working_dir`
+- `services.<name>.ports` (`"HOST:CONTAINER[/proto]"`)
+- `services.<name>.volumes` (relative `./` and `../` bind mounts resolve against the compose file directory)
+- `services.<name>.environment` (map or list) and `env_file` (string or list)
+- `services.<name>.labels` (map or list)
+- `services.<name>.depends_on` (list or map form, topological startup order with cycle guard)
+- Top-level `volumes:` and `networks:`
+
+Notes:
+- Every container is tagged with `com.docker.compose.project` and `com.docker.compose.service` so it appears grouped in the **Compose** UI tab and resolves as `<service>.ceedocker.local`.
+- `compose restart` recreates services cleanly in topological order (avoiding Apple `container 0.5.0`'s transient `shuttingDown` race on immediate stop-then-start).
+
+### Local Dev Domains & HTTPS (`*.ceedocker.local`)
+
+Every running container with an IP automatically gets a route at `<container>.ceedocker.local`. Customize with container labels:
+
+- `ceedocker.domain=api.ceedocker.local`
+- `ceedocker.port=3000` (otherwise uses the first published container port, or `80`)
+
+| Command | Description |
+|---|---|
+| `ceedocker domains routes [--json]` | Print active container routes |
+| `ceedocker domains start\|stop\|status\|serve [--port 8080]` | Manage the HTTP reverse proxy (no `sudo` required) |
+| `ceedocker domains start-https\|stop-https\|status-https\|serve-https [--port 8443]` | Manage the native `ceetls_tls` HTTPS reverse proxy |
+| `ceedocker domains ca init\|status\|trust-hint` | Generate/inspect the local Root CA and named-curve P-256 wildcard cert (`~/.ceedocker/certs/{ca,wildcard}.{crt,key}`) |
+| `ceedocker domains dns-hint` | Show optional `sudo container system dns create ceedocker.local` setup |
+
+Test HTTPS without disabling verification:
+
+```sh
+curl --cacert ~/.ceedocker/certs/ca.crt \
+  --resolve ceedocker.local:8443:127.0.0.1 \
+  https://ceedocker.local:8443/
+```
+
+To trust the local CA system-wide on macOS:
+
+```sh
+ceedocker domains ca trust-hint
+```
+
+### Extra Operations & CeeVM Machines
+
+| Command | Description |
+|---|---|
+| `ceedocker import [kiri\|orbstack\|desktop-linux] [--list]` | Detect local container runtimes and pull tagged images from Docker contexts |
+| `ceedocker share <PORT> [--to USER@HOST]` | Expose a local port using `cloudflared` (quick tunnel) or `ssh -R` |
+| `ceedocker k8s [status\|start\|stop\|delete]` | Detect `kubectl`/`kind`/`k3s`; creates/deletes a `ceedocker` `kind` cluster when `kind` is installed |
+| `ceedocker machine [list\|status\|show\|start\|stop\|kill\|rm NAME]` | Manage **CeeVM** virtual machines right alongside Apple `container` |
+
+---
+
+## Docker Engine API Compatibility
+
+`ceedocker daemon` serves Docker Engine API **v1.45** concurrently over `~/.ceedocker/run/docker.sock` via `Async.tasks(64, ...)`, supporting raw binary bodies up to 64 MiB and `Transfer-Encoding: chunked` requests.
+
+| Endpoint / Feature | Status | Notes |
+|---|---|---|
+| `GET/HEAD /_ping`, `GET /version`, `GET /info` | Supported | Negotiates API `1.45` |
+| `GET /containers/json` | Supported | Supports `?all=1` and `?filters=` (both array & v1.45+ object formats: `id`, `name`, `status`, `label`), persisted `Created` timestamps |
+| `GET /containers/{id}/json` | Supported | Full inspect view |
+| `POST /containers/create` | Supported | Honors `?name=`, `?platform=`, `Image`, `Cmd`, `Entrypoint`, `Env`, `WorkingDir`, `Labels`, `Tty`, `OpenStdin`, `HostConfig.{Binds,PortBindings,AutoRemove,Memory,NanoCpus,NetworkMode}` |
+| `POST /containers/{id}/start\|stop\|restart\|kill`, `DELETE /containers/{id}` | Supported | Lifecycle operations |
+| `POST /containers/{id}/rename` | Supported | Recreates stopped containers preserving exact `initExecutable`/`initArgs`, mounts, ports, env, labels, platform, resources, and `Created` timestamp |
+| `GET /containers/{id}/logs` | Supported | Raw bytes for TTY containers; 8-byte multiplexed frames for non-TTY |
+| `POST /containers/{id}/exec`, `GET /exec/{id}/json`, `POST /exec/{id}/start`, `POST /exec/{id}/resize` | Supported | Sends `HTTP/1.1 101 UPGRADED` first; live bidirectional streaming relay via `Channel` + pipe threads (stdout + stderr multiplexed frames for non-TTY, `/usr/bin/script` PTY wrapping for `-t`) |
+| `POST /containers/{id}/attach`, `POST /containers/{id}/resize` | Supported | `101 UPGRADED` log stream |
+| `GET /containers/{id}/top`, `GET /containers/{id}/stats`, `POST /containers/{id}/wait` | Supported | `top` runs `ps -ef` inside container |
+| `HEAD\|GET\|PUT /containers/{id}/archive` | Supported | Full `docker cp` round-trip via `tar` inside container + base64 `X-Docker-Container-Path-Stat` header |
+| `POST /build` | Supported | Extracts binary tar context to a temp dir and invokes Apple `container build` (BuildKit) |
+| `GET /events` | Supported | Emits JSON event lines for running containers (snapshot) |
+| `GET /images/json`, `GET /images/{name}/json`, `POST /images/create`, `POST /images/prune`, `DELETE /images/{name}` | Supported | OCI image management |
+| `GET /networks`, `GET /networks/{id}`, `POST /networks/create`, `DELETE /networks/{id}` | Supported | Supports `?filters=` |
+| `GET /volumes`, `GET /volumes/{name}`, `POST /volumes/create`, `DELETE /volumes/{name}` | Supported | Supports `?filters=` |
+
+---
+
+## Environment Variables
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `CEEDOCKER_BACKEND` | Select runtime backend (`apple-container`, `ceevm`, planned `linux-native`) | `apple-container` |
+| `CEEDOCKER_CONTAINER_BIN` | Path to Apple `container` CLI | `/usr/local/bin/container` |
+| `CEEDOCKER_CEEVM_BIN` | Path to `ceevm` binary | `~/dev/CeeSafeApps/CeeVM/out/ceevm` |
+
+Local runtime state is stored under `~/.ceedocker/`:
+
+```text
+~/.ceedocker/
+├── certs/          # ca.crt, ca.key, wildcard.crt, wildcard.key
+├── logs/           # daemon logs
+├── run/            # docker.sock, daemon.pid, proxy.pid, https-proxy.pid
+├── created.tsv     # persisted container Created Unix timestamps
+└── exec.tsv        # Docker Engine API exec session specs
+```
+
+---
+
+## Testing
+
+Run the repeatable end-to-end smoke suite (non-destructive; cleans up all temporary resources on exit):
+
+```sh
+./tools/smoke-test.sh
+```
+
+It verifies:
+1. `doctor --json`, `CEEDOCKER_BACKEND=linux-native` clean guard, `CEEDOCKER_BACKEND=ceevm engine status`, and `ceedocker machine list`
+2. CLI CRUD (`network`, `volume`, `run`, `ps`, `logs`, `exec`, `stop`, `rm`)
+3. Docker Engine API socket (`version`, `info`, filters, `--platform`, `rename`, multiplexed `logs`, `exec -i` piped stdin, stderr frames, `top`, `stats`, `events`, `cp` round-trip, `POST /build`)
+4. Built-in `compose` (`depends_on`, `env_file`, `mem_limit`, relative bind mount, `restart`, `down`)
+5. HTTP (`:18088`) and HTTPS (`:18448`, verified with `--cacert`, no `-k`) domain proxies
+6. Headless UI screenshot generation for all 6 tabs
+
+---
+
+## Known Limitations & Roadmap
+
+- **Rename on running containers:** `docker rename` requires stopping the container first (Apple `container 0.5.0` does not expose native rename).
+- **Created timestamps:** persisted locally in `~/.ceedocker/created.tsv` because Apple `container 0.5.0` JSON does not include a creation timestamp; pre-existing containers created outside CeeDocker report `0`.
+- **Events stream:** `GET /events` returns a snapshot of running containers rather than a long-lived event stream.
+- **Stats:** `GET /containers/{id}/stats` returns a minimal valid payload (`0` metrics) until Apple `container` exposes per-VM live resource stats.
+- **Compose subset:** covers common single-host Compose workflows; features like `healthcheck`, `profiles`, and `configs`/`secrets` are not yet parsed.
+- **CeeVM backend:** supports VM lifecycle, inspection, and listing; container-only operations (OCI pulls, named volumes, stdio logs, exec) return explicit `Unsupported` errors.
+- **Linux native backend:** extension point is wired in `src/backends.cee`; native Linux namespace/cgroup execution is planned.
+- **Local `k8s` & `share`:** delegate to host tools (`kind`/`kubectl`, `cloudflared`/`ssh`) rather than bundling k3s or hosting a custom tunnel relay.
+
+---
+
+## Related Projects
+
+- [CeeSafe](https://github.com/CeeSafe/CeeSafe) — memory-safe systems programming language
+- [CeeUI](https://github.com/CeeSafe/CeeUI) — cross-platform native & headless UI toolkit
+- [CeeVM](https://github.com/CeeSafe/CeeVM) — virtual machines on Apple Silicon
+- [ceetls](https://github.com/CeeSafe/ceetls) — pure CeeSafe TLS 1.3/1.2 stack
+- [libracoder/kiri](https://github.com/libracoder/kiri) — inspiration for the DX and feature set
+- [apple/container](https://github.com/apple/container) — Apple's native macOS container platform
