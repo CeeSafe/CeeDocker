@@ -760,10 +760,9 @@ fn pathStatHeader(name: StringView, size: u64, isDir: bool) -> String {
     return hdr;
 }
 
-fn writeRawBytesFile(path: StringView, data: Slice<u8>) -> Result<void, IoError> {
-    var f = File.create(path)?;
-    f.write(data)?;
-    return Ok();
+fn tarFileIsEmpty(path: StringView) -> bool {
+    let file = File.open(path).ok() ?? { return true; };
+    return (file.length().ok() ?? 0) == 0;
 }
 
 fn handleArchiveGet(
@@ -850,25 +849,18 @@ fn handleArchivePut(
     return HttpResponse.empty(200, "OK");
 }
 
-fn handleDockerBuild(backend: borrow ActiveBackend, query: StringView, tarBytes: Slice<u8>) -> HttpResponse {
-    if (tarBytes.length == 0) {
+fn handleDockerBuild(backend: borrow ActiveBackend, query: StringView, tarPath: StringView) -> HttpResponse {
+    if (tarFileIsEmpty(tarPath)) {
         return HttpResponse.badRequest("Empty build context archive");
     }
     let nanos = Clock.monotonicNanos();
     var workDir = String.create();
     workDir.add().text("/tmp/ceedocker-api-build-").number(nanos).done()!;
-    let tarPath = joinPath(workDir.view(), "context.tar");
     ensureDir(workDir.view());
-    match (writeRawBytesFile(tarPath.view(), tarBytes)) {
-        Ok(_) => {}
-        Err(e) => {
-            return HttpResponse.error(BackendError.of(BackendErrorKind.IoError, e.message()));
-        }
-    }
 
     var xArgs = Vector<StringView>.create();
     xArgs.push("-xf")!;
-    xArgs.push(tarPath.view())!;
+    xArgs.push(tarPath)!;
     xArgs.push("-C")!;
     xArgs.push(workDir.view())!;
     match (Process.capture("tar", xArgs, null)) {
@@ -969,12 +961,14 @@ fn handleDockerBuild(backend: borrow ActiveBackend, query: StringView, tarBytes:
     return HttpResponse.json(200, "OK", respBody);
 }
 
-/// Route a single Docker Engine API HTTP request (supports raw binary request bodies & exec stdin).
+/// Route a single Docker Engine API HTTP request (supports raw binary request bodies & exec stdin). The body of an
+/// image load or a build is in the file `bodyPath`.
 public fn routeDockerApiBytes(
     backend: borrow ActiveBackend,
     method: StringView,
     rawTarget: StringView,
     bodyBytes: Slice<u8>,
+    bodyPath: StringView,
     stdinBytes: Slice<u8>,
 ) -> HttpResponse {
     var path = rawTarget;
@@ -990,19 +984,11 @@ public fn routeDockerApiBytes(
 
     // Handle binary endpoints before converting body to UTF-8 text.
     if (cleanPath == "/build" && method == "POST") {
-        return handleDockerBuild(backend, query, bodyBytes);
+        return handleDockerBuild(backend, query, bodyPath);
     }
     if (cleanPath == "/images/load" && method == "POST") {
-        let nanos = Clock.monotonicNanos();
-        var tmpTar = String.create();
-        tmpTar.add().text("/tmp/ceedocker-load-").number(nanos).text(".tar").done()!;
-        match (writeRawBytesFile(tmpTar.view(), bodyBytes)) {
-            Ok(_) => {}
-            Err(e) => { return HttpResponse.error(BackendError.of(BackendErrorKind.IoError, e.message())); }
-        }
         let tag = queryParam(query, "t");
-        let res = backend.loadImage(tmpTar.view(), tag.view());
-        let _ = File.remove(tmpTar.view());
+        let res = backend.loadImage(bodyPath, tag.view());
         return match (res) {
             Ok(_) => {
                 var body = String.create();

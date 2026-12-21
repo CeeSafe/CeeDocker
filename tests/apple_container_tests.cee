@@ -1,0 +1,321 @@
+// What the Apple backend reads from the output of `container` 0.x and 1.x. The 1.x samples are 1.8.0's, shortened.
+
+import json;
+
+const CONTAINER_1X: StringView = """
+    {
+     "configuration": {
+      "creationDate": "2026-12-21T13:17:05Z",
+      "id": "fx",
+      "image": {
+       "descriptor": {
+        "digest": "sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd",
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "size": 6694
+       },
+       "reference": "docker.io/library/ubuntu:latest"
+      },
+      "initProcess": {
+       "arguments": [
+        "100"
+       ],
+       "environment": [
+        "A=b",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+       ],
+       "executable": "sleep",
+       "terminal": false,
+       "workingDirectory": "/"
+      },
+      "labels": {
+       "k": "v"
+      },
+      "mounts": [
+       {
+        "destination": "/v",
+        "options": [],
+        "source": "/d/volumes/fxv/volume.img",
+        "type": {
+         "volume": {
+          "cache": {
+           "on": {}
+          },
+          "format": "ext4",
+          "name": "fxv",
+          "sync": {
+           "fsync": {}
+          }
+         }
+        }
+       }
+      ],
+      "networks": [
+       {
+        "network": "default",
+        "options": {
+         "hostname": "fx",
+         "mtu": 1280
+        }
+       }
+      ],
+      "platform": {
+       "architecture": "arm64",
+       "os": "linux",
+       "variant": "v8"
+      },
+      "publishedPorts": [
+       {
+        "containerPort": 80,
+        "count": 1,
+        "hostAddress": "0.0.0.0",
+        "hostPort": 18098,
+        "proto": "tcp"
+       }
+      ],
+      "resources": {
+       "cpuOverhead": 1,
+       "cpus": 4,
+       "memoryInBytes": 1073741824
+      }
+     },
+     "id": "fx",
+     "status": {
+      "networks": [
+       {
+        "hostname": "fx",
+        "ipv4Address": "192.168.64.17/24",
+        "ipv4Gateway": "192.168.64.1",
+        "ipv6Address": "fdcb:9df3:68ba:7f10:f8b0:5fff:fe2d:9d64/64",
+        "macAddress": "fa:b0:5f:2d:9d:64",
+        "mtu": 1280,
+        "network": "default",
+        "variant": "reserved"
+       }
+      ],
+      "startedDate": "2026-12-21T13:17:06Z",
+      "state": "running"
+     }
+    }
+    """;
+
+const CONTAINER_0X: StringView = """
+    {
+     "configuration": {
+      "id": "fx",
+      "image": {
+       "descriptor": {
+        "digest": "sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd",
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "size": 6694
+       },
+       "reference": "docker.io/library/ubuntu:latest"
+      },
+      "initProcess": {
+       "arguments": [
+        "100"
+       ],
+       "environment": [
+        "A=b",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+       ],
+       "executable": "sleep",
+       "terminal": false,
+       "workingDirectory": "/"
+      },
+      "labels": {
+       "k": "v"
+      },
+      "mounts": [
+       {
+        "destination": "/v",
+        "options": [],
+        "source": "/d/volumes/fxv/volume.img",
+        "type": {
+         "volume": {
+          "cache": {
+           "on": {}
+          },
+          "format": "ext4",
+          "name": "fxv",
+          "sync": {
+           "fsync": {}
+          }
+         }
+        }
+       }
+      ],
+      "networks": [
+       {
+        "network": "default",
+        "options": {
+         "hostname": "fx",
+         "mtu": 1280
+        }
+       }
+      ],
+      "platform": {
+       "architecture": "arm64",
+       "os": "linux",
+       "variant": "v8"
+      },
+      "publishedPorts": [
+       {
+        "containerPort": 80,
+        "count": 1,
+        "hostAddress": "0.0.0.0",
+        "hostPort": 18098,
+        "proto": "tcp"
+       }
+      ],
+      "resources": {
+       "cpuOverhead": 1,
+       "cpus": 4,
+       "memoryInBytes": 1073741824
+      }
+     },
+     "status": "running",
+     "networks": [
+      {
+       "network": "default",
+       "address": "192.168.65.9/24",
+       "gateway": "192.168.65.1",
+       "hostname": "fx"
+      }
+     ]
+    }
+    """;
+
+const IMAGES_1X: StringView = """
+    [
+     {
+      "configuration": {
+       "creationDate": "1970-01-01T00:00:00Z",
+       "descriptor": {
+        "digest": "sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd",
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "size": 6694
+       },
+       "name": "docker.io/library/ubuntu:latest"
+      },
+      "id": "a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd",
+      "variants": []
+     }
+    ]
+    """;
+
+const NETWORKS_1X: StringView = """
+    [
+     {
+      "configuration": {
+       "creationDate": "2026-12-21T13:14:32Z",
+       "labels": {
+        "com.apple.container.resource.role": "builtin"
+       },
+       "mode": "nat",
+       "name": "default",
+       "options": {},
+       "plugin": "container-network-vmnet"
+      },
+      "id": "default",
+      "status": {
+       "ipv4Gateway": "192.168.64.1",
+       "ipv4Subnet": "192.168.64.0/24",
+       "ipv6Subnet": "fdcb:9df3:68ba:7f10::/64"
+      }
+     }
+    ]
+    """;
+
+const VOLUMES_1X: StringView = """
+    [
+     {
+      "configuration": {
+       "creationDate": "2026-12-21T13:17:05Z",
+       "driver": "local",
+       "format": "ext4",
+       "labels": {},
+       "name": "fxv",
+       "options": {},
+       "sizeInBytes": 549755813888,
+       "source": "/d/volumes/fxv/volume.img"
+      },
+      "id": "fxv"
+     }
+    ]
+    """;
+
+fn checkContainer(text: StringView, address: StringView) -> Result<void, TestFailure> {
+    let parsed = match (Json.parse(text.bytes())) {
+        Ok(v) => v,
+        Err(_) => { return Check.isTrue(false, "the sample is JSON"); }
+    };
+    let info = parseContainerObject(borrow parsed);
+    Check.equalText("fx", info.id.view())?;
+    Check.equalText("running", info.status.view())?;
+    Check.isTrue(info.isRunning(), "it runs")?;
+    Check.equalText(address, info.ipAddress.view())?;
+    Check.equalText("docker.io/library/ubuntu:latest", info.image.view())?;
+    Check.equalU64(1, info.networkNames.length as u64)?;
+    Check.equalU64(18098, info.ports[0].hostPort as u64)?;
+    return Check.equalText("volume", info.mounts[0].mountType.view());
+}
+
+@test
+fn containersOfBothVersionsAreRead() -> Result<void, TestFailure> {
+    checkContainer(CONTAINER_0X, "192.168.65.9/24")?;
+    return checkContainer(CONTAINER_1X, "192.168.64.17/24");
+}
+
+@test
+fn imagesOfBothVersionsAreRead() -> Result<void, TestFailure> {
+    let older = """
+        [{"reference": "docker.io/library/a:1", "descriptor": {"digest": "sha256:12", "mediaType": "m", "size": 7}}]
+        """;
+    let first = parseImageList(older)!;
+    Check.equalText("docker.io/library/a:1", first[0].reference.view())?;
+    Check.equalText("sha256:12", first[0].digest.view())?;
+    let second = parseImageList(IMAGES_1X)!;
+    Check.equalText("docker.io/library/ubuntu:latest", second[0].reference.view())?;
+    return Check.equalU64(6694, second[0].sizeBytes);
+}
+
+@test
+fn networksOfBothVersionsAreRead() -> Result<void, TestFailure> {
+    let older = """
+        [{"id": "default", "state": "running", "config": {"id": "default", "mode": "nat", "labels": {"a": "b"}},
+          "status": {"address": "192.168.65.0/24", "gateway": "192.168.65.1"}}]
+        """;
+    let first = parseNetworkList(older)!;
+    Check.equalText("192.168.65.0/24", first[0].subnet.view())?;
+    Check.equalText("b", first[0].labels[0].value.view())?;
+    let second = parseNetworkList(NETWORKS_1X)!;
+    Check.equalText("default", second[0].id.view())?;
+    Check.equalText("running", second[0].state.view())?;
+    Check.equalText("nat", second[0].mode.view())?;
+    Check.equalText("192.168.64.0/24", second[0].subnet.view())?;
+    return Check.equalText("192.168.64.1", second[0].gateway.view());
+}
+
+@test
+fn volumesOfBothVersionsAreRead() -> Result<void, TestFailure> {
+    let first = parseVolumeList("[{\"name\": \"v\", \"source\": \"/x/v\", \"sizeInBytes\": 5}]")!;
+    Check.equalText("v", first[0].name.view())?;
+    Check.equalText("/x/v", first[0].mountpoint.view())?;
+    let second = parseVolumeList(VOLUMES_1X)!;
+    Check.equalText("fxv", second[0].name.view())?;
+    Check.equalText("/d/volumes/fxv/volume.img", second[0].mountpoint.view())?;
+    return Check.equalU64(549755813888, second[0].sizeBytes);
+}
+
+@test
+fn progressOptionFollowsTheVersion() -> Result<void, TestFailure> {
+    Check.isFalse(takesProgressOption("container CLI version 0.5.0 (build: release, commit: 48230f3)"), "0.5.0")?;
+    Check.isTrue(takesProgressOption("container CLI version 0.12.3 (build: release, commit: 1)"), "0.12.3")?;
+    return Check.isTrue(takesProgressOption("container CLI version 1.8.0 (build: release, commit: 762220b)"), "1.8.0");
+}
+
+@test
+fn progressIsNotPartOfAnError() -> Result<void, TestFailure> {
+    Check.equalText("Error: no", withoutProgress("[0/6] [0s]\n[1/6] Fetching image [0s]\nError: no"))?;
+    return Check.equalText("Error: [x]\nError: y", withoutProgress("Error: [x]\nError: y"));
+}

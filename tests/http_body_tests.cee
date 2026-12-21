@@ -1,0 +1,43 @@
+// The decoder of chunked request bodies.
+
+/// Decodes `text`, given to the decoder `step` bytes at a time.
+fn decoded(text: StringView, step: usize) -> String {
+    var decoder = ChunkedDecoder.create();
+    var out = Vector<u8>.create();
+    let bytes = text.bytes();
+    var at: usize = 0;
+    while (at < bytes.length) {
+        let end = if (at + step < bytes.length) at + step else bytes.length;
+        decoder.feed(bytes[at..end], mut out);
+        at = end;
+    }
+    var result = String.create();
+    result.append(if (decoder.isBroken()) "broken:" else if (decoder.isDone()) "done:" else "more:")!;
+    result.append(bytesToString(out.view()).view())!;
+    return result;
+}
+
+@test
+fn chunksAreJoinedHoweverTheyAreCut() -> Result<void, TestFailure> {
+    for (step in 1..40) {
+        Check.equalText("done:hello, worlds", decoded("5\r\nhello\r\n8;x=1\r\n, worlds\r\n0\r\n\r\n", step).view())?;
+        Check.equalText("done:0123456789", decoded("A\r\n0123456789\r\n0\r\nT: v\r\n\r\nmore", step).view())?;
+    }
+    return Ok();
+}
+
+@test
+fn dataThatLooksLikeTheEndIsKept() -> Result<void, TestFailure> {
+    for (step in 1..30) {
+        Check.equalText("done:a\r\n0\r\n\r\nb", decoded("9\r\na\r\n0\r\n\r\nb\r\n0\r\n\r\n", step).view())?;
+    }
+    return Ok();
+}
+
+@test
+fn unfinishedAndBrokenBodiesAreTold() -> Result<void, TestFailure> {
+    Check.equalText("more:hel", decoded("5\r\nhel", 2).view())?;
+    Check.equalText("more:hello", decoded("5\r\nhello\r\n0\r\n", 3).view())?;
+    Check.equalText("broken:", decoded("zz\r\nhello", 3).view())?;
+    return Check.equalText("broken:hello", decoded("5\r\nhelloX", 4).view());
+}

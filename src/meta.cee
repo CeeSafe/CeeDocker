@@ -34,7 +34,7 @@ public fn metaNowUnixSeconds() -> u64 {
     return if (t > 0) truncate<u64>(t) else 0;
 }
 
-fn parseU64Simple(text: StringView) -> u64 {
+public fn parseU64Simple(text: StringView) -> u64 {
     var v: u64 = 0;
     for (b in text.bytes()) {
         if (b >= '0' && b <= '9') {

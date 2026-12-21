@@ -49,6 +49,7 @@ flowchart TD
 | `src/docker_api.cee` | Docker Engine API v1.45 router (filters, multiplexed logs, `101 UPGRADED` exec, `top`, `stats`, `wait`, `events`, `cp`, `rename`, `POST /build`, image `tag`/`push`/`get`/`load`/`prune`) |
 | `src/daemon.cee` | Concurrent `AsyncUnixListener` daemon (`Async.tasks`) with binary HTTP/chunked decoding and live bidirectional streaming `exec` relay |
 | `src/attach.cee` | Registry tying together the attach, wait and start requests of a foreground `docker run` |
+| `src/http_body.cee` | Decoder for chunked HTTP request bodies, as they arrive |
 | `src/execs.cee` | `docker exec` commands and their exit codes, in the daemon's memory |
 | `src/compose.cee` | Zero-dependency Compose YAML subset parser & runner (`up`, `build`, `exec`, `stop`, `restart`, `down`, `ps`, `logs`, `--profile`) |
 | `src/proxy.cee` | Dynamic `Host`-routed `*.ceedocker.local` HTTP (`:8080`) and native `ceetls_tls` HTTPS (`:8443`) proxies, lifecycle management, and local Root CA / wildcard cert generator |
@@ -71,7 +72,7 @@ flowchart TD
 ## Prerequisites
 
 - **OS:**
-  - **macOS** on Apple Silicon (macOS 15+ recommended for Apple `container` CLI at `/usr/local/bin/container`, tested with `0.5.0`; override via `CEEDOCKER_CONTAINER_BIN`)
+  - **macOS** on Apple Silicon (macOS 15+ recommended for Apple `container` CLI at `/usr/local/bin/container`, tested with `0.5.0` and `1.8.0`; override via `CEEDOCKER_CONTAINER_BIN`)
   - **Linux** `x86_64` / `arm64` (bare-metal or **WSL2** on Windows 11): `crun` (preferred) or `runc`, plus optional `skopeo` + `umoci` (registry pulls), `containernetworking-plugins` (bridge/`portmap`), and `pasta` or `slirp4netns` (rootless networking)
 - **[CeeSafe](https://github.com/CeeSafe/CeeSafe)** compiler, exactly `ceesafec 0.95.116` (pinned in `ceesafe.toml` and CI)
 - **Sibling CeeSafe packages** matching the relative paths in `ceesafe.toml`:
@@ -410,9 +411,10 @@ It verifies:
 
 - **Attached runs on `linux-native`:** `docker run` without `-d` needs the daemon to stay up: it runs `crun`/`runc run` as its child. `-t`, for `docker exec` too, needs `script` (util-linux). A container that has run cannot be started again.
 - **`--rm` on detached `linux-native` containers** is carried out by `ceedocker daemon`, a few seconds after the container ends; without a daemon it stays until `ceedocker rm`.
-- **Published ports on macOS:** Apple `container 0.5.0` forwards nothing from a published port until the client has sent something, so servers that speak first (MySQL, SMTP) stay silent through `-p`. The container's own IP address works.
-- **Large input with `-i` on macOS:** Apple `container 0.5.0` hangs when a container writes output while it is still being sent a lot of input: `run -i` or `exec -i` of `cat` with 1 MB does it, with Apple's own CLI too.
-- **Starting again at once on macOS:** Apple `container 0.5.0` can fail to start a container within a moment of its exit ("got: shuttingDown") and then deletes it.
+- **Published ports on macOS:** Apple `container 0.5.0` forwards nothing from a published port until the client has sent something, so servers that speak first (MySQL, SMTP) stay silent through `-p`. The container's own IP address works. `1.8.0` has no such limit.
+- **Large input with `-i` on macOS:** Apple `container 0.5.0` hangs when a container writes output while it is still being sent a lot of input: `run -i` or `exec -i` of `cat` with 1 MB does it, with Apple's own CLI too. `1.8.0` does not hang.
+- **Starting again at once on macOS:** Apple `container 0.5.0` can fail to start a container within a moment of its exit ("got: shuttingDown") and then deletes it. `1.8.0` starts it.
+- **Large uploads:** images (`docker load`) and build contexts go to a file in `/tmp` as they arrive, at any size. `docker cp` into a container is kept in memory, up to 256 MB, and refused above that.
 - **Rename on running containers:** `docker rename` / `ceedocker rename` requires stopping the container first on both `apple-container` and `linux-native` (recreates from the container spec while preserving the original `Created` timestamp).
 - **Created timestamps:** persisted locally in `~/.ceedocker/meta.db` because Apple `container 0.5.0` JSON does not include a creation timestamp; pre-existing containers created outside CeeDocker report `0`.
 - **Events & Apple `stats`:** `GET /events` polls backend state every 500ms in streaming mode (`?stream=1`/`?until=`). `GET /containers/{id}/stats` returns live cgroup v2 metrics on `linux-native`, and minimal zeroed metrics on macOS until Apple `container` exposes per-VM live stats.
