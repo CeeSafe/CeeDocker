@@ -60,3 +60,22 @@ fn runningExecsAreNotForgotten() -> Result<void, TestFailure> {
     Check.isTrue(codeOf(last.view()) == 3, "the newest is kept")?;
     return Check.isTrue(codeOf(long.view()) == -2, "a running command is kept");
 }
+
+@test
+fn aDetachedStartIsRecognized() -> Result<void, TestFailure> {
+    Check.isTrue(isDetachedStart("{\"Detach\":true,\"Tty\":false}".bytes()), "Detach is true")?;
+    Check.isTrue(!isDetachedStart("{\"Detach\":false}".bytes()), "Detach is false")?;
+    Check.isTrue(!isDetachedStart("{}".bytes()), "Detach is missing")?;
+    return Check.isTrue(!isDetachedStart("".bytes()), "there is no body");
+}
+
+@test
+fn theRuntimesReasonIsReadFromItsLog() -> Result<void, TestFailure> {
+    Check.equalText(
+        "exec: nosuch: not found",
+        runtimeLogError(
+            "{\"level\":\"warning\",\"msg\":\"old\"}\n{\"level\":\"error\",\"msg\":\"exec: nosuch: not found\"}\n",
+        ).view(),
+    )?;
+    return Check.equalText("", runtimeLogError("").view());
+}
