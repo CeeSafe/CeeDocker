@@ -1,3 +1,5 @@
+import json;
+
 // CeeDocker Unix socket daemon serving the Docker Engine API on ~/.ceedocker/run/docker.sock.
 // Handles concurrent connections via structured Async.tasks and supports Content-Length & chunked requests.
 
@@ -233,14 +235,22 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
     return Ok(request);
 }
 
+/// Start `cmd` in a container by the runtime's own `exec`. With `isDetached` nobody reads what it writes. On linux-native
+/// the runtime then writes `<notes>.pid` once the command runs, and why it could not start into `<notes>.log`.
 fn spawnExecProcess(
     containerId: StringView,
     options: borrow ExecOptions,
     isTty: bool,
     isInteractive: bool,
     cmd: borrow Vector<String>,
+    isDetached: bool,
+    notes: StringView,
 ) -> Result<ChildProcess, IoError> {
     let backend = ActiveBackend.configured();
+    var logFile = String.from(notes)!;
+    logFile.append(".log")!;
+    var pidFile = String.from(notes)!;
+    pidFile.append(".pid")!;
     // They were found good when the exec was made; a user removed since must not turn into another one.
     let flags = match (backend.execFlags(containerId, options)) {
         Ok(v) => v,
@@ -251,6 +261,19 @@ fn spawnExecProcess(
     opts.input = ChildStream.Piped;
     opts.output = ChildStream.Piped;
     opts.error = ChildStream.Piped;
+    if (isDetached) {
+        // A pipe would break when the daemon ends, and the command with it. Only a TTY's input has to be held open, and
+        // only Apple's `container` has no other way to say why it could not start.
+        if (!isTty) {
+            opts.input = ChildStream.Null;
+        }
+        if (backend.isLinuxNative() || !isTty) {
+            opts.output = ChildStream.Null;
+        }
+        if (backend.isLinuxNative() || isTty) {
+            opts.error = ChildStream.Null;
+        }
+    }
 
     if (isTty && !backend.isLinuxNative()) {
         // Wrap with macOS /usr/bin/script so Apple container allocates a real PTY.
@@ -276,7 +299,15 @@ fn spawnExecProcess(
         // The runtime's `exec -t` needs a terminal of its own, which script(1) makes. script takes one command line.
         var line = String.from("exec ")!;
         line.append(shellQuote(backend.binaryPath()).view())!;
-        line.append(" exec -t ")!;
+        if (isDetached) {
+            line.append(" --log ")!;
+            line.append(shellQuote(logFile.view()).view())!;
+            line.append(" --log-format json exec --pid-file ")!;
+            line.append(shellQuote(pidFile.view()).view())!;
+            line.append(" -t ")!;
+        } else {
+            line.append(" exec -t ")!;
+        }
         for (flag in flags.view()) {
             line.append(shellQuote(flag.view()).view())!;
             line.append(" ")!;
@@ -293,7 +324,17 @@ fn spawnExecProcess(
         return Process.spawn("script", args, opts);
     }
 
-    args.push("exec")!;
+    if (isDetached && backend.isLinuxNative()) {
+        args.push("--log")!;
+        args.push(logFile.view())!;
+        args.push("--log-format")!;
+        args.push("json")!;
+        args.push("exec")!;
+        args.push("--pid-file")!;
+        args.push(pidFile.view())!;
+    } else {
+        args.push("exec")!;
+    }
     if (!backend.isLinuxNative() && isInteractive) {
         args.push("-i")!;
     }
@@ -305,6 +346,144 @@ fn spawnExecProcess(
         args.push(c.view())!;
     }
     return Process.spawn(backend.binaryPath(), args, opts);
+}
+
+/// How a detached exec's process ended.
+struct DetachedEnd {
+    code: i64;
+    /// The beginning of what it wrote, where that is read.
+    said: String;
+}
+
+/// Read `output` to its end, and keep the beginning.
+fn readBeginning(output: ChildOutput) -> String {
+    var r = output;
+    var kept = Vector<u8>.create();
+    var buf = [0u8; 4096];
+    loop {
+        let n = r.read(mut buf[..]).ok() ?? 0;
+        if (n == 0) {
+            return bytesToString(kept.view());
+        }
+        if (kept.length < buf.length) {
+            let _ = kept.extend(buf[..n]);
+        }
+    }
+}
+
+/// See a detached exec to its end, and record its exit code.
+fn superviseDetachedExec(process: ChildProcess, id: StringView, ended: borrow Channel<DetachedEnd>) {
+    var child = process;
+    // Held while the command runs: its TTY would type a ^D at the end of this.
+    let _input = child.takeInput();
+    var said = String.create();
+    if (child.takeOutput() is Some(output)) {
+        said = readBeginning(output);
+    } else if (child.takeErrors() is Some(errors)) {
+        said = readBeginning(errors);
+    }
+    let code: i64 = match (child.wait()) {
+        Ok(ChildExit.Status(status)) => status as i64,
+        Ok(ChildExit.Signal(signal)) => 128 + signal as i64,
+        Err(_) => 1,
+    };
+    finishExecRun(id, code);
+    let _ = ended.send(DetachedEnd { code: code, said: said });
+}
+
+/// Why the runtime did not start a command, from its JSON log; "" if it does not say.
+public fn runtimeLogError(log: StringView) -> String {
+    var message = String.create();
+    for (line in log.split("\n")) {
+        if (line.trim().length > 0 && Json.parse(line.bytes()).ok() is Some(entry)) {
+            message = jsonStr(entry, "msg");
+        }
+    }
+    return message;
+}
+
+/// How long a runtime may take to say that a command runs, on linux-native.
+const DETACHED_START_MS: u64 = 10000;
+
+/// Apple's `container` says only that a command could not start, and does so in about a tenth of this.
+const DETACHED_FAILURE_MS: u64 = 500;
+
+/// Start an exec for a client that does not wait for its end (`docker exec -d`). Returns once the command runs.
+public fn startDetachedExec(backend: borrow ActiveBackend, rec: borrow ExecRecord) -> Result<void, BackendError> {
+    let isLinux = backend.isLinuxNative();
+    var notes = String.create();
+    if (isLinux) {
+        notes = joinPath(backend.linux.paths.containerDir(rec.containerId.view()).view(), rec.id.view());
+    }
+    startExecRun(rec.id.view());
+    let child = match (spawnExecProcess(
+        rec.containerId.view(),
+        rec.options,
+        rec.tty,
+        false,
+        rec.cmd,
+        true,
+        notes.view(),
+    )) {
+        Ok(p) => p,
+        Err(e) => {
+            finishExecRun(rec.id.view(), 126);
+            return Err(BackendError.of(BackendErrorKind.CommandFailed, e.message()));
+        }
+    };
+    let endCh = Channel<DetachedEnd>.create(1)!;
+    let tx = endCh.clone();
+    let id = String.from(rec.id.view())!;
+    // Not joined: it lasts as long as the command, and the daemon does not wait for that when it stops.
+    match (Thread.service("exec", move () => superviseDetachedExec(child, id.view(), borrow tx))) {
+        Ok(_) => {}
+        Err(_) => {
+            finishExecRun(rec.id.view(), 126);
+            return Err(BackendError.of(BackendErrorKind.CommandFailed, "cannot start a thread for the command"));
+        }
+    }
+
+    var pidFile = String.from(notes.view())!;
+    pidFile.append(".pid")!;
+    var logFile = String.from(notes.view())!;
+    logFile.append(".log")!;
+    var failure: String? = null;
+    let pause: u64 = 10;
+    var waited: u64 = 0;
+    while (waited < (if (isLinux) DETACHED_START_MS else DETACHED_FAILURE_MS)) {
+        let end = endCh.recvTimeout(pause).ok() ?? null;
+        waited += pause;
+        // The runtime writes it before the command can end, so it is looked for after the end.
+        if (isLinux && (readFileText(pidFile.view()).ok() ?? String.create()).length > 0) {
+            break;
+        }
+        if (end is Some(e)) {
+            if (isLinux) {
+                let log = readFileText(logFile.view()).ok() ?? String.create();
+                failure = Some(runtimeLogError(log.view()));
+            } else if (e.code != 0 && e.said.view().indexOf("failed to start process").isSome()) {
+                failure = Some(e.said);
+            }
+            break;
+        }
+    }
+    if (isLinux) {
+        let _ = File.remove(pidFile.view());
+        let _ = File.remove(logFile.view());
+    }
+    if (failure is Some(why)) {
+        let isMissing = why.view().indexOf("not found").isSome() || why.view().indexOf("no such file").isSome() ||
+            why.view().indexOf("failed to find").isSome();
+        // The codes a shell gives, and Docker.
+        finishExecRun(rec.id.view(), if (isMissing) 127 else 126);
+        return Err(
+            BackendError.of(
+                BackendErrorKind.CommandFailed,
+                if (why.length > 0) why.view().trim() else "the command could not be started",
+            ),
+        );
+    }
+    return Ok();
 }
 
 /// `bytes` as the docker CLI expects a child's output: as they are from a TTY, else in a frame that says which
@@ -641,7 +820,15 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
                 async move () => {
                     await Async.blocking(move () => {
                         startExecRun(supExec.view());
-                        let spawned = spawnExecProcess(supCid.view(), supOptions, isTty, isInteractive, supCmd);
+                        let spawned = spawnExecProcess(
+                            supCid.view(),
+                            supOptions,
+                            isTty,
+                            isInteractive,
+                            supCmd,
+                            false,
+                            "",
+                        );
                         // As in runAttached, a TTY's input stays open while the command runs.
                         let code = superviseChild(spawned, isTty, isInteractive || isTty, "", borrow cOut, cIn);
                         finishExecRun(supExec.view(), code);
@@ -1326,7 +1513,8 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
     if (req.method.length == 0 || req.target.length == 0) {
         return Ok();
     }
-    if (req.upgrade && req.target.view().indexOf("/exec/").isSome() && req.target.view().indexOf("/start").isSome()) {
+    if (req.upgrade && req.target.view().indexOf("/exec/").isSome() && req.target.view().indexOf("/start").isSome() &&
+        !isDetachedStart(req.body.view())) {
         return await handleExecUpgrade(stream, req.target.view());
     }
     if (req.method.view() == "POST") {

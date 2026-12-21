@@ -1064,6 +1064,12 @@ public fn routeDockerApiBytes(
         let rec = findExec(execId) ?? {
             return HttpResponse.notFound("Exec instance not found");
         };
+        if (isDetachedStart(bodyBytes)) {
+            return match (startDetachedExec(backend, rec)) {
+                Ok(_) => HttpResponse.empty(200, "OK"),
+                Err(e) => HttpResponse.error(e),
+            };
+        }
         let inputOpt: Slice<u8>? = if (stdinBytes.length > 0) Some(stdinBytes) else null;
         let out = match (runExec(backend, rec, rec.interactive || stdinBytes.length > 0, inputOpt)) {
             Ok(o) => o,
@@ -1083,6 +1089,12 @@ public fn routeDockerApiBytes(
 
     let body = bytesToString(bodyBytes);
     return routeDockerApi(backend, method, rawTarget, body.view());
+}
+
+/// Whether the body of `POST /exec/{id}/start` asks not to wait for the command.
+public fn isDetachedStart(body: Slice<u8>) -> bool {
+    let parsed = Json.parse(body).ok() ?? { return false; };
+    return jsonBool(parsed, "Detach");
 }
 
 /// Run an exec to its end, and record how it ended.

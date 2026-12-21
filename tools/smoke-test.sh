@@ -115,6 +115,11 @@ echo "STDIN_SMOKE_OK" | docker -H "unix://$SOCK" exec -i "$C_NEW" cat | grep -q 
 docker -H "unix://$SOCK" exec "$C_NEW" /bin/sh -c "echo STDERR_SMOKE_OK >&2" 2>&1 | grep -q "STDERR_SMOKE_OK" || fail "docker exec stderr"
 EXEC_RC=0; docker -H "unix://$SOCK" exec "$C_NEW" /bin/sh -c "exit 7" >/dev/null 2>&1 || EXEC_RC=$?
 [ "$EXEC_RC" = 7 ] || fail "docker exec exit code: got $EXEC_RC, want 7"
+SECONDS=0
+docker -H "unix://$SOCK" exec -d "$C_NEW" /bin/sh -c "echo DETACHED >/tmp/detached; exec sleep 20" || fail "docker exec -d"
+[ "$SECONDS" -lt 10 ] || fail "docker exec -d waited for its command"
+docker -H "unix://$SOCK" exec "$C_NEW" cat /tmp/detached | grep -q DETACHED || fail "docker exec -d did not run its command"
+docker -H "unix://$SOCK" exec -d "$C_NEW" /no/such/command >/dev/null 2>&1 && fail "docker exec -d of a missing command"
 docker -H "unix://$SOCK" top "$C_NEW" | grep -q "sleep 60" || fail "docker top"
 docker -H "unix://$SOCK" stats --no-stream "$C_NEW" >/dev/null || fail "docker stats"
 curl -sf --max-time 3 --unix-socket "$SOCK" http://localhost/events | grep -q "$C_NEW" || fail "GET /events snapshot"
