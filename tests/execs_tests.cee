@@ -7,7 +7,7 @@ fn codeOf(id: StringView) -> i64 => match (execState(id)) {
     ExecState.Exited(code) => code,
 };
 
-fn newExec(container: StringView) -> String => createExec(container, false, false, Vector<String>.create());
+fn newExec(container: StringView) -> String => createExec(container, false, false, ExecOptions.none(), Vector<String>.create());
 
 @test
 fn anExecGoesFromCreationToExitCode() -> Result<void, TestFailure> {
@@ -28,13 +28,20 @@ fn anExecKeepsItsArguments() -> Result<void, TestFailure> {
     for (part in ["sh", "-c", "printf 'a\tb'\necho", ""]) {
         cmd.push(String.from(part)!)!;
     }
-    let id = createExec("web", true, false, cmd);
+    var options = ExecOptions.none();
+    options.user = String.from("app:web")!;
+    options.workdir = String.from("/srv")!;
+    options.env.push(String.from("A=b c")!)!;
+    let id = createExec("web", true, false, options, cmd);
     let found = findExec(id.view()) ?? { return Check.isTrue(false, "the exec is found"); };
     Check.equalText("web", found.containerId.view())?;
     Check.isTrue(found.tty && !found.interactive, "the flags are kept")?;
     Check.equalU64(4, found.cmd.length as u64)?;
     Check.equalText("printf 'a\tb'\necho", found.cmd[2].view())?;
     Check.equalText("", found.cmd[3].view())?;
+    Check.equalText("app:web", found.options.user.view())?;
+    Check.equalText("/srv", found.options.workdir.view())?;
+    Check.equalText("A=b c", found.options.env[0].view())?;
     return Check.isTrue(findExec("nothing").isNull(), "an exec nobody made is found");
 }
 

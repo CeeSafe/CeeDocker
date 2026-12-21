@@ -101,3 +101,10 @@ fn addedCommandsRunAsTheContainersUser() -> Result<void, TestFailure> {
     Check.equalText("101:0", processUserOf("{\"process\":{\"user\":{\"uid\":101,\"gid\":0}}}").view())?;
     return Check.equalText("", processUserOf("{\"process\":{\"user\":{\"uid\":0,\"gid\":0}}}").view());
 }
+
+@test
+fn addedCommandsKeepTheContainersEnvironment() -> Result<void, TestFailure> {
+    let env = processEnvOf("{\"process\":{\"env\":[\"PATH=/bin\",\"A=1\"]}}");
+    Check.equalText("PATH=/bin|A=1|", joined(env).view())?;
+    return Check.isTrue(processEnvOf("no").length == 0, "not JSON");
+}

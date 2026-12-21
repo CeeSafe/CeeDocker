@@ -150,6 +150,7 @@ public fn parseOciRuntimeListJson(rawJson: StringView, all: bool) -> Result<Vect
                     initExecutable: String.create(),
                     initArgs: Vector<String>.create(),
                     workingDir: String.create(),
+                    user: String.create(),
                     cpus: 0,
                     memoryBytes: 0,
                     platformOs: String.from("linux")!,
@@ -452,6 +453,7 @@ public struct LinuxNativeBackend {
         appendJsonKvString(mut b, "ipAddress", ipAddress, true);
         appendJsonKvString(mut b, "netns", netns, true);
         appendJsonKvString(mut b, "workdir", spec.workdir.view(), true);
+        appendJsonKvString(mut b, "user", spec.user.view(), true);
         appendJsonKvBool(mut b, "tty", spec.tty, true);
         appendJsonKvBool(mut b, "autoRemove", spec.removeAfter, true);
         appendJsonKvString(mut b, "entrypoint", spec.entrypoint.view(), true);
@@ -519,6 +521,7 @@ public struct LinuxNativeBackend {
             info.networkNames.push(net)!;
         }
         info.workingDir = jsonStr(parsed, "workdir");
+        info.user = jsonStr(parsed, "user");
         info.tty = jsonBool(parsed, "tty");
         info.initExecutable = jsonStr(parsed, "entrypoint");
         match (parsed.get("args")) {
@@ -903,9 +906,47 @@ public struct LinuxNativeBackend {
         return processUserOf(raw.view());
     }
 
+    /// The options of the runtime's `exec` for `options`. It takes users as numbers only, so names are looked up in the
+    /// container.
+    public fn execFlags(
+        borrow this,
+        id: StringView,
+        options: borrow ExecOptions,
+    ) -> Result<Vector<String>, BackendError> {
+        var user = this.execUser(id);
+        if (options.user.length > 0) {
+            let ids = imageUserIds(options.user.view(), this.paths.rootfsPath(id).view(), false)?;
+            user.clear();
+            user.add().number(ids.uid as u64).text(":").number(ids.gid as u64).done()!;
+        }
+        var flags = Vector<String>.create();
+        if (user.length > 0) {
+            flags.push(String.from("--user")!)!;
+            flags.push(user)!;
+        }
+        if (options.workdir.length > 0) {
+            flags.push(String.from("--cwd")!)!;
+            flags.push(String.from(options.workdir.view())!)!;
+        }
+        if (options.env.length > 0) {
+            // `crun exec --env` drops the container's own environment, so all of it is given.
+            let raw = readFileText(this.paths.configJsonPath(id).view()).ok() ?? String.create();
+            var env = processEnvOf(raw.view());
+            for (e in options.env.view()) {
+                setEnv(mut env, e.view());
+            }
+            for (e in env.view()) {
+                flags.push(String.from("--env")!)!;
+                flags.push(String.from(e.view())!)!;
+            }
+        }
+        return Ok(flags);
+    }
+
     public fn execContainerRaw(
         borrow this,
         id: StringView,
+        options: borrow ExecOptions,
         interactive: bool,
         cmd: borrow Vector<String>,
         input: Slice<u8>?,
@@ -913,10 +954,9 @@ public struct LinuxNativeBackend {
         // Note: crun/runc exec attaches stdin automatically without a `-i` flag.
         var args = Vector<StringView>.create();
         args.push("exec")!;
-        let user = this.execUser(id);
-        if (user.length > 0) {
-            args.push("--user")!;
-            args.push(user.view())!;
+        let flags = this.execFlags(id, options)?;
+        for (flag in flags.view()) {
+            args.push(flag.view())!;
         }
         args.push(id)!;
         for (c in cmd.view()) {
@@ -946,6 +986,7 @@ public struct LinuxNativeBackend {
         spec.name = String.from(newName)!;
         spec.detach = true;
         spec.workdir = String.from(info.workingDir.view())!;
+        spec.user = String.from(info.user.view())!;
         spec.tty = info.tty;
         spec.removeAfter = this.isAutoRemove(oldId);
         for (m in info.mounts.view()) {
@@ -1238,11 +1279,16 @@ public struct LinuxNativeBackend {
             let _ = this.mountSource(m)?;
         }
         let imageConfig = loadLinuxImageConfig(this.paths, this.imageName(spec.image.view()).view());
-        let imageUser = match (borrow imageConfig) {
-            Some(cfg) => String.from(cfg.user.view())!,
-            null => String.create(),
+        let ids = if (spec.user.length > 0) {
+            // Asked for, so not quietly replaced by root where a rootless container cannot have it.
+            imageUserIds(spec.user.view(), imgRootfs.view(), false)?
+        } else {
+            let imageUser = match (borrow imageConfig) {
+                Some(cfg) => String.from(cfg.user.view())!,
+                null => String.create(),
+            };
+            imageUserIds(imageUser.view(), imgRootfs.view(), this.rootless)?
         };
-        let ids = imageUserIds(imageUser.view(), imgRootfs.view(), this.rootless)?;
 
         // Prefer OverlayFS copy-on-write when rootful; fall back to `cp -a` for rootless or unsupported kernels.
         let usedOverlay = this.tryMountOverlay(cdir.view(), bdir.view(), imgRootfs.view(), rootfsDst.view());

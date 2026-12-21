@@ -1,0 +1,122 @@
+// Compose files: lists and maps written on one line, and what a service takes from them.
+
+fn joinedList(items: borrow Vector<String>) -> String {
+    var out = String.create();
+    for (it in items.view()) {
+        out.append(it.view())!;
+        out.append("|")!;
+    }
+    return out;
+}
+
+@test
+fn listsInBracketsAreRead() -> Result<void, TestFailure> {
+    let cf = parseComposeYaml(
+        "p",
+        ".",
+        """
+        services:
+          web:
+            image: nginx   # the server
+            ports: ["8080:80", '127.0.0.1:8443:443', 9000:90]
+            volumes: ["./a:/a:ro", data:/d]
+            environment: [A=1, "B=x, y"]
+            networks: [front, back]
+            depends_on: [db]
+            env_file: [one.env, two.env]
+            profiles: ["dev"]
+            entrypoint: ["/start", "--"]
+            command: ["sh", "-c", "echo \"a, b\" # no comment"]
+            user: "101:102"
+          db:
+            image: postgres
+        """,
+    );
+    Check.equalU64(2, cf.services.length as u64)?;
+    let web = borrow cf.services[0];
+    Check.equalText("8080:80|127.0.0.1:8443:443|9000:90|", joinedList(web.ports).view())?;
+    Check.equalText("./a:/a:ro|data:/d|", joinedList(web.volumes).view())?;
+    Check.equalText("A=1|B=x, y|", joinedList(web.env).view())?;
+    Check.equalText("front|back|", joinedList(web.networks).view())?;
+    Check.equalText("db|", joinedList(web.dependsOn).view())?;
+    Check.equalText("one.env|two.env|", joinedList(web.envFiles).view())?;
+    Check.equalText("dev|", joinedList(web.profiles).view())?;
+    Check.equalText("/start|--|", joinedList(web.entrypoint).view())?;
+    Check.equalText("sh|-c|echo \"a, b\" # no comment|", joinedList(web.command).view())?;
+    Check.equalText("101:102", web.user.view())?;
+    return Check.equalText("postgres", cf.services[1].image.view());
+}
+
+@test
+fn mapsInBracesAreRead() -> Result<void, TestFailure> {
+    let cf = parseComposeYaml(
+        "p",
+        ".",
+        """
+        services:
+          web:
+            build: { context: ./app, dockerfile: Dev.Dockerfile }
+            environment: {URL: "http://x:80/a,b", EMPTY: "", N: 1}
+            labels: { tier: front }
+            depends_on: { db: { condition: service_started }, cache: {} }
+            healthcheck: { test: ["CMD", "curl", "-f", "http://localhost/a b"], interval: 5s }
+        """,
+    );
+    let web = borrow cf.services[0];
+    Check.equalText("./app", web.buildContext.view())?;
+    Check.equalText("Dev.Dockerfile", web.buildDockerfile.view())?;
+    Check.equalText("URL=http://x:80/a,b|EMPTY=|N=1|", joinedList(web.env).view())?;
+    Check.equalText("front", web.labels[0].value.view())?;
+    Check.equalText("db|cache|", joinedList(web.dependsOn).view())?;
+    return Check.equalText("'curl' '-f' 'http://localhost/a b'", web.healthcheckCmd.view());
+}
+
+@test
+fn bracketsMayGoOverSeveralLines() -> Result<void, TestFailure> {
+    let cf = parseComposeYaml(
+        "p",
+        ".",
+        """
+        services:
+          web:
+            ports: [
+              "8080:80",   # plain
+              "8443:443",
+            ]
+            image: nginx
+            entrypoint:
+              - /start
+              - --fast
+            healthcheck:
+              test: ["CMD-SHELL", "a || exit 1"]
+        """,
+    );
+    let web = borrow cf.services[0];
+    Check.equalText("8080:80|8443:443|", joinedList(web.ports).view())?;
+    Check.equalText("nginx", web.image.view())?;
+    Check.equalText("/start|--fast|", joinedList(web.entrypoint).view())?;
+    return Check.equalText("a || exit 1", web.healthcheckCmd.view());
+}
+
+fn port(raw: StringView) -> String {
+    var out = String.create();
+    match (parsePortSpec(raw)) {
+        Some(p) => {
+            out.add().text(p.hostIp.view()).text("|").number(p.hostPort as u64).text("|").number(
+                p.containerPort as u64,
+            ).text("|").text(p.protocol.view()).done()!;
+        }
+        null => { out.append("none")!; }
+    }
+    return out;
+}
+
+@test
+fn portsMayNameAnAddress() -> Result<void, TestFailure> {
+    Check.equalText("|8080|80|tcp", port("8080:80").view())?;
+    Check.equalText("|53|53|udp", port("53:53/udp").view())?;
+    Check.equalText("127.0.0.1|8080|80|tcp", port("127.0.0.1:8080:80").view())?;
+    Check.equalText("[::1]|8080|80|tcp", port("[::1]:8080:80").view())?;
+    Check.equalText("none", port("80").view())?;
+    return Check.equalText("none", port("target: 80").view());
+}

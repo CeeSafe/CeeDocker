@@ -56,6 +56,20 @@ public struct AppleContainerBackend {
         return Ok(stdout);
     }
 
+    /// `execChecked` for a command that ends a container. `container 1.8.0` fails the first one after an `exec` that could
+    /// not start, over the process that never was, and does the second.
+    fn endChecked(borrow this, args: borrow Vector<StringView>) -> Result<String, BackendError> {
+        match (this.execChecked(args)) {
+            Ok(out) => { return Ok(out); }
+            Err(e) => {
+                if (e.message.view().indexOf("failed to delete process").isNull()) {
+                    return Err(e);
+                }
+            }
+        }
+        return this.execChecked(args);
+    }
+
     /// What `container --version` says, or nothing.
     fn version(borrow this) -> String {
         var args = Vector<StringView>.create();
@@ -94,6 +108,10 @@ public struct AppleContainerBackend {
         if (spec.workdir.length > 0) {
             args.push(String.from("--workdir")!)!;
             args.push(String.from(spec.workdir.view())!)!;
+        }
+        if (spec.user.length > 0) {
+            args.push(String.from("--user")!)!;
+            args.push(String.from(spec.user.view())!)!;
         }
         if (spec.entrypoint.length > 0) {
             args.push(String.from("--entrypoint")!)!;
@@ -166,9 +184,28 @@ public struct AppleContainerBackend {
         return args;
     }
 
+    /// The options of `container exec` for `options`.
+    public fn execFlags(borrow this, options: borrow ExecOptions) -> Vector<String> {
+        var flags = Vector<String>.create();
+        if (options.user.length > 0) {
+            flags.push(String.from("--user")!)!;
+            flags.push(String.from(options.user.view())!)!;
+        }
+        if (options.workdir.length > 0) {
+            flags.push(String.from("--workdir")!)!;
+            flags.push(String.from(options.workdir.view())!)!;
+        }
+        for (e in options.env.view()) {
+            flags.push(String.from("--env")!)!;
+            flags.push(String.from(e.view())!)!;
+        }
+        return flags;
+    }
+
     public fn execContainerRaw(
         borrow this,
         id: StringView,
+        options: borrow ExecOptions,
         interactive: bool,
         cmd: borrow Vector<String>,
         input: Slice<u8>?,
@@ -177,6 +214,10 @@ public struct AppleContainerBackend {
         args.push("exec")!;
         if (interactive) {
             args.push("-i")!;
+        }
+        let flags = this.execFlags(options);
+        for (flag in flags.view()) {
+            args.push(flag.view())!;
         }
         args.push(id)!;
         for (c in cmd.view()) {
@@ -206,6 +247,7 @@ public struct AppleContainerBackend {
         spec.name = String.from(newName)!;
         spec.detach = true;
         spec.workdir = String.from(info.workingDir.view())!;
+        spec.user = String.from(info.user.view())!;
         spec.tty = info.tty;
         spec.cpus = info.cpus;
         spec.memoryBytes = info.memoryBytes;
@@ -633,7 +675,7 @@ impl RuntimeBackend for AppleContainerBackend {
         var args = Vector<StringView>.create();
         args.push("stop")!;
         args.push(id)!;
-        let _ = this.execChecked(args)?;
+        let _ = this.endChecked(args)?;
         return Ok();
     }
 
@@ -656,7 +698,7 @@ impl RuntimeBackend for AppleContainerBackend {
             args.push("--force")!;
         }
         args.push(id)!;
-        let _ = this.execChecked(args)?;
+        let _ = this.endChecked(args)?;
         removeContainerCreated(id);
         return Ok();
     }
@@ -805,6 +847,19 @@ fn liveStatus(obj: borrow JsonValue) -> borrow JsonValue {
     }
 }
 
+/// The user in a container's `initProcess`: numbers, or the text it was given.
+fn parseProcessUser(process: borrow JsonValue) -> String {
+    let user = process.get("user") ?? { return String.create(); };
+    match (user.get("raw")) {
+        Some(raw) => { return jsonStr(raw, "userString"); }
+        null => {}
+    }
+    let id = user.get("id") ?? { return String.create(); };
+    var out = String.create();
+    out.add().number(jsonU64(id, "uid")).text(":").number(jsonU64(id, "gid")).done()!;
+    return out;
+}
+
 public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
     var info = ContainerInfo {
         id: String.create(),
@@ -816,6 +871,7 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
         initExecutable: String.create(),
         initArgs: Vector<String>.create(),
         workingDir: String.create(),
+        user: String.create(),
         cpus: 0,
         memoryBytes: 0,
         platformOs: String.create(),
@@ -918,6 +974,7 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
                     }
                     info.command = cmd;
                     info.workingDir = jsonStr(proc, "workingDirectory");
+                    info.user = parseProcessUser(proc);
                     info.tty = jsonBool(proc, "terminal");
                     match (proc.get("environment")) {
                         Some(envVal) => {

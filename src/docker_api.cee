@@ -316,6 +316,7 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo) {
     appendJsonKvString(mut out, "Hostname", if (c.hostname.length > 0) c.hostname.view() else c.id.view(), false);
     appendJsonKvString(mut out, "Image", c.image.view(), true);
     appendJsonKvString(mut out, "WorkingDir", c.workingDir.view(), true);
+    appendJsonKvString(mut out, "User", c.user.view(), true);
     appendJsonKvBool(mut out, "Tty", c.tty, true);
     out.append(",\"Env\":[")!;
     for (i in 0..c.env.length) {
@@ -374,6 +375,7 @@ fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, Str
     var spec = CreateSpec.empty(image.view());
     spec.name = String.from(name)!;
     spec.workdir = jsonStr(parsed, "WorkingDir");
+    spec.user = jsonStr(parsed, "User");
     spec.tty = jsonBool(parsed, "Tty");
     spec.interactive = jsonBool(parsed, "OpenStdin");
     spec.detach = true;
@@ -790,7 +792,7 @@ fn handleArchiveGet(
     statCmd.push(statScript)!;
     statCmd.push(String.from("_")!)!;
     statCmd.push(String.from(cleanTarget)!)!;
-    let statOut = match (backend.execContainerRaw(id, false, statCmd, null)) {
+    let statOut = match (backend.execContainerRaw(id, ExecOptions.root(), false, statCmd, null)) {
         Ok(o) => o,
         Err(e) => { return HttpResponse.error(e); }
     };
@@ -813,7 +815,7 @@ fn handleArchiveGet(
     tarCmd.push(String.from("-C")!)!;
     tarCmd.push(String.from(parent)!)!;
     tarCmd.push(String.from(base)!)!;
-    let tarOut = match (backend.execContainerRaw(id, false, tarCmd, null)) {
+    let tarOut = match (backend.execContainerRaw(id, ExecOptions.root(), false, tarCmd, null)) {
         Ok(o) => o,
         Err(e) => { return HttpResponse.error(e); }
     };
@@ -840,7 +842,7 @@ fn handleArchivePut(
     tarCmd.push(String.from("-")!)!;
     tarCmd.push(String.from("-C")!)!;
     tarCmd.push(String.from(dest)!)!;
-    let res = match (backend.execContainerRaw(id, true, tarCmd, Some(tarBytes))) {
+    let res = match (backend.execContainerRaw(id, ExecOptions.root(), true, tarCmd, Some(tarBytes))) {
         Ok(o) => o,
         Err(e) => { return HttpResponse.error(e); }
     };
@@ -1091,7 +1093,7 @@ fn runExec(
     input: Slice<u8>?,
 ) -> Result<ProcessOutput, BackendError> {
     startExecRun(rec.id.view());
-    match (backend.execContainerRaw(rec.containerId.view(), interactive, rec.cmd, input)) {
+    match (backend.execContainerRaw(rec.containerId.view(), rec.options, interactive, rec.cmd, input)) {
         Ok(out) => {
             finishExecRun(rec.id.view(), out.status as i64);
             return Ok(out);
@@ -1390,7 +1392,15 @@ public fn routeDockerApi(
             }
             let tty = jsonBool(parsed, "Tty");
             let interactive = jsonBool(parsed, "AttachStdin");
-            let execId = createExec(id.view(), tty, interactive, cmd);
+            var options = ExecOptions.none();
+            options.user = jsonStr(parsed, "User");
+            options.workdir = jsonStr(parsed, "WorkingDir");
+            options.env = jsonStrList(parsed, "Env");
+            match (backend.execFlags(id.view(), options)) {
+                Ok(_) => {}
+                Err(e) => { return HttpResponse.error(e); }
+            }
+            let execId = createExec(id.view(), tty, interactive, options, cmd);
             var b = String.create();
             b.append("{")!;
             appendJsonKvString(mut b, "Id", execId.view(), false);

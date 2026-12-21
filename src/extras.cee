@@ -762,7 +762,7 @@ fn startK8sContainer(backend: borrow ActiveBackend, apiPort: u16) -> i32 {
     catCmd.push(String.from("/etc/rancher/k3s/k3s.yaml")!)!;
     var tries: usize = 0;
     while (tries < 60) {
-        match (backend.execContainerRaw(K8S_CONTAINER_NAME, false, catCmd, null)) {
+        match (backend.execContainerRaw(K8S_CONTAINER_NAME, ExecOptions.none(), false, catCmd, null)) {
             Ok(o) => {
                 if (o.status == 0 && o.stdout.length > 0) {
                     var kc = bytesToString(o.stdout.view());

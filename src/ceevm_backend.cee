@@ -123,6 +123,7 @@ public struct CeeVmBackend {
             initExecutable: String.from("ceevm")!,
             initArgs: Vector<String>.create(),
             workingDir: String.create(),
+            user: String.create(),
             cpus: 0,
             memoryBytes: 0,
             platformOs: String.from(os)!,

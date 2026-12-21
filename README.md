@@ -199,12 +199,12 @@ Convert to PNG on macOS with `sips -s format png containers.ppm --out containers
 |---|---|
 | `ceedocker ps [-a\|--all]` | List running (or all) containers |
 | `ceedocker inspect ID` | Inspect a container (raw JSON) |
-| `ceedocker run [-d] [--rm] [--name N] [-p H:C] [-v S:D] [-e K=V] [--network NET] [--platform P] [-m MEM] IMAGE [CMD...]` | Create and run a container |
-| `ceedocker start\|stop\|kill\|rm [-f] ID` | Manage container lifecycle |
+| `ceedocker run [-d] [--rm] [--name N] [-p H:C] [-v S:D] [-e K=V] [-u USER] [-w DIR] [--entrypoint PROG] [--network NET] [--platform P] [-m MEM] IMAGE [CMD...]` | Create and run a container |
+| `ceedocker start\|stop\|kill\|rm [-f] ID...` | Manage container lifecycle |
 | `ceedocker logs [-n N] ID` | Fetch container logs |
-| `ceedocker exec [-i] [-t] [-it] ID CMD...` | Run commands or an interactive shell inside a running container |
+| `ceedocker exec [-i] [-t] [-it] [-u USER] [-w DIR] [-e K=V] ID CMD...` | Run commands or an interactive shell inside a running container |
 | `ceedocker build [OPTIONS] [CONTEXT]` | Build an image from a Dockerfile (BuildKit on macOS; pure-CeeSafe multi-stage builder on `linux-native`) |
-| `ceedocker images` / `pull IMAGE` / `rmi IMAGE` | List, pull, and remove OCI images |
+| `ceedocker images` / `pull IMAGE` / `rmi IMAGE...` | List, pull, and remove OCI images |
 | `ceedocker tag SRC DST` / `push IMAGE` / `save -o OUT.tar IMAGE` / `load -i IN.tar [-t TAG]` | Tag, push (Apple `container` on macOS, `skopeo` on `linux-native`), save, and load OCI tar archives |
 | `ceedocker rename OLD NEW` | Rename a stopped container (`linux-native` CLI and Docker Engine API on both platforms) |
 | `ceedocker networks` / `network create\|rm NAME` | Manage container networks |
@@ -225,6 +225,8 @@ ceedocker compose [-f compose.yml] logs
 ceedocker compose [-f compose.yml] down
 ```
 
+Lists and maps may also be written in brackets (`ports: ["8080:80"]`, `environment: {A: 1}`), on one line or several.
+
 Supported keys:
 - `services.<name>.image`
 - `services.<name>.build` (string context or `{ context, dockerfile }`; automatically passes `-f <context>/Dockerfile` so builds work from any CWD)
@@ -232,9 +234,10 @@ Supported keys:
 - `services.<name>.platform` (e.g. `linux/amd64` under Rosetta on Apple Silicon, `linux/arm64`)
 - `services.<name>.mem_limit` and `deploy.resources.limits.memory` (e.g. `2g`, `4G`, `2048m`, `4096MiB`)
 - `services.<name>.entrypoint` and `command` (string or list)
-- `services.<name>.user` and `restart` (parsed and tagged as `com.ceedocker.user` / `com.ceedocker.restart` labels)
+- `services.<name>.user` (a name or number, with `:group` or not)
+- `services.<name>.restart` (kept as the `com.ceedocker.restart` label)
 - `services.<name>.working_dir`
-- `services.<name>.ports` (`"HOST:CONTAINER[/proto]"`)
+- `services.<name>.ports` (`"[HOSTIP:]HOST:CONTAINER[/proto]"`; any other form is not published, and `up` says so)
 - `services.<name>.volumes` (relative `./` and `../` bind mounts resolve against the compose file directory)
 - `services.<name>.environment` (map or list) and `env_file` (string or list)
 - `services.<name>.labels` (map or list)
@@ -334,7 +337,7 @@ Auto-defaults on Linux when `CEEDOCKER_BACKEND` is unset (override with `CEEDOCK
 | `GET/HEAD /_ping`, `GET /version`, `GET /info` | Supported | Negotiates API `1.45`; `_ping` answers for the daemon itself and does not check that the engine runs |
 | `GET /containers/json` | Supported | Supports `?all=1` and `?filters=` (both array & v1.45+ object formats: `id`, `name`, `status`, `label`), persisted `Created` timestamps |
 | `GET /containers/{id}/json` | Supported | Full inspect view |
-| `POST /containers/create` | Supported | Honors `?name=`, `?platform=`, `Image`, `Cmd`, `Entrypoint`, `Env`, `WorkingDir`, `Labels`, `Tty`, `OpenStdin`, `HostConfig.{Binds,PortBindings,AutoRemove,Memory,NanoCpus,NetworkMode,RestartPolicy}` |
+| `POST /containers/create` | Supported | Honors `?name=`, `?platform=`, `Image`, `Cmd`, `Entrypoint`, `Env`, `User`, `WorkingDir`, `Labels`, `Tty`, `OpenStdin`, `HostConfig.{Binds,PortBindings,AutoRemove,Memory,NanoCpus,NetworkMode,RestartPolicy}` |
 | `POST /containers/{id}/start\|stop\|restart\|kill`, `DELETE /containers/{id}` | Supported | Lifecycle operations |
 | `POST /containers/{id}/rename` | Supported | Recreates stopped containers preserving exact `initExecutable`/`initArgs`, mounts, ports, env, labels, platform, resources, and `Created` timestamp |
 | `GET /containers/{id}/logs` | Supported | Raw bytes for TTY containers; 8-byte multiplexed frames for non-TTY |
@@ -416,6 +419,7 @@ It verifies:
 - **Large input with `-i` on macOS:** Apple `container 0.5.0` hangs when a container writes output while it is still being sent a lot of input: `run -i` or `exec -i` of `cat` with 1 MB does it, with Apple's own CLI too. `1.8.0` does not hang.
 - **Starting again at once on macOS:** Apple `container 0.5.0` can fail to start a container within a moment of its exit ("got: shuttingDown") and then deletes it. `1.8.0` starts it.
 - **Large uploads:** images (`docker load`) and build contexts go to a file in `/tmp` as they arrive, at any size. `docker cp` into a container is kept in memory, up to 256 MB, and refused above that.
+- **`--rm` on macOS:** Apple `container` leaves a `--rm` container behind when it cannot start, such as for a command or user the image does not have. Remove it with `docker rm`.
 - **Rename on running containers:** `docker rename` / `ceedocker rename` requires stopping the container first on both `apple-container` and `linux-native` (recreates from the container spec while preserving the original `Created` timestamp).
 - **Created timestamps:** persisted locally in `~/.ceedocker/meta.db` because Apple `container 0.5.0` JSON does not include a creation timestamp; pre-existing containers created outside CeeDocker report `0`.
 - **Events & Apple `stats`:** `GET /events` polls backend state every 500ms in streaming mode (`?stream=1`/`?until=`). `GET /containers/{id}/stats` returns live cgroup v2 metrics on `linux-native`, and minimal zeroed metrics on macOS until Apple `container` exposes per-VM live stats.
