@@ -332,3 +332,24 @@ fn aContainerMadeWithInputIsKnownByItsLabel() -> Result<void, TestFailure> {
     let plain = Json.parse(CONTAINER_1X.bytes())!;
     return Check.isFalse(parseContainerObject(borrow plain).openStdin, "not marked");
 }
+
+@test
+fn aContainerMadeToBeRemovedIsKnownByItsLabel() -> Result<void, TestFailure> {
+    let marked = Json.parse(
+        "{\"configuration\":{\"id\":\"x\",\"labels\":{\"com.ceedocker.auto-remove\":\"true\",\"k\":\"v\"}}}".bytes(),
+    )!;
+    let info = parseContainerObject(borrow marked);
+    Check.isTrue(info.autoRemove, "marked")?;
+    Check.equalU64(1, info.labels.length as u64)?;
+    let plain = Json.parse(CONTAINER_1X.bytes())!;
+    return Check.isFalse(parseContainerObject(borrow plain).autoRemove, "not marked");
+}
+
+@test
+fn runTakesItsShortOptionsTogether() -> Result<void, TestFailure> {
+    Check.isTrue(isRunFlagGroup("-dit"), "-dit")?;
+    Check.isTrue(isRunFlagGroup("-td"), "-td")?;
+    Check.isFalse(isRunFlagGroup("-d"), "one alone has its own branch")?;
+    Check.isFalse(isRunFlagGroup("-dp"), "-p takes a value")?;
+    return Check.isFalse(isRunFlagGroup("--it"), "a long option");
+}

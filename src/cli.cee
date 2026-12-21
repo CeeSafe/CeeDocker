@@ -851,6 +851,19 @@ fn parseLabelSpec(raw: StringView) -> LabelEntry? {
     }
 }
 
+/// Whether `arg` is several of `run`'s one-letter options that take no value, as `-dit`.
+fn isRunFlagGroup(arg: StringView) -> bool {
+    if (arg.length < 3 || arg[0] != '-') {
+        return false;
+    }
+    for (letter in arg[1..].bytes()) {
+        if (letter != 'd' && letter != 'i' && letter != 't') {
+            return false;
+        }
+    }
+    return true;
+}
+
 fn cmdOciSpec() -> i32 {
     let n = Process.argumentCount();
     var i: usize = 2;
@@ -939,9 +952,16 @@ fn parseCreateSpecFromCli(startIdx: usize) -> CreateSpec? {
         } else if (!imageFound && a == "-t") {
             spec.tty = true;
             i += 1;
-        } else if (!imageFound && (a == "-it" || a == "-ti")) {
-            spec.interactive = true;
-            spec.tty = true;
+        } else if (!imageFound && isRunFlagGroup(a)) {
+            for (letter in a[1..].bytes()) {
+                if (letter == 'd') {
+                    spec.detach = true;
+                } else if (letter == 'i') {
+                    spec.interactive = true;
+                } else {
+                    spec.tty = true;
+                }
+            }
             i += 1;
         } else if (!imageFound && a == "--name" && i + 1 < n) {
             spec.name = String.from(Process.argument(i + 1) ?? "")!;
@@ -1222,6 +1242,11 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             }
         }
         return code;
+    }
+    if (command == "linux-tty-run") {
+        // Not for users: `startWithTerminal` starts it, to hold a detached container's terminal.
+        let id = Process.argument(2) ?? { return 1; };
+        return backend.runWithTerminal(id, Process.argument(3) ?? "", Process.argument(4) ?? "");
     }
     if (command == "stop") {
         let names = namesFromCli(2, false) ?? { return 1; };

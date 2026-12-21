@@ -295,7 +295,7 @@ fn stripCidr(ip: StringView) -> StringView => match (ip.indexOf("/")) {
     null => ip,
 };
 
-fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo) {
+fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, exitCode: u64) {
     out.append("{")!;
     appendJsonKvString(mut out, "Id", c.id.view(), false);
     var slashName = String.create();
@@ -310,7 +310,7 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo) {
     appendJsonKvBool(mut out, "Paused", false, true);
     appendJsonKvBool(mut out, "Restarting", false, true);
     appendJsonKvBool(mut out, "Dead", false, true);
-    appendJsonKvU64(mut out, "ExitCode", 0, true);
+    appendJsonKvU64(mut out, "ExitCode", exitCode, true);
     out.append("}")!;
     out.append(",\"Config\":{")!;
     appendJsonKvString(mut out, "Hostname", if (c.hostname.length > 0) c.hostname.view() else c.id.view(), false);
@@ -1305,7 +1305,19 @@ public fn routeDockerApi(
                 Err(e) => { return HttpResponse.error(e); }
             };
             var b = String.create();
-            appendContainerInspectJson(mut b, info);
+            // Known for a run that a client was attached to, and for a container with a terminal on linux-native.
+            var exitCode: i64 = 0;
+            if (!info.isRunning()) {
+                match (attachedState(id.view())) {
+                    AttachedState.Exited(code) => { exitCode = code; }
+                    _ => {
+                        if (backend.isLinuxNative()) {
+                            exitCode = backend.linux.recordedExitCode(id.view()) ?? 0;
+                        }
+                    }
+                }
+            }
+            appendContainerInspectJson(mut b, info, truncate<u64>(exitCode));
             return HttpResponse.json(200, "OK", b);
         }
         if (sub == "/start" && method == "POST") {
@@ -1489,6 +1501,13 @@ public fn routeDockerApi(
                 parseU32(queryParam(query, "w").view()),
                 backend.isLinuxNative(),
             );
+            if (backend.isLinuxNative()) {
+                backend.linux.resizeDetachedTerminal(
+                    id.view(),
+                    parseU32(queryParam(query, "h").view()),
+                    parseU32(queryParam(query, "w").view()),
+                );
+            }
             return HttpResponse.empty(200, "OK");
         }
         if (sub == "/attach" && method == "POST") {

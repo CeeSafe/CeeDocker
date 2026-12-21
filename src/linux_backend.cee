@@ -751,6 +751,142 @@ public struct LinuxNativeBackend {
         }
     }
 
+    /// Where what is typed for the terminal of a detached container goes: a FIFO in its directory.
+    public fn inputPath(borrow this, id: StringView) -> String =>
+        joinPath(this.paths.containerDir(id).view(), "stdin");
+
+    /// Where the terminal of a detached container says which one it is.
+    fn terminalNotePath(borrow this, id: StringView) -> String => joinPath(this.paths.containerDir(id).view(), "tty");
+
+    /// Whether container `id` was made with a terminal (`-t`).
+    fn hasTerminal(borrow this, id: StringView) -> bool {
+        let meta = readFileText(this.paths.metaJsonPath(id).view()).ok() ?? { return false; };
+        let parsed = Json.parse(meta.view().bytes()).ok() ?? { return false; };
+        return jsonBool(parsed, "tty");
+    }
+
+    /// Start container `id`, which has a terminal, with no client attached. A terminal needs a process that holds it
+    /// for as long as the container runs, which the runtime's `start` has not: a copy of this program does, apart
+    /// from this one (`runWithTerminal`).
+    fn startWithTerminal(borrow this, id: StringView) -> Result<void, BackendError> {
+        let _ = this.prepareAttachedRun(id, true)?;
+        let exe = match (Process.executable()) {
+            Ok(p) => p,
+            Err(e) => {
+                this.finishAttachedRun(id, 125);
+                return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+            }
+        };
+        let (rows, cols) = terminalSize(id);
+        var height = String.create();
+        var width = String.create();
+        if (rows > 0) {
+            height.add().number(rows as u64).done()!;
+            width.add().number(cols as u64).done()!;
+        }
+        let input = this.inputPath(id);
+        var args = Vector<StringView>.create();
+        args.push("-c")!;
+        args.push(
+            "[ -p \"$2\" ] || mkfifo \"$2\" || exit 1; setsid \"$0\" linux-tty-run \"$1\" \"$3\" \"$4\" </dev/null >/dev/null 2>&1 &",
+        )!;
+        args.push(exe.view())!;
+        args.push(id)!;
+        args.push(input.view())!;
+        args.push(height.view())!;
+        args.push(width.view())!;
+        match (Process.capture("sh", args, null)) {
+            Ok(o) => {
+                if (o.status != 0) {
+                    this.finishAttachedRun(id, 125);
+                    return Err(
+                        BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view().trim()),
+                    );
+                }
+            }
+            Err(e) => {
+                this.finishAttachedRun(id, 125);
+                return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+            }
+        }
+        // As the runtime's `start`, return once it runs, or say why it does not.
+        for (_ in 0..500) {
+            if (this.containerPid(id) > 0) {
+                return Ok();
+            }
+            if (fileExists(this.paths.exitCodePath(id).view()) || !fileExists(this.paths.metaJsonPath(id).view())) {
+                let log = readFileText(this.paths.logPath(id).view()).ok() ?? String.create();
+                let said = log.view().trim();
+                // It may have run and ended already.
+                if ((this.recordedExitCode(id) ?? 0) == 0 || said.length == 0) {
+                    return Ok();
+                }
+                return Err(BackendError.of(BackendErrorKind.CommandFailed, said));
+            }
+            Thread.sleep(20);
+        }
+        return Err(BackendError.of(BackendErrorKind.CommandFailed, "the container did not start within 10 seconds"));
+    }
+
+    /// Run container `id`, readied by `startWithTerminal`, on a terminal of its own until it ends: what it writes goes
+    /// to its log, and it reads what is written to `inputPath`. Returns its exit code.
+    public fn runWithTerminal(borrow this, id: StringView, rows: StringView, cols: StringView) -> i32 {
+        let bundle = this.paths.bundleDir(id);
+        let input = this.inputPath(id);
+        let log = this.paths.logPath(id);
+        let note = this.terminalNotePath(id);
+        var inner = String.from(TERMINAL_PRELUDE)!;
+        inner.append("exec \"$CEEDOCKER_RUN_RUNTIME\" run --bundle \"$CEEDOCKER_RUN_BUNDLE\" \"$CEEDOCKER_RUN_ID\"")!;
+        var opts = ChildOptions.inherit();
+        opts.setEnvironment("SHELL", "/bin/sh")!;
+        opts.setEnvironment("CEEDOCKER_RUN_RUNTIME", this.runtimePath.view())!;
+        opts.setEnvironment("CEEDOCKER_RUN_BUNDLE", bundle.view())!;
+        opts.setEnvironment("CEEDOCKER_RUN_ID", id)!;
+        opts.setEnvironment("CEEDOCKER_RUN_SCRIPT", inner.view())!;
+        opts.setEnvironment("CEEDOCKER_TTY_FILE", note.view())!;
+        opts.setEnvironment("CEEDOCKER_TTY_ROWS", rows)!;
+        opts.setEnvironment("CEEDOCKER_TTY_COLS", cols)!;
+        var args = Vector<StringView>.create();
+        args.push("-c")!;
+        // script(1) makes the terminal, and types a ^D when its input ends: opened for reading and writing, the FIFO's
+        // never does.
+        args.push("exec script -qec \"$CEEDOCKER_RUN_SCRIPT\" /dev/null <>\"$1\" >>\"$2\" 2>&1")!;
+        args.push("_")!;
+        args.push(input.view())!;
+        args.push(log.view())!;
+        let code: i32 = match (Process.runWith("sh", args, opts)) {
+            Ok(c) => c,
+            Err(_) => 127,
+        };
+        let _ = File.remove(note.view());
+        let _ = File.remove(input.view());
+        this.finishAttachedRun(id, code as i64);
+        return code;
+    }
+
+    /// Give the terminal of container `id` a new size, if `startWithTerminal` made it.
+    public fn resizeDetachedTerminal(borrow this, id: StringView, rows: u32, cols: u32) {
+        let text = readFileText(this.terminalNotePath(id).view()).ok() ?? { return; };
+        let line = text.view().trim();
+        let space = line.indexOf(" ") ?? { return; };
+        let device = line[..space];
+        if (rows == 0 || cols == 0 || !device.startsWith("/dev/")) {
+            return;
+        }
+        var height = String.create();
+        height.add().number(rows as u64).done()!;
+        var width = String.create();
+        width.add().number(cols as u64).done()!;
+        var args = Vector<StringView>.create();
+        args.push("-F")!;
+        args.push(device)!;
+        args.push("rows")!;
+        args.push(height.view())!;
+        args.push("cols")!;
+        args.push(width.view())!;
+        let _ = Process.capture("stty", args, null);
+    }
+
     /// Let go of the network namespace `prepareAttachedRun` held for container `id`.
     fn releaseNetns(borrow this, id: StringView) {
         let held = this.paths.netnsPath(id);
@@ -849,7 +985,7 @@ public struct LinuxNativeBackend {
         let _ = File.remove(flag.view());
     }
 
-    fn containerPid(borrow this, id: StringView) -> u64 {
+    public fn containerPid(borrow this, id: StringView) -> u64 {
         var args = Vector<StringView>.create();
         args.push("state")!;
         args.push(id)!;
@@ -1774,6 +1910,9 @@ impl RuntimeBackend for LinuxNativeBackend {
     }
 
     fn startContainer(borrow this, id: StringView) -> Result<void, BackendError> {
+        if (this.hasTerminal(id)) {
+            return this.startWithTerminal(id);
+        }
         var args = Vector<StringView>.create();
         args.push("start")!;
         args.push(id)!;
