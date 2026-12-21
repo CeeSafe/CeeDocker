@@ -1,0 +1,19 @@
+// Names that become directories, and the text helper that edits an OCI configuration.
+
+@test
+fn resourceNamesStayInsideTheirDirectory() -> Result<void, TestFailure> {
+    for (name in ["web", "my-vol_1.2", "0a", "A"]) {
+        Check.isTrue(isResourceName(name), name)?;
+    }
+    for (name in ["", ".", "..", "../x", "a/b", "/abs", "-rf", "_x", ".hidden", "a b", "a\nb"]) {
+        Check.isFalse(isResourceName(name), name)?;
+    }
+    return Ok();
+}
+
+@test
+fn replaceFirstTouchesOnlyTheFirst() -> Result<void, TestFailure> {
+    Check.equalText("xb ab", replaceFirst("ab ab", "a", "x").view())?;
+    Check.equalText("ab", replaceFirst("ab", "c", "x").view())?;
+    return Check.equalText("a", replaceFirst("ab", "b", "").view());
+}

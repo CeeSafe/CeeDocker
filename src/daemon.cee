@@ -265,14 +265,19 @@ fn spawnExecProcess(
     return Process.spawn(backend.binaryPath(), args, opts);
 }
 
-fn pipeReaderWorker(output: ChildOutput, tx: Channel<Vector<u8>>) {
+/// Send what a child writes to `tx`, and add it to the file `logPath` too unless that is empty.
+fn pipeReaderWorker(output: ChildOutput, tx: Channel<Vector<u8>>, logPath: String) {
     var r = output;
+    var log: File? = if (logPath.length > 0) File.openAppend(logPath.view()).ok() else null;
     var buf = [0u8; 4096];
     loop {
         match (r.read(mut buf[..])) {
             Ok(n) => {
                 if (n == 0) {
                     break;
+                }
+                if (borrow mut log is Some(file)) {
+                    let _ = file.write(buf[..n]);
                 }
                 var chunk = Vector<u8>.create();
                 let _ = chunk.extend(buf[..n]);
@@ -305,6 +310,76 @@ fn pipeWriterWorker(input: ChildInput, rx: Channel<Vector<u8>>) {
     // Dropping w closes the child's stdin pipe (EOF).
 }
 
+/// Start container `containerId`, which `prepareAttachedRun` has readied, with its stdio on pipes.
+fn spawnLinuxAttachedRun(
+    backend: borrow LinuxNativeBackend,
+    containerId: StringView,
+    isTty: bool,
+) -> Result<ChildProcess, IoError> {
+    let bundle = backend.paths.bundleDir(containerId);
+    var args = Vector<StringView>.create();
+    var opts = ChildOptions.inherit();
+    opts.input = ChildStream.Piped;
+    opts.output = ChildStream.Piped;
+    opts.error = ChildStream.Piped;
+    if (isTty) {
+        // script(1) makes the terminal. It takes one command line for $SHELL, so the values go by the environment.
+        opts.setEnvironment("SHELL", "/bin/sh")!;
+        opts.setEnvironment("CEEDOCKER_RUN_RUNTIME", backend.runtimePath.view())!;
+        opts.setEnvironment("CEEDOCKER_RUN_BUNDLE", bundle.view())!;
+        opts.setEnvironment("CEEDOCKER_RUN_ID", containerId)!;
+        args.push("-qec")!;
+        args.push("exec \"$CEEDOCKER_RUN_RUNTIME\" run --bundle \"$CEEDOCKER_RUN_BUNDLE\" \"$CEEDOCKER_RUN_ID\"")!;
+        args.push("/dev/null")!;
+        return Process.spawn("script", args, opts);
+    }
+    args.push("run")!;
+    args.push("--bundle")!;
+    args.push(bundle.view())!;
+    args.push(containerId)!;
+    return Process.spawn(backend.runtimePath.view(), args, opts);
+}
+
+/// Start container `id` for the client of the attached run `token`, and see it to its end.
+fn runAttached(
+    token: u64,
+    id: StringView,
+    isTty: bool,
+    isInteractive: bool,
+    stdoutCh: Channel<Vector<u8>>,
+    stderrCh: Channel<Vector<u8>>,
+    stdinCh: Channel<Vector<u8>>,
+) {
+    let backend = ActiveBackend.configured();
+    // script(1) types a ^D when its input ends, so a TTY's stays open while the container runs.
+    let holdInput = isInteractive || isTty;
+    if (!backend.isLinuxNative()) {
+        let spawned = spawnAttachedStart(id, isTty, isInteractive);
+        finishAttachedRun(token, superviseChild(spawned, holdInput, "", stdoutCh, stderrCh, stdinCh));
+        return;
+    }
+    match (backend.linux.prepareAttachedRun(id, isTty)) {
+        Ok(_) => {}
+        Err(e) => {
+            var chunk = Vector<u8>.create();
+            let _ = chunk.extend(e.message.view().bytes());
+            let _ = chunk.extend("\n".bytes());
+            let _ = stderrCh.send(chunk);
+            stdoutCh.close();
+            stderrCh.close();
+            stdinCh.close();
+            backend.linux.finishAttachedRun(id, 125);
+            finishAttachedRun(token, 125);
+            return;
+        }
+    }
+    let spawned = spawnLinuxAttachedRun(borrow backend.linux, id, isTty);
+    let logPath = backend.linux.paths.logPath(id);
+    let code = superviseChild(spawned, holdInput, logPath.view(), stdoutCh, stderrCh, stdinCh);
+    backend.linux.finishAttachedRun(id, code);
+    finishAttachedRun(token, code);
+}
+
 /// Start container `containerId` with its stdio on pipes, by Apple's `container start --attach`.
 fn spawnAttachedStart(containerId: StringView, isTty: bool, isInteractive: bool) -> Result<ChildProcess, IoError> {
     let backend = ActiveBackend.configured();
@@ -331,10 +406,12 @@ fn spawnAttachedStart(containerId: StringView, isTty: bool, isInteractive: bool)
     return Process.spawn(if (isTty) "/bin/sh" else backend.binaryPath(), args, opts);
 }
 
-/// Carry a child's stdio over the channels until it ends. Returns its exit code: 128 and the number for a signal.
+/// Carry a child's stdio over the channels until it ends, its output also into `logPath` unless that is empty.
+/// Returns its exit code: 128 and the number for a signal.
 fn superviseChild(
     spawned: Result<ChildProcess, IoError>,
     isInteractive: bool,
+    logPath: StringView,
     stdoutCh: Channel<Vector<u8>>,
     stderrCh: Channel<Vector<u8>>,
     stdinCh: Channel<Vector<u8>>,
@@ -356,7 +433,8 @@ fn superviseChild(
     match (child.takeOutput()) {
         Some(outPipe) => {
             let tx = stdoutCh.clone();
-            match (Thread.spawn(move () => pipeReaderWorker(outPipe, tx))) {
+            let log = String.from(logPath)!;
+            match (Thread.spawn(move () => pipeReaderWorker(outPipe, tx, log))) {
                 Ok(t) => { workers.push(t)!; }
                 Err(_) => { stdoutCh.close(); }
             }
@@ -366,7 +444,8 @@ fn superviseChild(
     match (child.takeErrors()) {
         Some(errPipe) => {
             let tx = stderrCh.clone();
-            match (Thread.spawn(move () => pipeReaderWorker(errPipe, tx))) {
+            let log = String.from(logPath)!;
+            match (Thread.spawn(move () => pipeReaderWorker(errPipe, tx, log))) {
                 Ok(t) => { workers.push(t)!; }
                 Err(_) => { stderrCh.close(); }
             }
@@ -567,7 +646,7 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
                 async move () => {
                     await Async.blocking(move () => {
                         let spawned = spawnExecProcess(supCid.view(), isTty, isInteractive, supCmd);
-                        let _ = superviseChild(spawned, isInteractive, cOut, cErr, cIn);
+                        let _ = superviseChild(spawned, isInteractive, "", cOut, cErr, cIn);
                     });
                     return Ok();
                 },
@@ -606,17 +685,19 @@ const ATTACH_START_POLLS: i32 = 60000;
 enum AttachTarget {
     /// Not started yet: this connection is to start it. Whether it has a TTY.
     Waiting(bool),
-    /// Running, unknown, or on another backend: the router answers.
+    /// Running or unknown, or stopped on linux-native, which cannot start a container twice: the router answers.
     Other,
 }
 
 fn attachTarget(id: StringView) -> AttachTarget {
     let backend = ActiveBackend.configured();
-    if (backend.isLinuxNative()) {
-        return AttachTarget.Other;
-    }
+    let onlyCreated = backend.isLinuxNative();
     return match (backend.inspectContainer(id)) {
-        Ok(info) => if (info.isRunning()) AttachTarget.Other else AttachTarget.Waiting(info.tty),
+        Ok(info) =>
+            if (info.isRunning() || onlyCreated && info.status.view() != "created") AttachTarget.Other
+                else AttachTarget.Waiting(
+                    info.tty,
+                ),
         Err(_) => AttachTarget.Other,
     };
 }
@@ -673,10 +754,7 @@ async fn handleAttachedRun(
             let _ = await set.spawn(
                 async move () => {
                     await Async.blocking(move () => {
-                        let spawned = spawnAttachedStart(runId.view(), isTty, isInteractive);
-                        // script(1) types a ^D when its input ends, so a TTY's stays open while the container runs.
-                        let code = superviseChild(spawned, isInteractive || isTty, cOut, cErr, cIn);
-                        finishAttachedRun(token, code);
+                        runAttached(token, runId.view(), isTty, isInteractive, cOut, cErr, cIn);
                     });
                     return Ok();
                 },
@@ -702,26 +780,29 @@ async fn handleAttachedRun(
 
 /// One look at whether a container has ended.
 enum WaitPoll {
-    /// It has, with this exit code: 0 when Apple's runtime does not say (only attached runs know theirs).
+    /// It has, with this exit code.
     Ended(i64),
     Running,
-    /// It is not running, and may not have been started yet.
+    /// It is not running, and may not have been started yet. No runtime says how it ended: only attached runs know.
     Stopped,
     Missing,
-    /// The backend answers wait itself, through the router.
-    Unsupported,
 }
 
 fn pollWait(id: StringView) -> WaitPoll {
     let backend = ActiveBackend.configured();
-    if (backend.isLinuxNative()) {
-        return WaitPoll.Unsupported;
-    }
     return match (attachedState(id)) {
         AttachedState.Exited(code) => WaitPoll.Ended(code),
         AttachedState.Active => WaitPoll.Running,
         AttachedState.Unknown => match (backend.inspectContainer(id)) {
-            Ok(info) => if (info.isRunning()) WaitPoll.Running else WaitPoll.Stopped,
+            Ok(info) => {
+                if (info.isRunning()) {
+                    return WaitPoll.Running;
+                }
+                if (backend.isLinuxNative() && backend.linux.recordedExitCode(id) is Some(code)) {
+                    return WaitPoll.Ended(code);
+                }
+                WaitPoll.Stopped
+            }
             Err(_) => WaitPoll.Missing,
         },
     };
@@ -738,7 +819,6 @@ async fn handleWait(stream: borrow AsyncUnixStream, target: StringView, id: Stri
     loop {
         var exitCode: i64? = null;
         match (await Async.blocking(() => pollWait(id))) {
-            WaitPoll.Unsupported => { return Ok(false); }
             WaitPoll.Missing => {
                 if (!headersSent) {
                     return Ok(false);
@@ -1092,6 +1172,14 @@ fn superviseRestartPoliciesLoop() {
             Err(_) => { continue; }
         };
         for (c in all.view()) {
+            // Apple's runtime removes `--rm` containers itself. An attached run removes its own.
+            if (backend.isLinuxNative() && c.status.view() == "stopped" && backend.linux.isAutoRemove(c.id.view())) {
+                match (attachedState(c.id.view())) {
+                    AttachedState.Unknown => { let _ = backend.removeContainer(c.id.view(), true); }
+                    _ => {}
+                }
+                continue;
+            }
             let policy = c.primaryLabel("com.ceedocker.restart");
             if (policy.length == 0) {
                 continue;
