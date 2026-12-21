@@ -171,8 +171,9 @@ services:
     secrets:
       - db_pass
     configs:
-      - app_cfg
-    command: "/bin/sh -c 'echo $SMOKE_ENV; cat /mntdata/m.txt; cat /run/secrets/db_pass; echo; cat /run/configs/app_cfg; echo; sleep 30'"
+      - source: app_cfg
+        target: /etc/smoke-app/app.conf
+    command: "/bin/sh -c 'echo $SMOKE_ENV; cat /mntdata/m.txt; cat /run/secrets/db_pass; echo; cat /run/configs/app.conf; echo; cat /etc/smoke-app/app.conf; echo; sleep 30'"
   db:
     image: docker.io/library/ubuntu:latest
     command: "/bin/sh -c 'echo DB_OK; sleep 30'"
@@ -190,6 +191,7 @@ echo "$CLOGS" | grep -q "from-env-file" || fail "compose env_file"
 echo "$CLOGS" | grep -q "MOUNT_SMOKE_OK" || fail "compose relative bind mount"
 echo "$CLOGS" | grep -q "SECRET_SMOKE_OK" || fail "compose secret mount"
 echo "$CLOGS" | grep -q "CONFIG_SMOKE_OK" || fail "compose config mount"
+"$BIN" exec "$( "$BIN" compose -f "$TMP/comp/compose.yml" ps | awk '/app/{print $1; exit}' )" cat /etc/smoke-app/app.conf | grep -q "CONFIG_SMOKE_OK" || fail "compose config absolute target path"
 echo "$CLOGS" | grep -q "DB_OK" || fail "compose depends_on db"
 "$BIN" compose -f "$TMP/comp/compose.yml" restart >/dev/null
 "$BIN" compose -f "$TMP/comp/compose.yml" down >/dev/null

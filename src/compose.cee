@@ -798,12 +798,69 @@ fn baseFileName(p: StringView) -> StringView {
     };
 }
 
+struct PendingFileCopy {
+    srcPath: String;
+    destPath: String;
+    isSecret: bool;
+}
+
+fn readRawBytesFile(path: StringView) -> Result<Vector<u8>, IoError> {
+    var out = Vector<u8>.create();
+    var f = File.open(path)?;
+    var buf = [0u8; 4096];
+    loop {
+        let n = f.read(mut buf[..])?;
+        if (n == 0) {
+            break;
+        }
+        let _ = out.extend(buf[..n]);
+    }
+    return Ok(out);
+}
+
+fn applyPendingFileCopies(
+    backend: borrow ActiveBackend,
+    cname: StringView,
+    copies: borrow Vector<PendingFileCopy>,
+) {
+    for (cp in copies.view()) {
+        let data = match (readRawBytesFile(cp.srcPath.view())) {
+            Ok(v) => v,
+            Err(e) => {
+                let emsg = e.message();
+                Console.writeErrorLine($"ceedocker compose: failed reading {cp.srcPath}: {emsg}");
+                continue;
+            }
+        };
+        let mode = if (cp.isSecret) "0400" else "0444";
+        var cmd = Vector<String>.create();
+        cmd.push(String.from("sh")!)!;
+        cmd.push(String.from("-c")!)!;
+        cmd.push(String.from("mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\" && chmod \"$2\" \"$1\"")!)!;
+        cmd.push(String.from("_")!)!;
+        cmd.push(String.from(cp.destPath.view())!)!;
+        cmd.push(String.from(mode)!)!;
+        match (backend.execContainerRaw(cname, true, cmd, Some(data.view()))) {
+            Ok(o) => {
+                if (o.status != 0) {
+                    let err = bytesToString(o.stderr.view());
+                    Console.writeErrorLine($"ceedocker compose: failed placing {cp.destPath} in {cname}: {err}");
+                }
+            }
+            Err(e) => {
+                Console.writeErrorLine($"ceedocker compose: failed placing {cp.destPath} in {cname}: {e.message}");
+            }
+        }
+    }
+}
+
 fn stageComposeMounts(
     backend: borrow ActiveBackend,
     cf: borrow ComposeFile,
     svc: borrow ComposeService,
     isSecret: bool,
     outMounts: borrow mut Vector<MountInfo>,
+    outCopies: borrow mut Vector<PendingFileCopy>,
 ) -> Result<void, BackendError> {
     let reqs = if (isSecret) borrow svc.secrets else borrow svc.configs;
     if (reqs.length == 0) {
@@ -890,6 +947,13 @@ fn stageComposeMounts(
                 readOnly: true,
             })!;
         } else {
+            if (!backend.isLinuxNative() && req.target.view().startsWith("/")) {
+                outCopies.push(PendingFileCopy {
+                    srcPath: String.from(stagedFile.view())!,
+                    destPath: String.from(req.target.view())!,
+                    isSecret: isSecret,
+                })!;
+            }
             needDirMount = true;
         }
     }
@@ -1031,14 +1095,15 @@ fn composeUp(
                 null => {}
             }
         }
-        match (stageComposeMounts(backend, cf, svc, true, mut spec.mounts)) {
+        var pendingCopies = Vector<PendingFileCopy>.create();
+        match (stageComposeMounts(backend, cf, svc, true, mut spec.mounts, mut pendingCopies)) {
             Ok(_) => {}
             Err(e) => {
                 Console.writeErrorLine($"ceedocker compose: {svc.name}: {e.message}");
                 return 1;
             }
         }
-        match (stageComposeMounts(backend, cf, svc, false, mut spec.mounts)) {
+        match (stageComposeMounts(backend, cf, svc, false, mut spec.mounts, mut pendingCopies)) {
             Ok(_) => {}
             Err(e) => {
                 Console.writeErrorLine($"ceedocker compose: {svc.name}: {e.message}");
@@ -1074,6 +1139,9 @@ fn composeUp(
 
         match (backend.runContainer(spec)) {
             Ok(_) => {
+                if (pendingCopies.length > 0) {
+                    applyPendingFileCopies(backend, cname.view(), pendingCopies);
+                }
                 appendExtraHosts(backend, cname.view(), svc.extraHosts);
                 waitForHealthcheck(backend, cname.view(), svc.healthcheckCmd.view());
                 Console.writeLine($"[+] Container {cname} started ({svc.name}.ceedocker.local)");

@@ -764,16 +764,111 @@ public struct LinuxNativeBackend {
         let safeName = safeImageDirName(reference);
         let imgDir = joinPath(this.paths.imagesDir.view(), safeName.view());
         let ociDir = joinPath(imgDir.view(), "oci");
+        var tempOciRoot = String.create();
+        var activeOciDir = String.from(ociDir.view())!;
         if (!fileExists(ociDir.view())) {
-            return Err(
-                BackendError.of(
-                    BackendErrorKind.Unsupported,
-                    "Image has no local OCI layout to push (only skopeo-pulled images can be pushed directly today)",
-                ),
-            );
+            let rootfs = this.lookupImageRootfs(reference) ?? {
+                return Err(BackendError.of(BackendErrorKind.NotFound, "Image not found"));
+            };
+            let umoci = findOnPath("umoci") ?? {
+                return Err(
+                    BackendError.of(
+                        BackendErrorKind.NotInstalled,
+                        "Pushing built/loaded images on linux-native requires 'umoci' (plus 'skopeo')",
+                    ),
+                );
+            };
+            let nanos = Clock.monotonicNanos();
+            tempOciRoot.add().text("/tmp/ceedocker-push-").number(nanos).done()!;
+            ensureDir(tempOciRoot.view());
+            let tmpOci = joinPath(tempOciRoot.view(), "oci");
+            let tmpLayer = joinPath(tempOciRoot.view(), "layer.tar");
+            var tarArgs = Vector<StringView>.create();
+            tarArgs.push("-cf")!;
+            tarArgs.push(tmpLayer.view())!;
+            tarArgs.push("-C")!;
+            tarArgs.push(rootfs.view())!;
+            tarArgs.push(".")!;
+            let _ = match (Process.capture("tar", tarArgs, null)) {
+                Ok(o) => {
+                    if (o.status != 0) {
+                        let _ = cleanupDir(tempOciRoot.view());
+                        return Err(
+                            BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    let _ = cleanupDir(tempOciRoot.view());
+                    return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+                }
+            };
+            var initArgs = Vector<StringView>.create();
+            initArgs.push("init")!;
+            initArgs.push("--layout")!;
+            initArgs.push(tmpOci.view())!;
+            let _ = match (Process.capture(umoci.view(), initArgs, null)) {
+                Ok(o) => {
+                    if (o.status != 0) {
+                        let _ = cleanupDir(tempOciRoot.view());
+                        return Err(
+                            BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    let _ = cleanupDir(tempOciRoot.view());
+                    return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+                }
+            };
+            var refLatest = String.from(tmpOci.view())!;
+            refLatest.append(":latest")!;
+            var newArgs = Vector<StringView>.create();
+            newArgs.push("new")!;
+            newArgs.push("--image")!;
+            newArgs.push(refLatest.view())!;
+            let _ = match (Process.capture(umoci.view(), newArgs, null)) {
+                Ok(o) => {
+                    if (o.status != 0) {
+                        let _ = cleanupDir(tempOciRoot.view());
+                        return Err(
+                            BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    let _ = cleanupDir(tempOciRoot.view());
+                    return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+                }
+            };
+            var addArgs = Vector<StringView>.create();
+            addArgs.push("raw")!;
+            addArgs.push("add-layer")!;
+            addArgs.push("--image")!;
+            addArgs.push(refLatest.view())!;
+            addArgs.push(tmpLayer.view())!;
+            let _ = match (Process.capture(umoci.view(), addArgs, null)) {
+                Ok(o) => {
+                    if (o.status != 0) {
+                        let _ = cleanupDir(tempOciRoot.view());
+                        return Err(
+                            BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    let _ = cleanupDir(tempOciRoot.view());
+                    return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+                }
+            };
+            activeOciDir = tmpOci;
         }
         var src = String.from("oci:")!;
-        src.append(ociDir.view())!;
+        src.append(activeOciDir.view())!;
         src.append(":latest")!;
         var dst = String.from("docker://")!;
         dst.append(reference)!;
@@ -781,7 +876,7 @@ public struct LinuxNativeBackend {
         args.push("copy")!;
         args.push(src.view())!;
         args.push(dst.view())!;
-        return match (Process.capture(skopeo.view(), args, null)) {
+        let pushRes: Result<String, BackendError> = match (Process.capture(skopeo.view(), args, null)) {
             Ok(o) => {
                 if (o.status != 0) {
                     Err(BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()))
@@ -791,6 +886,10 @@ public struct LinuxNativeBackend {
             }
             Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
         };
+        if (tempOciRoot.length > 0) {
+            let _ = cleanupDir(tempOciRoot.view());
+        }
+        return pushRes;
     }
 
     /// Save an image rootfs into a tar archive at `outPath`.
