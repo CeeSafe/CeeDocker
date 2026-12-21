@@ -1388,7 +1388,19 @@ public fn runDesktopUi() -> i32 {
             } else if (a.stopEngine) {
                 statusMsg = String.from("Stopping Apple container engine…")!;
                 match (Thread.spawn(move () => {
-                    let _ = stopDaemonBackground();
+                    match (stopDaemonBackground()) {
+                        Ok(_) => {}
+                        Err(msg) => {
+                            return ActionResult {
+                                ok: false,
+                                message: msg,
+                                logs: String.create(),
+                                logsFor: String.create(),
+                                vmLogs: String.create(),
+                                vmLogsFor: String.create(),
+                            };
+                        }
+                    }
                     let b = ActiveBackend.configured();
                     return match (b.stopEngine()) {
                         Ok(_) => ActionResult {
@@ -1438,7 +1450,19 @@ public fn runDesktopUi() -> i32 {
             } else if (a.stopDaemon) {
                 statusMsg = String.from("Stopping Docker API socket daemon…")!;
                 match (Thread.spawn(move () => {
-                    let _ = stopDaemonBackground();
+                    match (stopDaemonBackground()) {
+                        Ok(_) => {}
+                        Err(msg) => {
+                            return ActionResult {
+                                ok: false,
+                                message: msg,
+                                logs: String.create(),
+                                logsFor: String.create(),
+                                vmLogs: String.create(),
+                                vmLogsFor: String.create(),
+                            };
+                        }
+                    }
                     return ActionResult {
                         ok: true,
                         message: String.from("Docker API socket daemon stopped.")!,
@@ -1554,7 +1578,19 @@ public fn runDesktopUi() -> i32 {
             } else if (a.stopAllServices) {
                 statusMsg = String.from("Stopping socket daemon + HTTP & HTTPS proxies…")!;
                 match (Thread.spawn(move () => {
-                    let _ = stopDaemonBackground();
+                    match (stopDaemonBackground()) {
+                        Ok(_) => {}
+                        Err(msg) => {
+                            return ActionResult {
+                                ok: false,
+                                message: msg,
+                                logs: String.create(),
+                                logsFor: String.create(),
+                                vmLogs: String.create(),
+                                vmLogsFor: String.create(),
+                            };
+                        }
+                    }
                     let _ = stopProxyBackground();
                     let _ = stopHttpsProxyBackground();
                     return ActionResult {

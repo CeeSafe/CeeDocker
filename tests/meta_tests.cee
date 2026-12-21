@@ -1,0 +1,110 @@
+// The metadata store: what it keeps, what it imports, and that writers at the same time lose nothing.
+
+fn freshRoot(name: StringView) -> String {
+    let root = joinPath("out/test-meta", name);
+    ensureDir(root.view());
+    for (leaf in [
+        "meta.db", "meta.db-journal", "created.tsv", "stopped.tsv", "exec.tsv", "created.tsv.bak", "stopped.tsv.bak",
+        "exec.tsv.bak",
+    ]) {
+        let path = joinPath(root.view(), leaf);
+        let _ = File.remove(path.view());
+    }
+    return root;
+}
+
+@test
+fn createdAndStoppedRoundTrip() -> Result<void, TestFailure> {
+    let root = freshRoot("round-trip");
+    var store = MetaStore.open(root.view())!;
+    store.setCreated("web", 100)!;
+    store.setCreated("web", 200)!;
+    Check.equalU64(200, store.created("web")!)?;
+    Check.equalU64(0, store.created("other")!)?;
+    store.removeCreated("web")!;
+    Check.equalU64(0, store.created("web")!)?;
+    store.setStopped("web")!;
+    store.setStopped("web")!;
+    Check.isTrue(store.isStopped("web")!, "web is marked stopped")?;
+    store.clearStopped("web")!;
+    return Check.isFalse(store.isStopped("web")!, "web is marked stopped");
+}
+
+@test
+fn execArgumentsKeepTabsNewlinesAndEmpties() -> Result<void, TestFailure> {
+    let root = freshRoot("exec");
+    var store = MetaStore.open(root.view())!;
+    var cmd = Vector<String>.create();
+    for (part in ["sh", "-c", "printf 'a\tb'\necho", ""]) {
+        cmd.push(String.from(part)!)!;
+    }
+    let record = ExecRecord {
+        id: String.from("exec-1")!,
+        containerId: String.from("web")!,
+        tty: true,
+        interactive: false,
+        cmd: cmd,
+    };
+    store.saveExec(borrow record)!;
+    let found = store.loadExec("exec-1")! ?? { return Check.isTrue(false, "exec-1 is found"); };
+    Check.equalText("web", found.containerId.view())?;
+    Check.isTrue(found.tty && !found.interactive, "the flags are kept")?;
+    Check.equalU64(4, found.cmd.length as u64)?;
+    Check.equalText("printf 'a\tb'\necho", found.cmd[2].view())?;
+    Check.equalText("", found.cmd[3].view())?;
+    return Check.isTrue(store.loadExec("exec-2")!.isNull(), "exec-2 is unknown");
+}
+
+@test
+fn olderTsvFilesAreImportedOnce() -> Result<void, TestFailure> {
+    let root = freshRoot("import");
+    let created = joinPath(root.view(), "created.tsv");
+    let stopped = joinPath(root.view(), "stopped.tsv");
+    writeFileText(created.view(), "web\t1700000000\ndb\t1700000001\n")!;
+    writeFileText(stopped.view(), "db\n")!;
+    var store = MetaStore.open(root.view())!;
+    Check.equalU64(1700000000, store.created("web")!)?;
+    Check.equalU64(1700000001, store.created("db")!)?;
+    Check.isTrue(store.isStopped("db")!, "db is marked stopped")?;
+    Check.isFalse(fileExists(created.view()), "created.tsv is still there")?;
+    let backup = joinPath(root.view(), "created.tsv.bak");
+    return Check.isTrue(fileExists(backup.view()), "created.tsv.bak is there");
+}
+
+fn writeMany(writer: u64) -> bool {
+    for (i in 0u64..20) {
+        var id = String.create();
+        id.add().text("c").number(writer).text("-").number(i).done()!;
+        var store = match (MetaStore.open("out/test-meta/concurrent")) {
+            Ok(s) => s,
+            Err(_) => { return false; }
+        };
+        match (store.setCreated(id.view(), i + 1)) {
+            Ok(_) => {}
+            Err(_) => { return false; }
+        }
+    }
+    return true;
+}
+
+@test
+fn writersAtTheSameTimeLoseNothing() -> Result<void, TestFailure> {
+    let root = freshRoot("concurrent");
+    var threads = Vector<Thread<bool>>.create();
+    for (w in 0u64..8) {
+        let writer = w;
+        threads.push(Thread.spawn(move () => writeMany(writer))!)!;
+    }
+    while (threads.pop() is Some(t)) {
+        Check.isTrue(t.join(), "a writer finished without an error")?;
+    }
+    var store = MetaStore.open(root.view())!;
+    for (w in 0u64..8) {
+        for (i in 0u64..20) {
+            var id = String.create();
+            id.add().text("c").number(w).text("-").number(i).done()!;
+            Check.equalU64(i + 1, store.created(id.view())!)?;
+        }
+    }
+    return Ok();
+}

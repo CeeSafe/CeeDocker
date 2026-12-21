@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+env:
+  # The version ceesafe.toml requires; change both together, with the sums below from that release's SHA256SUMS.
+  CEESAFEC_VERSION: "0.95.115"
+
 jobs:
   build-and-check:
     strategy:
@@ -14,8 +18,10 @@ jobs:
         include:
           - os: ubuntu-latest
             asset: ceesafec-linux-x64.tar.gz
+            sha256: b8f7015189c7ad23250a9d7733c8c2d4f288d1925684650eb24c3d7787c47f48
           - os: macos-15
             asset: ceesafec-osx-arm64.tar.gz
+            sha256: 8430b80a197e7a6b9d67e1fe8fdb10b0f934f73b83a06a38226e41b9998bc49c
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out CeeDocker
@@ -41,21 +47,30 @@ jobs:
           repository: CeeSafe/CeeUI
           path: ws/CeeSafeApps/CeeUI
 
-      - name: Install latest ceesafec
+      - name: Check out sqlite
+        uses: actions/checkout@v4
+        with:
+          repository: CeeSafe/sqlite
+          path: ws/CeeSafeApps/sqlite
+
+      - name: Install ceesafec
         shell: bash
         run: |
           mkdir -p "$HOME/.ceesafe/bin"
-          curl -fsSL "https://github.com/CeeSafe/CeeSafe/releases/latest/download/${{ matrix.asset }}" \
-            | tar -xz -C "$HOME/.ceesafe/bin"
+          curl -fsSL -o ceesafec.tar.gz \
+            "https://github.com/CeeSafe/CeeSafe/releases/download/v$CEESAFEC_VERSION/${{ matrix.asset }}"
+          echo "${{ matrix.sha256 }}  ceesafec.tar.gz" | shasum -a 256 -c -
+          tar -xzf ceesafec.tar.gz -C "$HOME/.ceesafe/bin"
           echo "$HOME/.ceesafe/bin" >> "$GITHUB_PATH"
           "$HOME/.ceesafe/bin/ceesafec" --version
 
-      - name: Check, format-check, and build
+      - name: Check, format-check, test, and build
         working-directory: ws/CeeSafeApps/CeeDocker
         shell: bash
         run: |
           ceesafec check
           ceesafec fmt --check
+          ceesafec test
           ceesafec build
 
       - name: Validate OCI Runtime Spec output

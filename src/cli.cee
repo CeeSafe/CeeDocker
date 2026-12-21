@@ -102,7 +102,13 @@ fn cmdEngine(backend: borrow AppleContainerBackend) -> i32 {
         return 0;
     }
     if (sub == "stop") {
-        let _ = stopDaemonBackground();
+        match (stopDaemonBackground()) {
+            Ok(_) => {}
+            Err(msg) => {
+                Console.writeErrorLine($"ceedocker: {msg}");
+                return 1;
+            }
+        }
         match (backend.stopEngine()) {
             Ok(_) => {
                 Console.writeLine("CeeDocker engine stopped.");
@@ -112,7 +118,13 @@ fn cmdEngine(backend: borrow AppleContainerBackend) -> i32 {
         }
     }
     if (sub == "restart") {
-        let _ = stopDaemonBackground();
+        match (stopDaemonBackground()) {
+            Ok(_) => {}
+            Err(msg) => {
+                Console.writeErrorLine($"ceedocker: {msg}");
+                return 1;
+            }
+        }
         let _ = backend.stopEngine();
         match (backend.startEngine()) {
             Ok(_) => {}

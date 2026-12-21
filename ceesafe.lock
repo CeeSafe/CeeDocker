@@ -23,3 +23,7 @@ source = "path+../CeeUI/ceeui-fonts"
 [[package]]
 name = "json"
 source = "path+../../CeeSafeLibs/json"
+
+[[package]]
+name = "sqlite"
+source = "path+../sqlite"

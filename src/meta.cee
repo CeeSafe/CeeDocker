@@ -1,15 +1,29 @@
-// Lightweight local metadata store (~/.ceedocker/created.tsv) for fields Apple `container` 0.5.0
-// does not currently expose in JSON, notably container creation Unix timestamps.
+// Local metadata CeeDocker keeps itself in ~/.ceedocker/meta.db: container creation times (Apple `container` 0.5.0
+// does not report them), containers the user stopped (the restart supervisor skips them), and Docker exec sessions.
+// The database is the CeeSafe SQLite engine's (../sqlite). The CLI, the daemon and the desktop app all write it at
+// once; SQLite's file locks and transactions keep one process's change from losing another's.
+
+import sqlite;
+
+/// How long a metadata statement waits for another process's lock, in milliseconds.
+const META_BUSY_TIMEOUT: i64 = 5000;
+
+const META_SCHEMA: StringView = """
+    CREATE TABLE container_created(id TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
+    CREATE TABLE container_stopped(id TEXT PRIMARY KEY);
+    CREATE TABLE exec_session(
+      id TEXT PRIMARY KEY,
+      container_id TEXT NOT NULL,
+      tty INTEGER NOT NULL,
+      interactive INTEGER NOT NULL,
+      cmd BLOB NOT NULL
+    );
+    PRAGMA user_version = 1;
+    """;
 
 public fn metaNowUnixSeconds() -> u64 {
     let t = Clock.now().seconds;
     return if (t > 0) truncate<u64>(t) else 0;
-}
-
-fn metaCreatedPath() -> String {
-    let paths = CeeDockerPaths.default();
-    paths.ensureDirs();
-    return joinPath(paths.root.view(), "created.tsv");
 }
 
 fn parseU64Simple(text: StringView) -> u64 {
@@ -24,102 +38,6 @@ fn parseU64Simple(text: StringView) -> u64 {
     return v;
 }
 
-/// Record an explicit Unix creation timestamp for container `id` (overwrites any previous entry for `id`).
-public fn recordContainerCreatedAt(id: StringView, timestamp: u64) {
-    if (id.length == 0) {
-        return;
-    }
-    let path = metaCreatedPath();
-    var out = String.create();
-    match (readFileText(path.view())) {
-        Ok(existing) => {
-            for (line in existing.view().split("\n")) {
-                let trimmed = line.trim();
-                if (trimmed.length == 0) {
-                    continue;
-                }
-                match (trimmed.indexOf("\t")) {
-                    Some(tab) => {
-                        let key = trimmed[..tab];
-                        if (key != id) {
-                            out.append(trimmed)!;
-                            out.append("\n")!;
-                        }
-                    }
-                    null => {}
-                }
-            }
-        }
-        Err(_) => {}
-    }
-    out.append(id)!;
-    out.add().text("\t").number(timestamp).text("\n").done()!;
-    let _ = writeFileText(path.view(), out.view());
-}
-
-/// Record the creation timestamp for container `id` (overwrites any previous entry for `id`).
-public fn recordContainerCreated(id: StringView) {
-    recordContainerCreatedAt(id, metaNowUnixSeconds());
-}
-
-/// Return the stored Unix timestamp (seconds) for container `id`, or 0 if unknown.
-public fn lookupContainerCreated(id: StringView) -> u64 {
-    if (id.length == 0) {
-        return 0;
-    }
-    let path = metaCreatedPath();
-    let existing = match (readFileText(path.view())) {
-        Ok(s) => s,
-        Err(_) => { return 0; }
-    };
-    for (line in existing.view().split("\n")) {
-        let trimmed = line.trim();
-        match (trimmed.indexOf("\t")) {
-            Some(tab) => {
-                if (trimmed[..tab] == id) {
-                    return parseU64Simple(trimmed[tab + 1..]);
-                }
-            }
-            null => {}
-        }
-    }
-    return 0;
-}
-
-/// Remove stored metadata for container `id` when deleted.
-public fn removeContainerCreated(id: StringView) {
-    if (id.length == 0) {
-        return;
-    }
-    let path = metaCreatedPath();
-    let existing = match (readFileText(path.view())) {
-        Ok(s) => s,
-        Err(_) => { return; }
-    };
-    var out = String.create();
-    var changed = false;
-    for (line in existing.view().split("\n")) {
-        let trimmed = line.trim();
-        if (trimmed.length == 0) {
-            continue;
-        }
-        match (trimmed.indexOf("\t")) {
-            Some(tab) => {
-                if (trimmed[..tab] == id) {
-                    changed = true;
-                } else {
-                    out.append(trimmed)!;
-                    out.append("\n")!;
-                }
-            }
-            null => {}
-        }
-    }
-    if (changed) {
-        let _ = writeFileText(path.view(), out.view());
-    }
-}
-
 /// Persisted exec spec for Docker Engine API (`POST /containers/{id}/exec` -> `POST /exec/{execId}/start`).
 public struct ExecRecord {
     public id: String;
@@ -129,10 +47,246 @@ public struct ExecRecord {
     public cmd: Vector<String>;
 }
 
-fn metaExecPath() -> String {
+/// The metadata database in one directory. Each operation is one transaction.
+public struct MetaStore {
+    connection: Connection;
+
+    /// Open `<root>/meta.db`, creating it, and importing the .tsv files older versions kept there, when it is new.
+    public fn open(root: StringView) -> Result<MetaStore, SqliteError> {
+        let path = joinPath(root, "meta.db");
+        var store = MetaStore { connection: Connection.openWaiting(path.view(), META_BUSY_TIMEOUT)? };
+        if (store.schemaVersion()? == 0) {
+            store.initialize(root)?;
+        }
+        return Ok(store);
+    }
+
+    fn schemaVersion(borrow mut this) -> Result<i64, SqliteError> {
+        let none = Params.create();
+        return match (this.connection.scalar("PRAGMA user_version", borrow none)?) {
+            Some(SqliteValue.Integer(n)) => Ok(n),
+            _ => Ok(0),
+        };
+    }
+
+    fn initialize(borrow mut this, root: StringView) -> Result<void, SqliteError> {
+        // The write lock comes first, then the version again: another process may have initialized it meanwhile.
+        this.connection.executeScript("BEGIN IMMEDIATE")?;
+        if (this.schemaVersion()? != 0) {
+            return this.connection.commit();
+        }
+        this.connection.executeScript(META_SCHEMA)?;
+        let createdTsv = joinPath(root, "created.tsv");
+        let stoppedTsv = joinPath(root, "stopped.tsv");
+        let execTsv = joinPath(root, "exec.tsv");
+        let created = readFileText(createdTsv.view()).ok() ?? String.create();
+        for (raw in created.view().split("\n")) {
+            let line = raw.trim();
+            match (line.indexOf("\t")) {
+                Some(tab) => { this.setCreated(line[..tab], parseU64Simple(line[tab + 1..]))?; }
+                null => {}
+            }
+        }
+        let stopped = readFileText(stoppedTsv.view()).ok() ?? String.create();
+        for (raw in stopped.view().split("\n")) {
+            let id = raw.trim();
+            if (id.length > 0) {
+                this.setStopped(id)?;
+            }
+        }
+        this.connection.commit()?;
+        // Exec sessions do not outlive their container's use, so exec.tsv is retired without importing it.
+        retireLegacyFile(createdTsv.view());
+        retireLegacyFile(stoppedTsv.view());
+        retireLegacyFile(execTsv.view());
+        return Ok();
+    }
+
+    public fn setCreated(borrow mut this, id: StringView, timestamp: u64) -> Result<void, SqliteError> {
+        var params = Params.create();
+        params.add(SqliteValue.text(id)?)?;
+        params.add(SqliteValue.Integer(truncate<i64>(timestamp)))?;
+        let _ = this.connection.execute("INSERT OR REPLACE INTO container_created VALUES (?, ?)", borrow params)?;
+        return Ok();
+    }
+
+    /// The creation time of container `id` in Unix seconds, or 0 if unknown.
+    public fn created(borrow mut this, id: StringView) -> Result<u64, SqliteError> {
+        let params = idParams(id)?;
+        return match (this.connection.scalar(
+            "SELECT created_at FROM container_created WHERE id = ?",
+            borrow params,
+        )?) {
+            Some(SqliteValue.Integer(n)) => Ok(truncate<u64>(n)),
+            _ => Ok(0),
+        };
+    }
+
+    public fn removeCreated(borrow mut this, id: StringView) -> Result<void, SqliteError> {
+        let params = idParams(id)?;
+        let _ = this.connection.execute("DELETE FROM container_created WHERE id = ?", borrow params)?;
+        return Ok();
+    }
+
+    public fn setStopped(borrow mut this, id: StringView) -> Result<void, SqliteError> {
+        let params = idParams(id)?;
+        let _ = this.connection.execute("INSERT OR IGNORE INTO container_stopped VALUES (?)", borrow params)?;
+        return Ok();
+    }
+
+    public fn clearStopped(borrow mut this, id: StringView) -> Result<void, SqliteError> {
+        let params = idParams(id)?;
+        let _ = this.connection.execute("DELETE FROM container_stopped WHERE id = ?", borrow params)?;
+        return Ok();
+    }
+
+    public fn isStopped(borrow mut this, id: StringView) -> Result<bool, SqliteError> {
+        let params = idParams(id)?;
+        let found = this.connection.scalar("SELECT 1 FROM container_stopped WHERE id = ?", borrow params)?;
+        return Ok(found.isSome());
+    }
+
+    public fn saveExec(borrow mut this, record: borrow ExecRecord) -> Result<void, SqliteError> {
+        // Each argument ends with a NUL, which no argument can contain, so tabs, newlines and "" survive.
+        var cmd = Vector<u8>.create();
+        for (part in record.cmd.view()) {
+            cmd.extend(part.view().bytes())?;
+            cmd.push(0)?;
+        }
+        var params = Params.create();
+        params.add(SqliteValue.text(record.id.view())?)?;
+        params.add(SqliteValue.text(record.containerId.view())?)?;
+        params.add(SqliteValue.Integer(if (record.tty) 1 else 0))?;
+        params.add(SqliteValue.Integer(if (record.interactive) 1 else 0))?;
+        params.add(SqliteValue.Blob(cmd))?;
+        let _ = this.connection.execute("INSERT OR REPLACE INTO exec_session VALUES (?, ?, ?, ?, ?)", borrow params)?;
+        return Ok();
+    }
+
+    public fn loadExec(borrow mut this, execId: StringView) -> Result<ExecRecord?, SqliteError> {
+        let params = idParams(execId)?;
+        let result = this.connection.query(
+            "SELECT container_id, tty, interactive, cmd FROM exec_session WHERE id = ?",
+            borrow params,
+        )?;
+        if (result.rows.length == 0) {
+            return Ok(null);
+        }
+        let row = borrow result.rows[0];
+        var cmd = Vector<String>.create();
+        match (borrow row[3]) {
+            SqliteValue.Blob(bytes) => {
+                var start: usize = 0;
+                for (i in 0..bytes.length) {
+                    if (bytes[i] == 0) {
+                        cmd.push(bytesToString(bytes.view()[start..i]))?;
+                        start = i + 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        return Ok(Some(ExecRecord {
+            id: String.from(execId)?,
+            containerId: String.from(row[0].textView() ?? "")?,
+            tty: isOne(borrow row[1]),
+            interactive: isOne(borrow row[2]),
+            cmd: cmd,
+        }));
+    }
+}
+
+fn idParams(id: StringView) -> Result<Params, SqliteError> {
+    var params = Params.create();
+    params.add(SqliteValue.text(id)?)?;
+    return Ok(params);
+}
+
+fn isOne(value: borrow SqliteValue) -> bool => match (value) {
+    SqliteValue.Integer(n) => n == 1,
+    _ => false,
+};
+
+/// Keep an imported file as `<path>.bak`, out of the way.
+fn retireLegacyFile(path: StringView) {
+    if (fileExists(path)) {
+        var backup = String.from(path)!;
+        backup.append(".bak")!;
+        let _ = File.rename(path, backup.view());
+    }
+}
+
+fn openMetaStore() -> Result<MetaStore, SqliteError> {
     let paths = CeeDockerPaths.default();
     paths.ensureDirs();
-    return joinPath(paths.root.view(), "exec.tsv");
+    return MetaStore.open(paths.root.view());
+}
+
+/// Metadata is secondary to the container operation it follows, so a failure is reported and does not stop it.
+fn warnMeta(what: StringView, error: borrow SqliteError) {
+    let msg = error.messageText()!;
+    Console.writeErrorLine($"ceedocker: metadata: {what}: {msg}");
+}
+
+fn tryRecordCreated(id: StringView, timestamp: u64) -> Result<void, SqliteError> {
+    var store = openMetaStore()?;
+    return store.setCreated(id, timestamp);
+}
+
+/// Record an explicit Unix creation timestamp for container `id` (overwrites any previous entry for `id`).
+public fn recordContainerCreatedAt(id: StringView, timestamp: u64) {
+    if (id.length == 0) {
+        return;
+    }
+    match (tryRecordCreated(id, timestamp)) {
+        Ok(_) => {}
+        Err(e) => { warnMeta("recording a creation time", borrow e); }
+    }
+}
+
+/// Record the creation timestamp for container `id` (overwrites any previous entry for `id`).
+public fn recordContainerCreated(id: StringView) {
+    recordContainerCreatedAt(id, metaNowUnixSeconds());
+}
+
+fn tryLookupCreated(id: StringView) -> Result<u64, SqliteError> {
+    var store = openMetaStore()?;
+    return store.created(id);
+}
+
+/// Return the stored Unix timestamp (seconds) for container `id`, or 0 if unknown.
+public fn lookupContainerCreated(id: StringView) -> u64 {
+    if (id.length == 0) {
+        return 0;
+    }
+    return match (tryLookupCreated(id)) {
+        Ok(t) => t,
+        Err(e) => {
+            warnMeta("reading a creation time", borrow e);
+            0
+        }
+    };
+}
+
+fn tryRemoveCreated(id: StringView) -> Result<void, SqliteError> {
+    var store = openMetaStore()?;
+    return store.removeCreated(id);
+}
+
+/// Remove stored metadata for container `id` when deleted.
+public fn removeContainerCreated(id: StringView) {
+    if (id.length == 0) {
+        return;
+    }
+    match (tryRemoveCreated(id)) {
+        Ok(_) => {}
+        Err(e) => { warnMeta("removing a creation time", borrow e); }
+    }
+}
+
+fn trySaveExec(record: borrow ExecRecord) -> Result<void, SqliteError> {
+    var store = openMetaStore()?;
+    return store.saveExec(record);
 }
 
 public fn saveExecRecord(
@@ -144,76 +298,42 @@ public fn saveExecRecord(
     let nanos = Clock.monotonicNanos();
     var execId = String.create();
     execId.add().text("exec-").number(nanos).done()!;
-    var line = String.create();
-    line.append(execId.view())!;
-    line.append("\t")!;
-    line.append(containerId)!;
-    line.append(if (tty) "\t1" else "\t0")!;
-    line.append(if (interactive) "\t1" else "\t0")!;
+    var parts = Vector<String>.create();
     for (part in cmd.view()) {
-        line.append("\t")!;
-        line.append(part.view())!;
+        parts.push(String.from(part.view())!)!;
     }
-    line.append("\n")!;
-    let path = metaExecPath();
-    var content = readFileText(path.view()).ok() ?? String.create();
-    content.append(line.view())!;
-    let _ = writeFileText(path.view(), content.view());
+    let record = ExecRecord {
+        id: String.from(execId.view())!,
+        containerId: String.from(containerId)!,
+        tty: tty,
+        interactive: interactive,
+        cmd: parts,
+    };
+    match (trySaveExec(borrow record)) {
+        Ok(_) => {}
+        Err(e) => { warnMeta("saving an exec session", borrow e); }
+    }
     return execId;
 }
 
-public fn loadExecRecord(execId: StringView) -> ExecRecord? {
-    let path = metaExecPath();
-    let content = match (readFileText(path.view())) {
-        Ok(s) => s,
-        Err(_) => { return null; }
-    };
-    for (rawLine in content.view().split("\n")) {
-        let line = rawLine.trim();
-        if (line.length == 0) {
-            continue;
-        }
-        var idx: usize = 0;
-        var matched = false;
-        var containerId = String.create();
-        var tty = false;
-        var interactive = false;
-        var cmd = Vector<String>.create();
-        for (part in line.split("\t")) {
-            if (idx == 0) {
-                if (part == execId) {
-                    matched = true;
-                } else {
-                    break;
-                }
-            } else if (idx == 1) {
-                containerId = String.from(part)!;
-            } else if (idx == 2) {
-                tty = part == "1";
-            } else if (idx == 3) {
-                interactive = part == "1";
-            } else {
-                cmd.push(String.from(part)!)!;
-            }
-            idx += 1;
-        }
-        if (matched) {
-            return Some(ExecRecord {
-                id: String.from(execId)!,
-                containerId: containerId,
-                tty: tty,
-                interactive: interactive,
-                cmd: cmd,
-            });
-        }
-    }
-    return null;
+fn tryLoadExec(execId: StringView) -> Result<ExecRecord?, SqliteError> {
+    var store = openMetaStore()?;
+    return store.loadExec(execId);
 }
 
-fn metaStoppedPath() -> String {
-    let paths = CeeDockerPaths.default();
-    paths.ensureDirs();
-    return joinPath(paths.root.view(), "stopped.tsv");
+public fn loadExecRecord(execId: StringView) -> ExecRecord? {
+    return match (tryLoadExec(execId)) {
+        Ok(found) => found,
+        Err(e) => {
+            warnMeta("reading an exec session", borrow e);
+            null
+        }
+    };
+}
+
+fn trySetStopped(id: StringView, stopped: bool) -> Result<void, SqliteError> {
+    var store = openMetaStore()?;
+    return if (stopped) store.setStopped(id) else store.clearStopped(id);
 }
 
 /// Record that container `id` was explicitly stopped/killed by the user so restart policies skip it.
@@ -221,29 +341,9 @@ public fn markContainerStopped(id: StringView) {
     if (id.length == 0) {
         return;
     }
-    let path = metaStoppedPath();
-    var out = String.create();
-    var seen = false;
-    match (readFileText(path.view())) {
-        Ok(existing) => {
-            for (raw in existing.view().split("\n")) {
-                let line = raw.trim();
-                if (line.length == 0) {
-                    continue;
-                }
-                if (line == id) {
-                    seen = true;
-                }
-                out.append(line)!;
-                out.append("\n")!;
-            }
-        }
-        Err(_) => {}
-    }
-    if (!seen) {
-        out.append(id)!;
-        out.append("\n")!;
-        let _ = writeFileText(path.view(), out.view());
+    match (trySetStopped(id, true)) {
+        Ok(_) => {}
+        Err(e) => { warnMeta("marking a container stopped", borrow e); }
     }
 }
 
@@ -252,44 +352,28 @@ public fn clearContainerStopped(id: StringView) {
     if (id.length == 0) {
         return;
     }
-    let path = metaStoppedPath();
-    let existing = match (readFileText(path.view())) {
-        Ok(s) => s,
-        Err(_) => { return; }
-    };
-    var out = String.create();
-    var changed = false;
-    for (raw in existing.view().split("\n")) {
-        let line = raw.trim();
-        if (line.length == 0) {
-            continue;
-        }
-        if (line == id) {
-            changed = true;
-        } else {
-            out.append(line)!;
-            out.append("\n")!;
-        }
-    }
-    if (changed) {
-        let _ = writeFileText(path.view(), out.view());
+    match (trySetStopped(id, false)) {
+        Ok(_) => {}
+        Err(e) => { warnMeta("clearing a container's stopped mark", borrow e); }
     }
 }
 
-/// Return true if container `id` was explicitly stopped/killed by the user.
+fn tryIsStopped(id: StringView) -> Result<bool, SqliteError> {
+    var store = openMetaStore()?;
+    return store.isStopped(id);
+}
+
+/// Return true if container `id` was explicitly stopped/killed by the user. When that cannot be read the answer is
+/// true: the restart supervisor asks again in two seconds, and must not restart what the user stopped.
 public fn isContainerManuallyStopped(id: StringView) -> bool {
     if (id.length == 0) {
         return false;
     }
-    let path = metaStoppedPath();
-    let existing = match (readFileText(path.view())) {
-        Ok(s) => s,
-        Err(_) => { return false; }
-    };
-    for (raw in existing.view().split("\n")) {
-        if (raw.trim() == id) {
-            return true;
+    return match (tryIsStopped(id)) {
+        Ok(stopped) => stopped,
+        Err(e) => {
+            warnMeta("reading a container's stopped mark", borrow e);
+            true
         }
-    }
-    return false;
+    };
 }
