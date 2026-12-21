@@ -72,32 +72,40 @@ fn olderTsvFilesAreImportedOnce() -> Result<void, TestFailure> {
     return Check.isTrue(fileExists(backup.view()), "created.tsv.bak is there");
 }
 
-fn writeMany(writer: u64) -> bool {
+/// The error that stopped the writer, or nothing.
+fn writeMany(writer: u64) -> String {
     for (i in 0u64..20) {
         var id = String.create();
         id.add().text("c").number(writer).text("-").number(i).done()!;
         var store = match (MetaStore.open("out/test-meta/concurrent")) {
             Ok(s) => s,
-            Err(_) => { return false; }
+            Err(e) => { return failureText("open", i, borrow e); }
         };
         match (store.setCreated(id.view(), i + 1)) {
             Ok(_) => {}
-            Err(_) => { return false; }
+            Err(e) => { return failureText("write", i, borrow e); }
         }
     }
-    return true;
+    return String.create();
+}
+
+fn failureText(what: StringView, turn: u64, e: borrow SqliteError) -> String {
+    let message = e.messageText()!;
+    var text = String.create();
+    text.add().text(what).text(" ").number(turn).text(": ").text(message.view()).done()!;
+    return text;
 }
 
 @test
 fn writersAtTheSameTimeLoseNothing() -> Result<void, TestFailure> {
     let root = freshRoot("concurrent");
-    var threads = Vector<Thread<bool>>.create();
+    var threads = Vector<Thread<String>>.create();
     for (w in 0u64..8) {
         let writer = w;
         threads.push(Thread.spawn(move () => writeMany(writer))!)!;
     }
     while (threads.pop() is Some(t)) {
-        Check.isTrue(t.join(), "a writer finished without an error")?;
+        Check.equalText("", t.join().view())?;
     }
     var store = MetaStore.open(root.view())!;
     for (w in 0u64..8) {
