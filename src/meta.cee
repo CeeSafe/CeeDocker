@@ -122,6 +122,18 @@ public struct MetaStore {
         };
     }
 
+    /// A value that changes when a container is recorded or its record removed.
+    public fn createdFingerprint(borrow mut this) -> Result<String, SqliteError> {
+        let none = Params.create();
+        return match (this.connection.scalar(
+            "SELECT COUNT(*) || ':' || COALESCE(SUM(created_at), 0) || ':' || COALESCE(MAX(rowid), 0) FROM container_created",
+            borrow none,
+        )?) {
+            Some(SqliteValue.Text(t)) => Ok(bytesToString(t.view().bytes())),
+            _ => Ok(String.create()),
+        };
+    }
+
     public fn removeCreated(borrow mut this, id: StringView) -> Result<void, SqliteError> {
         let params = idParams(id)?;
         let _ = this.connection.execute("DELETE FROM container_created WHERE id = ?", borrow params)?;
@@ -248,6 +260,14 @@ public fn recordContainerCreatedAt(id: StringView, timestamp: u64) {
 public fn recordContainerCreated(id: StringView) {
     recordContainerCreatedAt(id, metaNowUnixSeconds());
 }
+
+fn tryFingerprint() -> Result<String, SqliteError> {
+    var store = openMetaStore()?;
+    return store.createdFingerprint();
+}
+
+/// A value that changes when a container is made or removed through CeeDocker, by any process; "" if unknown.
+public fn containersFingerprint() -> String => tryFingerprint().ok() ?? String.create();
 
 fn tryLookupCreated(id: StringView) -> Result<u64, SqliteError> {
     var store = openMetaStore()?;

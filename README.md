@@ -407,6 +407,7 @@ It verifies:
 - **Attached runs on `linux-native`:** `docker run` without `-d` needs the daemon to stay up: it runs `crun`/`runc run` as its child. `-t` needs `script` (util-linux). A container that has run cannot be started again.
 - **`--rm` on detached `linux-native` containers** is carried out by `ceedocker daemon`, a few seconds after the container ends; without a daemon it stays until `ceedocker rm`.
 - **Published ports on macOS:** Apple `container 0.5.0` forwards nothing from a published port until the client has sent something, so servers that speak first (MySQL, SMTP) stay silent through `-p`. The container's own IP address works.
+- **Large input with `-i` on macOS:** Apple `container 0.5.0` hangs when a container writes output while it is still being sent a lot of input: `run -i` or `exec -i` of `cat` with 1 MB does it, with Apple's own CLI too.
 - **Starting again at once on macOS:** Apple `container 0.5.0` can fail to start a container within a moment of its exit ("got: shuttingDown") and then deletes it.
 - **Rename on running containers:** `docker rename` / `ceedocker rename` requires stopping the container first on both `apple-container` and `linux-native` (recreates from the container spec while preserving the original `Created` timestamp).
 - **Created timestamps:** persisted locally in `~/.ceedocker/meta.db` because Apple `container 0.5.0` JSON does not include a creation timestamp; pre-existing containers created outside CeeDocker report `0`.

@@ -43,3 +43,21 @@ fn finishedRunsAreBounded() -> Result<void, TestFailure> {
     Check.isTrue(exitOf("c0") == -1, "the oldest run is dropped")?;
     return Check.isTrue(exitOf("c399") == 3, "the newest run is kept");
 }
+
+@test
+fn signalsCloseWhenTheirMomentComes() -> Result<void, TestFailure> {
+    let token = registerAttachedRun("s");
+    let started = attachedStartSignal(token) ?? { return Check.isTrue(false, "a registered run has a start signal"); };
+    let ended = attachedEndSignal("s") ?? { return Check.isTrue(false, "a registered run has an end signal"); };
+    Check.isFalse(started.isClosed() || ended.isClosed(), "a signal is closed too early")?;
+    let _ = requestAttachedStart("s");
+    Check.isTrue(started.isClosed() && !ended.isClosed(), "a start request closes the start signal only")?;
+    finishAttachedRun(token, 0);
+    Check.isTrue(ended.isClosed(), "the end closes the end signal")?;
+    // Whoever waits for a run that is forgotten must not wait for ever.
+    let forgotten = registerAttachedRun("s");
+    let lost = attachedStartSignal(forgotten) ?? { return Check.isTrue(false, "the new run has a start signal"); };
+    forgetAttachedRuns("s");
+    Check.isTrue(lost.isClosed(), "forgetting a run closes its signals")?;
+    return Check.isTrue(attachedEndSignal("s").isNull(), "a forgotten run has no signal");
+}

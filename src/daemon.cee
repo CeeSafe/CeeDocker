@@ -265,8 +265,19 @@ fn spawnExecProcess(
     return Process.spawn(backend.binaryPath(), args, opts);
 }
 
+/// `bytes` as the docker CLI expects a child's output: as they are from a TTY, else in a frame that says which
+/// stream they are from, 1 for stdout or 2 for stderr.
+fn outputChunk(streamType: u8, isTty: bool, bytes: Slice<u8>) -> Vector<u8> {
+    if (!isTty) {
+        return dockerMultiplexFrame(streamType, bytes);
+    }
+    var chunk = Vector<u8>.create();
+    let _ = chunk.extend(bytes);
+    return chunk;
+}
+
 /// Send what a child writes to `tx`, and add it to the file `logPath` too unless that is empty.
-fn pipeReaderWorker(output: ChildOutput, tx: Channel<Vector<u8>>, logPath: String) {
+fn pipeReaderWorker(output: ChildOutput, streamType: u8, isTty: bool, tx: Channel<Vector<u8>>, logPath: String) {
     var r = output;
     var log: File? = if (logPath.length > 0) File.openAppend(logPath.view()).ok() else null;
     var buf = [0u8; 4096];
@@ -279,9 +290,7 @@ fn pipeReaderWorker(output: ChildOutput, tx: Channel<Vector<u8>>, logPath: Strin
                 if (borrow mut log is Some(file)) {
                     let _ = file.write(buf[..n]);
                 }
-                var chunk = Vector<u8>.create();
-                let _ = chunk.extend(buf[..n]);
-                match (tx.send(chunk)) {
+                match (tx.send(outputChunk(streamType, isTty, buf[..n]))) {
                     Ok() => {}
                     Err(_) => { break; }
                 }
@@ -289,7 +298,6 @@ fn pipeReaderWorker(output: ChildOutput, tx: Channel<Vector<u8>>, logPath: Strin
             Err(_) => { break; }
         }
     }
-    tx.close();
 }
 
 fn pipeWriterWorker(input: ChildInput, rx: Channel<Vector<u8>>) {
@@ -346,8 +354,7 @@ fn runAttached(
     id: StringView,
     isTty: bool,
     isInteractive: bool,
-    stdoutCh: Channel<Vector<u8>>,
-    stderrCh: Channel<Vector<u8>>,
+    outputCh: Channel<Vector<u8>>,
     stdinCh: Channel<Vector<u8>>,
 ) {
     let backend = ActiveBackend.configured();
@@ -355,18 +362,16 @@ fn runAttached(
     let holdInput = isInteractive || isTty;
     if (!backend.isLinuxNative()) {
         let spawned = spawnAttachedStart(id, isTty, isInteractive);
-        finishAttachedRun(token, superviseChild(spawned, holdInput, "", stdoutCh, stderrCh, stdinCh));
+        finishAttachedRun(token, superviseChild(spawned, isTty, holdInput, "", outputCh, stdinCh));
         return;
     }
     match (backend.linux.prepareAttachedRun(id, isTty)) {
         Ok(_) => {}
         Err(e) => {
-            var chunk = Vector<u8>.create();
-            let _ = chunk.extend(e.message.view().bytes());
-            let _ = chunk.extend("\n".bytes());
-            let _ = stderrCh.send(chunk);
-            stdoutCh.close();
-            stderrCh.close();
+            var msg = String.from(e.message.view())!;
+            msg.append("\n")!;
+            let _ = outputCh.send(outputChunk(2, isTty, msg.view().bytes()));
+            outputCh.close();
             stdinCh.close();
             backend.linux.finishAttachedRun(id, 125);
             finishAttachedRun(token, 125);
@@ -375,7 +380,7 @@ fn runAttached(
     }
     let spawned = spawnLinuxAttachedRun(borrow backend.linux, id, isTty);
     let logPath = backend.linux.paths.logPath(id);
-    let code = superviseChild(spawned, holdInput, logPath.view(), stdoutCh, stderrCh, stdinCh);
+    let code = superviseChild(spawned, isTty, holdInput, logPath.view(), outputCh, stdinCh);
     backend.linux.finishAttachedRun(id, code);
     finishAttachedRun(token, code);
 }
@@ -407,23 +412,20 @@ fn spawnAttachedStart(containerId: StringView, isTty: bool, isInteractive: bool)
 }
 
 /// Carry a child's stdio over the channels until it ends, its output also into `logPath` unless that is empty.
-/// Returns its exit code: 128 and the number for a signal.
+/// Closes them then, and returns its exit code: 128 and the number for a signal.
 fn superviseChild(
     spawned: Result<ChildProcess, IoError>,
+    isTty: bool,
     isInteractive: bool,
     logPath: StringView,
-    stdoutCh: Channel<Vector<u8>>,
-    stderrCh: Channel<Vector<u8>>,
+    outputCh: Channel<Vector<u8>>,
     stdinCh: Channel<Vector<u8>>,
 ) -> i64 {
     var child = match (spawned) {
         Ok(p) => p,
         Err(e) => {
-            var errChunk = Vector<u8>.create();
-            let _ = errChunk.extend(e.message().bytes());
-            let _ = stderrCh.send(errChunk);
-            stdoutCh.close();
-            stderrCh.close();
+            let _ = outputCh.send(outputChunk(2, isTty, e.message().bytes()));
+            outputCh.close();
             stdinCh.close();
             return 127;
         }
@@ -432,25 +434,25 @@ fn superviseChild(
     var workers = Vector<Thread<void>>.create();
     match (child.takeOutput()) {
         Some(outPipe) => {
-            let tx = stdoutCh.clone();
+            let tx = outputCh.clone();
             let log = String.from(logPath)!;
-            match (Thread.spawn(move () => pipeReaderWorker(outPipe, tx, log))) {
+            match (Thread.spawn(move () => pipeReaderWorker(outPipe, 1, isTty, tx, log))) {
                 Ok(t) => { workers.push(t)!; }
-                Err(_) => { stdoutCh.close(); }
+                Err(_) => {}
             }
         }
-        null => { stdoutCh.close(); }
+        null => {}
     }
     match (child.takeErrors()) {
         Some(errPipe) => {
-            let tx = stderrCh.clone();
+            let tx = outputCh.clone();
             let log = String.from(logPath)!;
-            match (Thread.spawn(move () => pipeReaderWorker(errPipe, tx, log))) {
+            match (Thread.spawn(move () => pipeReaderWorker(errPipe, 2, isTty, tx, log))) {
                 Ok(t) => { workers.push(t)!; }
-                Err(_) => { stderrCh.close(); }
+                Err(_) => {}
             }
         }
-        null => { stderrCh.close(); }
+        null => {}
     }
     match (child.takeInput()) {
         Some(inPipe) => {
@@ -472,120 +474,68 @@ fn superviseChild(
         Ok(ChildExit.Signal(signal)) => 128 + signal as i64,
         Err(_) => 1,
     };
+    // Nothing reads the input any more; its worker, joined next, waits for more until the channel is closed.
+    stdinCh.close();
     while (workers.length > 0) {
         let t = workers.pop()!;
         t.join();
     }
-    stdoutCh.close();
-    stderrCh.close();
-    stdinCh.close();
+    outputCh.close();
     return exitCode;
 }
 
-async fn relayExecStream(
-    stream: borrow AsyncUnixStream,
-    isTty: bool,
-    isInteractive: bool,
-    stdoutCh: Channel<Vector<u8>>,
-    stderrCh: Channel<Vector<u8>>,
-    stdinCh: Channel<Vector<u8>>,
-) -> Result<void, AsyncError> {
-    var outDone = false;
-    var errDone = false;
-    var inClosed = !isInteractive;
-    var inBuf = [0u8; 4096];
-
-    while (!outDone || !errDone) {
-        if (!outDone) {
-            loop {
-                match (stdoutCh.tryRecv()) {
-                    Some(chunk) => {
-                        if (isTty) {
-                            match (await stream.write(chunk.view())) {
-                                Ok() => {}
-                                Err(_) => { outDone = true; errDone = true; break; }
-                            }
-                        } else {
-                            let f = dockerMultiplexFrame(1, chunk.view());
-                            if (f.length > 0) {
-                                match (await stream.write(f.view())) {
-                                    Ok() => {}
-                                    Err(_) => { outDone = true; errDone = true; break; }
-                                }
-                            }
-                        }
-                    }
-                    null => {
-                        if (stdoutCh.isClosed()) {
-                            outDone = true;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        if (!errDone) {
-            loop {
-                match (stderrCh.tryRecv()) {
-                    Some(chunk) => {
-                        if (isTty) {
-                            match (await stream.write(chunk.view())) {
-                                Ok() => {}
-                                Err(_) => { outDone = true; errDone = true; break; }
-                            }
-                        } else {
-                            let f = dockerMultiplexFrame(2, chunk.view());
-                            if (f.length > 0) {
-                                match (await stream.write(f.view())) {
-                                    Ok() => {}
-                                    Err(_) => { outDone = true; errDone = true; break; }
-                                }
-                            }
-                        }
-                    }
-                    null => {
-                        if (stderrCh.isClosed()) {
-                            errDone = true;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        if (outDone && errDone) {
-            break;
-        }
-        if (!inClosed) {
-            let got: Result<usize, AsyncError> = await Async.timeout(
-                15,
-                AsyncError.TimedOut,
-                async () => await stream.read(mut inBuf[..]),
-            );
-            match (got) {
-                Ok(n) => {
-                    if (n == 0) {
-                        stdinCh.close();
-                        inClosed = true;
-                    } else {
-                        var chunk = Vector<u8>.create();
-                        let _ = chunk.extend(inBuf[..n]);
-                        let _ = await stdinCh.sendAsync(chunk);
-                    }
-                }
-                Err(AsyncError.TimedOut) => {}
-                Err(_) => {
-                    stdinCh.close();
-                    inClosed = true;
-                }
-            }
-        } else {
-            let _ = await Timer.sleep(10);
+/// Write a child's output to its client until the child ends. The output of a client that has gone is still taken:
+/// a full channel would stop the child.
+async fn relayOutput(stream: borrow AsyncUnixStream, outputCh: borrow Channel<Vector<u8>>) -> Result<bool, AsyncError> {
+    var clientGone = false;
+    loop {
+        let chunk = await outputCh.recvAsync()? ?? { return Ok(true); };
+        if (!clientGone) {
+            clientGone = (await stream.write(chunk.view())).isErr();
         }
     }
+}
 
+/// Pass what a client types to its child. Does not return: the child's end cancels it.
+async fn relayInput(
+    stream: borrow AsyncUnixStream,
+    isInteractive: bool,
+    stdinCh: borrow Channel<Vector<u8>>,
+) -> Result<bool, AsyncError> {
+    var buf = [0u8; 4096];
+    // Without -i the channel stays open: a TTY's child must not see its input end.
+    var open = isInteractive;
+    while (open) {
+        let n = (await stream.read(mut buf[..])).ok() ?? 0;
+        if (n == 0) {
+            open = false;
+        } else {
+            var chunk = Vector<u8>.create();
+            let _ = chunk.extend(buf[..n]);
+            open = (await stdinCh.sendAsync(chunk)).isOk();
+        }
+        if (!open) {
+            stdinCh.close();
+        }
+    }
+    loop {
+        await Timer.sleep(3600000)?;
+    }
+}
+
+/// Carry a child's stdio between its client and the channels until the child ends.
+async fn relayExecStream(
+    stream: borrow AsyncUnixStream,
+    isInteractive: bool,
+    outputCh: Channel<Vector<u8>>,
+    stdinCh: Channel<Vector<u8>>,
+) {
+    let _ = await Async.race(
+        async () => await relayOutput(stream, borrow outputCh),
+        async () => await relayInput(stream, isInteractive, borrow stdinCh),
+    );
     stdinCh.close();
     let _ = stream.shutdownWrite();
-    return Ok();
 }
 
 async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Result<void, AsyncError> {
@@ -620,12 +570,10 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
     hdr.append("\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nApi-Version: 1.45\r\n\r\n")!;
     await stream.write(hdr.view().bytes())?;
 
-    let stdoutCh = Channel<Vector<u8>>.create(64)!;
-    let stderrCh = Channel<Vector<u8>>.create(64)!;
+    let outputCh = Channel<Vector<u8>>.create(64)!;
     let stdinCh = Channel<Vector<u8>>.create(64)!;
 
-    let supOut = stdoutCh.clone();
-    let supErr = stderrCh.clone();
+    let supOut = outputCh.clone();
     let supIn = stdinCh.clone();
     let containerId = rec.containerId;
     let cmd = rec.cmd;
@@ -640,25 +588,17 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
                 supCmd.push(String.from(c.view())!)!;
             }
             let cOut = supOut.clone();
-            let cErr = supErr.clone();
             let cIn = supIn.clone();
             let _ = await set.spawn(
                 async move () => {
                     await Async.blocking(move () => {
                         let spawned = spawnExecProcess(supCid.view(), isTty, isInteractive, supCmd);
-                        let _ = superviseChild(spawned, isInteractive, "", cOut, cErr, cIn);
+                        let _ = superviseChild(spawned, isTty, isInteractive, "", cOut, cIn);
                     });
                     return Ok();
                 },
             );
-            let _ = await relayExecStream(
-                stream,
-                isTty,
-                isInteractive,
-                stdoutCh.clone(),
-                stderrCh.clone(),
-                stdinCh.clone(),
-            );
+            await relayExecStream(stream, isInteractive, outputCh.clone(), stdinCh.clone());
             return Ok();
         },
     );
@@ -679,7 +619,7 @@ fn containerActionId(target: StringView, action: StringView) -> String? {
 
 /// How long an attached client's container may stay unstarted: `docker compose up` attaches to every service before
 /// it starts the first, and may wait for health checks in between.
-const ATTACH_START_POLLS: i32 = 60000;
+const ATTACH_START_TIMEOUT_MS: u64 = 600000;
 
 /// What attaching to a container finds.
 enum AttachTarget {
@@ -729,50 +669,37 @@ async fn handleAttachedRun(
     }
 
     // The client's end of stdin says nothing here: `echo x | docker run -i` closes it before the start.
-    var polls = 0;
-    while (!await Async.blocking(() => attachedStartRequested(token))) {
-        if (polls >= ATTACH_START_POLLS) {
-            await Async.blocking(() => dropAttachedRun(token));
-            let _ = stream.shutdownWrite();
-            return Ok();
-        }
-        polls += 1;
-        let _ = await Timer.sleep(10);
+    if (await Async.blocking(() => attachedStartSignal(token)) is Some(started)) {
+        let _signal: Result<bool?, AsyncError> = await Async.timeout(
+            ATTACH_START_TIMEOUT_MS,
+            AsyncError.TimedOut,
+            async () => await started.recvAsync(),
+        );
+    }
+    if (!await Async.blocking(() => attachedStartRequested(token))) {
+        await Async.blocking(() => dropAttachedRun(token));
+        let _ = stream.shutdownWrite();
+        return Ok();
     }
 
-    let stdoutCh = Channel<Vector<u8>>.create(64)!;
-    let stderrCh = Channel<Vector<u8>>.create(64)!;
+    let outputCh = Channel<Vector<u8>>.create(64)!;
     let stdinCh = Channel<Vector<u8>>.create(64)!;
     return await Async.tasks(
         2,
         AsyncError.Io(IoError.OutOfMemory),
         async (set) => {
             let runId = String.from(id)!;
-            let cOut = stdoutCh.clone();
-            let cErr = stderrCh.clone();
+            let cOut = outputCh.clone();
             let cIn = stdinCh.clone();
             let _ = await set.spawn(
                 async move () => {
                     await Async.blocking(move () => {
-                        runAttached(token, runId.view(), isTty, isInteractive, cOut, cErr, cIn);
+                        runAttached(token, runId.view(), isTty, isInteractive, cOut, cIn);
                     });
                     return Ok();
                 },
             );
-            let _ = await relayExecStream(
-                stream,
-                isTty,
-                isInteractive,
-                stdoutCh.clone(),
-                stderrCh.clone(),
-                stdinCh.clone(),
-            );
-            // A client that left early must not stop the container: keep taking its output.
-            while (!stdoutCh.isClosed() || !stderrCh.isClosed()) {
-                while (stdoutCh.tryRecv().isSome()) {}
-                while (stderrCh.tryRecv().isSome()) {}
-                let _ = await Timer.sleep(10);
-            }
+            await relayExecStream(stream, isInteractive, outputCh.clone(), stdinCh.clone());
             return Ok();
         },
     );
@@ -806,6 +733,23 @@ fn pollWait(id: StringView) -> WaitPoll {
             Err(_) => WaitPoll.Missing,
         },
     };
+}
+
+/// Returns true once the client of `stream` has gone.
+async fn clientLeft(stream: borrow AsyncUnixStream) -> Result<bool, AsyncError> {
+    var buf = [0u8; 64];
+    loop {
+        let n = (await stream.read(mut buf[..])).ok() ?? 0;
+        if (n == 0) {
+            return Ok(true);
+        }
+    }
+}
+
+/// Returns false once `signal` is closed.
+async fn signalled(signal: borrow Channel<bool>) -> Result<bool, AsyncError> {
+    let _ = await signal.recvAsync()?;
+    return Ok(false);
 }
 
 /// Serve `POST /containers/{id}/wait`. The headers go out at once, as dockerd's do: the docker CLI starts the
@@ -851,7 +795,18 @@ async fn handleWait(stream: borrow AsyncUnixStream, target: StringView, id: Stri
             }
             null => {}
         }
-        // Between looks, notice a client that has gone.
+        // An attached run says when it ends.
+        if (await Async.blocking(() => attachedEndSignal(id)) is Some(ended)) {
+            let first: Result<Raced<bool>, AsyncError> = await Async.race(
+                async () => await clientLeft(stream),
+                async () => await signalled(borrow ended),
+            );
+            if ((first?).value) {
+                return Ok(true);
+            }
+            continue;
+        }
+        // Others are looked at again and again. Between looks, notice a client that has gone.
         var buf = [0u8; 64];
         let got: Result<usize, AsyncError> = await Async.timeout(
             100,
@@ -1162,20 +1117,50 @@ fn restartContainerWithRecreateFallback(
     }
 }
 
+/// How often the supervisor looks for containers to restart or remove, and for how many looks in a row it lists
+/// them all after one was made or removed, or with nothing to supervise lets it be.
+const SUPERVISE_INTERVAL_MS: u64 = 2000;
+const SUPERVISE_LOOKS: u32 = 30;
+
 fn superviseRestartPoliciesLoop() {
     var trackers = Vector<RestartTracker>.create();
+    // Listing starts a process, so with nothing to supervise it is done about once a minute. A new container shows
+    // in the metadata, which is written near its creation, not at it: hence the looks after a change.
+    var fingerprint = String.create();
+    var looksLeft = SUPERVISE_LOOKS;
+    var looksSkipped: u32 = 0;
+    var anySupervised = false;
     loop {
-        Thread.sleep(2000);
+        Thread.sleep(SUPERVISE_INTERVAL_MS);
+        let now = containersFingerprint();
+        if (now.length == 0 || now.view() != fingerprint.view()) {
+            fingerprint = now;
+            looksLeft = SUPERVISE_LOOKS;
+        }
+        if (looksLeft == 0 && !anySupervised && looksSkipped < SUPERVISE_LOOKS) {
+            looksSkipped += 1;
+            continue;
+        }
+        if (looksLeft > 0) {
+            looksLeft -= 1;
+        }
         let backend = ActiveBackend.configured();
         let all = match (backend.listContainers(true)) {
             Ok(v) => v,
             Err(_) => { continue; }
         };
+        looksSkipped = 0;
+        anySupervised = false;
         for (c in all.view()) {
             // Apple's runtime removes `--rm` containers itself. An attached run removes its own.
-            if (backend.isLinuxNative() && c.status.view() == "stopped" && backend.linux.isAutoRemove(c.id.view())) {
+            if (backend.isLinuxNative() && backend.linux.isAutoRemove(c.id.view())) {
+                anySupervised = true;
                 match (attachedState(c.id.view())) {
-                    AttachedState.Unknown => { let _ = backend.removeContainer(c.id.view(), true); }
+                    AttachedState.Unknown => {
+                        if (c.status.view() == "stopped") {
+                            let _ = backend.removeContainer(c.id.view(), true);
+                        }
+                    }
                     _ => {}
                 }
                 continue;
@@ -1188,6 +1173,7 @@ fn superviseRestartPoliciesLoop() {
             if (maxOpt.isNull()) {
                 continue;
             }
+            anySupervised = true;
             if (c.status.view() != "stopped") {
                 continue;
             }
