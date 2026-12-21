@@ -1074,12 +1074,7 @@ public fn routeDockerApiBytes(
             return HttpResponse.notFound("Exec instance not found");
         };
         let inputOpt: Slice<u8>? = if (stdinBytes.length > 0) Some(stdinBytes) else null;
-        let out = match (backend.execContainerRaw(
-            rec.containerId.view(),
-            rec.interactive || stdinBytes.length > 0,
-            rec.cmd,
-            inputOpt,
-        )) {
+        let out = match (runExec(backend, rec, rec.interactive || stdinBytes.length > 0, inputOpt)) {
             Ok(o) => o,
             Err(e) => { return HttpResponse.error(e); }
         };
@@ -1097,6 +1092,26 @@ public fn routeDockerApiBytes(
 
     let body = bytesToString(bodyBytes);
     return routeDockerApi(backend, method, rawTarget, body.view());
+}
+
+/// Run an exec to its end, and record how it ended.
+fn runExec(
+    backend: borrow ActiveBackend,
+    rec: borrow ExecRecord,
+    interactive: bool,
+    input: Slice<u8>?,
+) -> Result<ProcessOutput, BackendError> {
+    startExecRun(rec.id.view());
+    match (backend.execContainerRaw(rec.containerId.view(), interactive, rec.cmd, input)) {
+        Ok(out) => {
+            finishExecRun(rec.id.view(), out.status as i64);
+            return Ok(out);
+        }
+        Err(e) => {
+            finishExecRun(rec.id.view(), 126);
+            return Err(e);
+        }
+    }
 }
 
 /// Wait until the client attached to container `id` has started it, or it has already ended.
@@ -1547,8 +1562,20 @@ public fn routeDockerApi(
             b.append("{")!;
             appendJsonKvString(mut b, "ID", rec.id.view(), false);
             appendJsonKvString(mut b, "ContainerID", rec.containerId.view(), true);
-            appendJsonKvBool(mut b, "Running", false, true);
-            appendJsonKvU64(mut b, "ExitCode", 0, true);
+            match (execState(rec.id.view())) {
+                ExecState.Exited(code) => {
+                    appendJsonKvBool(mut b, "Running", false, true);
+                    appendJsonKvU64(mut b, "ExitCode", truncate<u64>(code), true);
+                }
+                ExecState.Running => {
+                    appendJsonKvBool(mut b, "Running", true, true);
+                    b.append(",\"ExitCode\":null")!;
+                }
+                ExecState.Unknown => {
+                    appendJsonKvBool(mut b, "Running", false, true);
+                    b.append(",\"ExitCode\":null")!;
+                }
+            }
             b.append("}")!;
             return HttpResponse.json(200, "OK", b);
         }
@@ -1556,7 +1583,7 @@ public fn routeDockerApi(
             return HttpResponse.empty(200, "OK");
         }
         if (sub == "/start" && method == "POST") {
-            let out = match (backend.execContainerRaw(rec.containerId.view(), rec.interactive, rec.cmd, null)) {
+            let out = match (runExec(backend, rec, rec.interactive, null)) {
                 Ok(o) => o,
                 Err(e) => { return HttpResponse.error(e); }
             };

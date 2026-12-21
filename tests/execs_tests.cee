@@ -1,0 +1,32 @@
+// What the daemon knows of `docker exec` commands.
+
+fn codeOf(id: StringView) -> i64 => match (execState(id)) {
+    ExecState.Unknown => -1,
+    ExecState.Running => -2,
+    ExecState.Exited(code) => code,
+};
+
+@test
+fn anExecGoesFromStartToExitCode() -> Result<void, TestFailure> {
+    Check.isTrue(codeOf("e") == -1, "e is unknown at first")?;
+    startExecRun("e");
+    Check.isTrue(codeOf("e") == -2, "e is running")?;
+    finishExecRun("e", 7);
+    Check.isTrue(codeOf("e") == 7, "the exit code is kept")?;
+    startExecRun("e");
+    return Check.isTrue(codeOf("e") == -2, "a second start forgets the old code");
+}
+
+@test
+fn runningExecsAreNotForgotten() -> Result<void, TestFailure> {
+    startExecRun("long");
+    for (i in 0u64..600) {
+        var id = String.create();
+        id.add().text("x").number(i).done()!;
+        startExecRun(id.view());
+        finishExecRun(id.view(), 3);
+    }
+    Check.isTrue(codeOf("x0") == -1, "old ended commands are dropped")?;
+    Check.isTrue(codeOf("x599") == 3, "the newest is kept")?;
+    return Check.isTrue(codeOf("long") == -2, "a running command is kept");
+}

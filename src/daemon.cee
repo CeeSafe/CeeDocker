@@ -376,7 +376,9 @@ fn runAttached(
     let holdInput = isInteractive || isTty;
     if (!backend.isLinuxNative()) {
         let spawned = spawnAttachedStart(id, isTty, isInteractive);
-        finishAttachedRun(token, superviseChild(spawned, isTty, holdInput, "", outputCh, stdinCh));
+        let code = superviseChild(spawned, isTty, holdInput, "", borrow outputCh, stdinCh);
+        outputCh.close();
+        finishAttachedRun(token, code);
         return;
     }
     match (backend.linux.prepareAttachedRun(id, isTty)) {
@@ -394,7 +396,8 @@ fn runAttached(
     }
     let spawned = spawnLinuxAttachedRun(borrow backend.linux, id, isTty);
     let logPath = backend.linux.paths.logPath(id);
-    let code = superviseChild(spawned, isTty, holdInput, logPath.view(), outputCh, stdinCh);
+    let code = superviseChild(spawned, isTty, holdInput, logPath.view(), borrow outputCh, stdinCh);
+    outputCh.close();
     backend.linux.finishAttachedRun(id, code);
     finishAttachedRun(token, code);
 }
@@ -426,20 +429,20 @@ fn spawnAttachedStart(containerId: StringView, isTty: bool, isInteractive: bool)
 }
 
 /// Carry a child's stdio over the channels until it ends, its output also into `logPath` unless that is empty.
-/// Closes them then, and returns its exit code: 128 and the number for a signal.
+/// Returns its exit code: 128 and the number for a signal. The caller closes `outputCh`, which ends the client's
+/// stream, once the code is where the client will look for it.
 fn superviseChild(
     spawned: Result<ChildProcess, IoError>,
     isTty: bool,
     isInteractive: bool,
     logPath: StringView,
-    outputCh: Channel<Vector<u8>>,
+    outputCh: borrow Channel<Vector<u8>>,
     stdinCh: Channel<Vector<u8>>,
 ) -> i64 {
     var child = match (spawned) {
         Ok(p) => p,
         Err(e) => {
             let _ = outputCh.send(outputChunk(2, isTty, e.message().bytes()));
-            outputCh.close();
             stdinCh.close();
             return 127;
         }
@@ -494,7 +497,6 @@ fn superviseChild(
         let t = workers.pop()!;
         t.join();
     }
-    outputCh.close();
     return exitCode;
 }
 
@@ -589,6 +591,7 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
 
     let supOut = outputCh.clone();
     let supIn = stdinCh.clone();
+    let recId = rec.id;
     let containerId = rec.containerId;
     let cmd = rec.cmd;
 
@@ -597,6 +600,7 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
         AsyncError.Io(IoError.OutOfMemory),
         async (set) => {
             let supCid = String.from(containerId.view())!;
+            let supExec = String.from(recId.view())!;
             var supCmd = Vector<String>.create();
             for (c in cmd.view()) {
                 supCmd.push(String.from(c.view())!)!;
@@ -606,9 +610,12 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
             let _ = await set.spawn(
                 async move () => {
                     await Async.blocking(move () => {
+                        startExecRun(supExec.view());
                         let spawned = spawnExecProcess(supCid.view(), isTty, isInteractive, supCmd);
                         // As in runAttached, a TTY's input stays open while the command runs.
-                        let _ = superviseChild(spawned, isTty, isInteractive || isTty, "", cOut, cIn);
+                        let code = superviseChild(spawned, isTty, isInteractive || isTty, "", borrow cOut, cIn);
+                        finishExecRun(supExec.view(), code);
+                        cOut.close();
                     });
                     return Ok();
                 },

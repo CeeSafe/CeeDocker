@@ -1,0 +1,64 @@
+// How `docker exec` commands end. A client starts one, reads its output to the end, and only then asks for its exit
+// code (`GET /exec/{id}/json`), so the code is recorded here before the output is closed.
+
+struct ExecRun {
+    id: String;
+    /// Null while the command runs.
+    exitCode: i64?;
+}
+
+/// Ended commands are kept, for a client that asks late, up to this many entries.
+const EXEC_RUNS_KEPT: usize = 256;
+
+static EXEC_RUNS: Mutex<Vector<ExecRun>> = Mutex<Vector<ExecRun>>.constant(Vector<ExecRun>.empty());
+
+/// Record that exec `id` has started.
+public fn startExecRun(id: StringView) {
+    var guard = EXEC_RUNS.lock();
+    let runs = guard.data();
+    var i: usize = 0;
+    while (i < runs.length) {
+        // The oldest come first, so when there are too many it is the oldest ended ones that go.
+        if (runs[i].id.view() == id || runs.length >= EXEC_RUNS_KEPT && runs[i].exitCode.isSome()) {
+            let _ = runs.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    runs.push(ExecRun { id: String.from(id)!, exitCode: null })!;
+}
+
+/// Record the exit code exec `id` ended with.
+public fn finishExecRun(id: StringView, exitCode: i64) {
+    var guard = EXEC_RUNS.lock();
+    let runs = guard.data();
+    for (i in 0..runs.length) {
+        if (runs[i].id.view() == id) {
+            runs[i].exitCode = Some(exitCode);
+            return;
+        }
+    }
+}
+
+/// What is known of an exec's command.
+public enum ExecState {
+    /// Not started by this daemon, or forgotten since.
+    Unknown,
+    Running,
+    /// Ended with this exit code.
+    Exited(i64),
+}
+
+public fn execState(id: StringView) -> ExecState {
+    var guard = EXEC_RUNS.lock();
+    let runs = guard.data();
+    for (i in 0..runs.length) {
+        if (runs[i].id.view() == id) {
+            return match (runs[i].exitCode) {
+                Some(code) => ExecState.Exited(code),
+                null => ExecState.Running,
+            };
+        }
+    }
+    return ExecState.Unknown;
+}
