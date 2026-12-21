@@ -235,7 +235,7 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
     return Ok(request);
 }
 
-/// Start `cmd` in a container by the runtime's own `exec`. With `isDetached` nobody reads what it writes. On linux-native
+/// Start `cmd` in a container by the runtime's own `exec`. A TTY is opened under `terminalKey`, for the caller to close. With `isDetached` nobody reads what it writes. On linux-native
 /// the runtime then writes `<notes>.pid` once the command runs, and why it could not start into `<notes>.log`.
 fn spawnExecProcess(
     containerId: StringView,
@@ -245,6 +245,7 @@ fn spawnExecProcess(
     cmd: borrow Vector<String>,
     isDetached: bool,
     notes: StringView,
+    terminalKey: StringView,
 ) -> Result<ChildProcess, IoError> {
     let backend = ActiveBackend.configured();
     var logFile = String.from(notes)!;
@@ -275,15 +276,22 @@ fn spawnExecProcess(
         }
     }
 
+    if (isTty) {
+        setTerminalEnvironment(mut opts, openTerminal(terminalKey));
+    }
+    var script = String.from(TERMINAL_PRELUDE)!;
     if (isTty && !backend.isLinuxNative()) {
         // Wrap with macOS /usr/bin/script so Apple container allocates a real PTY.
         args.push("-q")!;
         args.push("/dev/null")!;
+        script.append("exec \"$0\" \"$@\"")!;
+        args.push("/bin/sh")!;
+        args.push("-c")!;
+        args.push(script.view())!;
         args.push(backend.binaryPath())!;
         args.push("exec")!;
-        if (isInteractive) {
-            args.push("-i")!;
-        }
+        // Without -i it does not follow the terminal's size. What the client types is held back in relayInput.
+        args.push("-i")!;
         args.push("-t")!;
         for (flag in flags.view()) {
             args.push(flag.view())!;
@@ -297,7 +305,8 @@ fn spawnExecProcess(
 
     if (isTty) {
         // The runtime's `exec -t` needs a terminal of its own, which script(1) makes. script takes one command line.
-        var line = String.from("exec ")!;
+        var line = script;
+        line.append("exec ")!;
         line.append(shellQuote(backend.binaryPath()).view())!;
         if (isDetached) {
             line.append(" --log ")!;
@@ -387,6 +396,7 @@ fn superviseDetachedExec(process: ChildProcess, id: StringView, ended: borrow Ch
         Ok(ChildExit.Signal(signal)) => 128 + signal as i64,
         Err(_) => 1,
     };
+    closeTerminal(id);
     finishExecRun(id, code);
     let _ = ended.send(DetachedEnd { code: code, said: said });
 }
@@ -424,9 +434,11 @@ public fn startDetachedExec(backend: borrow ActiveBackend, rec: borrow ExecRecor
         rec.cmd,
         true,
         notes.view(),
+        rec.id.view(),
     )) {
         Ok(p) => p,
         Err(e) => {
+            closeTerminal(rec.id.view());
             finishExecRun(rec.id.view(), 126);
             return Err(BackendError.of(BackendErrorKind.CommandFailed, e.message()));
         }
@@ -546,6 +558,7 @@ fn spawnLinuxAttachedRun(
     isTty: bool,
 ) -> Result<ChildProcess, IoError> {
     let bundle = backend.paths.bundleDir(containerId);
+    var script = String.create();
     var args = Vector<StringView>.create();
     var opts = ChildOptions.inherit();
     opts.input = ChildStream.Piped;
@@ -557,8 +570,11 @@ fn spawnLinuxAttachedRun(
         opts.setEnvironment("CEEDOCKER_RUN_RUNTIME", backend.runtimePath.view())!;
         opts.setEnvironment("CEEDOCKER_RUN_BUNDLE", bundle.view())!;
         opts.setEnvironment("CEEDOCKER_RUN_ID", containerId)!;
+        setTerminalEnvironment(mut opts, openTerminal(containerId));
+        script.append(TERMINAL_PRELUDE)!;
+        script.append("exec \"$CEEDOCKER_RUN_RUNTIME\" run --bundle \"$CEEDOCKER_RUN_BUNDLE\" \"$CEEDOCKER_RUN_ID\"")!;
         args.push("-qec")!;
-        args.push("exec \"$CEEDOCKER_RUN_RUNTIME\" run --bundle \"$CEEDOCKER_RUN_BUNDLE\" \"$CEEDOCKER_RUN_ID\"")!;
+        args.push(script.view())!;
         args.push("/dev/null")!;
         return Process.spawn("script", args, opts);
     }
@@ -584,6 +600,7 @@ fn runAttached(
     if (!backend.isLinuxNative()) {
         let spawned = spawnAttachedStart(id, isTty, isInteractive);
         let code = superviseChild(spawned, isTty, holdInput, "", borrow outputCh, stdinCh);
+        closeTerminal(id);
         outputCh.close();
         finishAttachedRun(token, code);
         return;
@@ -604,6 +621,7 @@ fn runAttached(
     let spawned = spawnLinuxAttachedRun(borrow backend.linux, id, isTty);
     let logPath = backend.linux.paths.logPath(id);
     let code = superviseChild(spawned, isTty, holdInput, logPath.view(), borrow outputCh, stdinCh);
+    closeTerminal(id);
     outputCh.close();
     backend.linux.finishAttachedRun(id, code);
     finishAttachedRun(token, code);
@@ -612,6 +630,7 @@ fn runAttached(
 /// Start container `containerId` with its stdio on pipes, by Apple's `container start --attach`.
 fn spawnAttachedStart(containerId: StringView, isTty: bool, isInteractive: bool) -> Result<ChildProcess, IoError> {
     let backend = ActiveBackend.configured();
+    var script = String.create();
     var args = Vector<StringView>.create();
     var opts = ChildOptions.inherit();
     opts.input = ChildStream.Piped;
@@ -620,15 +639,18 @@ fn spawnAttachedStart(containerId: StringView, isTty: bool, isInteractive: bool)
     if (isTty) {
         // A TTY container needs a terminal on our side, which script(1) makes. Standard error goes round it (by way
         // of descriptor 3): on a terminal, `container` draws a progress spinner there.
+        setTerminalEnvironment(mut opts, openTerminal(containerId));
+        script.append("exec /usr/bin/script -q /dev/null /bin/sh -c '")!;
+        script.append(TERMINAL_PRELUDE)!;
+        script.append("exec \"$0\" \"$@\" 2>&3' \"$0\" \"$@\" 3>&2")!;
         args.push("-c")!;
-        args.push(
-            "exec /usr/bin/script -q /dev/null /bin/sh -c 'exec \"$0\" \"$@\" 2>&3' \"$0\" \"$@\" 3>&2",
-        )!;
+        args.push(script.view())!;
         args.push(backend.binaryPath())!;
     }
     args.push("start")!;
     args.push("--attach")!;
-    if (isInteractive) {
+    if (isInteractive || isTty) {
+        // For a TTY as in spawnExecProcess.
         args.push("--interactive")!;
     }
     args.push(containerId)!;
@@ -828,9 +850,11 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
                             supCmd,
                             false,
                             "",
+                            supExec.view(),
                         );
                         // As in runAttached, a TTY's input stays open while the command runs.
                         let code = superviseChild(spawned, isTty, isInteractive || isTty, "", borrow cOut, cIn);
+                        closeTerminal(supExec.view());
                         finishExecRun(supExec.view(), code);
                         cOut.close();
                     });

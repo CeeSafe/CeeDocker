@@ -658,6 +658,15 @@ public struct LinuxNativeBackend {
         };
         if (isTty) {
             config = replaceFirst(config.view(), "\"terminal\":false", "\"terminal\":true");
+            let (rows, cols) = terminalSize(id);
+            if (rows > 0) {
+                // `crun run` does not take the first size from the terminal it is on.
+                var sized = String.create();
+                sized.add().text("\"terminal\":true,\"consoleSize\":{\"height\":").number(rows as u64).text(
+                    ",\"width\":",
+                ).number(cols as u64).text("}").done()!;
+                config = replaceFirst(config.view(), "\"terminal\":true", sized.view());
+            }
         }
         // Rootless networks already have a namespace of their own, named in the configuration.
         let netns = this.readMetaNetns(id);

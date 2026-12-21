@@ -1091,6 +1091,19 @@ public fn routeDockerApiBytes(
     return routeDockerApi(backend, method, rawTarget, body.view());
 }
 
+/// Keep the `ConsoleSize` in `from`, rows and columns, for the terminal of `key`.
+public fn noteConsoleSize(key: StringView, from: borrow JsonValue) {
+    let value = from.get("ConsoleSize") ?? { return; };
+    let size = value.asArray() ?? { return; };
+    if (size.length == 2) {
+        noteTerminalSize(
+            key,
+            saturatingTruncate<u32>(size[0].asU64() ?? 0),
+            saturatingTruncate<u32>(size[1].asU64() ?? 0),
+        );
+    }
+}
+
 /// Whether the body of `POST /exec/{id}/start` asks not to wait for the command.
 public fn isDetachedStart(body: Slice<u8>) -> bool {
     let parsed = Json.parse(body).ok() ?? { return false; };
@@ -1258,9 +1271,13 @@ public fn routeDockerApi(
             Ok(v) => v,
             Err(e) => { return HttpResponse.error(e); }
         };
+        let given = if (id.length > 0) id.view() else spec.name.view();
+        if (Json.parse(body.bytes()).ok() is Some(parsed) && parsed.get("HostConfig") is Some(hostConfig)) {
+            noteConsoleSize(given, hostConfig);
+        }
         var b = String.create();
         b.append("{")!;
-        appendJsonKvString(mut b, "Id", if (id.length > 0) id.view() else spec.name.view(), false);
+        appendJsonKvString(mut b, "Id", given, false);
         b.append(",\"Warnings\":[]}")!;
         return HttpResponse.json(201, "Created", b);
     }
@@ -1413,6 +1430,7 @@ public fn routeDockerApi(
                 Err(e) => { return HttpResponse.error(e); }
             }
             let execId = createExec(id.view(), tty, interactive, options, cmd);
+            noteConsoleSize(execId.view(), parsed);
             var b = String.create();
             b.append("{")!;
             appendJsonKvString(mut b, "Id", execId.view(), false);
@@ -1464,6 +1482,12 @@ public fn routeDockerApi(
             };
         }
         if (sub == "/resize" && method == "POST") {
+            resizeTerminal(
+                id.view(),
+                parseU32(queryParam(query, "h").view()),
+                parseU32(queryParam(query, "w").view()),
+                backend.isLinuxNative(),
+            );
             return HttpResponse.empty(200, "OK");
         }
         if (sub == "/attach" && method == "POST") {
@@ -1605,6 +1629,12 @@ public fn routeDockerApi(
             return HttpResponse.json(200, "OK", b);
         }
         if (sub == "/resize" && method == "POST") {
+            resizeTerminal(
+                rec.id.view(),
+                parseU32(queryParam(query, "h").view()),
+                parseU32(queryParam(query, "w").view()),
+                backend.isLinuxNative(),
+            );
             return HttpResponse.empty(200, "OK");
         }
         if (sub == "/start" && method == "POST") {
