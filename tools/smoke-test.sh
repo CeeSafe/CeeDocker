@@ -17,6 +17,9 @@ C_CLI="smoke-cli-$TAG"
 C_OLD="smoke-old-$TAG"
 C_NEW="smoke-new-$TAG"
 IMG_BUILD="ceedocker-smoke-build:$TAG"
+IMG_TAG_CLI="ceedocker-smoke-tag:$TAG"
+IMG_TAG_API="ceedocker-smoke-api:$TAG"
+IMG_LOADED_API="ceedocker-smoke-loaded:$TAG"
 HTTP_PORT=18088
 HTTPS_PORT=18448
 
@@ -36,6 +39,9 @@ cleanup() {
     "$BIN" volume rm "$VOL" >/dev/null 2>&1
     "$BIN" network rm "$NET" >/dev/null 2>&1
     "$BIN" rmi "$IMG_BUILD" >/dev/null 2>&1
+    "$BIN" rmi "$IMG_TAG_CLI" >/dev/null 2>&1
+    "$BIN" rmi "$IMG_TAG_API" >/dev/null 2>&1
+    "$BIN" rmi "$IMG_LOADED_API" >/dev/null 2>&1
     rm -f "$SOCK"
     rm -rf "$TMP"
 }
@@ -76,7 +82,15 @@ sleep 1
 "$BIN" rm -f "$C_CLI" >/dev/null
 "$BIN" volume rm "$VOL" >/dev/null
 "$BIN" network rm "$NET" >/dev/null
-pass "CLI CRUD lifecycle"
+"$BIN" tag docker.io/library/ubuntu:latest "$IMG_TAG_CLI" >/dev/null || fail "cli tag"
+"$BIN" images | grep -q "$IMG_TAG_CLI" || fail "cli images missing tagged image"
+"$BIN" save -o "$TMP/cli-img.tar" "$IMG_TAG_CLI" || fail "cli save"
+[ -s "$TMP/cli-img.tar" ] || fail "cli save produced empty tar"
+"$BIN" rmi "$IMG_TAG_CLI" >/dev/null || fail "cli rmi tagged image"
+"$BIN" load -i "$TMP/cli-img.tar" >/dev/null || fail "cli load"
+"$BIN" images | grep -q "$IMG_TAG_CLI" || fail "cli images missing loaded image"
+"$BIN" rmi "$IMG_TAG_CLI" >/dev/null || fail "cli rmi loaded image"
+pass "CLI CRUD lifecycle (including tag/save/load)"
 
 echo "==> 3. Docker Engine API socket"
 "$BIN" daemon --socket "$SOCK" >/dev/null 2>&1 &
@@ -115,9 +129,24 @@ curl -sf --max-time 90 --unix-socket "$SOCK" -X POST -H "Content-Type: applicati
     --data-binary "@$TMP/ctx.tar" \
     "http://localhost/build?t=$IMG_BUILD&dockerfile=Dockerfile" | grep -q "Successfully built" || fail "POST /build"
 docker -H "unix://$SOCK" rmi "$IMG_BUILD" >/dev/null 2>&1 || true
+
+curl -sf --max-time 30 --unix-socket "$SOCK" -X POST \
+    "http://localhost/images/docker.io%2Flibrary%2Fubuntu%3Alatest/tag?repo=ceedocker-smoke-api&tag=$TAG" >/dev/null || fail "POST /images/{name}/tag"
+docker -H "unix://$SOCK" images | grep -q "$IMG_TAG_API" || fail "API tagged image missing"
+curl -sf --max-time 60 --unix-socket "$SOCK" \
+    "http://localhost/images/ceedocker-smoke-api%3A$TAG/get" -o "$TMP/api-img.tar" || fail "GET /images/{name}/get"
+[ -s "$TMP/api-img.tar" ] || fail "GET /images/{name}/get produced empty tar"
+docker -H "unix://$SOCK" rmi "$IMG_TAG_API" >/dev/null || fail "API rmi tagged image"
+curl -sf --max-time 60 --unix-socket "$SOCK" -X POST -H "Content-Type: application/x-tar" \
+    --data-binary "@$TMP/api-img.tar" \
+    "http://localhost/images/load?t=$IMG_LOADED_API" | grep -q "Loaded image" || fail "POST /images/load"
+docker -H "unix://$SOCK" images | grep -q "$IMG_LOADED_API" || fail "API loaded image missing"
+docker -H "unix://$SOCK" rmi "$IMG_LOADED_API" >/dev/null 2>&1 || true
+docker -H "unix://$SOCK" rmi "$IMG_TAG_API" >/dev/null 2>&1 || true
+
 docker -H "unix://$SOCK" stop "$C_NEW" >/dev/null
 docker -H "unix://$SOCK" rm -f "$C_NEW" >/dev/null
-pass "Docker Engine API socket (filters, platform, rename, logs, exec -i, stderr, top, stats, events, cp, POST /build)"
+pass "Docker Engine API socket (filters, platform, rename, logs, exec -i, stderr, top, stats, events, cp, POST /build, image tag/get/load)"
 
 echo "==> 4. Built-in compose (depends_on, env_file, mem_limit, bind mount, restart)"
 echo "MOUNT_SMOKE_OK" > "$TMP/comp/data/m.txt"

@@ -194,7 +194,7 @@ Convert to PNG on macOS with `sips -s format png containers.ppm --out containers
 | `ceedocker exec [-i] [-t] [-it] ID CMD...` | Run commands or an interactive shell inside a running container |
 | `ceedocker build [OPTIONS] [CONTEXT]` | Build an image from a Dockerfile (BuildKit on macOS; pure-CeeSafe multi-stage builder on `linux-native`) |
 | `ceedocker images` / `pull IMAGE` / `rmi IMAGE` | List, pull, and remove OCI images |
-| `ceedocker tag SRC DST` / `push IMAGE` / `save -o OUT.tar IMAGE` / `load -i IN.tar [-t TAG]` | Tag, push (`skopeo`), save, and load images (`linux-native`) |
+| `ceedocker tag SRC DST` / `push IMAGE` / `save -o OUT.tar IMAGE` / `load -i IN.tar [-t TAG]` | Tag, push (Apple `container` on macOS, `skopeo` on `linux-native`), save, and load OCI tar archives |
 | `ceedocker rename OLD NEW` | Rename a stopped container (`linux-native` CLI and Docker Engine API on both platforms) |
 | `ceedocker networks` / `network create\|rm NAME` | Manage container networks |
 | `ceedocker volumes` / `volume create\|rm NAME` | Manage container volumes |
@@ -331,7 +331,7 @@ Auto-defaults on Linux when `CEEDOCKER_BACKEND` is unset (override with `CEEDOCK
 | `POST /build` | Supported | Extracts binary tar context to a temp dir and invokes Apple `container build` (macOS) or pure-CeeSafe multi-stage Dockerfile builder (`linux-native`) |
 | `GET /events` | Supported | Emits JSON event lines for running containers (snapshot, supports `?filters=` for `type`, `container`, `event`) |
 | `GET /images/json`, `GET /images/{name}/json`, `POST /images/create`, `POST /images/prune`, `DELETE /images/{name}` | Supported | OCI image management; `POST /images/prune` returns real `ImagesDeleted` & `SpaceReclaimed` |
-| `POST /images/{name}/tag`, `POST /images/{name}/push`, `GET /images/{name}/get`, `POST /images/load` | Supported (`linux-native`) | Tagging, registry push (`skopeo`), tar export, and binary tar import |
+| `POST /images/{name}/tag`, `POST /images/{name}/push`, `GET /images/{name}/get`, `POST /images/load` | Supported | Tagging, registry push (Apple `container` on macOS, `skopeo` on `linux-native`), tar export, and binary tar import (supports `?t=` tag) |
 | `GET /networks`, `GET /networks/{id}`, `POST /networks/create`, `DELETE /networks/{id}` | Supported | Supports `?filters=` |
 | `GET /volumes`, `GET /volumes/{name}`, `POST /volumes/create`, `DELETE /volumes/{name}` | Supported | Supports `?filters=` |
 
@@ -389,7 +389,6 @@ It verifies:
 - **Compose subset:** covers common single-host workflows including `build`, `exec`, `depends_on`, `healthcheck.test`, `extra_hosts`, and `--profile`; `configs`/`secrets` and automatic `restart:` policy respawning are not yet implemented.
 - **Windows native build:** `ceesafec check` passes on `win-x64`, while `ceesafec build` is currently blocked by an upstream `ceesafec 0.95.115` `rt.h` MSVC alignment bug (`ceesafe_u32x4` missing `__declspec(align(16))`). Running inside **WSL2** on Windows 11 works end-to-end.
 - **CeeVM backend:** supports VM lifecycle (`start`, `stop`, `kill`, `pause`, `resume`, `suspend`, `compact`, `resize`, `clone`, `snapshot`, `snapshots`, `revert`, `snapshot-delete`, `rm`), full `inspect` metadata, `logs` (reading `.ceevm/serial.log` with `engine.log` fallback), SSH `exec` over forwarded guest port `22` (`CEEDOCKER_CEEVM_SSH_USER`), and `virtiofs` shared-folder volumes (`~/.ceedocker/ceevm/volumes/` + active VM shares). OCI registry pulls and custom networks remain `Unsupported` (CeeVM uses VM disk images and built-in `ceevm-nat`/`ceevm-shared`).
-- **Image API parity on macOS:** `POST /images/{name}/tag`, `POST /images/{name}/push`, `GET /images/{name}/get`, and `POST /images/load` are currently implemented for `linux-native` only.
 - **Local `k8s` & `share`:** `share --via lan` uses a built-in CeeSafe TCP relay; public tunneling delegates to `cloudflared`, `ssh`, or `bore`. `k8s` supports `kind`, `k3s`, `minikube`, and container-backed `docker.io/rancher/k3s:latest` (extracting `~/.ceedocker/k8s/kubeconfig.yaml`). Note: `rancher/k3s` container startup requires a privileged/cgroup-capable container runtime (not yet live-pulled in this session).
 
 ---

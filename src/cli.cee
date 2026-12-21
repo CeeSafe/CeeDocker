@@ -26,6 +26,10 @@ fn printUsage() {
                ceedocker exec ID CMD...        run a command in a running container
                ceedocker images                list images
                ceedocker pull IMAGE            pull an image
+               ceedocker tag SRC DST           tag an existing image
+               ceedocker push IMAGE            push an image to a registry
+               ceedocker save -o OUT.tar IMAGE save an image to a tar archive
+               ceedocker load -i IN.tar [-t TAG] load an image from a tar archive
                ceedocker rmi IMAGE             remove an image
                ceedocker networks              list networks
                ceedocker network create|rm NAME
@@ -298,8 +302,7 @@ fn cmdImages(backend: borrow AppleContainerBackend) -> i32 {
     for (img in list.view()) {
         let id = padRight(img.shortId(), 14);
         let refRaw = img.reference.view();
-        let refClip = if (refRaw.length > 45) refRaw[..45] else refRaw;
-        let r = padRight(refClip, 46);
+        let r = if (refRaw.length > 45) String.from(refRaw)! else padRight(refRaw, 46);
         let sz = formatBytes(img.sizeBytes);
         Console.writeLine($"{id} {r} {sz}");
     }
@@ -1527,16 +1530,6 @@ public fn dispatchCli(command: StringView) -> i32 {
         let active = ActiveBackend.configured();
         return cmdDomains(active);
     }
-    if (command == "build") {
-        var bArgs = Vector<StringView>.create();
-        for (i in 2..Process.argumentCount()) {
-            bArgs.push(Process.argument(i) ?? "")!;
-        }
-        return match (backend.buildImageStreaming(bArgs)) {
-            Ok(code) => code,
-            Err(e) => dieBackend(e),
-        };
-    }
     if (command == "setup") {
         return cmdSetup();
     }
@@ -1696,6 +1689,82 @@ public fn dispatchCli(command: StringView) -> i32 {
             Ok(out) => {
                 if (out.length > 0) {
                     Console.write(out.view());
+                }
+                0
+            }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "tag") {
+        let src = Process.argument(2) ?? { printUsage(); return 1; };
+        let dst = Process.argument(3) ?? { printUsage(); return 1; };
+        return match (backend.tagImage(src, dst)) {
+            Ok(_) => 0,
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "push") {
+        let img = Process.argument(2) ?? { printUsage(); return 1; };
+        return match (backend.pushImage(img)) {
+            Ok(out) => {
+                if (out.length > 0) {
+                    Console.write(out.view());
+                }
+                0
+            }
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "save") {
+        var outPath = String.create();
+        var img = String.create();
+        let n = Process.argumentCount();
+        var i: usize = 2;
+        while (i < n) {
+            let a = Process.argument(i) ?? "";
+            if ((a == "-o" || a == "--output") && i + 1 < n) {
+                outPath = String.from(Process.argument(i + 1) ?? "")!;
+                i += 2;
+            } else {
+                img = String.from(a)!;
+                i += 1;
+            }
+        }
+        if (img.length == 0 || outPath.length == 0) {
+            Console.writeErrorLine("usage: ceedocker save -o OUT.tar IMAGE");
+            return 1;
+        }
+        return match (backend.saveImage(img.view(), outPath.view())) {
+            Ok(_) => 0,
+            Err(e) => dieBackend(e),
+        };
+    }
+    if (command == "load") {
+        var inPath = String.create();
+        var tag = String.create();
+        let n = Process.argumentCount();
+        var i: usize = 2;
+        while (i < n) {
+            let a = Process.argument(i) ?? "";
+            if ((a == "-i" || a == "--input") && i + 1 < n) {
+                inPath = String.from(Process.argument(i + 1) ?? "")!;
+                i += 2;
+            } else if ((a == "-t" || a == "--tag") && i + 1 < n) {
+                tag = String.from(Process.argument(i + 1) ?? "")!;
+                i += 2;
+            } else {
+                inPath = String.from(a)!;
+                i += 1;
+            }
+        }
+        if (inPath.length == 0) {
+            Console.writeErrorLine("usage: ceedocker load -i IN.tar [-t TAG]");
+            return 1;
+        }
+        return match (backend.loadImage(inPath.view(), tag.view())) {
+            Ok(out) => {
+                if (out.length > 0) {
+                    Console.writeLine(out.view());
                 }
                 0
             }

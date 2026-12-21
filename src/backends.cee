@@ -133,6 +133,18 @@ public struct ActiveBackend {
     public fn removeImage(borrow this, reference: StringView) -> Result<void, BackendError> =>
         if (this.isLinux) this.linux.removeImage(reference) else this.apple.removeImage(reference);
 
+    public fn tagImage(borrow this, srcRef: StringView, dstRef: StringView) -> Result<void, BackendError> =>
+        if (this.isLinux) this.linux.tagImage(srcRef, dstRef) else this.apple.tagImage(srcRef, dstRef);
+
+    public fn pushImage(borrow this, reference: StringView) -> Result<String, BackendError> =>
+        if (this.isLinux) this.linux.pushImage(reference) else this.apple.pushImage(reference);
+
+    public fn saveImage(borrow this, reference: StringView, outPath: StringView) -> Result<void, BackendError> =>
+        if (this.isLinux) this.linux.saveImage(reference, outPath) else this.apple.saveImage(reference, outPath);
+
+    public fn loadImage(borrow this, tarPath: StringView, reference: StringView) -> Result<String, BackendError> =>
+        if (this.isLinux) this.linux.loadImage(tarPath, reference) else this.apple.loadImage(tarPath, reference);
+
     public fn pruneImages(borrow this) -> Result<String, BackendError> =>
         if (this.isLinux) this.linux.pruneImages() else this.apple.pruneImages();
 

@@ -188,7 +188,7 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
         }
     }
 
-    let maxBody: usize = 67108864; // 64 MiB cap for tar build contexts & docker cp
+    let maxBody: usize = 268435456; // 256 MiB cap for tar build contexts, docker cp & image load
     let bodyStart = hdrEnd + 4;
     if (chunked) {
         while (!hasChunkedTerminator(raw.view()[bodyStart..]) && raw.length < maxBody) {

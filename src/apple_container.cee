@@ -504,6 +504,156 @@ public struct AppleContainerBackend {
         return Ok();
     }
 
+    public fn tagImage(borrow this, srcRef: StringView, dstRef: StringView) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("image")!;
+        args.push("tag")!;
+        args.push(srcRef)!;
+        args.push(dstRef)!;
+        let _ = this.execChecked(args)?;
+        return Ok();
+    }
+
+    public fn pushImage(borrow this, reference: StringView) -> Result<String, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("image")!;
+        args.push("push")!;
+        args.push("--disable-progress-updates")!;
+        args.push(reference)!;
+        return this.execChecked(args);
+    }
+
+    fn firstImagePlatform(borrow this, reference: StringView) -> String {
+        var args = Vector<StringView>.create();
+        args.push("image")!;
+        args.push("inspect")!;
+        args.push(reference)!;
+        let raw = match (this.execChecked(args)) {
+            Ok(s) => s,
+            Err(_) => { return String.create(); }
+        };
+        let parsed = match (Json.parse(raw.view().trim().bytes())) {
+            Ok(v) => v,
+            Err(_) => { return String.create(); }
+        };
+        match (parsed.asArray()) {
+            Some(arr) => {
+                if (arr.length > 0) {
+                    let first = borrow arr[0];
+                    match (first.get("variants")) {
+                        Some(varsVal) => {
+                            match (varsVal.asArray()) {
+                                Some(vars) => {
+                                    if (vars.length > 0) {
+                                        match (vars[0].get("platform")) {
+                                            Some(plat) => {
+                                                let os = jsonStr(plat, "os");
+                                                let arch = jsonStr(plat, "architecture");
+                                                if (os.length > 0 && arch.length > 0) {
+                                                    var out = String.create();
+                                                    out.add().text(os.view()).text("/").text(arch.view()).done()!;
+                                                    return out;
+                                                }
+                                            }
+                                            null => {}
+                                        }
+                                    }
+                                }
+                                null => {}
+                            }
+                        }
+                        null => {}
+                    }
+                }
+            }
+            null => {}
+        }
+        return String.create();
+    }
+
+    public fn saveImage(borrow this, reference: StringView, outPath: StringView) -> Result<void, BackendError> {
+        var args = Vector<StringView>.create();
+        args.push("image")!;
+        args.push("save")!;
+        args.push("-o")!;
+        args.push(outPath)!;
+        args.push(reference)!;
+        match (this.execChecked(args)) {
+            Ok(_) => { return Ok(); }
+            Err(firstErr) => {
+                let isMissingBlob = firstErr.kind == BackendErrorKind.NotFound ||
+                    firstErr.message.view().indexOf("Content with digest").isSome();
+                if (!isMissingBlob) {
+                    return Err(firstErr);
+                }
+                // Multi-arch OCI index where Apple `container` only cached the local/pulled platform.
+                let plat = this.firstImagePlatform(reference);
+                if (plat.length == 0) {
+                    return Err(firstErr);
+                }
+                var pArgs = Vector<StringView>.create();
+                pArgs.push("image")!;
+                pArgs.push("save")!;
+                pArgs.push("--platform")!;
+                pArgs.push(plat.view())!;
+                pArgs.push("-o")!;
+                pArgs.push(outPath)!;
+                pArgs.push(reference)!;
+                let _ = this.execChecked(pArgs)?;
+                return Ok();
+            }
+        }
+    }
+
+    public fn loadImage(borrow this, tarPath: StringView, reference: StringView) -> Result<String, BackendError> {
+        let before = if (reference.length > 0) {
+            this.listImages().ok() ?? Vector<ImageInfo>.create()
+        } else {
+            Vector<ImageInfo>.create()
+        };
+        var args = Vector<StringView>.create();
+        args.push("image")!;
+        args.push("load")!;
+        args.push("-i")!;
+        args.push(tarPath)!;
+        var out = this.execChecked(args)?;
+        if (reference.length > 0) {
+            var normTarget = String.create();
+            if (reference.indexOf("/").isNull()) {
+                normTarget.append("docker.io/library/")!;
+            }
+            normTarget.append(reference)!;
+            let after = this.listImages().ok() ?? Vector<ImageInfo>.create();
+            var newRef = String.create();
+            var newCount: usize = 0;
+            var targetExists = false;
+            for (ai in after.view()) {
+                if (ai.reference.view() == reference || ai.reference.view() == normTarget.view()) {
+                    targetExists = true;
+                }
+                var existed = false;
+                for (bi in before.view()) {
+                    if (bi.reference.view() == ai.reference.view()) {
+                        existed = true;
+                        break;
+                    }
+                }
+                if (!existed) {
+                    newRef = String.from(ai.reference.view())!;
+                    newCount += 1;
+                }
+            }
+            if (!targetExists && newCount == 1 && newRef.length > 0) {
+                let _ = this.tagImage(newRef.view(), reference)?;
+                if (out.length > 0 && !out.view().endsWith("\n")) {
+                    out.append("\n")!;
+                }
+                out.add().text("Tagged ").text(newRef.view()).text(" as ").text(reference).done()!;
+            }
+        }
+        return Ok(out);
+    }
+
     public fn buildImageStreaming(borrow this, buildArgs: borrow Vector<StringView>) -> Result<i32, BackendError> {
         var args = Vector<StringView>.create();
         args.push("build")!;
