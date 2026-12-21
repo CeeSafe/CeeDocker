@@ -162,6 +162,7 @@ public fn parseOciRuntimeListJson(rawJson: StringView, all: bool) -> Result<Vect
                     mounts: Vector<MountInfo>.create(),
                     labels: labels,
                     tty: false,
+                    openStdin: false,
                     hostname: String.create(),
                 })!;
             }
@@ -455,6 +456,7 @@ public struct LinuxNativeBackend {
         appendJsonKvString(mut b, "workdir", spec.workdir.view(), true);
         appendJsonKvString(mut b, "user", spec.user.view(), true);
         appendJsonKvBool(mut b, "tty", spec.tty, true);
+        appendJsonKvBool(mut b, "openStdin", spec.interactive || spec.openStdin, true);
         appendJsonKvBool(mut b, "autoRemove", spec.removeAfter, true);
         appendJsonKvString(mut b, "entrypoint", spec.entrypoint.view(), true);
         b.append(",\"args\":[")!;
@@ -523,6 +525,7 @@ public struct LinuxNativeBackend {
         info.workingDir = jsonStr(parsed, "workdir");
         info.user = jsonStr(parsed, "user");
         info.tty = jsonBool(parsed, "tty");
+        info.openStdin = jsonBool(parsed, "openStdin");
         info.initExecutable = jsonStr(parsed, "entrypoint");
         match (parsed.get("args")) {
             Some(av) => {
@@ -997,6 +1000,7 @@ public struct LinuxNativeBackend {
         spec.workdir = String.from(info.workingDir.view())!;
         spec.user = String.from(info.user.view())!;
         spec.tty = info.tty;
+        spec.openStdin = info.openStdin;
         spec.removeAfter = this.isAutoRemove(oldId);
         for (m in info.mounts.view()) {
             spec.mounts.push(MountInfo {
@@ -1343,6 +1347,7 @@ public struct LinuxNativeBackend {
         // A detached container has no terminal to give; prepareAttachedRun turns it on for a client that has one.
         effSpec.tty = false;
         effSpec.interactive = spec.interactive;
+        effSpec.openStdin = spec.openStdin;
         effSpec.removeAfter = spec.removeAfter;
         effSpec.detach = spec.detach;
         for (a in spec.args.view()) {

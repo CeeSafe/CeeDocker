@@ -169,6 +169,10 @@ public struct AppleContainerBackend {
                 args.push(ms)!;
             }
         }
+        if (spec.interactive || spec.openStdin) {
+            args.push(String.from("--label")!)!;
+            args.push(String.from("com.ceedocker.open-stdin=true")!)!;
+        }
         for (l in spec.labels.view()) {
             var ls = String.create();
             ls.append(l.key.view())!;
@@ -249,6 +253,7 @@ public struct AppleContainerBackend {
         spec.workdir = String.from(info.workingDir.view())!;
         spec.user = String.from(info.user.view())!;
         spec.tty = info.tty;
+        spec.openStdin = info.openStdin;
         spec.cpus = info.cpus;
         spec.memoryBytes = info.memoryBytes;
         if (info.platformOs.length > 0 && info.platformArch.length > 0) {
@@ -847,6 +852,9 @@ fn liveStatus(obj: borrow JsonValue) -> borrow JsonValue {
     }
 }
 
+/// Marks a container made with `-i`, which Apple's `container` does not record. It is not shown among the labels.
+const OPEN_STDIN_LABEL: StringView = "com.ceedocker.open-stdin";
+
 /// The user in a container's `initProcess`: numbers, or the text it was given.
 fn parseProcessUser(process: borrow JsonValue) -> String {
     let user = process.get("user") ?? { return String.create(); };
@@ -883,6 +891,7 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
         mounts: Vector<MountInfo>.create(),
         labels: Vector<LabelEntry>.create(),
         tty: false,
+        openStdin: false,
         hostname: String.create(),
     };
 
@@ -1105,6 +1114,10 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
                         Some(lblObj) => {
                             for (mem in lblObj.members()) {
                                 let val = mem.value.asStr() ?? "";
+                                if (mem.key.view() == OPEN_STDIN_LABEL) {
+                                    info.openStdin = true;
+                                    continue;
+                                }
                                 info.labels.push(LabelEntry {
                                     key: String.from(mem.key.view())!,
                                     value: String.from(val)!,
