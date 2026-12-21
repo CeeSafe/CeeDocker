@@ -1,0 +1,125 @@
+// Request bodies that arrive in pieces: HTTP/1.1's chunked encoding, decoded as it is read.
+
+enum ChunkPhase {
+    /// In a line with a chunk's size.
+    Size,
+    Data,
+    /// In the line end after a chunk's data.
+    DataEnd,
+    /// After the last chunk: header lines up to an empty one.
+    Trailer,
+    Done,
+    /// Not the chunked encoding.
+    Broken,
+}
+
+/// Decodes a chunked body given to it piece by piece, cut anywhere.
+public struct ChunkedDecoder {
+    phase: ChunkPhase;
+    /// The size being read, then what is left of the chunk.
+    size: u64;
+    digits: u32;
+    /// The size's digits have ended: an extension, up to the line's end, is skipped.
+    pastSize: bool;
+    lineLength: u32;
+
+    public fn create() -> ChunkedDecoder =>
+        ChunkedDecoder { phase: ChunkPhase.Size, size: 0, digits: 0, pastSize: false, lineLength: 0 };
+
+    public fn isDone(borrow this) -> bool => match (this.phase) {
+        ChunkPhase.Done => true,
+        _ => false,
+    };
+
+    public fn isBroken(borrow this) -> bool => match (this.phase) {
+        ChunkPhase.Broken => true,
+        _ => false,
+    };
+
+    /// Adds the data in `input`, the body's next bytes, to `out`. What follows the body's end is ignored.
+    public fn feed(borrow mut this, input: Slice<u8>, out: borrow mut Vector<u8>) {
+        var i: usize = 0;
+        while (i < input.length) {
+            match (this.phase) {
+                ChunkPhase.Data => {
+                    let rest = (input.length - i) as u64;
+                    let take = truncate<usize>(if (rest < this.size) rest else this.size);
+                    out.extend(input[i..i + take])!;
+                    i += take;
+                    this.size -= take as u64;
+                    if (this.size == 0) {
+                        this.phase = ChunkPhase.DataEnd;
+                    }
+                }
+                ChunkPhase.Size => {
+                    this.sizeByte(input[i]);
+                    i += 1;
+                }
+                ChunkPhase.DataEnd => {
+                    if (input[i] == '\n') {
+                        this.startSize();
+                    } else if (input[i] != '\r') {
+                        this.phase = ChunkPhase.Broken;
+                    }
+                    i += 1;
+                }
+                ChunkPhase.Trailer => {
+                    if (input[i] == '\n') {
+                        if (this.lineLength == 0) {
+                            this.phase = ChunkPhase.Done;
+                        }
+                        this.lineLength = 0;
+                    } else if (input[i] != '\r') {
+                        this.lineLength = 1;
+                    }
+                    i += 1;
+                }
+                _ => { return; }
+            }
+        }
+    }
+
+    fn startSize(borrow mut this) {
+        this.phase = ChunkPhase.Size;
+        this.size = 0;
+        this.digits = 0;
+        this.pastSize = false;
+    }
+
+    fn sizeByte(borrow mut this, b: u8) {
+        if (b == '\n') {
+            if (this.digits == 0) {
+                this.phase = ChunkPhase.Broken;
+            } else if (this.size == 0) {
+                this.phase = ChunkPhase.Trailer;
+                this.lineLength = 0;
+            } else {
+                this.phase = ChunkPhase.Data;
+            }
+            return;
+        }
+        if (this.pastSize) {
+            return;
+        }
+        var digit: u64 = 0;
+        if (b >= '0' && b <= '9') {
+            digit = (b - '0') as u64;
+        } else if (b >= 'a' && b <= 'f') {
+            digit = 10 + (b - 'a') as u64;
+        } else if (b >= 'A' && b <= 'F') {
+            digit = 10 + (b - 'A') as u64;
+        } else if (this.digits > 0 && (b == '\r' || b == ';' || b == ' ')) {
+            this.pastSize = true;
+            return;
+        } else {
+            this.phase = ChunkPhase.Broken;
+            return;
+        }
+        if (this.digits >= 15) {
+            this.phase = ChunkPhase.Broken;
+            return;
+        }
+        this.size = this.size * 16 + digit;
+        this.digits += 1;
+    }
+}

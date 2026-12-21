@@ -1,5 +1,6 @@
 // macOS runtime backend wrapping Apple's `container` CLI (`/usr/local/bin/container`).
-// Parses the exact JSON schema produced by `container` 0.5.0 (`--format json`).
+// Parses the JSON of both `container` 0.x (tested with 0.5.0) and 1.x (tested with 1.8.0). 1.0 changed its shape: what a
+// resource was made with is under `configuration`, and what it is now under `status`.
 
 import json;
 
@@ -38,7 +39,8 @@ public struct AppleContainerBackend {
         let stdout = bytesToString(out.stdout.view());
         let stderr = bytesToString(out.stderr.view());
         if (out.status != 0) {
-            let detail = if (stderr.view().trim().length > 0) stderr.view().trim() else stdout.view().trim();
+            let said = if (stderr.view().trim().length > 0) stderr.view().trim() else stdout.view().trim();
+            let detail = withoutProgress(said);
             let lower = detail;
             let kind = if (lower.indexOf("not found").isSome() || lower.indexOf("does not exist").isSome() ||
                 lower.indexOf("no such").isSome()) {
@@ -54,260 +56,12 @@ public struct AppleContainerBackend {
         return Ok(stdout);
     }
 
-    fn parseContainerObject(borrow this, obj: borrow JsonValue) -> ContainerInfo {
-        var info = ContainerInfo {
-            id: String.create(),
-            name: String.create(),
-            image: String.create(),
-            imageDigest: String.create(),
-            status: jsonStr(obj, "status"),
-            command: String.create(),
-            initExecutable: String.create(),
-            initArgs: Vector<String>.create(),
-            workingDir: String.create(),
-            cpus: 0,
-            memoryBytes: 0,
-            platformOs: String.create(),
-            platformArch: String.create(),
-            ipAddress: String.create(),
-            networkNames: Vector<String>.create(),
-            env: Vector<String>.create(),
-            ports: Vector<PortMapping>.create(),
-            mounts: Vector<MountInfo>.create(),
-            labels: Vector<LabelEntry>.create(),
-            tty: false,
-            hostname: String.create(),
-        };
-
-        // Attached runtime networks (carry IP addresses when running)
-        match (obj.get("networks")) {
-            Some(netsVal) => {
-                match (netsVal.asArray()) {
-                    Some(nets) => {
-                        for (n in nets.view()) {
-                            let addr = jsonStr(n, "address");
-                            if (addr.length > 0 && info.ipAddress.length == 0) {
-                                info.ipAddress = addr;
-                            }
-                            let nname = jsonStr(n, "network");
-                            if (nname.length > 0) {
-                                info.networkNames.push(nname)!;
-                            }
-                        }
-                    }
-                    null => {}
-                }
-            }
-            null => {}
-        }
-
-        match (obj.get("configuration")) {
-            Some(cfg) => {
-                info.id = jsonStr(cfg, "id");
-                info.name = String.from(info.id.view())!;
-
-                match (cfg.get("image")) {
-                    Some(img) => {
-                        info.image = jsonStr(img, "reference");
-                        match (img.get("descriptor")) {
-                            Some(desc) => {
-                                info.imageDigest = jsonStr(desc, "digest");
-                            }
-                            null => {}
-                        }
-                    }
-                    null => {}
-                }
-
-                match (cfg.get("resources")) {
-                    Some(res) => {
-                        info.cpus = truncate<u32>(jsonU64(res, "cpus"));
-                        info.memoryBytes = jsonU64(res, "memoryInBytes");
-                    }
-                    null => {}
-                }
-
-                match (cfg.get("platform")) {
-                    Some(plat) => {
-                        info.platformOs = jsonStr(plat, "os");
-                        info.platformArch = jsonStr(plat, "architecture");
-                    }
-                    null => {}
-                }
-
-                match (cfg.get("initProcess")) {
-                    Some(proc) => {
-                        let exe = jsonStr(proc, "executable");
-                        info.initExecutable = String.from(exe.view())!;
-                        var cmd = exe;
-                        match (proc.get("arguments")) {
-                            Some(argsVal) => {
-                                match (argsVal.asArray()) {
-                                    Some(args) => {
-                                        for (a in args.view()) {
-                                            let s = a.asStr() ?? "";
-                                            info.initArgs.push(String.from(s)!)!;
-                                            if (s.length > 0) {
-                                                if (cmd.length > 0) {
-                                                    cmd.append(" ")!;
-                                                }
-                                                cmd.append(s)!;
-                                            }
-                                        }
-                                    }
-                                    null => {}
-                                }
-                            }
-                            null => {}
-                        }
-                        info.command = cmd;
-                        info.workingDir = jsonStr(proc, "workingDirectory");
-                        info.tty = jsonBool(proc, "terminal");
-                        match (proc.get("environment")) {
-                            Some(envVal) => {
-                                match (envVal.asArray()) {
-                                    Some(envs) => {
-                                        for (e in envs.view()) {
-                                            let s = e.asStr() ?? "";
-                                            if (s.length > 0) {
-                                                info.env.push(String.from(s)!)!;
-                                            }
-                                        }
-                                    }
-                                    null => {}
-                                }
-                            }
-                            null => {}
-                        }
-                    }
-                    null => {}
-                }
-
-                match (cfg.get("mounts")) {
-                    Some(mountsVal) => {
-                        match (mountsVal.asArray()) {
-                            Some(mounts) => {
-                                for (m in mounts.view()) {
-                                    var mtype = String.from("bind")!;
-                                    match (m.get("type")) {
-                                        Some(tObj) => {
-                                            if (tObj.get("virtiofs").isSome()) {
-                                                mtype = String.from("virtiofs")!;
-                                            } else if (tObj.get("tmpfs").isSome()) {
-                                                mtype = String.from("tmpfs")!;
-                                            } else if (tObj.get("volume").isSome()) {
-                                                mtype = String.from("volume")!;
-                                            }
-                                        }
-                                        null => {}
-                                    }
-                                    var ro = false;
-                                    match (m.get("options")) {
-                                        Some(optsVal) => {
-                                            match (optsVal.asArray()) {
-                                                Some(opts) => {
-                                                    for (o in opts.view()) {
-                                                        let os = o.asStr() ?? "";
-                                                        if (os == "ro" || os == "readonly") {
-                                                            ro = true;
-                                                        }
-                                                    }
-                                                }
-                                                null => {}
-                                            }
-                                        }
-                                        null => {}
-                                    }
-                                    info.mounts.push(MountInfo {
-                                        source: jsonStr(m, "source"),
-                                        destination: jsonStr(m, "destination"),
-                                        mountType: mtype,
-                                        readOnly: ro,
-                                    })!;
-                                }
-                            }
-                            null => {}
-                        }
-                    }
-                    null => {}
-                }
-
-                match (cfg.get("publishedPorts")) {
-                    Some(portsVal) => {
-                        match (portsVal.asArray()) {
-                            Some(ports) => {
-                                for (p in ports.view()) {
-                                    let proto = jsonStr(p, "proto");
-                                    info.ports.push(PortMapping {
-                                        hostIp: jsonStr(p, "hostAddress"),
-                                        hostPort: truncate<u16>(jsonU64(p, "hostPort")),
-                                        containerPort: truncate<u16>(jsonU64(p, "containerPort")),
-                                        protocol: if (proto.length > 0) proto else String.from("tcp")!,
-                                    })!;
-                                }
-                            }
-                            null => {}
-                        }
-                    }
-                    null => {}
-                }
-
-                match (cfg.get("networks")) {
-                    Some(cfgNetsVal) => {
-                        match (cfgNetsVal.asArray()) {
-                            Some(cfgNets) => {
-                                for (n in cfgNets.view()) {
-                                    let nname = jsonStr(n, "network");
-                                    if (nname.length > 0) {
-                                        var seen = false;
-                                        for (existing in info.networkNames.view()) {
-                                            if (existing.view() == nname.view()) {
-                                                seen = true;
-                                            }
-                                        }
-                                        if (!seen) {
-                                            info.networkNames.push(nname)!;
-                                        }
-                                    }
-                                    match (n.get("options")) {
-                                        Some(opts) => {
-                                            let hn = jsonStr(opts, "hostname");
-                                            if (hn.length > 0 && info.hostname.length == 0) {
-                                                info.hostname = hn;
-                                            }
-                                        }
-                                        null => {}
-                                    }
-                                }
-                            }
-                            null => {}
-                        }
-                    }
-                    null => {}
-                }
-
-                match (cfg.get("labels")) {
-                    Some(lblVal) => {
-                        match (lblVal.asObject()) {
-                            Some(lblObj) => {
-                                for (mem in lblObj.members()) {
-                                    let val = mem.value.asStr() ?? "";
-                                    info.labels.push(LabelEntry {
-                                        key: String.from(mem.key.view())!,
-                                        value: String.from(val)!,
-                                    })!;
-                                }
-                            }
-                            null => {}
-                        }
-                    }
-                    null => {}
-                }
-            }
-            null => {}
-        }
-
-        return info;
+    /// What `container --version` says, or nothing.
+    fn version(borrow this) -> String {
+        var args = Vector<StringView>.create();
+        args.push("--version")!;
+        let out = this.exec(args).ok() ?? { return String.create(); };
+        return bytesToString(out.stdout.view());
     }
 
     fn execOwned(borrow this, ownedArgs: borrow Vector<String>) -> Result<String, BackendError> {
@@ -518,7 +272,12 @@ public struct AppleContainerBackend {
         var args = Vector<StringView>.create();
         args.push("image")!;
         args.push("push")!;
-        args.push("--disable-progress-updates")!;
+        if (takesProgressOption(this.version().view())) {
+            args.push("--progress")!;
+            args.push("none")!;
+        } else {
+            args.push("--disable-progress-updates")!;
+        }
         args.push(reference)!;
         return this.execChecked(args);
     }
@@ -750,6 +509,7 @@ impl RuntimeBackend for AppleContainerBackend {
                 let combined = if (text.view().trim().length > 0) text else errText;
                 st.rawStatus = String.from(combined.view().trim())!;
                 st.running = out.status == 0 && combined.view().indexOf("apiserver is running").isSome();
+                readStatusTable(mut st, combined.view(), out.status == 0);
                 for (rawLine in combined.view().split("\n")) {
                     let line = rawLine.trim();
                     if (line.startsWith("application data root: ")) {
@@ -807,7 +567,7 @@ impl RuntimeBackend for AppleContainerBackend {
         match (parsed.asArray()) {
             Some(arr) => {
                 for (item in arr.view()) {
-                    let info = this.parseContainerObject(item);
+                    let info = parseContainerObject(item);
                     if (all || info.isRunning()) {
                         list.push(info)!;
                     }
@@ -835,10 +595,10 @@ impl RuntimeBackend for AppleContainerBackend {
                 if (arr.length == 0) {
                     return Err(BackendError.of(BackendErrorKind.NotFound, "Container not found"));
                 }
-                return Ok(this.parseContainerObject(arr[0]));
+                return Ok(parseContainerObject(arr[0]));
             }
             null => {
-                return Ok(this.parseContainerObject(parsed));
+                return Ok(parseContainerObject(parsed));
             }
         }
     }
@@ -947,40 +707,7 @@ impl RuntimeBackend for AppleContainerBackend {
         args.push("--format")!;
         args.push("json")!;
         let raw = this.execChecked(args)?;
-        let trimmed = raw.view().trim();
-        var list = Vector<ImageInfo>.create();
-        if (trimmed.length == 0 || trimmed == "[]") {
-            return Ok(list);
-        }
-        let parsed = match (Json.parse(trimmed.bytes())) {
-            Ok(v) => v,
-            Err(_) => {
-                return Err(BackendError.of(BackendErrorKind.ParseError, "Failed to parse image list JSON"));
-            }
-        };
-        match (parsed.asArray()) {
-            Some(arr) => {
-                for (item in arr.view()) {
-                    var img = ImageInfo {
-                        reference: jsonStr(item, "reference"),
-                        digest: String.create(),
-                        mediaType: String.create(),
-                        sizeBytes: 0,
-                    };
-                    match (item.get("descriptor")) {
-                        Some(desc) => {
-                            img.digest = jsonStr(desc, "digest");
-                            img.mediaType = jsonStr(desc, "mediaType");
-                            img.sizeBytes = jsonU64(desc, "size");
-                        }
-                        null => {}
-                    }
-                    list.push(img)!;
-                }
-            }
-            null => {}
-        }
-        return Ok(list);
+        return parseImageList(raw.view());
     }
 
     fn pullImage(borrow this, reference: StringView) -> Result<String, BackendError> {
@@ -1014,63 +741,7 @@ impl RuntimeBackend for AppleContainerBackend {
         args.push("--format")!;
         args.push("json")!;
         let raw = this.execChecked(args)?;
-        let trimmed = raw.view().trim();
-        var list = Vector<NetworkInfo>.create();
-        if (trimmed.length == 0 || trimmed == "[]") {
-            return Ok(list);
-        }
-        let parsed = match (Json.parse(trimmed.bytes())) {
-            Ok(v) => v,
-            Err(_) => {
-                return Err(BackendError.of(BackendErrorKind.ParseError, "Failed to parse network list JSON"));
-            }
-        };
-        match (parsed.asArray()) {
-            Some(arr) => {
-                for (item in arr.view()) {
-                    var net = NetworkInfo {
-                        id: jsonStr(item, "id"),
-                        state: jsonStr(item, "state"),
-                        mode: String.create(),
-                        subnet: String.create(),
-                        gateway: String.create(),
-                        labels: Vector<LabelEntry>.create(),
-                    };
-                    match (item.get("config")) {
-                        Some(cfg) => {
-                            net.mode = jsonStr(cfg, "mode");
-                            match (cfg.get("labels")) {
-                                Some(lblVal) => {
-                                    match (lblVal.asObject()) {
-                                        Some(lblObj) => {
-                                            for (mem in lblObj.members()) {
-                                                net.labels.push(LabelEntry {
-                                                    key: String.from(mem.key.view())!,
-                                                    value: String.from(mem.value.asStr() ?? "")!,
-                                                })!;
-                                            }
-                                        }
-                                        null => {}
-                                    }
-                                }
-                                null => {}
-                            }
-                        }
-                        null => {}
-                    }
-                    match (item.get("status")) {
-                        Some(st) => {
-                            net.subnet = jsonStr(st, "address");
-                            net.gateway = jsonStr(st, "gateway");
-                        }
-                        null => {}
-                    }
-                    list.push(net)!;
-                }
-            }
-            null => {}
-        }
-        return Ok(list);
+        return parseNetworkList(raw.view());
     }
 
     fn createNetwork(borrow this, name: StringView) -> Result<void, BackendError> {
@@ -1098,36 +769,7 @@ impl RuntimeBackend for AppleContainerBackend {
         args.push("--format")!;
         args.push("json")!;
         let raw = this.execChecked(args)?;
-        let trimmed = raw.view().trim();
-        var list = Vector<VolumeInfo>.create();
-        if (trimmed.length == 0 || trimmed == "[]") {
-            return Ok(list);
-        }
-        let parsed = match (Json.parse(trimmed.bytes())) {
-            Ok(v) => v,
-            Err(_) => {
-                return Err(BackendError.of(BackendErrorKind.ParseError, "Failed to parse volume list JSON"));
-            }
-        };
-        match (parsed.asArray()) {
-            Some(arr) => {
-                for (item in arr.view()) {
-                    var name = jsonStr(item, "name");
-                    if (name.length == 0) {
-                        name = jsonStr(item, "id");
-                    }
-                    list.push(VolumeInfo {
-                        name: name,
-                        driver: String.from("local")!,
-                        mountpoint: jsonStr(item, "source"),
-                        sizeBytes: jsonU64(item, "sizeInBytes"),
-                        labels: Vector<LabelEntry>.create(),
-                    })!;
-                }
-            }
-            null => {}
-        }
-        return Ok(list);
+        return parseVolumeList(raw.view());
     }
 
     fn createVolume(borrow this, name: StringView, sizeBytes: u64) -> Result<void, BackendError> {
@@ -1153,4 +795,455 @@ impl RuntimeBackend for AppleContainerBackend {
         let _ = this.execChecked(args)?;
         return Ok();
     }
+}
+
+/// Where a container's state and networks are: in 1.x "status" is an object with them, in 0.x they are beside it.
+fn liveStatus(obj: borrow JsonValue) -> borrow JsonValue {
+    match (obj.get("status")) {
+        Some(st) => { return if (st.asObject().isSome()) st else obj; }
+        null => { return obj; }
+    }
+}
+
+public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
+    var info = ContainerInfo {
+        id: String.create(),
+        name: String.create(),
+        image: String.create(),
+        imageDigest: String.create(),
+        status: jsonStr(obj, "status"),
+        command: String.create(),
+        initExecutable: String.create(),
+        initArgs: Vector<String>.create(),
+        workingDir: String.create(),
+        cpus: 0,
+        memoryBytes: 0,
+        platformOs: String.create(),
+        platformArch: String.create(),
+        ipAddress: String.create(),
+        networkNames: Vector<String>.create(),
+        env: Vector<String>.create(),
+        ports: Vector<PortMapping>.create(),
+        mounts: Vector<MountInfo>.create(),
+        labels: Vector<LabelEntry>.create(),
+        tty: false,
+        hostname: String.create(),
+    };
+
+    let live = liveStatus(obj);
+    if (info.status.length == 0) {
+        info.status = jsonStr(live, "state");
+    }
+
+    // Attached runtime networks (carry IP addresses when running)
+    match (live.get("networks")) {
+        Some(netsVal) => {
+            match (netsVal.asArray()) {
+                Some(nets) => {
+                    for (n in nets.view()) {
+                        let addr = jsonStrEither(n, "address", "ipv4Address");
+                        if (addr.length > 0 && info.ipAddress.length == 0) {
+                            info.ipAddress = addr;
+                        }
+                        let nname = jsonStr(n, "network");
+                        if (nname.length > 0) {
+                            info.networkNames.push(nname)!;
+                        }
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+
+    match (obj.get("configuration")) {
+        Some(cfg) => {
+            info.id = jsonStr(cfg, "id");
+            info.name = String.from(info.id.view())!;
+
+            match (cfg.get("image")) {
+                Some(img) => {
+                    info.image = jsonStr(img, "reference");
+                    match (img.get("descriptor")) {
+                        Some(desc) => {
+                            info.imageDigest = jsonStr(desc, "digest");
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+
+            match (cfg.get("resources")) {
+                Some(res) => {
+                    info.cpus = truncate<u32>(jsonU64(res, "cpus"));
+                    info.memoryBytes = jsonU64(res, "memoryInBytes");
+                }
+                null => {}
+            }
+
+            match (cfg.get("platform")) {
+                Some(plat) => {
+                    info.platformOs = jsonStr(plat, "os");
+                    info.platformArch = jsonStr(plat, "architecture");
+                }
+                null => {}
+            }
+
+            match (cfg.get("initProcess")) {
+                Some(proc) => {
+                    let exe = jsonStr(proc, "executable");
+                    info.initExecutable = String.from(exe.view())!;
+                    var cmd = exe;
+                    match (proc.get("arguments")) {
+                        Some(argsVal) => {
+                            match (argsVal.asArray()) {
+                                Some(args) => {
+                                    for (a in args.view()) {
+                                        let s = a.asStr() ?? "";
+                                        info.initArgs.push(String.from(s)!)!;
+                                        if (s.length > 0) {
+                                            if (cmd.length > 0) {
+                                                cmd.append(" ")!;
+                                            }
+                                            cmd.append(s)!;
+                                        }
+                                    }
+                                }
+                                null => {}
+                            }
+                        }
+                        null => {}
+                    }
+                    info.command = cmd;
+                    info.workingDir = jsonStr(proc, "workingDirectory");
+                    info.tty = jsonBool(proc, "terminal");
+                    match (proc.get("environment")) {
+                        Some(envVal) => {
+                            match (envVal.asArray()) {
+                                Some(envs) => {
+                                    for (e in envs.view()) {
+                                        let s = e.asStr() ?? "";
+                                        if (s.length > 0) {
+                                            info.env.push(String.from(s)!)!;
+                                        }
+                                    }
+                                }
+                                null => {}
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+
+            match (cfg.get("mounts")) {
+                Some(mountsVal) => {
+                    match (mountsVal.asArray()) {
+                        Some(mounts) => {
+                            for (m in mounts.view()) {
+                                var mtype = String.from("bind")!;
+                                match (m.get("type")) {
+                                    Some(tObj) => {
+                                        if (tObj.get("virtiofs").isSome()) {
+                                            mtype = String.from("virtiofs")!;
+                                        } else if (tObj.get("tmpfs").isSome()) {
+                                            mtype = String.from("tmpfs")!;
+                                        } else if (tObj.get("volume").isSome()) {
+                                            mtype = String.from("volume")!;
+                                        }
+                                    }
+                                    null => {}
+                                }
+                                var ro = false;
+                                match (m.get("options")) {
+                                    Some(optsVal) => {
+                                        match (optsVal.asArray()) {
+                                            Some(opts) => {
+                                                for (o in opts.view()) {
+                                                    let os = o.asStr() ?? "";
+                                                    if (os == "ro" || os == "readonly") {
+                                                        ro = true;
+                                                    }
+                                                }
+                                            }
+                                            null => {}
+                                        }
+                                    }
+                                    null => {}
+                                }
+                                info.mounts.push(MountInfo {
+                                    source: jsonStr(m, "source"),
+                                    destination: jsonStr(m, "destination"),
+                                    mountType: mtype,
+                                    readOnly: ro,
+                                })!;
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+
+            match (cfg.get("publishedPorts")) {
+                Some(portsVal) => {
+                    match (portsVal.asArray()) {
+                        Some(ports) => {
+                            for (p in ports.view()) {
+                                let proto = jsonStr(p, "proto");
+                                info.ports.push(PortMapping {
+                                    hostIp: jsonStr(p, "hostAddress"),
+                                    hostPort: truncate<u16>(jsonU64(p, "hostPort")),
+                                    containerPort: truncate<u16>(jsonU64(p, "containerPort")),
+                                    protocol: if (proto.length > 0) proto else String.from("tcp")!,
+                                })!;
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+
+            match (cfg.get("networks")) {
+                Some(cfgNetsVal) => {
+                    match (cfgNetsVal.asArray()) {
+                        Some(cfgNets) => {
+                            for (n in cfgNets.view()) {
+                                let nname = jsonStr(n, "network");
+                                if (nname.length > 0) {
+                                    var seen = false;
+                                    for (existing in info.networkNames.view()) {
+                                        if (existing.view() == nname.view()) {
+                                            seen = true;
+                                        }
+                                    }
+                                    if (!seen) {
+                                        info.networkNames.push(nname)!;
+                                    }
+                                }
+                                match (n.get("options")) {
+                                    Some(opts) => {
+                                        let hn = jsonStr(opts, "hostname");
+                                        if (hn.length > 0 && info.hostname.length == 0) {
+                                            info.hostname = hn;
+                                        }
+                                    }
+                                    null => {}
+                                }
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+
+            match (cfg.get("labels")) {
+                Some(lblVal) => {
+                    match (lblVal.asObject()) {
+                        Some(lblObj) => {
+                            for (mem in lblObj.members()) {
+                                let val = mem.value.asStr() ?? "";
+                                info.labels.push(LabelEntry {
+                                    key: String.from(mem.key.view())!,
+                                    value: String.from(val)!,
+                                })!;
+                            }
+                        }
+                        null => {}
+                    }
+                }
+                null => {}
+            }
+        }
+        null => {}
+    }
+
+    return info;
+}
+
+/// The images in the output of `container image list --format json`.
+public fn parseImageList(raw: StringView) -> Result<Vector<ImageInfo>, BackendError> {
+    let trimmed = raw.trim();
+    var list = Vector<ImageInfo>.create();
+    if (trimmed.length == 0 || trimmed == "[]") {
+        return Ok(list);
+    }
+    let parsed = match (Json.parse(trimmed.bytes())) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(BackendError.of(BackendErrorKind.ParseError, "Failed to parse image list JSON"));
+        }
+    };
+    match (parsed.asArray()) {
+        Some(arr) => {
+            for (item in arr.view()) {
+                let made = item.get("configuration") ?? item;
+                var img = ImageInfo {
+                    reference: jsonStrEither(made, "reference", "name"),
+                    digest: String.create(),
+                    mediaType: String.create(),
+                    sizeBytes: 0,
+                };
+                match (made.get("descriptor")) {
+                    Some(desc) => {
+                        img.digest = jsonStr(desc, "digest");
+                        img.mediaType = jsonStr(desc, "mediaType");
+                        img.sizeBytes = jsonU64(desc, "size");
+                    }
+                    null => {}
+                }
+                list.push(img)!;
+            }
+        }
+        null => {}
+    }
+    return Ok(list);
+}
+
+/// The networks in the output of `container network list --format json`.
+public fn parseNetworkList(raw: StringView) -> Result<Vector<NetworkInfo>, BackendError> {
+    let trimmed = raw.trim();
+    var list = Vector<NetworkInfo>.create();
+    if (trimmed.length == 0 || trimmed == "[]") {
+        return Ok(list);
+    }
+    let parsed = match (Json.parse(trimmed.bytes())) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(BackendError.of(BackendErrorKind.ParseError, "Failed to parse network list JSON"));
+        }
+    };
+    match (parsed.asArray()) {
+        Some(arr) => {
+            for (item in arr.view()) {
+                var net = NetworkInfo {
+                    id: jsonStr(item, "id"),
+                    state: jsonStr(item, "state"),
+                    mode: String.create(),
+                    subnet: String.create(),
+                    gateway: String.create(),
+                    labels: Vector<LabelEntry>.create(),
+                };
+                match (item.get("config") ?? item.get("configuration")) {
+                    Some(cfg) => {
+                        net.mode = jsonStr(cfg, "mode");
+                        match (cfg.get("labels")) {
+                            Some(lblVal) => {
+                                match (lblVal.asObject()) {
+                                    Some(lblObj) => {
+                                        for (mem in lblObj.members()) {
+                                            net.labels.push(LabelEntry {
+                                                key: String.from(mem.key.view())!,
+                                                value: String.from(mem.value.asStr() ?? "")!,
+                                            })!;
+                                        }
+                                    }
+                                    null => {}
+                                }
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+                match (item.get("status")) {
+                    Some(st) => {
+                        net.subnet = jsonStrEither(st, "address", "ipv4Subnet");
+                        net.gateway = jsonStrEither(st, "gateway", "ipv4Gateway");
+                    }
+                    null => {}
+                }
+                if (net.state.length == 0) {
+                    // 1.x lists only networks that are up, and gives no state.
+                    net.state = String.from("running")!;
+                }
+                list.push(net)!;
+            }
+        }
+        null => {}
+    }
+    return Ok(list);
+}
+
+/// The volumes in the output of `container volume list --format json`.
+public fn parseVolumeList(raw: StringView) -> Result<Vector<VolumeInfo>, BackendError> {
+    let trimmed = raw.trim();
+    var list = Vector<VolumeInfo>.create();
+    if (trimmed.length == 0 || trimmed == "[]") {
+        return Ok(list);
+    }
+    let parsed = match (Json.parse(trimmed.bytes())) {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(BackendError.of(BackendErrorKind.ParseError, "Failed to parse volume list JSON"));
+        }
+    };
+    match (parsed.asArray()) {
+        Some(arr) => {
+            for (item in arr.view()) {
+                let made = item.get("configuration") ?? item;
+                var name = jsonStr(made, "name");
+                if (name.length == 0) {
+                    name = jsonStr(item, "id");
+                }
+                list.push(VolumeInfo {
+                    name: name,
+                    driver: String.from("local")!,
+                    mountpoint: jsonStr(made, "source"),
+                    sizeBytes: jsonU64(made, "sizeInBytes"),
+                    labels: Vector<LabelEntry>.create(),
+                })!;
+            }
+        }
+        null => {}
+    }
+    return Ok(list);
+}
+
+/// 1.x's `container system status`: a table of fields and values.
+public fn readStatusTable(st: borrow mut EngineStatus, text: StringView, succeeded: bool) {
+    for (rawLine in text.split("\n")) {
+        let line = rawLine.trim();
+        let space = line.indexOf(" ") ?? { continue; };
+        let value = line[space..].trim();
+        match (line[..space]) {
+            "status" => { st.running = succeeded && value == "running"; }
+            "server.version" => { st.serverVersion = String.from(value)!; }
+            "paths.appRoot" => { st.dataRoot = String.from(value)!; }
+            "paths.installRoot" => { st.installRoot = String.from(value)!; }
+            _ => {}
+        }
+    }
+}
+
+fn jsonStrEither(obj: borrow JsonValue, key: StringView, newerKey: StringView) -> String {
+    let value = jsonStr(obj, key);
+    return if (value.length > 0) value else jsonStr(obj, newerKey);
+}
+
+/// Whether the CLI with this `--version` line takes `--progress none`, which 0.7.0 brought instead of
+/// `--disable-progress-updates`.
+public fn takesProgressOption(version: StringView) -> bool {
+    let start = version.indexOf("version ") ?? { return true; };
+    let number = version[start + 8..];
+    if (!number.startsWith("0.")) {
+        return true;
+    }
+    let minor = number[2..];
+    let end = minor.indexOf(".") ?? minor.length;
+    return parseU64Simple(minor[..end]) >= 7;
+}
+
+/// An error's text without the progress lines ("[2/6] Unpacking image [0s]") 1.x writes before it.
+public fn withoutProgress(text: StringView) -> StringView {
+    if (!text.startsWith("[")) {
+        return text;
+    }
+    let at = text.indexOf("\nError: ") ?? { return text; };
+    return text[at + 1..];
 }

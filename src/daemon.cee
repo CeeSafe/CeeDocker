@@ -44,46 +44,6 @@ fn containsIgnoreCase(haystack: StringView, needle: StringView) -> bool {
 }
 
 /// Decode an HTTP/1.1 Transfer-Encoding: chunked body into raw bytes (safe for binary tar uploads).
-fn decodeChunkedBytes(raw: Slice<u8>) -> Vector<u8> {
-    var out = Vector<u8>.create();
-    var pos: usize = 0;
-    while (pos < raw.length) {
-        var lineEnd: usize = pos;
-        while (lineEnd + 1 < raw.length && !(raw[lineEnd] == '\r' && raw[lineEnd + 1] == '\n')) {
-            lineEnd += 1;
-        }
-        if (lineEnd + 1 >= raw.length) {
-            break;
-        }
-        var size: usize = 0;
-        var i = pos;
-        while (i < lineEnd) {
-            let c = raw[i];
-            if (c >= '0' && c <= '9') {
-                size = size * 16 + ((c - '0') as usize);
-            } else if (c >= 'a' && c <= 'f') {
-                size = size * 16 + (10 + (c - 'a') as usize);
-            } else if (c >= 'A' && c <= 'F') {
-                size = size * 16 + (10 + (c - 'A') as usize);
-            } else {
-                break;
-            }
-            i += 1;
-        }
-        pos = lineEnd + 2;
-        if (size == 0) {
-            break;
-        }
-        let end = if (pos + size <= raw.length) pos + size else raw.length;
-        let _ = out.extend(raw[pos..end]);
-        pos = end;
-        if (pos + 1 < raw.length && raw[pos] == '\r' && raw[pos + 1] == '\n') {
-            pos += 2;
-        }
-    }
-    return out;
-}
-
 fn findHeaderEnd(raw: Slice<u8>) -> usize? {
     if (raw.length < 4) {
         return null;
@@ -98,29 +58,38 @@ fn findHeaderEnd(raw: Slice<u8>) -> usize? {
     return null;
 }
 
-fn hasChunkedTerminator(raw: Slice<u8>) -> bool {
-    if (raw.length >= 5 && raw[0] == '0' && raw[1] == '\r' && raw[2] == '\n' && raw[3] == '\r' && raw[4] == '\n') {
-        return true;
-    }
-    if (raw.length < 7) {
-        return false;
-    }
-    var i: usize = 0;
-    while (i + 6 < raw.length) {
-        if (raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '0' && raw[i + 3] == '\r' && raw[i + 4] == '\n' &&
-            raw[i + 5] == '\r' && raw[i + 6] == '\n') {
-            return true;
-        }
-        i += 1;
-    }
-    return false;
-}
-
 struct ParsedHttpRequest {
     method: String;
     target: String;
     body: Vector<u8>;
+    /// The file the body is in instead, for an upload that may be large. Whoever has the request removes it.
+    bodyPath: String;
     upgrade: bool;
+    problem: BodyProblem;
+}
+
+enum BodyProblem {
+    None,
+    TooLarge,
+    /// It ended early, or is not in the encoding its headers say.
+    Incomplete,
+    /// It could not be written to its file.
+    NotStored,
+}
+
+/// The largest body kept in memory: `docker cp` into a container is the one that needs it.
+const MAX_BODY_IN_MEMORY: u64 = 268435456;
+
+/// How much of a body on its way to a file is gathered before it is written.
+const BODY_WRITE_SIZE: usize = 1048576;
+
+static NEXT_UPLOAD: AtomicU64 = AtomicU64.constant(1);
+
+/// Whether a request's body, an image or a build context, goes to a file as it arrives.
+fn isUpload(method: StringView, target: StringView) -> bool {
+    let end = target.indexOf("?") ?? target.length;
+    let path = stripApiVersion(target[..end]);
+    return method == "POST" && (path == "/images/load" || path == "/build");
 }
 
 /// Read a single HTTP/1.1 request (headers + raw binary Content-Length or chunked body) from a Unix stream.
@@ -143,13 +112,15 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
             method: String.create(),
             target: String.create(),
             body: Vector<u8>.create(),
+            bodyPath: String.create(),
             upgrade: false,
+            problem: BodyProblem.None,
         });
     };
     let headText = StringView.fromUtf8(raw.view()[..hdrEnd]) ?? "";
     var method = String.create();
     var target = String.create();
-    var contentLength: usize = 0;
+    var contentLength: u64 = 0;
     var chunked = false;
     var upgrade = false;
 
@@ -170,10 +141,10 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
             let trimmed = line.trim();
             if (startsWithIgnoreCase(trimmed, "content-length:")) {
                 let numStr = trimmed[15..].trim();
-                var v: usize = 0;
+                var v: u64 = 0;
                 for (ch in numStr.bytes()) {
-                    if (ch >= '0' && ch <= '9') {
-                        v = v * 10 + ((ch - '0') as usize);
+                    if (ch >= '0' && ch <= '9' && v < 100000000000000000) {
+                        v = v * 10 + ((ch - '0') as u64);
                     } else {
                         break;
                     }
@@ -188,37 +159,78 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
         }
     }
 
-    let maxBody: usize = 268435456; // 256 MiB cap for tar build contexts, docker cp & image load
-    let bodyStart = hdrEnd + 4;
-    if (chunked) {
-        while (!hasChunkedTerminator(raw.view()[bodyStart..]) && raw.length < maxBody) {
-            let n = await stream.read(mut buf[..])?;
-            if (n == 0) {
-                break;
-            }
-            let _ = raw.extend(buf[..n]);
+    var request = ParsedHttpRequest {
+        method: method,
+        target: target,
+        body: Vector<u8>.create(),
+        bodyPath: String.create(),
+        upgrade: upgrade,
+        problem: BodyProblem.None,
+    };
+    var file: File? = null;
+    if (isUpload(request.method.view(), request.target.view())) {
+        var path = String.create();
+        path.add().text("/tmp/ceedocker-upload-").number(Clock.monotonicNanos()).text("-").number(
+            NEXT_UPLOAD.fetchAdd(1),
+        ).text(".tar").done()!;
+        file = (await Async.blocking(() => File.createNew(path.view()))).ok();
+        if (file.isNull()) {
+            request.problem = BodyProblem.NotStored;
+            return Ok(request);
         }
-        let body = decodeChunkedBytes(raw.view()[bodyStart..]);
-        return Ok(ParsedHttpRequest { method: method, target: target, body: body, upgrade: upgrade });
+        request.bodyPath = path;
+    } else if (!chunked && contentLength > MAX_BODY_IN_MEMORY) {
+        request.problem = BodyProblem.TooLarge;
+        return Ok(request);
     }
 
-    if (contentLength > maxBody) {
-        contentLength = maxBody;
-    }
-    while (raw.length < bodyStart + contentLength) {
-        let n = await stream.read(mut buf[..])?;
-        if (n == 0) {
+    // What is read goes through `gathered`, which is the body itself when there is no file.
+    var gathered = Vector<u8>.create();
+    var decoder = ChunkedDecoder.create();
+    var left = contentLength;
+    var piece = Vector<u8>.create();
+    let _ = piece.extend(raw.view()[hdrEnd + 4..]);
+    var chunk = Vector<u8>.create();
+    chunk.resize(65536, 0)!;
+    loop {
+        if (chunked) {
+            decoder.feed(piece.view(), mut gathered);
+        } else {
+            let take = if ((piece.length as u64) < left) piece.length else truncate<usize>(left);
+            let _ = gathered.extend(piece.view()[..take]);
+            left -= take as u64;
+        }
+        let ended = if (chunked) decoder.isDone() || decoder.isBroken() else left == 0;
+        if (borrow mut file is Some(f)) {
+            if (gathered.length >= BODY_WRITE_SIZE || ended && gathered.length > 0) {
+                let stored = await Async.blocking(() => f.write(gathered.view()));
+                gathered.clear();
+                if (stored.isErr()) {
+                    request.problem = BodyProblem.NotStored;
+                    return Ok(request);
+                }
+            }
+        } else if ((gathered.length as u64) > MAX_BODY_IN_MEMORY) {
+            request.problem = BodyProblem.TooLarge;
+            return Ok(request);
+        }
+        if (ended) {
             break;
         }
-        let _ = raw.extend(buf[..n]);
+        // A connection that breaks is a body that ends early: the file is still to be removed.
+        let n = (await stream.read(mut chunk.viewMut()[..])).ok() ?? 0;
+        if (n == 0) {
+            request.problem = BodyProblem.Incomplete;
+            return Ok(request);
+        }
+        piece.clear();
+        let _ = piece.extend(chunk.view()[..n]);
     }
-    let available = if (raw.length > bodyStart) raw.length - bodyStart else 0;
-    let take = if (available < contentLength) available else contentLength;
-    var body = Vector<u8>.create();
-    if (take > 0) {
-        let _ = body.extend(raw.view()[bodyStart..bodyStart + take]);
+    if (decoder.isBroken()) {
+        request.problem = BodyProblem.Incomplete;
     }
-    return Ok(ParsedHttpRequest { method: method, target: target, body: body, upgrade: upgrade });
+    request.body = gathered;
+    return Ok(request);
 }
 
 fn spawnExecProcess(
@@ -780,6 +792,19 @@ async fn signalled(signal: borrow Channel<bool>) -> Result<bool, AsyncError> {
     return Ok(false);
 }
 
+/// Wait until container `id`, which has ended, is removed. Apple's 1.x removes a `--rm` container a moment after its end.
+/// One that is not removed within five seconds is not going to be.
+fn awaitRemoval(id: StringView) {
+    let backend = ActiveBackend.configured();
+    for (_ in 0..100) {
+        match (backend.inspectContainer(id)) {
+            Ok(_) => {}
+            Err(_) => { return; }
+        }
+        Thread.sleep(50);
+    }
+}
+
 /// Serve `POST /containers/{id}/wait`. The headers go out at once, as dockerd's do: the docker CLI starts the
 /// container only after it has them. Returns false, having sent nothing, when the router should answer.
 async fn handleWait(stream: borrow AsyncUnixStream, target: StringView, id: StringView) -> Result<bool, AsyncError> {
@@ -815,6 +840,9 @@ async fn handleWait(stream: borrow AsyncUnixStream, target: StringView, id: Stri
         }
         match (exitCode) {
             Some(code) => {
+                if (condition.view() == "removed") {
+                    await Async.blocking(() => awaitRemoval(id));
+                }
                 var body = String.create();
                 body.add().text("{\"StatusCode\":").number(truncate<u64>(code)).text("}\n").done()!;
                 let chunk = encodeHttpChunk(body.view());
@@ -1268,6 +1296,12 @@ fn superviseRestartPoliciesLoop() {
     }
 }
 
+fn removeUpload(path: StringView) {
+    if (path.length > 0) {
+        let _ = File.remove(path);
+    }
+}
+
 async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
     let req = await readHttpRequest(stream)?;
     if (req.method.length == 0 || req.target.length == 0) {
@@ -1294,11 +1328,40 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
     if (isStreamingEventsRequest(req.method.view(), req.target.view())) {
         return await handleEventsStream(stream, req.target.view());
     }
+    let refusal: HttpResponse? = match (req.problem) {
+        BodyProblem.None => null,
+        BodyProblem.TooLarge => Some(HttpResponse.json(
+            413,
+            "Payload Too Large",
+            String.from("{\"message\":\"the request body is larger than 256 MB\"}")!,
+        )),
+        BodyProblem.Incomplete => Some(HttpResponse.badRequest("the request body is incomplete")),
+        BodyProblem.NotStored => Some(HttpResponse.json(
+            500,
+            "Internal Server Error",
+            String.from("{\"message\":\"the request body could not be written to /tmp\"}")!,
+        )),
+    };
+    if (refusal is Some(refused)) {
+        let _ = await Async.blocking(() => { removeUpload(req.bodyPath.view()); });
+        await stream.write(refused.serialize(false).view())?;
+        let _ = stream.shutdownWrite();
+        return Ok();
+    }
     let isHead = req.method.view() == "HEAD";
     let emptyStdin = Vector<u8>.create();
     let resp = await Async.blocking(move () => {
         let backend = ActiveBackend.configured();
-        return routeDockerApiBytes(backend, req.method.view(), req.target.view(), req.body.view(), emptyStdin.view());
+        let answer = routeDockerApiBytes(
+            backend,
+            req.method.view(),
+            req.target.view(),
+            req.body.view(),
+            req.bodyPath.view(),
+            emptyStdin.view(),
+        );
+        removeUpload(req.bodyPath.view());
+        return answer;
     });
     let payload = resp.serialize(isHead);
     await stream.write(payload.view())?;
