@@ -163,6 +163,7 @@ public fn parseOciRuntimeListJson(rawJson: StringView, all: bool) -> Result<Vect
                     labels: labels,
                     tty: false,
                     openStdin: false,
+                    autoRemove: false,
                     hostname: String.create(),
                 })!;
             }
@@ -530,6 +531,7 @@ public struct LinuxNativeBackend {
         info.user = jsonStr(parsed, "user");
         info.tty = jsonBool(parsed, "tty");
         info.openStdin = jsonBool(parsed, "openStdin");
+        info.autoRemove = jsonBool(parsed, "autoRemove");
         info.initExecutable = jsonStr(parsed, "entrypoint");
         match (parsed.get("args")) {
             Some(av) => {
@@ -609,6 +611,29 @@ public struct LinuxNativeBackend {
                     }
                 }
                 null => {}
+            }
+        }
+    }
+
+    /// Add the labels a container took from its image, which only `runc list` shows: they are the annotations of its
+    /// configuration.
+    fn addConfiguredLabels(borrow this, info: borrow mut ContainerInfo) {
+        let raw = readFileText(this.paths.configJsonPath(info.id.view()).view()).ok() ?? { return; };
+        let parsed = Json.parse(raw.view().bytes()).ok() ?? { return; };
+        let annotations = parsed.get("annotations") ?? { return; };
+        let members = annotations.asObject() ?? { return; };
+        for (mem in members.members()) {
+            var known = false;
+            for (l in info.labels.view()) {
+                if (l.key.view() == mem.key.view()) {
+                    known = true;
+                }
+            }
+            if (!known) {
+                info.labels.push(LabelEntry {
+                    key: String.from(mem.key.view())!,
+                    value: String.from(mem.value.asStr() ?? "")!,
+                })!;
             }
         }
     }
@@ -1630,6 +1655,7 @@ impl RuntimeBackend for LinuxNativeBackend {
         }
         for (i in 0..list.length) {
             this.enrichFromMeta(mut list[i]);
+            this.addConfiguredLabels(mut list[i]);
         }
         return Ok(list);
     }

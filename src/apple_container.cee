@@ -86,6 +86,19 @@ public struct AppleContainerBackend {
         return this.execChecked(views);
     }
 
+    /// Remove container `id` if it was made with `--rm` and is not running. `container` removes such a container when it
+    /// ends, but not one that could not start.
+    public fn removeUnstarted(borrow this, id: StringView) {
+        match (this.inspectContainer(id)) {
+            Ok(info) => {
+                if (info.autoRemove && !info.isRunning()) {
+                    let _ = this.removeContainer(id, false);
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
     fn buildContainerArgs(borrow this, subcmd: StringView, spec: borrow CreateSpec) -> Vector<String> {
         var args = Vector<String>.create();
         args.push(String.from(subcmd)!)!;
@@ -172,6 +185,10 @@ public struct AppleContainerBackend {
         if (spec.interactive || spec.openStdin) {
             args.push(String.from("--label")!)!;
             args.push(String.from("com.ceedocker.open-stdin=true")!)!;
+        }
+        if (spec.removeAfter) {
+            args.push(String.from("--label")!)!;
+            args.push(String.from("com.ceedocker.auto-remove=true")!)!;
         }
         for (l in spec.labels.view()) {
             var ls = String.create();
@@ -672,8 +689,13 @@ impl RuntimeBackend for AppleContainerBackend {
         var args = Vector<StringView>.create();
         args.push("start")!;
         args.push(id)!;
-        let _ = this.execChecked(args)?;
-        return Ok();
+        match (this.execChecked(args)) {
+            Ok(_) => { return Ok(); }
+            Err(e) => {
+                this.removeUnstarted(id);
+                return Err(e);
+            }
+        }
     }
 
     fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> {
@@ -855,6 +877,9 @@ fn liveStatus(obj: borrow JsonValue) -> borrow JsonValue {
 /// Marks a container made with `-i`, which Apple's `container` does not record. It is not shown among the labels.
 const OPEN_STDIN_LABEL: StringView = "com.ceedocker.open-stdin";
 
+/// Marks a container made with `--rm`, which `container inspect` does not show. It is not shown among the labels.
+const AUTO_REMOVE_LABEL: StringView = "com.ceedocker.auto-remove";
+
 /// The user in a container's `initProcess`: numbers, or the text it was given.
 fn parseProcessUser(process: borrow JsonValue) -> String {
     let user = process.get("user") ?? { return String.create(); };
@@ -892,6 +917,7 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
         labels: Vector<LabelEntry>.create(),
         tty: false,
         openStdin: false,
+        autoRemove: false,
         hostname: String.create(),
     };
 
@@ -1116,6 +1142,10 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
                                 let val = mem.value.asStr() ?? "";
                                 if (mem.key.view() == OPEN_STDIN_LABEL) {
                                     info.openStdin = true;
+                                    continue;
+                                }
+                                if (mem.key.view() == AUTO_REMOVE_LABEL) {
+                                    info.autoRemove = true;
                                     continue;
                                 }
                                 info.labels.push(LabelEntry {

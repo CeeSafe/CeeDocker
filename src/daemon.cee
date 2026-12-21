@@ -420,17 +420,17 @@ fn execNotes(backend: borrow ActiveBackend, rec: borrow ExecRecord) -> String =>
         rec.id.view(),
     ) else String.create();
 
-fn notesFile(notes: StringView, suffix: StringView) -> String {
+public fn notesFile(notes: StringView, suffix: StringView) -> String {
     var path = String.from(notes)!;
     path.append(suffix)!;
     return path;
 }
 
 /// The runtime writes the file as the command starts, so it stands once the command has ended.
-fn hasStarted(notes: StringView) -> bool =>
+public fn hasStarted(notes: StringView) -> bool =>
     (readFileText(notesFile(notes, ".pid").view()).ok() ?? String.create()).length > 0;
 
-fn removeNotes(notes: StringView) {
+public fn removeNotes(notes: StringView) {
     if (notes.length > 0) {
         let _ = File.remove(notesFile(notes, ".pid").view());
         let _ = File.remove(notesFile(notes, ".log").view());
@@ -645,6 +645,9 @@ fn runAttached(
         let spawned = spawnAttachedStart(id, isTty, isInteractive);
         let code = superviseChild(spawned, isTty, holdInput, "", borrow outputCh, stdinCh).code;
         closeTerminal(id);
+        if (code != 0) {
+            backend.apple.removeUnstarted(id);
+        }
         outputCh.close();
         finishAttachedRun(token, code);
         return;
