@@ -4,8 +4,13 @@
 
 import json;
 
+public struct UserIds {
+    public uid: u32;
+    public gid: u32;
+}
+
 public struct LinuxImageConfig {
-    public entrypoint: String;
+    public entrypoint: Vector<String>;
     public cmd: Vector<String>;
     public env: Vector<String>;
     public workdir: String;
@@ -23,24 +28,15 @@ public fn saveLinuxImageConfig(paths: borrow LinuxNativePaths, reference: String
     let path = linuxImageConfigPath(paths, reference);
     var out = String.create();
     out.append("{")!;
-    appendJsonKvString(mut out, "entrypoint", cfg.entrypoint.view(), false);
-    appendJsonKvString(mut out, "workdir", cfg.workdir.view(), true);
+    appendJsonKvString(mut out, "workdir", cfg.workdir.view(), false);
     appendJsonKvString(mut out, "user", cfg.user.view(), true);
-    out.append(",\"cmd\":[")!;
-    for (i in 0..cfg.cmd.length) {
-        if (i > 0) {
-            out.append(",")!;
-        }
-        appendJsonString(mut out, cfg.cmd[i].view());
-    }
-    out.append("],\"env\":[")!;
-    for (i in 0..cfg.env.length) {
-        if (i > 0) {
-            out.append(",")!;
-        }
-        appendJsonString(mut out, cfg.env[i].view());
-    }
-    out.append("],\"labels\":{")!;
+    out.append(",\"entrypoint\":")!;
+    appendJsonStrArray(mut out, cfg.entrypoint);
+    out.append(",\"cmd\":")!;
+    appendJsonStrArray(mut out, cfg.cmd);
+    out.append(",\"env\":")!;
+    appendJsonStrArray(mut out, cfg.env);
+    out.append(",\"labels\":{")!;
     for (i in 0..cfg.labels.length) {
         appendJsonKvString(mut out, cfg.labels[i].key.view(), cfg.labels[i].value.view(), i > 0);
     }
@@ -48,63 +44,233 @@ public fn saveLinuxImageConfig(paths: borrow LinuxNativePaths, reference: String
     let _ = writeFileText(path.view(), out.view());
 }
 
+/// The settings of a stored image: those a local build saved, else those in the OCI layout of a pulled one.
 public fn loadLinuxImageConfig(paths: borrow LinuxNativePaths, reference: StringView) -> LinuxImageConfig? {
-    let path = linuxImageConfigPath(paths, reference);
-    let raw = readFileText(path.view()).ok() ?? { return null; };
-    let parsed = Json.parse(raw.view().bytes()).ok() ?? { return null; };
-    var cmd = Vector<String>.create();
-    match (parsed.get("cmd")) {
-        Some(cv) => {
-            match (cv.asArray()) {
-                Some(arr) => {
-                    for (it in arr.view()) {
-                        cmd.push(String.from(it.asStr() ?? "")!)!;
-                    }
-                }
-                null => {}
+    match (readFileText(linuxImageConfigPath(paths, reference).view())) {
+        Ok(raw) => {
+            let parsed = Json.parse(raw.view().bytes()).ok() ?? { return null; };
+            return Some(LinuxImageConfig {
+                entrypoint: jsonStrList(parsed, "entrypoint"),
+                cmd: jsonStrList(parsed, "cmd"),
+                env: jsonStrList(parsed, "env"),
+                workdir: jsonStr(parsed, "workdir"),
+                user: jsonStr(parsed, "user"),
+                labels: jsonLabels(parsed, "labels"),
+            });
+        }
+        Err(_) => {}
+    }
+    let imgDir = joinPath(paths.imagesDir.view(), safeImageDirName(reference).view());
+    let ociDir = joinPath(imgDir.view(), "oci");
+    let index = readFileText(joinPath(ociDir.view(), "index.json").view()).ok() ?? { return null; };
+    let manifestPath = ociBlobPath(ociDir.view(), ociLayoutDigest(index.view()).view()) ?? { return null; };
+    let manifest = readFileText(manifestPath.view()).ok() ?? { return null; };
+    let parsed = Json.parse(manifest.view().bytes()).ok() ?? { return null; };
+    let desc = parsed.get("config") ?? { return null; };
+    let configPath = ociBlobPath(ociDir.view(), jsonStr(desc, "digest").view()) ?? { return null; };
+    let config = readFileText(configPath.view()).ok() ?? { return null; };
+    return parseOciImageConfig(config.view());
+}
+
+/// The file of a blob in an OCI layout; null for anything but a plain SHA-256 digest, as it becomes a path.
+public fn ociBlobPath(ociDir: StringView, digest: StringView) -> String? {
+    if (!digest.startsWith("sha256:") || digest.length != 71) {
+        return null;
+    }
+    for (ch in digest[7..].bytes()) {
+        if (!(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f')) {
+            return null;
+        }
+    }
+    let blobs = joinPath(ociDir, "blobs/sha256");
+    return Some(joinPath(blobs.view(), digest[7..]));
+}
+
+/// The settings in an OCI image configuration, as a registry serves it.
+public fn parseOciImageConfig(raw: StringView) -> LinuxImageConfig? {
+    let parsed = Json.parse(raw.bytes()).ok() ?? { return null; };
+    let cfg = parsed.get("config") ?? { return null; };
+    return Some(LinuxImageConfig {
+        entrypoint: jsonStrList(cfg, "Entrypoint"),
+        cmd: jsonStrList(cfg, "Cmd"),
+        env: jsonStrList(cfg, "Env"),
+        workdir: jsonStr(cfg, "WorkingDir"),
+        user: jsonStr(cfg, "User"),
+        labels: jsonLabels(cfg, "Labels"),
+    });
+}
+
+/// The strings under `key`: a list, or one string alone.
+fn jsonStrList(obj: borrow JsonValue, key: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
+    let v = obj.get(key) ?? { return out; };
+    match (v.asArray()) {
+        Some(arr) => {
+            for (it in arr.view()) {
+                out.push(String.from(it.asStr() ?? "")!)!;
             }
         }
-        null => {}
+        null => {
+            let one = v.asStr() ?? "";
+            if (one.length > 0) {
+                out.push(String.from(one)!)!;
+            }
+        }
+    }
+    return out;
+}
+
+fn jsonLabels(obj: borrow JsonValue, key: StringView) -> Vector<LabelEntry> {
+    var out = Vector<LabelEntry>.create();
+    let v = obj.get(key) ?? { return out; };
+    let members = v.asObject() ?? { return out; };
+    for (mem in members.members()) {
+        out.push(LabelEntry {
+            key: String.from(mem.key.view())!,
+            value: String.from(mem.value.asStr() ?? "")!,
+        })!;
+    }
+    return out;
+}
+
+/// Put `entry` (`KEY=value`) in `env`, in the place of the one with its key if there is one.
+public fn setEnv(env: borrow mut Vector<String>, entry: StringView) {
+    let key = entry[..entry.indexOf("=") ?? entry.length];
+    for (i in 0..env.length) {
+        let have = env[i].view();
+        if (have[..have.indexOf("=") ?? have.length] == key) {
+            env[i] = String.from(entry)!;
+            return;
+        }
+    }
+    env.push(String.from(entry)!)!;
+}
+
+/// Fill in what `spec` leaves to its image, as Docker does: an entrypoint of its own also drops the image's command,
+/// and its environment and labels win over the image's.
+public fn applyImageConfig(spec: borrow mut CreateSpec, cfg: borrow LinuxImageConfig) {
+    if (spec.entrypoint.length == 0) {
+        var args = Vector<String>.create();
+        for (i in 0..cfg.entrypoint.length) {
+            if (i == 0) {
+                spec.entrypoint = String.from(cfg.entrypoint[0].view())!;
+            } else {
+                args.push(String.from(cfg.entrypoint[i].view())!)!;
+            }
+        }
+        for (a in (if (spec.args.length > 0) spec.args.view() else cfg.cmd.view())) {
+            args.push(String.from(a.view())!)!;
+        }
+        spec.args = args;
+    }
+    if (spec.workdir.length == 0) {
+        spec.workdir = String.from(cfg.workdir.view())!;
     }
     var env = Vector<String>.create();
-    match (parsed.get("env")) {
-        Some(ev) => {
-            match (ev.asArray()) {
-                Some(arr) => {
-                    for (it in arr.view()) {
-                        env.push(String.from(it.asStr() ?? "")!)!;
-                    }
-                }
-                null => {}
+    for (e in cfg.env.view()) {
+        setEnv(mut env, e.view());
+    }
+    for (e in spec.env.view()) {
+        setEnv(mut env, e.view());
+    }
+    spec.env = env;
+    for (l in cfg.labels.view()) {
+        var given = false;
+        for (have in spec.labels.view()) {
+            if (have.key.view() == l.key.view()) {
+                given = true;
             }
         }
-        null => {}
+        if (!given) {
+            spec.labels.push(LabelEntry { key: String.from(l.key.view())!, value: String.from(l.value.view())! })!;
+        }
     }
-    var labels = Vector<LabelEntry>.create();
-    match (parsed.get("labels")) {
-        Some(lv) => {
-            match (lv.asObject()) {
-                Some(lo) => {
-                    for (mem in lo.members()) {
-                        labels.push(LabelEntry {
-                            key: String.from(mem.key.view())!,
-                            value: String.from(mem.value.asStr() ?? "")!,
-                        })!;
-                    }
+}
+
+/// The line of a passwd or group file whose name or number (its third field) is `who`.
+fn findAccount(text: StringView, who: StringView) -> String? {
+    for (line in text.split("\n")) {
+        var idx: usize = 0;
+        for (field in line.split(":")) {
+            if ((idx == 0 || idx == 2) && field == who) {
+                return Some(String.from(line)!);
+            }
+            idx += 1;
+        }
+    }
+    return null;
+}
+
+/// Field `n` of an account line, as a number.
+fn accountNumber(line: StringView, n: usize) -> u32 {
+    var idx: usize = 0;
+    for (field in line.split(":")) {
+        if (idx == n) {
+            return truncate<u32>(parseU64Simple(field));
+        }
+        idx += 1;
+    }
+    return 0;
+}
+
+fn isNumber(text: StringView) -> bool {
+    for (ch in text.bytes()) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+    }
+    return text.length > 0;
+}
+
+/// The user and group IDs an image's `USER` means, by the image's own `passwd` and `group` files. Null for a name they
+/// do not have. As in Docker, a number they do not have is taken as it is, with group 0.
+public fn resolveUser(user: StringView, passwd: StringView, group: StringView) -> UserIds? {
+    let t = user.trim();
+    let colon = t.indexOf(":") ?? t.length;
+    let who = t[..colon];
+    let grp = if (colon < t.length) t[colon + 1..] else "";
+    var ids = UserIds { uid: 0, gid: 0 };
+    if (who.length > 0) {
+        match (findAccount(passwd, who)) {
+            Some(line) => {
+                ids.uid = accountNumber(line.view(), 2);
+                ids.gid = accountNumber(line.view(), 3);
+            }
+            null => {
+                if (!isNumber(who)) {
+                    return null;
                 }
-                null => {}
+                ids.uid = truncate<u32>(parseU64Simple(who));
             }
         }
-        null => {}
     }
-    return Some(LinuxImageConfig {
-        entrypoint: jsonStr(parsed, "entrypoint"),
-        cmd: cmd,
-        env: env,
-        workdir: jsonStr(parsed, "workdir"),
-        user: jsonStr(parsed, "user"),
-        labels: labels,
-    });
+    if (grp.length > 0) {
+        match (findAccount(group, grp)) {
+            Some(line) => { ids.gid = accountNumber(line.view(), 2); }
+            null => {
+                if (!isNumber(grp)) {
+                    return null;
+                }
+                ids.gid = truncate<u32>(parseU64Simple(grp));
+            }
+        }
+    }
+    return Some(ids);
+}
+
+/// `resolveUser` with the files under `rootfs`. Rootless containers map only one ID, so theirs is always root.
+public fn imageUserIds(user: StringView, rootfs: StringView, rootless: bool) -> Result<UserIds, BackendError> {
+    if (rootless || user.trim().length == 0) {
+        return Ok(UserIds { uid: 0, gid: 0 });
+    }
+    let passwd = readFileText(joinPath(rootfs, "etc/passwd").view()).ok() ?? String.create();
+    let group = readFileText(joinPath(rootfs, "etc/group").view()).ok() ?? String.create();
+    let ids = resolveUser(user, passwd.view(), group.view()) ?? {
+        var msg = String.from("The image has no user or group named ")!;
+        msg.append(user)!;
+        return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+    };
+    return Ok(ids);
 }
 
 fn parseDockerfileLines(raw: StringView) -> Vector<String> {
@@ -233,26 +399,6 @@ fn parseTwoTokens(rest: StringView) -> (StringView, StringView) {
 }
 
 /// Parse a `uid` or `uid:gid` string (non-numeric usernames fall back to 0:0).
-public fn parseUserIds(raw: StringView) -> (u32, u32) {
-    let t = raw.trim();
-    if (t.length == 0 || t == "root") {
-        return (0, 0);
-    }
-    match (t.indexOf(":")) {
-        Some(c) => {
-            let u = t[..c].trim();
-            let g = t[c + 1..].trim();
-            let uid = if (u.length > 0 && u[0] >= '0' && u[0] <= '9') truncate<u32>(parseU64Simple(u)) else 0;
-            let gid = if (g.length > 0 && g[0] >= '0' && g[0] <= '9') truncate<u32>(parseU64Simple(g)) else uid;
-            return (uid, gid);
-        }
-        null => {
-            let uid = if (t[0] >= '0' && t[0] <= '9') truncate<u32>(parseU64Simple(t)) else 0;
-            return (uid, uid);
-        }
-    }
-}
-
 fn expandBuildArgs(input: StringView, args: borrow Vector<LabelEntry>) -> String {
     var out = String.from(input)!;
     for (entry in args.view()) {
@@ -381,7 +527,7 @@ public fn buildLinuxImageFromDockerfile(
 
     var logOut = String.create();
     var cfg = LinuxImageConfig {
-        entrypoint: String.create(),
+        entrypoint: Vector<String>.create(),
         cmd: Vector<String>.create(),
         env: Vector<String>.create(),
         workdir: String.create(),
@@ -389,6 +535,7 @@ public fn buildLinuxImageFromDockerfile(
         labels: Vector<LabelEntry>.create(),
     };
     var hasBase = false;
+    var hasCmd = false;
     var step: u64 = 0;
 
     for (line in lines.view()) {
@@ -434,7 +581,7 @@ public fn buildLinuxImageFromDockerfile(
                 let _ = cleanupDir(buildRootfs.view());
                 ensureDir(buildRootfs.view());
                 cfg = LinuxImageConfig {
-                    entrypoint: String.create(),
+                    entrypoint: Vector<String>.create(),
                     cmd: Vector<String>.create(),
                     env: Vector<String>.create(),
                     workdir: String.create(),
@@ -483,6 +630,7 @@ public fn buildLinuxImageFromDockerfile(
                 }
             }
             hasBase = true;
+            hasCmd = false;
         } else if (!hasBase) {
             let _ = cleanupDir(workRoot.view());
             return Err(BackendError.of(BackendErrorKind.InvalidInput, "Dockerfile must begin with FROM"));
@@ -503,7 +651,7 @@ public fn buildLinuxImageFromDockerfile(
                     entry.append(kv.key.view())!;
                     entry.append("=")!;
                     entry.append(kv.value.view())!;
-                    cfg.env.push(entry)!;
+                    setEnv(mut cfg.env, entry.view());
                 }
                 null => {}
             }
@@ -594,7 +742,13 @@ public fn buildLinuxImageFromDockerfile(
             runSpec.args.push(String.from("/bin/sh")!)!;
             runSpec.args.push(String.from("-c")!)!;
             runSpec.args.push(String.from(rest)!)!;
-            let (puid, pgid) = parseUserIds(cfg.user.view());
+            let ids = match (imageUserIds(cfg.user.view(), buildRootfs.view(), backend.rootless)) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = cleanupDir(workRoot.view());
+                    return Err(e);
+                }
+            };
             let opts = OciOptions {
                 rootless: backend.rootless,
                 hostname: String.from("build")!,
@@ -603,8 +757,8 @@ public fn buildLinuxImageFromDockerfile(
                 hostGid: if (backend.rootless) currentHostId("-g") else 0,
                 networkNsPath: String.create(),
                 userNsPath: String.create(),
-                processUid: puid,
-                processGid: pgid,
+                processUid: ids.uid,
+                processGid: ids.gid,
             };
             let ociJson = generateOciConfigJson(runSpec, opts);
             let cfgPath = joinPath(bundleDir.view(), "config.json");
@@ -643,17 +797,12 @@ public fn buildLinuxImageFromDockerfile(
             }
         } else if (kw == "CMD") {
             cfg.cmd = parseCmdOrEntrypoint(rest);
+            hasCmd = true;
         } else if (kw == "ENTRYPOINT") {
-            let parts = parseCmdOrEntrypoint(rest);
-            if (parts.length > 0) {
-                cfg.entrypoint = String.from(parts[0].view())!;
-                if (parts.length > 1) {
-                    var restArgs = Vector<String>.create();
-                    for (i in 1..parts.length) {
-                        restArgs.push(String.from(parts[i].view())!)!;
-                    }
-                    cfg.cmd = restArgs;
-                }
+            cfg.entrypoint = parseCmdOrEntrypoint(rest);
+            // The base image's command was for its own entrypoint.
+            if (!hasCmd) {
+                cfg.cmd = Vector<String>.create();
             }
         }
         // EXPOSE / ARG / USER / VOLUME are accepted as no-ops in this minimal builder.

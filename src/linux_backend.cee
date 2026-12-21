@@ -896,6 +896,13 @@ public struct LinuxNativeBackend {
         return Ok(b);
     }
 
+    /// The `uid:gid` container `id` runs as, for commands added to it: `crun exec` would run them as root. Empty when it
+    /// is root.
+    public fn execUser(borrow this, id: StringView) -> String {
+        let raw = readFileText(this.paths.configJsonPath(id).view()).ok() ?? { return String.create(); };
+        return processUserOf(raw.view());
+    }
+
     public fn execContainerRaw(
         borrow this,
         id: StringView,
@@ -906,6 +913,11 @@ public struct LinuxNativeBackend {
         // Note: crun/runc exec attaches stdin automatically without a `-i` flag.
         var args = Vector<StringView>.create();
         args.push("exec")!;
+        let user = this.execUser(id);
+        if (user.length > 0) {
+            args.push("--user")!;
+            args.push(user.view())!;
+        }
         args.push(id)!;
         for (c in cmd.view()) {
             args.push(c.view())!;
@@ -1225,6 +1237,12 @@ public struct LinuxNativeBackend {
         for (m in spec.mounts.view()) {
             let _ = this.mountSource(m)?;
         }
+        let imageConfig = loadLinuxImageConfig(this.paths, this.imageName(spec.image.view()).view());
+        let imageUser = match (borrow imageConfig) {
+            Some(cfg) => String.from(cfg.user.view())!,
+            null => String.create(),
+        };
+        let ids = imageUserIds(imageUser.view(), imgRootfs.view(), this.rootless)?;
 
         // Prefer OverlayFS copy-on-write when rootful; fall back to `cp -a` for rootless or unsupported kernels.
         let usedOverlay = this.tryMountOverlay(cdir.view(), bdir.view(), imgRootfs.view(), rootfsDst.view());
@@ -1259,7 +1277,6 @@ public struct LinuxNativeBackend {
             ensureContainerResolvConf(rootfsDst.view());
         }
 
-        // Apply built-image metadata defaults (entrypoint/cmd/env/workdir/labels) if present.
         var effSpec = CreateSpec.empty(spec.image.view());
         effSpec.name = String.from(spec.name.view())!;
         effSpec.entrypoint = String.from(spec.entrypoint.view())!;
@@ -1301,36 +1318,8 @@ public struct LinuxNativeBackend {
                 value: String.from(l.value.view())!,
             })!;
         }
-        var procUid: u32 = 0;
-        var procGid: u32 = 0;
-        match (loadLinuxImageConfig(this.paths, this.imageName(spec.image.view()).view())) {
-            Some(imgCfg) => {
-                if (effSpec.entrypoint.length == 0 && imgCfg.entrypoint.length > 0) {
-                    effSpec.entrypoint = imgCfg.entrypoint;
-                }
-                if (effSpec.args.length == 0 && imgCfg.cmd.length > 0) {
-                    for (c in imgCfg.cmd.view()) {
-                        effSpec.args.push(String.from(c.view())!)!;
-                    }
-                }
-                if (effSpec.workdir.length == 0 && imgCfg.workdir.length > 0) {
-                    effSpec.workdir = imgCfg.workdir;
-                }
-                if (imgCfg.user.length > 0) {
-                    let (u, g) = parseUserIds(imgCfg.user.view());
-                    procUid = u;
-                    procGid = g;
-                }
-                for (ie in imgCfg.env.view()) {
-                    effSpec.env.push(String.from(ie.view())!)!;
-                }
-                for (il in imgCfg.labels.view()) {
-                    effSpec.labels.push(LabelEntry {
-                        key: String.from(il.key.view())!,
-                        value: String.from(il.value.view())!,
-                    })!;
-                }
-            }
+        match (imageConfig) {
+            Some(cfg) => { applyImageConfig(mut effSpec, cfg); }
             null => {}
         }
 
@@ -1358,8 +1347,8 @@ public struct LinuxNativeBackend {
             hostGid: if (this.rootless) currentHostId("-g") else 0,
             networkNsPath: rlNetNs,
             userNsPath: rlUserNs,
-            processUid: procUid,
-            processGid: procGid,
+            processUid: ids.uid,
+            processGid: ids.gid,
         };
         let configJson = generateOciConfigJson(effSpec, opts);
         let cfgPath = this.paths.configJsonPath(id);
@@ -1792,6 +1781,11 @@ impl RuntimeBackend for LinuxNativeBackend {
     fn execContainer(borrow this, id: StringView, cmd: borrow Vector<String>) -> Result<String, BackendError> {
         var args = Vector<StringView>.create();
         args.push("exec")!;
+        let user = this.execUser(id);
+        if (user.length > 0) {
+            args.push("--user")!;
+            args.push(user.view())!;
+        }
         args.push(id)!;
         for (c in cmd.view()) {
             args.push(c.view())!;

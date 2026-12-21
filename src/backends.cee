@@ -109,6 +109,10 @@ public struct ActiveBackend {
     public fn execContainer(borrow this, id: StringView, cmd: borrow Vector<String>) -> Result<String, BackendError> =>
         if (this.isLinux) this.linux.execContainer(id, cmd) else this.apple.execContainer(id, cmd);
 
+    /// The user to name to the runtime's `exec`; empty where it already uses the container's.
+    public fn execUser(borrow this, id: StringView) -> String =>
+        if (this.isLinux) this.linux.execUser(id) else String.create();
+
     public fn execContainerRaw(
         borrow this,
         id: StringView,

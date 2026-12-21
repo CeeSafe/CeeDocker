@@ -387,6 +387,9 @@ fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, Str
                         Some(arr) => {
                             if (arr.length > 0) {
                                 spec.entrypoint = String.from(arr[0].asStr() ?? "")!;
+                                for (i in 1..arr.length) {
+                                    spec.args.push(String.from(arr[i].asStr() ?? "")!)!;
+                                }
                             }
                         }
                         null => {}

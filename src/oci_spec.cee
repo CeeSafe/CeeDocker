@@ -78,6 +78,20 @@ public fn imageRefWithTag(image: StringView, tag: StringView) -> String {
     return out;
 }
 
+/// The `uid:gid` in a runtime `config.json`, or "" for root.
+public fn processUserOf(configJson: StringView) -> String {
+    var out = String.create();
+    let parsed = Json.parse(configJson.bytes()).ok() ?? { return out; };
+    let process = parsed.get("process") ?? { return out; };
+    let user = process.get("user") ?? { return out; };
+    let uid = jsonU64(user, "uid");
+    let gid = jsonU64(user, "gid");
+    if (uid > 0 || gid > 0) {
+        out.add().number(uid).text(":").number(gid).done()!;
+    }
+    return out;
+}
+
 /// The digest of the image tagged `latest` in the `index.json` of an OCI layout, or "".
 public fn ociLayoutDigest(indexJson: StringView) -> String {
     let parsed = Json.parse(indexJson.bytes()).ok() ?? { return String.create(); };
@@ -109,7 +123,7 @@ public fn safeImageDirName(reference: StringView) -> String {
     return bytesToString(out.view());
 }
 
-fn appendJsonStrArray(out: borrow mut String, items: borrow Vector<String>) {
+public fn appendJsonStrArray(out: borrow mut String, items: borrow Vector<String>) {
     out.append("[")!;
     for (i in 0..items.length) {
         if (i > 0) {

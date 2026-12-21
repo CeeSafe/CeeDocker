@@ -1279,6 +1279,11 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         if (tty) {
             args.push("-t")!;
         }
+        let user = backend.execUser(id);
+        if (user.length > 0) {
+            args.push("--user")!;
+            args.push(user.view())!;
+        }
         args.push(id)!;
         while (i < n) {
             args.push(Process.argument(i) ?? "")!;

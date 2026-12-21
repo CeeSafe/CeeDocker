@@ -1,0 +1,103 @@
+// What a container takes from its image: command, entrypoint, environment, labels and user.
+
+fn sample() -> LinuxImageConfig => parseOciImageConfig(
+    """
+    {"architecture": "amd64", "config": {"User": "app", "ExposedPorts": {"80/tcp": {}},
+      "Env": ["PATH=/usr/bin", "VERSION=1"], "Entrypoint": ["/start", "--"], "Cmd": ["serve", "-v"],
+      "WorkingDir": "/srv", "Labels": {"maintainer": "x", "tier": "image"}}, "rootfs": {}}
+    """,
+) ?? { Process.exit(1); };
+
+fn joined(items: borrow Vector<String>) -> String {
+    var out = String.create();
+    for (it in items.view()) {
+        out.append(it.view())!;
+        out.append("|")!;
+    }
+    return out;
+}
+
+@test
+fn imageFillsInWhatIsNotGiven() -> Result<void, TestFailure> {
+    var spec = CreateSpec.empty("x");
+    applyImageConfig(mut spec, sample());
+    Check.equalText("/start", spec.entrypoint.view())?;
+    Check.equalText("--|serve|-v|", joined(spec.args).view())?;
+    Check.equalText("PATH=/usr/bin|VERSION=1|", joined(spec.env).view())?;
+    return Check.equalText("/srv", spec.workdir.view());
+}
+
+@test
+fn givenArgumentsReplaceTheCommandOnly() -> Result<void, TestFailure> {
+    var spec = CreateSpec.empty("x");
+    spec.args.push(String.from("check")!)!;
+    spec.env.push(String.from("VERSION=2")!)!;
+    spec.workdir = String.from("/tmp")!;
+    spec.labels.push(LabelEntry { key: String.from("tier")!, value: String.from("mine")! })!;
+    applyImageConfig(mut spec, sample());
+    Check.equalText("/start", spec.entrypoint.view())?;
+    Check.equalText("--|check|", joined(spec.args).view())?;
+    Check.equalText("PATH=/usr/bin|VERSION=2|", joined(spec.env).view())?;
+    Check.equalText("/tmp", spec.workdir.view())?;
+    Check.isTrue(spec.labels.length == 2, "one label of each key")?;
+    return Check.equalText("mine", spec.labels[0].value.view());
+}
+
+@test
+fn givenEntrypointDropsTheCommand() -> Result<void, TestFailure> {
+    var spec = CreateSpec.empty("x");
+    spec.entrypoint = String.from("/bin/sh")!;
+    applyImageConfig(mut spec, sample());
+    Check.equalText("/bin/sh", spec.entrypoint.view())?;
+    return Check.equalText("", joined(spec.args).view());
+}
+
+@test
+fn emptyImageSettingsAreNone() -> Result<void, TestFailure> {
+    let cfg = parseOciImageConfig("{\"config\":{\"Cmd\":null,\"Entrypoint\":null,\"Env\":null}}") ?? {
+        return Check.isTrue(false, "parses");
+    };
+    Check.isTrue(cfg.cmd.length + cfg.entrypoint.length + cfg.env.length == 0, "nothing set")?;
+    return Check.isTrue(parseOciImageConfig("no").isNull(), "not JSON");
+}
+
+fn ids(user: StringView) -> String {
+    let passwd = "root:x:0:0:root:/root:/bin/sh\napp:x:101:102:app:/:/bin/false\n";
+    let group = "root:x:0:\napp:x:102:\nweb:x:33:app\n";
+    var out = String.create();
+    match (resolveUser(user, passwd, group)) {
+        Some(r) => { out.add().number(r.uid as u64).text(":").number(r.gid as u64).done()!; }
+        null => { out.append("none")!; }
+    }
+    return out;
+}
+
+@test
+fn usersAreFoundInTheImage() -> Result<void, TestFailure> {
+    Check.equalText("0:0", ids("").view())?;
+    Check.equalText("0:0", ids("root").view())?;
+    Check.equalText("101:102", ids("app").view())?;
+    Check.equalText("101:33", ids("app:web").view())?;
+    Check.equalText("101:102", ids("101").view())?;
+    Check.equalText("65532:0", ids("65532").view())?;
+    Check.equalText("5:6", ids("5:6").view())?;
+    Check.equalText("none", ids("nobody").view())?;
+    return Check.equalText("none", ids("app:nogroup").view());
+}
+
+@test
+fn onlyDigestsBecomePaths() -> Result<void, TestFailure> {
+    let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    var digest = String.from("sha256:")!;
+    digest.append(hex)!;
+    let path = ociBlobPath("/i/oci", digest.view()) ?? String.create();
+    Check.isTrue(path.view().startsWith("/i/oci/blobs/sha256/0123"), path.view())?;
+    Check.isTrue(ociBlobPath("/i", "sha256:../../../../etc/passwd").isNull(), "a path")?;
+    return Check.isTrue(ociBlobPath("/i", "").isNull(), "empty");
+}
+
+@test
+fn addedCommandsRunAsTheContainersUser() -> Result<void, TestFailure> {
+    Check.equalText("101:0", processUserOf("{\"process\":{\"user\":{\"uid\":101,\"gid\":0}}}").view())?;
+    return Check.equalText("", processUserOf("{\"process\":{\"user\":{\"uid\":0,\"gid\":0}}}").view());
+}

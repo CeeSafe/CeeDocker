@@ -240,6 +240,7 @@ fn spawnExecProcess(
     cmd: borrow Vector<String>,
 ) -> Result<ChildProcess, IoError> {
     let backend = ActiveBackend.configured();
+    let user = backend.execUser(containerId);
     var args = Vector<StringView>.create();
     var opts = ChildOptions.inherit();
     opts.input = ChildStream.Piped;
@@ -268,6 +269,11 @@ fn spawnExecProcess(
         var line = String.from("exec ")!;
         line.append(shellQuote(backend.binaryPath()).view())!;
         line.append(" exec -t ")!;
+        if (user.length > 0) {
+            line.append("--user ")!;
+            line.append(user.view())!;
+            line.append(" ")!;
+        }
         line.append(shellQuote(containerId).view())!;
         for (c in cmd.view()) {
             line.append(" ")!;
@@ -283,6 +289,10 @@ fn spawnExecProcess(
     args.push("exec")!;
     if (!backend.isLinuxNative() && isInteractive) {
         args.push("-i")!;
+    }
+    if (user.length > 0) {
+        args.push("--user")!;
+        args.push(user.view())!;
     }
     args.push(containerId)!;
     for (c in cmd.view()) {
