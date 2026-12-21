@@ -67,6 +67,20 @@ public fn isResourceName(name: StringView) -> bool {
     return bytes.length > 0;
 }
 
+/// `text` as one word of a POSIX shell command, whatever it contains.
+public fn shellQuote(text: StringView) -> String {
+    var out = String.from("'")!;
+    var rest = text;
+    while (rest.indexOf("'") is Some(at)) {
+        out.append(rest[..at])!;
+        out.append("'\\''")!;
+        rest = rest[at + 1..];
+    }
+    out.append(rest)!;
+    out.append("'")!;
+    return out;
+}
+
 /// `text` with the first `from` replaced by `to`.
 public fn replaceFirst(text: StringView, from: StringView, to: StringView) -> String {
     var out = String.create();
