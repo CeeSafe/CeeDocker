@@ -406,7 +406,7 @@ public struct RootlessNetState {
     public helperPid: u64;
 }
 
-/// Set up rootless user-mode networking (`pasta` or `slirp4netns`) via a persistent `unshare -Urn` holder
+/// Set up rootless user-mode networking (`pasta` or `slirp4netns`) via a persistent `unshare` holder
 /// so `/proc/<holderPid>/ns/{net,user}` remain readable by the same non-root user.
 public fn setupRootlessNet(
     cdir: StringView,
@@ -427,10 +427,17 @@ public fn setupRootlessNet(
     let logFile = joinPath(cdir, "net.log");
     let _ = File.remove(holderPidFile.view());
 
-    // 1. Spawn persistent unshare -Urn holder process owned by current non-root user.
+    // 1. Spawn persistent unshare holder process owned by current non-root user. The container joins its namespace, so
+    // it needs all the container's users, which only `newuidmap` and `newgidmap` may map.
+    let ids = containerIds();
+    let holderScript = if (ids.isSome()) {
+        "unshare -Un sh -c 'echo $$ >\"$1\"; exec sleep 86400' _ \"$1\" </dev/null >/dev/null 2>&1 &"
+    } else {
+        "unshare -Urn sh -c 'echo $$ >\"$1\"; exec sleep 86400' _ \"$1\" </dev/null >/dev/null 2>&1 &"
+    };
     var hArgs = Vector<StringView>.create();
     hArgs.push("-c")!;
-    hArgs.push("unshare -Urn sh -c 'echo $$ >\"$1\"; exec sleep 86400' _ \"$1\" </dev/null >/dev/null 2>&1 &")!;
+    hArgs.push(holderScript)!;
     hArgs.push("_")!;
     hArgs.push(holderPidFile.view())!;
     let _ = Process.capture("sh", hArgs, null);
@@ -454,6 +461,26 @@ public fn setupRootlessNet(
 
     var pidStr = String.create();
     pidStr.add().number(holderPid).done()!;
+    match (borrow ids) {
+        Some(users) => {
+            var mArgs = Vector<StringView>.create();
+            mArgs.push("-c")!;
+            mArgs.push("newuidmap \"$1\" $2 && newgidmap \"$1\" $3")!;
+            mArgs.push("_")!;
+            mArgs.push(pidStr.view())!;
+            mArgs.push(users.uidArgs.view())!;
+            mArgs.push(users.gidArgs.view())!;
+            let failure = match (Process.capture("sh", mArgs, null)) {
+                Ok(o) => if (o.status == 0) String.create() else bytesToString(o.stderr.view()),
+                Err(e) => String.from(e.message())!,
+            };
+            if (failure.length > 0) {
+                teardownRootlessNet(cdir, 0);
+                return Err(BackendError.of(BackendErrorKind.CommandFailed, failure.view().trim()));
+            }
+        }
+        null => {}
+    }
     var netNsPath = String.create();
     netNsPath.add().text("/proc/").number(holderPid).text("/ns/net").done()!;
     var userNsPath = String.create();
@@ -476,6 +503,32 @@ public fn setupRootlessNet(
         finalArgs.push(pidFile.view())!;
         finalArgs.push("--log-file")!;
         finalArgs.push(logFile.view())!;
+        // By default the container could use what listens on the host's loopback, could not use the host's ports itself,
+        // and had all its own ports published.
+        finalArgs.push("--no-map-gw")!;
+        finalArgs.push("-T")!;
+        finalArgs.push("none")!;
+        finalArgs.push("-U")!;
+        finalArgs.push("none")!;
+        var hasTcp = false;
+        var hasUdp = false;
+        for (p in ports.view()) {
+            if (p.hostPort > 0 && p.containerPort > 0) {
+                if (p.protocol.view() == "udp") {
+                    hasUdp = true;
+                } else {
+                    hasTcp = true;
+                }
+            }
+        }
+        if (!hasTcp) {
+            finalArgs.push("-t")!;
+            finalArgs.push("none")!;
+        }
+        if (!hasUdp) {
+            finalArgs.push("-u")!;
+            finalArgs.push("none")!;
+        }
         var psIdx: usize = 0;
         for (p in ports.view()) {
             if (p.hostPort == 0 || p.containerPort == 0) {
@@ -507,7 +560,8 @@ public fn setupRootlessNet(
         let hpidTxt = readFileText(pidFile.view()).ok() ?? String.create();
         let hpid = parseU64Simple(hpidTxt.view().trim());
         return Ok(RootlessNetState {
-            ip: String.from("pasta")!,
+            // `pasta` gives the container the host's own address, which does not tell them apart.
+            ip: String.create(),
             netNsPath: netNsPath,
             userNsPath: userNsPath,
             holderPid: holderPid,

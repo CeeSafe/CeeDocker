@@ -1100,6 +1100,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         let hasCni = cniDirOpt.isSome();
         let rlNetOpt = rootlessNetTool();
         let hasRlNet = rlNetOpt.isSome();
+        let hasUsers = !containersHaveOnlyRoot();
         let fsTxt = readFileText("/proc/filesystems").ok() ?? String.create();
         let hasOverlay = fsTxt.view().indexOf("overlay").isSome();
         let daemonUp = daemonIsListening(CeeDockerPaths.default().socketPath.view());
@@ -1114,6 +1115,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             appendJsonKvBool(mut out, "umociInstalled", hasUmoci, true);
             appendJsonKvBool(mut out, "cniInstalled", hasCni, true);
             appendJsonKvBool(mut out, "rootlessNetInstalled", hasRlNet, true);
+            appendJsonKvBool(mut out, "containerUsers", hasUsers, true);
             appendJsonKvBool(mut out, "overlaySupported", hasOverlay, true);
             appendJsonKvBool(mut out, "dockerSocketListening", daemonUp, true);
             appendJsonKvString(mut out, "dataRoot", st.dataRoot.view(), true);
@@ -1138,6 +1140,13 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         Console.writeLine($"  [{uMark}] umoci (OCI image unpack)");
         Console.writeLine($"  [{cMark}] CNI plugins (bridge/host-local/loopback/portmap)");
         Console.writeLine($"  [{rlMark}] Rootless net (pasta/slirp4netns)");
+        let idMark = if (hasUsers) "OK" else "!";
+        Console.writeLine($"  [{idMark}] Users other than root in containers");
+        if (!hasUsers) {
+            Console.writeLine(
+                "      Install: uidmap (newuidmap, newgidmap), and give your user a range in /etc/subuid and /etc/subgid",
+            );
+        }
         Console.writeLine($"  [{oMark}] OverlayFS layering (rootful only; falls back to cp -a)");
         Console.writeLine($"  [{dMark}] CeeDocker API socket");
         Console.writeLine($"  Data root: {st.dataRoot}");

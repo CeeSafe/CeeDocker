@@ -258,9 +258,10 @@ public fn resolveUser(user: StringView, passwd: StringView, group: StringView) -
     return Some(ids);
 }
 
-/// `resolveUser` with the files under `rootfs`. Rootless containers map only one ID, so theirs is always root.
-public fn imageUserIds(user: StringView, rootfs: StringView, rootless: bool) -> Result<UserIds, BackendError> {
-    if (rootless || user.trim().length == 0) {
+/// `resolveUser` with the files under `rootfs`. It is root where the container has no other
+/// user: `containersHaveOnlyRoot`.
+public fn imageUserIds(user: StringView, rootfs: StringView, onlyRoot: bool) -> Result<UserIds, BackendError> {
+    if (onlyRoot || user.trim().length == 0) {
         return Ok(UserIds { uid: 0, gid: 0 });
     }
     let passwd = readFileText(joinPath(rootfs, "etc/passwd").view()).ok() ?? String.create();
@@ -640,7 +641,7 @@ public fn buildLinuxImageFromDockerfile(
                 cfg.workdir = String.from(wd)!;
                 let relWd = if (wd[0] == '/') wd[1..] else wd;
                 let hostWd = joinPath(buildRootfs.view(), relWd);
-                ensureDir(hostWd.view());
+                ensureDirMapped(hostWd.view());
             }
         } else if (kw == "USER") {
             cfg.user = String.from(stripOuterQuotes(rest))!;
@@ -707,16 +708,16 @@ public fn buildLinuxImageFromDockerfile(
             let dstSub = if (dstRel.length > 0 && dstRel[0] == '/') dstRel[1..] else dstRel;
             let dstPath = joinPath(buildRootfs.view(), dstSub);
             if (dstRaw.endsWith("/") || dstRaw == ".") {
-                ensureDir(dstPath.view());
+                ensureDirMapped(dstPath.view());
             } else {
                 let parent = dirNameOf(dstPath.view());
-                ensureDir(parent);
+                ensureDirMapped(parent);
             }
             var cpArgs = Vector<StringView>.create();
             cpArgs.push("-a")!;
             cpArgs.push(srcPath.view())!;
             cpArgs.push(dstPath.view())!;
-            match (Process.capture("cp", cpArgs, null)) {
+            match (captureMapped("cp", cpArgs)) {
                 Ok(o) => {
                     if (o.status != 0) {
                         let _ = cleanupDir(workRoot.view());
@@ -731,9 +732,7 @@ public fn buildLinuxImageFromDockerfile(
                 }
             }
         } else if (kw == "RUN") {
-            if (!backend.rootless) {
-                ensureContainerResolvConf(buildRootfs.view());
-            }
+            ensureContainerResolvConf(buildRootfs.view());
             var runSpec = CreateSpec.empty(finalTag.view());
             runSpec.workdir = String.from(cfg.workdir.view())!;
             for (e in cfg.env.view()) {
@@ -742,7 +741,7 @@ public fn buildLinuxImageFromDockerfile(
             runSpec.args.push(String.from("/bin/sh")!)!;
             runSpec.args.push(String.from("-c")!)!;
             runSpec.args.push(String.from(rest)!)!;
-            let ids = match (imageUserIds(cfg.user.view(), buildRootfs.view(), backend.rootless)) {
+            let ids = match (imageUserIds(cfg.user.view(), buildRootfs.view(), containersHaveOnlyRoot())) {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = cleanupDir(workRoot.view());
@@ -755,6 +754,7 @@ public fn buildLinuxImageFromDockerfile(
                 networkNamespace: false,
                 hostUid: if (backend.rootless) currentHostId("-u") else 0,
                 hostGid: if (backend.rootless) currentHostId("-g") else 0,
+                ids: containerIds(),
                 networkNsPath: String.create(),
                 userNsPath: String.create(),
                 processUid: ids.uid,
@@ -771,7 +771,13 @@ public fn buildLinuxImageFromDockerfile(
             rArgs.push("--bundle")!;
             rArgs.push(bundleDir.view())!;
             rArgs.push(runId.view())!;
-            let res = backend.execRuntime(rArgs)?;
+            let res = match (backend.execRuntime(rArgs)) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = cleanupDir(workRoot.view());
+                    return Err(e);
+                }
+            };
             let outTxt = bytesToString(res.stdout.view());
             let errTxt = bytesToString(res.stderr.view());
             if (outTxt.length > 0) {
@@ -847,7 +853,7 @@ fn copyDirContents(srcDir: StringView, dstDir: StringView) -> Result<void, Backe
     srcGlob.append("/.")!;
     cpArgs.push(srcGlob.view())!;
     cpArgs.push(dstDir)!;
-    return match (Process.capture("cp", cpArgs, null)) {
+    return match (captureMapped("cp", cpArgs)) {
         Ok(o) => {
             if (o.status != 0) {
                 Err(BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()))
@@ -863,6 +869,6 @@ public fn cleanupDir(path: StringView) -> Result<void, BackendError> {
     var args = Vector<StringView>.create();
     args.push("-rf")!;
     args.push(path)!;
-    let _ = Process.capture("rm", args, null);
+    let _ = captureMapped("rm", args);
     return Ok();
 }

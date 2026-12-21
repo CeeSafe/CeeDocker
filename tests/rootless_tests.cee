@@ -1,0 +1,31 @@
+// The user IDs of rootless containers.
+
+@test
+fn rangesAreFoundByNameOrId() -> Result<void, TestFailure> {
+    let text = "other:100000:65536\nme:165536:65536\n# me:1:1\nme:broken\n1500:300000:1000\nmenot:7:7\n";
+    let ranges = idRangesOf(text, "me", "1500");
+    Check.equalU64(2, ranges.length as u64)?;
+    Check.equalText(
+        "[{\"containerID\":0,\"hostID\":1500,\"size\":1},{\"containerID\":1,\"hostID\":165536,\"size\":65536},{\"containerID\":65537,\"hostID\":300000,\"size\":1000}]",
+        idMappingsJson(1500, ranges).view(),
+    )?;
+    Check.equalText("0 1500 1 1 165536 65536 65537 300000 1000", idMappingArgs(1500, ranges).view())?;
+    return Check.equalU64(0, idRangesOf(text, "nobody", "9").length as u64);
+}
+
+@test
+fn rootlessContainersMapTheUsersTheyHave() -> Result<void, TestFailure> {
+    var opts = OciOptions.defaults("x");
+    opts.rootless = true;
+    let spec = CreateSpec.empty("x");
+    let one = generateOciConfigJson(spec, opts);
+    Check.isTrue(one.view().indexOf("\"uidMappings\":[{\"containerID\":0,\"hostID\":1000,\"size\":1}]").isSome(), "only root")?;
+    opts.ids = Some(ContainerIds {
+        uidJson: String.from("[1]")!,
+        gidJson: String.from("[2]")!,
+        uidArgs: String.create(),
+        gidArgs: String.create(),
+    });
+    let all = generateOciConfigJson(spec, opts);
+    return Check.isTrue(all.view().indexOf("\"uidMappings\":[1],\"gidMappings\":[2]").isSome(), "the given users");
+}

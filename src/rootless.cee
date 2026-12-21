@@ -1,0 +1,245 @@
+// User IDs of rootless `linux-native` containers.
+//
+// Root in such a container is the user who runs CeeDocker. The others are taken from the ranges that /etc/subuid and
+// /etc/subgid set aside for that user, which only `newuidmap` and `newgidmap` may map. Files of those IDs belong to
+// nobody the user can act as, so whatever copies, unpacks or deletes them runs under the same mapping: `captureMapped`.
+
+/// A range of host IDs, from a line of /etc/subuid or /etc/subgid.
+public struct IdRange {
+    public start: u64;
+    public count: u64;
+}
+
+/// The ranges `text`, in the format of /etc/subuid, has for the user with this name or this ID.
+public fn idRangesOf(text: StringView, name: StringView, uid: StringView) -> Vector<IdRange> {
+    var ranges = Vector<IdRange>.create();
+    for (rawLine in text.split("\n")) {
+        var owner: StringView = "";
+        var start: u64 = 0;
+        var count: u64 = 0;
+        var i: usize = 0;
+        for (part in rawLine.trim().split(":")) {
+            if (i == 0) {
+                owner = part;
+            } else if (i == 1) {
+                start = parseU64Simple(part);
+            } else if (i == 2) {
+                count = parseU64Simple(part);
+            }
+            i += 1;
+        }
+        if (i == 3 && owner.length > 0 && (owner == name || owner == uid) && start > 0 && count > 0) {
+            ranges.push(IdRange { start: start, count: count })!;
+        }
+    }
+    return ranges;
+}
+
+/// The mapping of `ranges` after `own` as root, as the `uidMappings` of an OCI configuration.
+public fn idMappingsJson(own: u64, ranges: borrow Vector<IdRange>) -> String {
+    var out = String.create();
+    out.add().text("[{\"containerID\":0,\"hostID\":").number(own).text(",\"size\":1}").done()!;
+    var next: u64 = 1;
+    for (r in ranges.view()) {
+        out.add().text(",{\"containerID\":").number(next).text(",\"hostID\":").number(r.start).text(
+            ",\"size\":",
+        ).number(r.count).text("}").done()!;
+        next += r.count;
+    }
+    out.append("]")!;
+    return out;
+}
+
+/// The same mapping, as the arguments of `newuidmap` after the process ID.
+public fn idMappingArgs(own: u64, ranges: borrow Vector<IdRange>) -> String {
+    var out = String.create();
+    out.add().text("0 ").number(own).text(" 1").done()!;
+    var next: u64 = 1;
+    for (r in ranges.view()) {
+        out.add().text(" ").number(next).text(" ").number(r.start).text(" ").number(r.count).done()!;
+        next += r.count;
+    }
+    return out;
+}
+
+/// The IDs of this user's containers.
+public struct ContainerIds {
+    /// `uidMappings` and `gidMappings`.
+    public uidJson: String;
+    public gidJson: String;
+    /// The arguments of `newuidmap` and `newgidmap`.
+    public uidArgs: String;
+    public gidArgs: String;
+}
+
+/// Kept once found. A miss is looked up again: the ranges may be added while the daemon runs.
+static CONTAINER_IDS: Mutex<ContainerIds?> = Mutex<ContainerIds?>.constant(null);
+
+fn copyIds(ids: borrow ContainerIds) -> ContainerIds => ContainerIds {
+    uidJson: String.from(ids.uidJson.view())!,
+    gidJson: String.from(ids.gidJson.view())!,
+    uidArgs: String.from(ids.uidArgs.view())!,
+    gidArgs: String.from(ids.gidArgs.view())!,
+};
+
+/// The IDs of this user's containers; null for root, who needs none, and where the user has no ranges or the tools that
+/// map them are missing. Containers then have one user, root.
+public fn containerIds() -> ContainerIds? {
+    if (!isRootlessProcess()) {
+        return null;
+    }
+    var guard = CONTAINER_IDS.lock();
+    let known = guard.data();
+    match (known) {
+        Some(ids) => { return Some(copyIds(ids)); }
+        null => {}
+    }
+    let uidText = readFileText("/etc/subuid").ok() ?? { return null; };
+    let gidText = readFileText("/etc/subgid").ok() ?? { return null; };
+    var nameArgs = Vector<StringView>.create();
+    nameArgs.push("-un")!;
+    let name = match (Process.capture("id", nameArgs, null)) {
+        Ok(o) => bytesToString(o.stdout.view()),
+        Err(_) => String.create(),
+    };
+    let uid = currentHostId("-u") as u64;
+    let gid = currentHostId("-g") as u64;
+    var uidStr = String.create();
+    uidStr.add().number(uid).done()!;
+    let uids = idRangesOf(uidText.view(), name.view().trim(), uidStr.view());
+    let gids = idRangesOf(gidText.view(), name.view().trim(), uidStr.view());
+    if (uids.length == 0 || gids.length == 0 || findOnPath("newuidmap").isNull() || findOnPath("newgidmap").isNull()) {
+        return null;
+    }
+    let ids = ContainerIds {
+        uidJson: idMappingsJson(uid, uids),
+        gidJson: idMappingsJson(gid, gids),
+        uidArgs: idMappingArgs(uid, uids),
+        gidArgs: idMappingArgs(gid, gids),
+    };
+    let found = copyIds(ids);
+    *known = Some(ids);
+    return Some(found);
+}
+
+/// Whether containers have only root, because no other IDs can be mapped.
+public fn containersHaveOnlyRoot() -> bool => isRootlessProcess() && containerIds().isNull();
+
+/// Makes a bundle for `captureMapped`. Prints its directory, the working directory, then what to mount from `/`.
+const HELPER_SCRIPT: StringView =
+    "d=$(mktemp -d /tmp/ceedocker-ids-XXXXXX) || exit 1; mkdir \"$d/root\" \"$d/state\" || exit 1; echo \"$d\"; pwd; for p in /*; do if [ -L \"$p\" ]; then ln -s \"$(readlink \"$p\")\" \"$d/root$p\"; elif [ \"$p\" != /proc ] && { [ -d \"$p\" ] || [ -f \"$p\" ]; }; then echo \"$p\"; fi; done";
+
+/// Run `program` like `Process.capture`, as root of this user's container IDs when there are any. The OCI runtime sets
+/// that up, over the machine's own files: distributions that keep other programs from making user namespaces let it.
+public fn captureMapped(program: StringView, args: borrow Vector<StringView>) -> Result<ProcessOutput, IoError> {
+    let ids = containerIds() ?? { return Process.capture(program, args, null); };
+    var shArgs = Vector<StringView>.create();
+    shArgs.push("-c")!;
+    shArgs.push(HELPER_SCRIPT)!;
+    let made = Process.capture("sh", shArgs, null)?;
+    if (made.status != 0) {
+        return Ok(made);
+    }
+    let listing = bytesToString(made.stdout.view());
+    var dir: StringView = "";
+    var cwd: StringView = "/";
+    var mounts = String.from("{\"destination\":\"/proc\",\"type\":\"proc\",\"source\":\"proc\"}")!;
+    var i: usize = 0;
+    for (line in listing.view().split("\n")) {
+        if (i == 0) {
+            dir = line;
+        } else if (i == 1) {
+            cwd = line;
+        } else if (line.length > 0) {
+            mounts.append(",{\"type\":\"none\",\"options\":[\"rbind\",\"rprivate\"]")!;
+            appendJsonKvString(mut mounts, "destination", line, true);
+            appendJsonKvString(mut mounts, "source", line, true);
+            mounts.append("}")!;
+        }
+        i += 1;
+    }
+
+    var config = String.from("{\"ociVersion\":\"1.0.2\",\"root\":{\"path\":\"root\"},\"process\":{\"args\":[")!;
+    appendJsonString(mut config, program);
+    for (a in args.view()) {
+        config.append(",")!;
+        appendJsonString(mut config, a);
+    }
+    config.append("],\"env\":[")!;
+    var path = String.from("PATH=")!;
+    path.append(Environment.variable("PATH") ?? "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")!;
+    appendJsonString(mut config, path.view());
+    config.append("]")!;
+    appendJsonKvString(mut config, "cwd", cwd, true);
+    config.append(",\"user\":{\"uid\":0,\"gid\":0},\"noNewPrivileges\":true,\"capabilities\":{")!;
+    let caps =
+        "[\"CAP_CHOWN\",\"CAP_DAC_OVERRIDE\",\"CAP_FOWNER\",\"CAP_FSETID\",\"CAP_MKNOD\",\"CAP_SETFCAP\",\"CAP_SETGID\",\"CAP_SETUID\"]";
+    config.add().text("\"bounding\":").text(caps).text(",\"effective\":").text(caps).text(",\"permitted\":").text(
+        caps,
+    ).text("}},\"mounts\":[").text(mounts.view()).text(
+        "],\"linux\":{\"namespaces\":[{\"type\":\"user\"},{\"type\":\"mount\"},{\"type\":\"pid\"}],\"uidMappings\":",
+    ).text(ids.uidJson.view()).text(",\"gidMappings\":").text(ids.gidJson.view()).text("}}").done()!;
+
+    let configPath = joinPath(dir, "config.json");
+    // Its own state directory, so that `ps` does not list it.
+    let state = joinPath(dir, "state");
+    let runtime = ociRuntimePath();
+    var runArgs = Vector<StringView>.create();
+    runArgs.push("--root")!;
+    runArgs.push(state.view())!;
+    runArgs.push("run")!;
+    // The kernel lets a user have some 200 keyrings, and keeps each for minutes after its use.
+    runArgs.push("--no-new-keyring")!;
+    runArgs.push("--bundle")!;
+    runArgs.push(dir)!;
+    runArgs.push(baseNameOf(dir))!;
+    let result = match (writeFileText(configPath.view(), config.view())) {
+        Ok(_) => Process.capture(runtime.view(), runArgs, null),
+        Err(e) => Err(e),
+    };
+    var rmArgs = Vector<StringView>.create();
+    rmArgs.push("-rf")!;
+    rmArgs.push("--one-file-system")!;
+    rmArgs.push(dir)!;
+    let _ = Process.capture("rm", rmArgs, null);
+    return result;
+}
+
+/// `Process.capture` of the OCI runtime. `crun` gives its output files to the user a command runs as, and then only their
+/// mode lets this user read them: so for commands of other users, they are made readable, in a directory nobody else can
+/// enter.
+public fn captureRuntime(
+    runtime: StringView,
+    args: borrow Vector<StringView>,
+    input: Slice<u8>?,
+) -> Result<ProcessOutput, IoError> {
+    if (args.length == 0 || args[0] != "run" && args[0] != "exec" || containerIds().isNull()) {
+        return Process.capture(runtime, args, input);
+    }
+    var shArgs = Vector<StringView>.create();
+    shArgs.push("-c")!;
+    shArgs.push(
+        "d=$(mktemp -d /tmp/ceedocker-out-XXXXXX) || exit 1; (umask 022; : >\"$d/out\"; : >\"$d/err\"); \"$@\" >\"$d/out\" 2>\"$d/err\"; s=$?; cat \"$d/out\"; cat \"$d/err\" >&2; rm -rf \"$d\"; exit $s",
+    )!;
+    shArgs.push("_")!;
+    shArgs.push(runtime)!;
+    for (a in args.view()) {
+        shArgs.push(a)!;
+    }
+    return Process.capture("sh", shArgs, input);
+}
+
+/// Make `path` and its parents, which may be in directories of a container's other users.
+public fn ensureDirMapped(path: StringView) {
+    if (containerIds().isNull()) {
+        ensureDir(path);
+        return;
+    }
+    if (fileExists(path)) {
+        return;
+    }
+    var args = Vector<StringView>.create();
+    args.push("-p")!;
+    args.push(path)!;
+    let _ = captureMapped("mkdir", args);
+}
