@@ -333,7 +333,7 @@ Auto-defaults on Linux when `CEEDOCKER_BACKEND` is unset (override with `CEEDOCK
 | `POST /containers/{id}/start\|stop\|restart\|kill`, `DELETE /containers/{id}` | Supported | Lifecycle operations |
 | `POST /containers/{id}/rename` | Supported | Recreates stopped containers preserving exact `initExecutable`/`initArgs`, mounts, ports, env, labels, platform, resources, and `Created` timestamp |
 | `GET /containers/{id}/logs` | Supported | Raw bytes for TTY containers; 8-byte multiplexed frames for non-TTY |
-| `POST /containers/{id}/exec`, `GET /exec/{id}/json`, `POST /exec/{id}/start`, `POST /exec/{id}/resize` | Supported | Sends `HTTP/1.1 101 UPGRADED` first; live bidirectional streaming relay via `Channel` + pipe threads (stdout + stderr multiplexed frames for non-TTY; `/usr/bin/script` PTY on macOS, `-t` on `linux-native`) |
+| `POST /containers/{id}/exec`, `GET /exec/{id}/json`, `POST /exec/{id}/start`, `POST /exec/{id}/resize` | Supported | Sends `HTTP/1.1 101 UPGRADED` first; live bidirectional streaming relay via `Channel` + pipe threads (stdout + stderr multiplexed frames for non-TTY; a PTY from `script` for `-t`) |
 | `POST /containers/{id}/attach`, `POST /containers/{id}/resize` | Supported | Attaching before the start (`docker run`, `docker start -a`) streams stdin, stdout and stderr live, with a TTY for `-t`; attaching to a running container returns a `101 UPGRADED` log snapshot. `resize` is accepted and ignored |
 | `GET /containers/{id}/top`, `GET /containers/{id}/stats`, `POST /containers/{id}/wait` | Supported | `top` runs `ps -ef` inside container; `stats` reads live cgroup v2 metrics on `linux-native` (minimal zeroed payload on macOS); `wait` returns the exit code of runs a client was attached to, and `0` for others, whose code the runtimes do not report |
 | `HEAD\|GET\|PUT /containers/{id}/archive` | Supported | Full `docker cp` round-trip via `tar` inside container + base64 `X-Docker-Container-Path-Stat` header |
@@ -404,7 +404,7 @@ It verifies:
 
 ## Known Limitations & Roadmap
 
-- **Attached runs on `linux-native`:** `docker run` without `-d` needs the daemon to stay up: it runs `crun`/`runc run` as its child. `-t` needs `script` (util-linux). A container that has run cannot be started again.
+- **Attached runs on `linux-native`:** `docker run` without `-d` needs the daemon to stay up: it runs `crun`/`runc run` as its child. `-t`, for `docker exec` too, needs `script` (util-linux). A container that has run cannot be started again.
 - **`--rm` on detached `linux-native` containers** is carried out by `ceedocker daemon`, a few seconds after the container ends; without a daemon it stays until `ceedocker rm`.
 - **Published ports on macOS:** Apple `container 0.5.0` forwards nothing from a published port until the client has sent something, so servers that speak first (MySQL, SMTP) stay silent through `-p`. The container's own IP address works.
 - **Large input with `-i` on macOS:** Apple `container 0.5.0` hangs when a container writes output while it is still being sent a lot of input: `run -i` or `exec -i` of `cat` with 1 MB does it, with Apple's own CLI too.

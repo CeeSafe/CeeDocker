@@ -17,3 +17,10 @@ fn replaceFirstTouchesOnlyTheFirst() -> Result<void, TestFailure> {
     Check.equalText("ab", replaceFirst("ab", "c", "x").view())?;
     return Check.equalText("a", replaceFirst("ab", "b", "").view());
 }
+
+@test
+fn shellQuoteKeepsEveryCharacter() -> Result<void, TestFailure> {
+    Check.equalText("''", shellQuote("").view())?;
+    Check.equalText("'a b$c`d\"e\\'", shellQuote("a b$c`d\"e\\").view())?;
+    return Check.equalText("'it'\\''s'\\'''", shellQuote("it's'").view());
+}

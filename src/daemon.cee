@@ -251,12 +251,26 @@ fn spawnExecProcess(
         return Process.spawn("/usr/bin/script", args, opts);
     }
 
+    if (isTty) {
+        // The runtime's `exec -t` needs a terminal of its own, which script(1) makes. script takes one command line.
+        var line = String.from("exec ")!;
+        line.append(shellQuote(backend.binaryPath()).view())!;
+        line.append(" exec -t ")!;
+        line.append(shellQuote(containerId).view())!;
+        for (c in cmd.view()) {
+            line.append(" ")!;
+            line.append(shellQuote(c.view()).view())!;
+        }
+        opts.setEnvironment("SHELL", "/bin/sh")!;
+        args.push("-qec")!;
+        args.push(line.view())!;
+        args.push("/dev/null")!;
+        return Process.spawn("script", args, opts);
+    }
+
     args.push("exec")!;
     if (!backend.isLinuxNative() && isInteractive) {
         args.push("-i")!;
-    }
-    if (backend.isLinuxNative() && isTty) {
-        args.push("-t")!;
     }
     args.push(containerId)!;
     for (c in cmd.view()) {
@@ -593,7 +607,8 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
                 async move () => {
                     await Async.blocking(move () => {
                         let spawned = spawnExecProcess(supCid.view(), isTty, isInteractive, supCmd);
-                        let _ = superviseChild(spawned, isTty, isInteractive, "", cOut, cIn);
+                        // As in runAttached, a TTY's input stays open while the command runs.
+                        let _ = superviseChild(spawned, isTty, isInteractive || isTty, "", cOut, cIn);
                     });
                     return Ok();
                 },
@@ -779,7 +794,7 @@ async fn handleWait(stream: borrow AsyncUnixStream, target: StringView, id: Stri
         }
         if (!headersSent) {
             let hdr =
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nApi-Version: 1.45\r\n\r\n";
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nApi-Version: 1.45\r\nConnection: close\r\n\r\n";
             await stream.write(hdr.bytes())?;
             headersSent = true;
         }
@@ -981,7 +996,7 @@ async fn handleEventsStream(stream: AsyncUnixStream, target: StringView) -> Resu
     let untilSec = parseU64Simple(untilStr.view());
 
     let hdr =
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nApi-Version: 1.45\r\n\r\n";
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nApi-Version: 1.45\r\nConnection: close\r\n\r\n";
     await stream.write(hdr.bytes())?;
 
     var prev = Vector<EventSnapItem>.create();
@@ -1130,6 +1145,7 @@ fn superviseRestartPoliciesLoop() {
     var looksLeft = SUPERVISE_LOOKS;
     var looksSkipped: u32 = 0;
     var anySupervised = false;
+    var stoppedBefore = Vector<String>.create();
     loop {
         Thread.sleep(SUPERVISE_INTERVAL_MS);
         let now = containersFingerprint();
@@ -1151,14 +1167,30 @@ fn superviseRestartPoliciesLoop() {
         };
         looksSkipped = 0;
         anySupervised = false;
+        var stoppedNow = Vector<String>.create();
         for (c in all.view()) {
             // Apple's runtime removes `--rm` containers itself. An attached run removes its own.
             if (backend.isLinuxNative() && backend.linux.isAutoRemove(c.id.view())) {
                 anySupervised = true;
                 match (attachedState(c.id.view())) {
                     AttachedState.Unknown => {
+                        // runc also calls a container stopped while it is being created, and the list may be older
+                        // than a new container of the same name. So it must be stopped at two looks in a row.
                         if (c.status.view() == "stopped") {
-                            let _ = backend.removeContainer(c.id.view(), true);
+                            let created = lookupContainerCreated(c.id.view());
+                            var key = String.create();
+                            key.add().text(c.id.view()).text(" ").number(created).done()!;
+                            var seenBefore = false;
+                            for (k in stoppedBefore.view()) {
+                                if (k.view() == key.view()) {
+                                    seenBefore = true;
+                                }
+                            }
+                            if (seenBefore) {
+                                let _ = backend.removeContainer(c.id.view(), true);
+                            } else {
+                                stoppedNow.push(key)!;
+                            }
                         }
                     }
                     _ => {}
@@ -1212,6 +1244,7 @@ fn superviseRestartPoliciesLoop() {
                 }
             }
         }
+        stoppedBefore = stoppedNow;
     }
 }
 
