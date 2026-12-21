@@ -698,6 +698,9 @@ impl RuntimeBackend for CeeVmBackend {
     }
 
     fn createVolume(borrow this, name: StringView, sizeBytes: u64) -> Result<void, BackendError> {
+        if (!isResourceName(name)) {
+            return Err(BackendError.of(BackendErrorKind.InvalidInput, "invalid volume name"));
+        }
         let vdir = CeeVmBackend.volumesDir();
         ensureDir(vdir.view());
         let mp = joinPath(vdir.view(), name);
@@ -706,6 +709,9 @@ impl RuntimeBackend for CeeVmBackend {
     }
 
     fn removeVolume(borrow this, name: StringView) -> Result<void, BackendError> {
+        if (!isResourceName(name)) {
+            return Err(BackendError.of(BackendErrorKind.InvalidInput, "invalid volume name"));
+        }
         let vdir = CeeVmBackend.volumesDir();
         let mp = joinPath(vdir.view(), name);
         var rmArgs = Vector<StringView>.create();

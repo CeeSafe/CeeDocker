@@ -53,6 +53,34 @@ public fn joinPath(base: StringView, leaf: StringView) -> String {
     return out;
 }
 
+/// Whether `name` may name a volume or container, by Docker's rule: letters, digits, `_`, `.` and `-`, the first a
+/// letter or digit. These names become directories, which removing one deletes, so `""` and `../x` must not pass.
+public fn isResourceName(name: StringView) -> bool {
+    let bytes = name.bytes();
+    for (i in 0..bytes.length) {
+        let b = bytes[i];
+        let alphanumeric = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9';
+        if (!alphanumeric && (i == 0 || b != '_' && b != '.' && b != '-')) {
+            return false;
+        }
+    }
+    return bytes.length > 0;
+}
+
+/// `text` with the first `from` replaced by `to`.
+public fn replaceFirst(text: StringView, from: StringView, to: StringView) -> String {
+    var out = String.create();
+    match (text.indexOf(from)) {
+        Some(at) => {
+            out.append(text[..at])!;
+            out.append(to)!;
+            out.append(text[at + from.length..])!;
+        }
+        null => { out.append(text)!; }
+    }
+    return out;
+}
+
 public fn ensureDir(path: StringView) {
     if (path.length == 0) {
         return;
