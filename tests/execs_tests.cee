@@ -79,3 +79,27 @@ fn theRuntimesReasonIsReadFromItsLog() -> Result<void, TestFailure> {
     )?;
     return Check.equalText("", runtimeLogError("").view());
 }
+
+@test
+fn commandsThatCannotStartGetDockersCodes() -> Result<void, TestFailure> {
+    let missing = [
+        "executable file `nosuch` not found in $PATH: No such file or directory",
+        "exec failed: unable to start container process: exec: \"/nosuch\": stat /nosuch: no such file or directory",
+        "Error: failed to find target executable nosuch",
+    ];
+    for (why in missing[..]) {
+        Check.equalI64(127, startFailureCode(why))?;
+    }
+    let others = [
+        "open executable: Permission denied", "exec: \"/tmp\": is a directory", "",
+        "chdir to `/nodir`: No such file or directory",
+    ];
+    for (why in others[..]) {
+        Check.equalI64(126, startFailureCode(why))?;
+    }
+    Check.isTrue(
+        isAppleStartFailure("Error: failed to exec [/tmp]\nError: failed to start process 1-2 in container web (cause: x)"),
+        "Apple's own words",
+    )?;
+    return Check.isFalse(isAppleStartFailure("my server: failed to start process 7"), "a command's words");
+}
