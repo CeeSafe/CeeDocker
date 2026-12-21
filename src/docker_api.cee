@@ -1099,6 +1099,30 @@ public fn routeDockerApiBytes(
     return routeDockerApi(backend, method, rawTarget, body.view());
 }
 
+/// Wait until the client attached to container `id` has started it, or it has already ended.
+fn awaitAttachedStart(backend: borrow ActiveBackend, id: StringView) -> HttpResponse {
+    let deadline = metaNowUnixSeconds() + 60;
+    while (metaNowUnixSeconds() < deadline) {
+        match (attachedState(id)) {
+            // A container that could not start also ends here; the attached client has the reason and the exit code.
+            AttachedState.Exited(_) => { return HttpResponse.empty(204, "No Content"); }
+            _ => {}
+        }
+        match (backend.inspectContainer(id)) {
+            Ok(info) => {
+                if (info.isRunning()) {
+                    return HttpResponse.empty(204, "No Content");
+                }
+            }
+            Err(_) => {}
+        }
+        Thread.sleep(20);
+    }
+    return HttpResponse.error(
+        BackendError.of(BackendErrorKind.CommandFailed, "the container did not start within 60 seconds"),
+    );
+}
+
 /// Route a single Docker Engine API HTTP request.
 public fn routeDockerApi(
     backend: borrow ActiveBackend,
@@ -1119,12 +1143,8 @@ public fn routeDockerApi(
 
     // Ping
     if (cleanPath == "/_ping" && (method == "GET" || method == "HEAD")) {
-        let st = backend.status();
-        if (!st.running) {
-            return HttpResponse.error(
-                BackendError.of(BackendErrorKind.NotRunning, "Apple container apiserver is not running"),
-            );
-        }
+        // Ping answers for this daemon only. The docker CLI pings before most commands, and asking the backend takes
+        // two processes; a stopped engine is reported by the command itself.
         return HttpResponse.text(200, "OK", "OK");
     }
 
@@ -1249,6 +1269,9 @@ public fn routeDockerApi(
         }
         if (sub == "/start" && method == "POST") {
             clearContainerStopped(id.view());
+            if (requestAttachedStart(id.view())) {
+                return awaitAttachedStart(backend, id.view());
+            }
             return match (backend.startContainer(id.view())) {
                 Ok(_) => HttpResponse.empty(204, "No Content"),
                 Err(e) => HttpResponse.error(e),
@@ -1264,6 +1287,7 @@ public fn routeDockerApi(
         if (sub == "/restart" && method == "POST") {
             clearContainerStopped(id.view());
             let _ = backend.stopContainer(id.view());
+            forgetAttachedRuns(id.view());
             return match (backend.startContainer(id.view())) {
                 Ok(_) => HttpResponse.empty(204, "No Content"),
                 Err(e) => HttpResponse.error(e),
@@ -1408,6 +1432,7 @@ public fn routeDockerApi(
         }
         if (sub == "" && method == "DELETE") {
             clearContainerStopped(id.view());
+            forgetAttachedRuns(id.view());
             let force = isTruthy(queryParam(query, "force").view());
             return match (backend.removeContainer(id.view(), force)) {
                 Ok(_) => HttpResponse.empty(204, "No Content"),

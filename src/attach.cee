@@ -1,0 +1,156 @@
+// Foreground runs over the Docker API (`docker run` without -d, `docker start -a`) on the Apple backend.
+//
+// The docker CLI sends three requests at once in this order: attach, wait, start. Apple's `container start --attach`
+// is one command that starts a container, carries its stdio and ends with its exit code. So attach only registers the
+// run here and keeps its connection open; start hands the container over to it; and wait reports the exit code the
+// run ends with.
+
+/// Where an attached run is.
+public enum RunPhase {
+    /// The client is attached; the container has not been started.
+    Attached,
+    /// A start request came: the attached connection is to start the container.
+    StartRequested,
+    /// `container start --attach` ended.
+    Exited,
+}
+
+struct AttachedRun {
+    token: u64;
+    id: String;
+    phase: RunPhase;
+    exitCode: i64;
+}
+
+/// Finished runs are kept, so that a wait which comes late still learns the exit code, up to this many entries.
+const ATTACHED_RUNS_KEPT: usize = 256;
+
+static NEXT_TOKEN: AtomicU64 = AtomicU64.constant(1);
+
+static ATTACHED_RUNS: Mutex<Vector<AttachedRun>> = Mutex<Vector<AttachedRun>>.constant(Vector<AttachedRun>.empty());
+
+fn isExited(run: borrow AttachedRun) -> bool => match (run.phase) {
+    RunPhase.Exited => true,
+    _ => false,
+};
+
+/// Take every run of container `id` out of `runs`.
+fn removeRunsOf(runs: borrow mut Vector<AttachedRun>, id: StringView) {
+    var i: usize = 0;
+    while (i < runs.length) {
+        if (runs[i].id.view() == id) {
+            let _ = runs.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Register a client attached to container `id`, in place of any earlier run of it. Returns the run's token.
+public fn registerAttachedRun(id: StringView) -> u64 {
+    let token = NEXT_TOKEN.fetchAdd(1);
+    var guard = ATTACHED_RUNS.lock();
+    let runs = guard.data();
+    removeRunsOf(mut runs, id);
+    if (runs.length >= ATTACHED_RUNS_KEPT) {
+        for (i in 0..runs.length) {
+            if (isExited(borrow runs[i])) {
+                let _ = runs.remove(i);
+                break;
+            }
+        }
+    }
+    runs.push(AttachedRun { token: token, id: String.from(id)!, phase: RunPhase.Attached, exitCode: 0 })!;
+    return token;
+}
+
+/// Hand the start of container `id` to the client attached to it. False when none is waiting for one: the caller
+/// starts the container itself, and the exit code of an earlier attached run no longer stands.
+public fn requestAttachedStart(id: StringView) -> bool {
+    var guard = ATTACHED_RUNS.lock();
+    let runs = guard.data();
+    for (i in 0..runs.length) {
+        if (runs[i].id.view() == id) {
+            match (runs[i].phase) {
+                RunPhase.Attached => {
+                    runs[i].phase = RunPhase.StartRequested;
+                    return true;
+                }
+                RunPhase.StartRequested => { return false; }
+                RunPhase.Exited => {
+                    let _ = runs.remove(i);
+                    return false;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/// Whether the run `token` names has been asked to start.
+public fn attachedStartRequested(token: u64) -> bool {
+    var guard = ATTACHED_RUNS.lock();
+    let runs = guard.data();
+    for (i in 0..runs.length) {
+        if (runs[i].token == token) {
+            return match (runs[i].phase) {
+                RunPhase.StartRequested => true,
+                _ => false,
+            };
+        }
+    }
+    return false;
+}
+
+/// Record the exit code the run `token` names ended with.
+public fn finishAttachedRun(token: u64, exitCode: i64) {
+    var guard = ATTACHED_RUNS.lock();
+    let runs = guard.data();
+    for (i in 0..runs.length) {
+        if (runs[i].token == token) {
+            runs[i].phase = RunPhase.Exited;
+            runs[i].exitCode = exitCode;
+            return;
+        }
+    }
+}
+
+/// Forget the run `token` names: its client gave up before the container was started.
+public fn dropAttachedRun(token: u64) {
+    var guard = ATTACHED_RUNS.lock();
+    let runs = guard.data();
+    for (i in 0..runs.length) {
+        if (runs[i].token == token) {
+            let _ = runs.remove(i);
+            return;
+        }
+    }
+}
+
+/// Forget what is known of container `id`: it was removed, or started again without a client attached.
+public fn forgetAttachedRuns(id: StringView) {
+    var guard = ATTACHED_RUNS.lock();
+    let runs = guard.data();
+    removeRunsOf(mut runs, id);
+}
+
+/// What the registry knows of a container's run.
+public enum AttachedState {
+    /// No attached run: ask the backend.
+    Unknown,
+    /// Attached, and not ended.
+    Active,
+    /// Ended with this exit code.
+    Exited(i64),
+}
+
+public fn attachedState(id: StringView) -> AttachedState {
+    var guard = ATTACHED_RUNS.lock();
+    let runs = guard.data();
+    for (i in 0..runs.length) {
+        if (runs[i].id.view() == id) {
+            return if (isExited(borrow runs[i])) AttachedState.Exited(runs[i].exitCode) else AttachedState.Active;
+        }
+    }
+    return AttachedState.Unknown;
+}

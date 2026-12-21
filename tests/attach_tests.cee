@@ -1,0 +1,45 @@
+// The registry that ties a docker run's attach, wait and start requests together.
+
+fn exitOf(id: StringView) -> i64 => match (attachedState(id)) {
+    AttachedState.Unknown => -1,
+    AttachedState.Active => -2,
+    AttachedState.Exited(code) => code,
+};
+
+@test
+fn anAttachedRunGoesFromStartToExitCode() -> Result<void, TestFailure> {
+    Check.isTrue(exitOf("a") == -1, "a is unknown at first")?;
+    Check.isFalse(requestAttachedStart("a"), "a start without a client is handed over")?;
+    let token = registerAttachedRun("a");
+    Check.isTrue(exitOf("a") == -2, "a is active")?;
+    Check.isFalse(attachedStartRequested(token), "the start is requested already")?;
+    Check.isTrue(requestAttachedStart("a"), "the start is handed over")?;
+    Check.isTrue(attachedStartRequested(token), "the client sees the request")?;
+    Check.isFalse(requestAttachedStart("a"), "a second start is handed over")?;
+    finishAttachedRun(token, 7);
+    Check.isTrue(exitOf("a") == 7, "the exit code is kept")?;
+    // Started again with nobody attached: the old code no longer stands.
+    Check.isFalse(requestAttachedStart("a"), "a start after the exit is handed over")?;
+    return Check.isTrue(exitOf("a") == -1, "the old run is forgotten");
+}
+
+@test
+fn aNewClientReplacesTheOldRun() -> Result<void, TestFailure> {
+    let old = registerAttachedRun("b");
+    let new = registerAttachedRun("b");
+    finishAttachedRun(old, 1);
+    Check.isTrue(exitOf("b") == -2, "the old run's end does not end the new one")?;
+    dropAttachedRun(new);
+    return Check.isTrue(exitOf("b") == -1, "a dropped run is forgotten");
+}
+
+@test
+fn finishedRunsAreBounded() -> Result<void, TestFailure> {
+    for (i in 0u64..400) {
+        var id = String.create();
+        id.add().text("c").number(i).done()!;
+        finishAttachedRun(registerAttachedRun(id.view()), 3);
+    }
+    Check.isTrue(exitOf("c0") == -1, "the oldest run is dropped")?;
+    return Check.isTrue(exitOf("c399") == 3, "the newest run is kept");
+}

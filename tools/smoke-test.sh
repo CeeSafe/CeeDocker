@@ -16,6 +16,7 @@ VOL="smoke-vol-$TAG"
 C_CLI="smoke-cli-$TAG"
 C_OLD="smoke-old-$TAG"
 C_NEW="smoke-new-$TAG"
+C_FG="smoke-fg-$TAG"
 IMG_BUILD="ceedocker-smoke-build:$TAG"
 IMG_TAG_CLI="ceedocker-smoke-tag:$TAG"
 IMG_TAG_API="ceedocker-smoke-api:$TAG"
@@ -35,6 +36,7 @@ cleanup() {
     wait "$DPID" "$PPID_HTTP" "$PPID_HTTPS" 2>/dev/null
     "$BIN" stop "$C_CLI" "$C_NEW" "$C_OLD" >/dev/null 2>&1
     "$BIN" rm -f "$C_CLI" "$C_NEW" "$C_OLD" >/dev/null 2>&1
+    "$BIN" rm -f "$C_FG" >/dev/null 2>&1
     "$BIN" compose -f "$TMP/comp/compose.yml" down >/dev/null 2>&1
     "$BIN" volume rm "$VOL" >/dev/null 2>&1
     "$BIN" network rm "$NET" >/dev/null 2>&1
@@ -148,6 +150,17 @@ docker -H "unix://$SOCK" rmi "$IMG_LOADED_API" >/dev/null 2>&1 || true
 docker -H "unix://$SOCK" rmi "$IMG_TAG_API" >/dev/null 2>&1 || true
 
 docker -H "unix://$SOCK" stop "$C_NEW" >/dev/null
+
+# Foreground runs: output, stdin and the exit code come through, and --rm removes the container.
+RC=0
+docker -H "unix://$SOCK" run --rm --name "$C_FG" docker.io/library/ubuntu:latest \
+    /bin/sh -c "echo FG_OUT; echo FG_ERR >&2; exit 7" >"$TMP/fg.out" 2>"$TMP/fg.err" || RC=$?
+[ "$RC" -eq 7 ] || fail "docker run exit code: $RC, not 7"
+grep -q "FG_OUT" "$TMP/fg.out" || fail "docker run stdout"
+grep -q "FG_ERR" "$TMP/fg.err" || fail "docker run stderr"
+docker -H "unix://$SOCK" ps -a | grep -q "$C_FG" && fail "docker run --rm left its container"
+echo "FG_STDIN_OK" | docker -H "unix://$SOCK" run --rm -i --name "$C_FG" docker.io/library/ubuntu:latest cat |
+    grep -q "FG_STDIN_OK" || fail "docker run -i stdin"
 docker -H "unix://$SOCK" rm -f "$C_NEW" >/dev/null
 pass "Docker Engine API socket (filters, platform, rename, logs, exec -i, stderr, top, stats, events, cp, POST /build, image tag/get/load)"
 
