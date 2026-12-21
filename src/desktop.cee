@@ -10,13 +10,19 @@ const NAV_COMPOSE: usize = 1;
 const NAV_IMAGES: usize = 2;
 const NAV_VOLUMES: usize = 3;
 const NAV_NETWORKS: usize = 4;
-const NAV_ENGINE: usize = 5;
+const NAV_MACHINES: usize = 5;
+const NAV_K8S: usize = 6;
+const NAV_ENGINE: usize = 7;
 
 struct RefreshResult {
     snap: RuntimeSnapshot;
     daemonUp: bool;
     proxyUp: bool;
     httpsUp: bool;
+    vmStatus: EngineStatus;
+    vms: Vector<ContainerInfo>;
+    k8s: K8sStatusInfo;
+    share: ShareStatusInfo;
 }
 
 struct ActionResult {
@@ -24,6 +30,8 @@ struct ActionResult {
     message: String;
     logs: String;
     logsFor: String;
+    vmLogs: String;
+    vmLogsFor: String;
 }
 
 struct UiActions {
@@ -54,6 +62,17 @@ struct UiActions {
     createVolume: bool;
     removeVolume: String;
     runNewContainer: bool;
+    startVm: String;
+    stopVm: String;
+    pauseVm: String;
+    resumeVm: String;
+    killVm: String;
+    loadVmLogs: String;
+    k8sStart: bool;
+    k8sStop: bool;
+    k8sDelete: bool;
+    startShareLan: bool;
+    stopShareLan: bool;
 }
 
 fn emptyActions() -> UiActions => UiActions {
@@ -84,6 +103,17 @@ fn emptyActions() -> UiActions => UiActions {
     createVolume: false,
     removeVolume: String.create(),
     runNewContainer: false,
+    startVm: String.create(),
+    stopVm: String.create(),
+    pauseVm: String.create(),
+    resumeVm: String.create(),
+    killVm: String.create(),
+    loadVmLogs: String.create(),
+    k8sStart: false,
+    k8sStop: false,
+    k8sDelete: false,
+    startShareLan: false,
+    stopShareLan: false,
 };
 
 fn uiLine(ui: borrow mut Ui, text: StringView) {
@@ -146,10 +176,20 @@ fn visibleContainerCount(snap: borrow RuntimeSnapshot, showSystem: bool) -> usiz
     return n;
 }
 
+fn actionResult(ok: bool, msg: String) -> ActionResult => ActionResult {
+    ok: ok,
+    message: msg,
+    logs: String.create(),
+    logsFor: String.create(),
+    vmLogs: String.create(),
+    vmLogsFor: String.create(),
+};
+
 fn sidebar(
     ui: borrow mut Ui,
     nav: usize,
     snap: borrow RuntimeSnapshot,
+    vmCount: usize?,
     showSystem: bool,
     daemonUp: bool,
     proxyUp: bool,
@@ -157,11 +197,11 @@ fn sidebar(
     a: borrow mut UiActions,
 ) {
     ui.open(
-        Style.column().w(Size.fixed(220.0)).h(Size.grow()).p(16.0).gap(8.0).bg(SLATE_950),
+        Style.column().w(Size.fixed(220.0)).h(Size.grow()).p(16.0).gap(6.0).bg(SLATE_950),
     );
     ui.label("CeeDocker", TextStyle.of().bold().size(18.0));
-    uiDim(ui, "Apple container runtime");
-    ui.open(Style.box().h(Size.fixed(8.0)));
+    uiDim(ui, snap.engine.backendName.view());
+    ui.open(Style.box().h(Size.fixed(6.0)));
     ui.close();
 
     if (navButton(
@@ -199,6 +239,12 @@ fn sidebar(
     }
     if (navButton(mut ui, "nav-networks", "Networks", nav == NAV_NETWORKS, Some(snap.networks.length))) {
         a.nav = Some(NAV_NETWORKS);
+    }
+    if (navButton(mut ui, "nav-machines", "Machines", nav == NAV_MACHINES, vmCount)) {
+        a.nav = Some(NAV_MACHINES);
+    }
+    if (navButton(mut ui, "nav-k8s", "K8s & Share", nav == NAV_K8S, null)) {
+        a.nav = Some(NAV_K8S);
     }
     if (navButton(mut ui, "nav-engine", "Engine", nav == NAV_ENGINE, null)) {
         a.nav = Some(NAV_ENGINE);
@@ -609,6 +655,196 @@ fn networksView(
     }
 }
 
+fn machinesView(
+    ui: borrow mut Ui,
+    vmStatus: borrow EngineStatus,
+    vms: borrow Vector<ContainerInfo>,
+    vmLogsText: StringView,
+    vmLogsFor: StringView,
+    a: borrow mut UiActions,
+) {
+    uiTitle(mut ui, "Machines (CeeVM)");
+    if (!vmStatus.installed) {
+        ui.open(Style.column().w(Size.grow()).p(14.0).gap(6.0).bg(SLATE_950));
+        uiDim(mut ui, "CeeVM binary not found.");
+        uiDim(mut ui, "Build ~/dev/CeeSafeApps/CeeVM or set CEEDOCKER_CEEVM_BIN.");
+        ui.close();
+        return;
+    }
+    ui.open(Style.column().w(Size.grow()).p(14.0).gap(4.0).bg(SLATE_950));
+    uiField(mut ui, "Backend", "ceevm");
+    uiField(mut ui, "VMs Dir", vmStatus.dataRoot.view());
+    if (vmStatus.cliVersion.length > 0) {
+        uiField(mut ui, "Binary", vmStatus.cliVersion.view());
+    }
+    ui.close();
+
+    if (vms.length == 0) {
+        uiDim(mut ui, "No CeeVM virtual machines found.");
+        return;
+    }
+    for (i in 0..vms.length) {
+        let vm = borrow vms[i];
+        let isRunning = vm.isRunning();
+        let isPaused = vm.status.view() == "paused";
+        ui.open(Style.column().w(Size.grow()).p(12.0).gap(6.0).bg(SLATE_950));
+        ui.open(Style.row().w(Size.grow()).gap(10.0).items(Items.Center));
+        ui.open(Style.box().w(Size.grow()));
+        uiHeading(mut ui, vm.name.view());
+        ui.close();
+        let stColor = if (isRunning) GREEN_400 else if (isPaused) AMBER_400 else SLATE_400;
+        ui.label(vm.status.view(), TextStyle.of().color(stColor));
+        ui.close();
+
+        var specs = String.create();
+        specs.add().number(vm.cpus as u64).text(" CPUs  |  ").text(
+            formatBytes(vm.memoryBytes).view(),
+        ).text("  |  ").text(
+            vm.platformOs.view(),
+        ).done()!;
+        uiDim(mut ui, specs.view());
+        if (vm.ports.length > 0) {
+            var pText = String.from("Ports: ")!;
+            for (pi in 0..vm.ports.length) {
+                let p = borrow vm.ports[pi];
+                if (pi > 0) {
+                    pText.append(", ")!;
+                }
+                pText.add().number(p.hostPort as u64).text("->").number(p.containerPort as u64).done()!;
+            }
+            uiDim(mut ui, pText.view());
+        }
+
+        ui.open(Style.row().gap(8.0));
+        if (isRunning) {
+            var pauseId = String.create();
+            pauseId.add().text("vm-pause-").number(i as u64).done()!;
+            if (Controls.button(mut ui, pauseId.view(), "Pause")) {
+                a.pauseVm = String.from(vm.name.view())!;
+            }
+            var stopId = String.create();
+            stopId.add().text("vm-stop-").number(i as u64).done()!;
+            if (Controls.button(mut ui, stopId.view(), "Stop")) {
+                a.stopVm = String.from(vm.name.view())!;
+            }
+            var killId = String.create();
+            killId.add().text("vm-kill-").number(i as u64).done()!;
+            if (Controls.button(mut ui, killId.view(), "Kill")) {
+                a.killVm = String.from(vm.name.view())!;
+            }
+        } else if (isPaused) {
+            var resumeId = String.create();
+            resumeId.add().text("vm-resume-").number(i as u64).done()!;
+            if (Controls.button(mut ui, resumeId.view(), "Resume")) {
+                a.resumeVm = String.from(vm.name.view())!;
+            }
+            var stopId = String.create();
+            stopId.add().text("vm-stop-").number(i as u64).done()!;
+            if (Controls.button(mut ui, stopId.view(), "Stop")) {
+                a.stopVm = String.from(vm.name.view())!;
+            }
+        } else {
+            var startId = String.create();
+            startId.add().text("vm-start-").number(i as u64).done()!;
+            if (Controls.button(mut ui, startId.view(), "Start")) {
+                a.startVm = String.from(vm.name.view())!;
+            }
+        }
+        var logId = String.create();
+        logId.add().text("vm-logs-").number(i as u64).done()!;
+        if (Controls.button(mut ui, logId.view(), "Logs")) {
+            a.loadVmLogs = String.from(vm.name.view())!;
+        }
+        ui.close();
+        if (vmLogsFor == vm.name.view()) {
+            uiDim(mut ui, "VM Logs:");
+            uiLine(mut ui, if (vmLogsText.length > 0) vmLogsText else "(empty)");
+        }
+        ui.close();
+    }
+}
+
+fn k8sShareView(
+    ui: borrow mut Ui,
+    k8s: borrow K8sStatusInfo,
+    share: borrow ShareStatusInfo,
+    shareTargetBuf: borrow mut [u8; 120],
+    shareTargetLen: borrow mut usize,
+    sharePortBuf: borrow mut [u8; 16],
+    sharePortLen: borrow mut usize,
+    a: borrow mut UiActions,
+) {
+    uiTitle(mut ui, "Kubernetes & Share");
+
+    ui.open(Style.column().w(Size.grow()).p(14.0).gap(6.0).bg(SLATE_950));
+    uiHeading(mut ui, "Local Kubernetes");
+    uiField(mut ui, "kubectl", if (k8s.hasKubectl) "Installed" else "Missing");
+    uiField(mut ui, "kind", if (k8s.hasKind) "Installed" else "Missing");
+    let k3sState = if (k8s.hasK3s) {
+        if (k8s.k3sProcessRunning) "Installed (running)" else "Installed (stopped)"
+    } else {
+        "Missing"
+    };
+    uiField(mut ui, "k3s", k3sState);
+    uiField(mut ui, "minikube", if (k8s.hasMinikube) "Installed" else "Missing");
+    uiField(
+        mut ui,
+        "k3s Container",
+        if (k8s.containerRunning) "Running (ceedocker-k8s)" else "Stopped",
+    );
+    uiField(
+        mut ui,
+        "Kubeconfig",
+        if (k8s.kubeconfigPresent) k8s.kubeconfigPath.view() else "Not generated yet",
+    );
+    if (k8s.currentContext.length > 0) {
+        uiField(mut ui, "Context", k8s.currentContext.view());
+    }
+    if (k8s.kindClusters.length > 0) {
+        uiField(mut ui, "kind Clusters", k8s.kindClusters.view());
+    }
+    ui.open(Style.row().gap(8.0));
+    if (k8s.containerRunning || k8s.k3sProcessRunning) {
+        a.k8sStop = Controls.button(mut ui, "k8s-stop", "Stop Cluster");
+    } else {
+        a.k8sStart = Controls.button(mut ui, "k8s-start", "Start Cluster (auto)");
+    }
+    a.k8sDelete = Controls.button(mut ui, "k8s-delete", "Delete Cluster");
+    ui.close();
+    uiDim(mut ui, "CLI: ceedocker k8s start [--provider auto|kind|k3s|container]");
+    ui.close();
+
+    ui.open(Style.column().w(Size.grow()).p(14.0).gap(6.0).bg(SLATE_950));
+    uiHeading(mut ui, "Port & Container Share");
+    uiField(mut ui, "cloudflared", if (share.hasCloudflared) "Available" else "Missing");
+    uiField(mut ui, "ssh", if (share.hasSsh) "Available" else "Missing");
+    uiField(mut ui, "bore", if (share.hasBore) "Available" else "Missing");
+    uiField(mut ui, "LAN IP", share.lanIp.view());
+    let relayStatus = if (share.relayRunning) {
+        if (share.relayDesc.length > 0) share.relayDesc.view() else "Listening"
+    } else {
+        "Stopped"
+    };
+    uiField(mut ui, "LAN Relay", relayStatus);
+    ui.open(Style.row().gap(8.0).items(Items.Center));
+    uiDim(mut ui, "Target");
+    ui.open(Style.box().w(Size.fixed(180.0)));
+    let _ = Controls.textInput(mut ui, "share-target", mut (*shareTargetBuf)[..], mut *shareTargetLen);
+    ui.close();
+    uiDim(mut ui, "Listen port");
+    ui.open(Style.box().w(Size.fixed(90.0)));
+    let _ = Controls.textInput(mut ui, "share-port", mut (*sharePortBuf)[..], mut *sharePortLen);
+    ui.close();
+    if (share.relayRunning) {
+        a.stopShareLan = Controls.button(mut ui, "share-stop", "Stop Relay");
+    } else {
+        a.startShareLan = Controls.button(mut ui, "share-start", "Start LAN Relay");
+    }
+    ui.close();
+    uiDim(mut ui, "Public tunnel: ceedocker share <PORT|CONTAINER> --via cloudflared|ssh|bore");
+    ui.close();
+}
+
 fn engineView(
     ui: borrow mut Ui,
     snap: borrow RuntimeSnapshot,
@@ -620,7 +856,7 @@ fn engineView(
 ) {
     uiTitle(mut ui, "Engine & Docker Socket");
     ui.open(Style.column().w(Size.grow()).p(14.0).gap(6.0).bg(SLATE_950));
-    uiHeading(mut ui, "Apple container runtime");
+    uiHeading(mut ui, "Container runtime");
     uiField(mut ui, "Backend", snap.engine.backendName.view());
     uiField(mut ui, "Installed", if (snap.engine.installed) "Yes" else "No");
     uiField(mut ui, "Status", if (snap.engine.running) "Running" else "Stopped");
@@ -692,7 +928,25 @@ fn spawnRefresh() -> Thread<RefreshResult>? {
         let daemonUp = daemonIsListening(sock.view());
         let proxyUp = proxyIsListening(DEFAULT_PROXY_PORT);
         let httpsUp = httpsProxyIsListening(DEFAULT_HTTPS_PROXY_PORT);
-        return RefreshResult { snap: snap, daemonUp: daemonUp, proxyUp: proxyUp, httpsUp: httpsUp };
+        let vmBackend = CeeVmBackend.default();
+        let vmStatus = vmBackend.status();
+        let vms = if (vmStatus.installed) {
+            vmBackend.listContainers(true).ok() ?? Vector<ContainerInfo>.create()
+        } else {
+            Vector<ContainerInfo>.create()
+        };
+        let k8s = collectK8sStatus(backend);
+        let share = collectShareStatus();
+        return RefreshResult {
+            snap: snap,
+            daemonUp: daemonUp,
+            proxyUp: proxyUp,
+            httpsUp: httpsUp,
+            vmStatus: vmStatus,
+            vms: vms,
+            k8s: k8s,
+            share: share,
+        };
     }).ok();
 }
 
@@ -727,6 +981,10 @@ public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
         nav = NAV_VOLUMES;
     } else if (tabName == "networks") {
         nav = NAV_NETWORKS;
+    } else if (tabName == "machines" || tabName == "vms") {
+        nav = NAV_MACHINES;
+    } else if (tabName == "k8s" || tabName == "share") {
+        nav = NAV_K8S;
     } else if (tabName == "engine") {
         nav = NAV_ENGINE;
     }
@@ -764,6 +1022,16 @@ public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
     let daemonUp = daemonIsListening(paths.socketPath.view());
     let proxyUp = proxyIsListening(DEFAULT_PROXY_PORT);
     let httpsUp = httpsProxyIsListening(DEFAULT_HTTPS_PROXY_PORT);
+    let vmBackend = CeeVmBackend.default();
+    let vmStatus = vmBackend.status();
+    let vms = if (vmStatus.installed) {
+        vmBackend.listContainers(true).ok() ?? Vector<ContainerInfo>.create()
+    } else {
+        Vector<ContainerInfo>.create()
+    };
+    let vmCount: usize? = if (vmStatus.installed) Some(vms.length) else null;
+    let k8sInfo = collectK8sStatus(backend);
+    let shareInfo = collectShareStatus();
 
     var runImage = [0u8; 160];
     var runImageLen: usize = 0;
@@ -783,6 +1051,10 @@ public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
     var volLen: usize = 0;
     var netBuf = [0u8; 100];
     var netLen: usize = 0;
+    var shareTargetBuf = [0u8; 120];
+    var shareTargetLen: usize = 0;
+    var sharePortBuf = [0u8; 16];
+    var sharePortLen: usize = 0;
     var emptyLogs = String.create();
     var emptyLogsFor = String.create();
     var showSystem = false;
@@ -795,7 +1067,7 @@ public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
         ui.begin(mut platform);
         ui.open(Style.row().w(Size.grow()).h(Size.grow()));
         var a = emptyActions();
-        sidebar(mut ui, nav, snap, showSystem, daemonUp, proxyUp, httpsUp, mut a);
+        sidebar(mut ui, nav, snap, vmCount, showSystem, daemonUp, proxyUp, httpsUp, mut a);
         ui.open(
             Style.column().id("main").w(Size.grow()).h(Size.grow()).p(24.0).gap(12.0).scroll(
                 ScrollAxis.Vertical,
@@ -824,6 +1096,13 @@ public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
             volumesView(mut ui, snap, mut volBuf, mut volLen, mut a);
         } else if (nav == NAV_NETWORKS) {
             networksView(mut ui, snap, mut netBuf, mut netLen, mut a);
+        } else if (nav == NAV_MACHINES) {
+            machinesView(mut ui, vmStatus, vms, emptyLogs.view(), emptyLogsFor.view(), mut a);
+        } else if (nav == NAV_K8S) {
+            k8sShareView(
+                mut ui, k8sInfo, shareInfo, mut shareTargetBuf, mut shareTargetLen, mut sharePortBuf, mut sharePortLen,
+                mut a,
+            );
         } else {
             engineView(mut ui, snap, daemonUp, proxyUp, httpsUp, paths.socketPath.view(), mut a);
         }
@@ -878,12 +1157,45 @@ public fn runDesktopUi() -> i32 {
     var daemonUp = false;
     var proxyUp = false;
     var httpsUp = false;
+    var vmStatus = EngineStatus {
+        backendName: String.from("ceevm")!,
+        installed: false,
+        running: false,
+        cliVersion: String.create(),
+        serverVersion: String.create(),
+        dataRoot: String.create(),
+        installRoot: String.create(),
+        rawStatus: String.create(),
+    };
+    var vms = Vector<ContainerInfo>.create();
+    var k8sInfo = K8sStatusInfo {
+        hasKubectl: false,
+        hasKind: false,
+        hasK3s: false,
+        hasMinikube: false,
+        k3sProcessRunning: false,
+        containerRunning: false,
+        kubeconfigPresent: false,
+        kubeconfigPath: String.create(),
+        currentContext: String.create(),
+        kindClusters: String.create(),
+    };
+    var shareInfo = ShareStatusInfo {
+        hasCloudflared: false,
+        hasSsh: false,
+        hasBore: false,
+        lanIp: String.create(),
+        relayRunning: false,
+        relayDesc: String.create(),
+    };
     var showSystem = false;
     var nav = NAV_CONTAINERS;
     var selected: usize = 0;
     var statusMsg = String.from("Refreshing runtime status…")!;
     var logsText = String.create();
     var logsFor = String.create();
+    var vmLogsText = String.create();
+    var vmLogsFor = String.create();
 
     var runImage = [0u8; 160];
     var runImageLen: usize = 0;
@@ -904,6 +1216,10 @@ public fn runDesktopUi() -> i32 {
     var volLen: usize = 0;
     var netBuf = [0u8; 100];
     var netLen: usize = 0;
+    var shareTargetBuf = [0u8; 120];
+    var shareTargetLen: usize = 0;
+    var sharePortBuf = [0u8; 16];
+    var sharePortLen: usize = 0;
 
     var refreshWorkers = Vector<Thread<RefreshResult>>.create();
     var actionWorkers = Vector<Thread<ActionResult>>.create();
@@ -923,6 +1239,10 @@ public fn runDesktopUi() -> i32 {
             daemonUp = r.daemonUp;
             proxyUp = r.proxyUp;
             httpsUp = r.httpsUp;
+            vmStatus = r.vmStatus;
+            vms = r.vms;
+            k8sInfo = r.k8s;
+            shareInfo = r.share;
             if (snap.error.length > 0) {
                 statusMsg = String.from(snap.error.view())!;
             } else if (statusMsg.view() == "Refreshing runtime status…") {
@@ -942,6 +1262,10 @@ public fn runDesktopUi() -> i32 {
             if (ar.logsFor.length > 0) {
                 logsFor = ar.logsFor;
                 logsText = ar.logs;
+            }
+            if (ar.vmLogsFor.length > 0) {
+                vmLogsFor = ar.vmLogsFor;
+                vmLogsText = ar.vmLogs;
             }
             // Trigger immediate refresh after mutating action
             if (refreshWorkers.length == 0) {
@@ -969,7 +1293,8 @@ public fn runDesktopUi() -> i32 {
         pane.ui.open(Style.row().w(Size.grow()).h(Size.grow()));
 
         var a = emptyActions();
-        sidebar(mut pane.ui, nav, snap, showSystem, daemonUp, proxyUp, httpsUp, mut a);
+        let vmCount: usize? = if (vmStatus.installed) Some(vms.length) else null;
+        sidebar(mut pane.ui, nav, snap, vmCount, showSystem, daemonUp, proxyUp, httpsUp, mut a);
 
         pane.ui.open(
             Style.column().id("main").w(Size.grow()).h(Size.grow()).p(24.0).gap(12.0).scroll(
@@ -992,6 +1317,13 @@ public fn runDesktopUi() -> i32 {
             volumesView(mut pane.ui, snap, mut volBuf, mut volLen, mut a);
         } else if (nav == NAV_NETWORKS) {
             networksView(mut pane.ui, snap, mut netBuf, mut netLen, mut a);
+        } else if (nav == NAV_MACHINES) {
+            machinesView(mut pane.ui, vmStatus, vms, vmLogsText.view(), vmLogsFor.view(), mut a);
+        } else if (nav == NAV_K8S) {
+            k8sShareView(
+                mut pane.ui, k8sInfo, shareInfo, mut shareTargetBuf, mut shareTargetLen, mut sharePortBuf,
+                mut sharePortLen, mut a,
+            );
         } else {
             engineView(mut pane.ui, snap, daemonUp, proxyUp, httpsUp, paths.socketPath.view(), mut a);
         }
@@ -1036,6 +1368,8 @@ public fn runDesktopUi() -> i32 {
                                 message: String.from("Engine started.")!,
                                 logs: String.create(),
                                 logsFor: String.create(),
+                                vmLogs: String.create(),
+                                vmLogsFor: String.create(),
                             }
                         }
                         Err(e) => ActionResult {
@@ -1043,6 +1377,8 @@ public fn runDesktopUi() -> i32 {
                             message: e.message,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                     };
                 })) {
@@ -1060,12 +1396,16 @@ public fn runDesktopUi() -> i32 {
                             message: String.from("Engine stopped.")!,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                         Err(e) => ActionResult {
                             ok: false,
                             message: e.message,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                     };
                 })) {
@@ -1080,12 +1420,16 @@ public fn runDesktopUi() -> i32 {
                         message: String.from("Docker API socket daemon started.")!,
                         logs: String.create(),
                         logsFor: String.create(),
+                        vmLogs: String.create(),
+                        vmLogsFor: String.create(),
                     },
                     Err(m) => ActionResult {
                         ok: false,
                         message: m,
                         logs: String.create(),
                         logsFor: String.create(),
+                        vmLogs: String.create(),
+                        vmLogsFor: String.create(),
                     },
                 })) {
                     Ok(t) => { actionWorkers.push(t)!; }
@@ -1100,6 +1444,8 @@ public fn runDesktopUi() -> i32 {
                         message: String.from("Docker API socket daemon stopped.")!,
                         logs: String.create(),
                         logsFor: String.create(),
+                        vmLogs: String.create(),
+                        vmLogsFor: String.create(),
                     };
                 })) {
                     Ok(t) => { actionWorkers.push(t)!; }
@@ -1114,12 +1460,16 @@ public fn runDesktopUi() -> i32 {
                             message: String.from("Domains proxy started on http://127.0.0.1:8080.")!,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                         Err(m) => ActionResult {
                             ok: false,
                             message: m,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                     };
                 })) {
@@ -1135,6 +1485,8 @@ public fn runDesktopUi() -> i32 {
                         message: String.from("Domains proxy stopped.")!,
                         logs: String.create(),
                         logsFor: String.create(),
+                        vmLogs: String.create(),
+                        vmLogsFor: String.create(),
                     };
                 })) {
                     Ok(t) => { actionWorkers.push(t)!; }
@@ -1149,12 +1501,16 @@ public fn runDesktopUi() -> i32 {
                             message: String.from("HTTPS proxy started on https://127.0.0.1:8443.")!,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                         Err(m) => ActionResult {
                             ok: false,
                             message: m,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                     };
                 })) {
@@ -1170,6 +1526,8 @@ public fn runDesktopUi() -> i32 {
                         message: String.from("HTTPS proxy stopped.")!,
                         logs: String.create(),
                         logsFor: String.create(),
+                        vmLogs: String.create(),
+                        vmLogsFor: String.create(),
                     };
                 })) {
                     Ok(t) => { actionWorkers.push(t)!; }
@@ -1186,6 +1544,8 @@ public fn runDesktopUi() -> i32 {
                         message: String.from("Started socket daemon, HTTP proxy, and HTTPS proxy.")!,
                         logs: String.create(),
                         logsFor: String.create(),
+                        vmLogs: String.create(),
+                        vmLogsFor: String.create(),
                     };
                 })) {
                     Ok(t) => { actionWorkers.push(t)!; }
@@ -1202,6 +1562,8 @@ public fn runDesktopUi() -> i32 {
                         message: String.from("Stopped socket daemon, HTTP proxy, and HTTPS proxy.")!,
                         logs: String.create(),
                         logsFor: String.create(),
+                        vmLogs: String.create(),
+                        vmLogsFor: String.create(),
                     };
                 })) {
                     Ok(t) => { actionWorkers.push(t)!; }
@@ -1218,12 +1580,16 @@ public fn runDesktopUi() -> i32 {
                             message: String.from("Container started.")!,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                         Err(e) => ActionResult {
                             ok: false,
                             message: e.message,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                     };
                 })) {
@@ -1241,12 +1607,16 @@ public fn runDesktopUi() -> i32 {
                             message: String.from("Container stopped.")!,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                         Err(e) => ActionResult {
                             ok: false,
                             message: e.message,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                     };
                 })) {
@@ -1264,12 +1634,16 @@ public fn runDesktopUi() -> i32 {
                             message: String.from("Container killed.")!,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                         Err(e) => ActionResult {
                             ok: false,
                             message: e.message,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                     };
                 })) {
@@ -1287,12 +1661,16 @@ public fn runDesktopUi() -> i32 {
                             message: String.from("Container removed.")!,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                         Err(e) => ActionResult {
                             ok: false,
                             message: e.message,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                     };
                 })) {
@@ -1310,12 +1688,16 @@ public fn runDesktopUi() -> i32 {
                             message: String.from("Logs updated.")!,
                             logs: txt,
                             logsFor: id,
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                         Err(e) => ActionResult {
                             ok: false,
                             message: e.message,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                     };
                 })) {
@@ -1344,12 +1726,16 @@ public fn runDesktopUi() -> i32 {
                                 message: String.from("Container created and started.")!,
                                 logs: String.create(),
                                 logsFor: String.create(),
+                                vmLogs: String.create(),
+                                vmLogsFor: String.create(),
                             },
                             Err(e) => ActionResult {
                                 ok: false,
                                 message: e.message,
                                 logs: String.create(),
                                 logsFor: String.create(),
+                                vmLogs: String.create(),
+                                vmLogsFor: String.create(),
                             },
                         };
                     })) {
@@ -1371,12 +1757,16 @@ public fn runDesktopUi() -> i32 {
                                 message: String.from("Exec finished.")!,
                                 logs: txt,
                                 logsFor: id,
+                                vmLogs: String.create(),
+                                vmLogsFor: String.create(),
                             },
                             Err(e) => ActionResult {
                                 ok: false,
                                 message: e.message,
                                 logs: String.create(),
                                 logsFor: String.create(),
+                                vmLogs: String.create(),
+                                vmLogsFor: String.create(),
                             },
                         };
                     })) {
@@ -1406,12 +1796,16 @@ public fn runDesktopUi() -> i32 {
                                 )! else String.from("Image build failed.")!,
                                 logs: String.create(),
                                 logsFor: String.create(),
+                                vmLogs: String.create(),
+                                vmLogsFor: String.create(),
                             },
                             Err(e) => ActionResult {
                                 ok: false,
                                 message: e.message,
                                 logs: String.create(),
                                 logsFor: String.create(),
+                                vmLogs: String.create(),
+                                vmLogsFor: String.create(),
                             },
                         };
                     })) {
@@ -1432,12 +1826,16 @@ public fn runDesktopUi() -> i32 {
                                 message: String.from("Image pulled.")!,
                                 logs: String.create(),
                                 logsFor: String.create(),
+                                vmLogs: String.create(),
+                                vmLogsFor: String.create(),
                             },
                             Err(e) => ActionResult {
                                 ok: false,
                                 message: e.message,
                                 logs: String.create(),
                                 logsFor: String.create(),
+                                vmLogs: String.create(),
+                                vmLogsFor: String.create(),
                             },
                         };
                     })) {
@@ -1456,12 +1854,16 @@ public fn runDesktopUi() -> i32 {
                             message: String.from("Image deleted.")!,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                         Err(e) => ActionResult {
                             ok: false,
                             message: e.message,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                     };
                 })) {
@@ -1481,12 +1883,16 @@ public fn runDesktopUi() -> i32 {
                                 message: String.from("Volume created.")!,
                                 logs: String.create(),
                                 logsFor: String.create(),
+                                vmLogs: String.create(),
+                                vmLogsFor: String.create(),
                             },
                             Err(e) => ActionResult {
                                 ok: false,
                                 message: e.message,
                                 logs: String.create(),
                                 logsFor: String.create(),
+                                vmLogs: String.create(),
+                                vmLogsFor: String.create(),
                             },
                         };
                     })) {
@@ -1505,12 +1911,16 @@ public fn runDesktopUi() -> i32 {
                             message: String.from("Volume deleted.")!,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                         Err(e) => ActionResult {
                             ok: false,
                             message: e.message,
                             logs: String.create(),
                             logsFor: String.create(),
+                            vmLogs: String.create(),
+                            vmLogsFor: String.create(),
                         },
                     };
                 })) {
@@ -1530,12 +1940,16 @@ public fn runDesktopUi() -> i32 {
                                 message: String.from("Network created.")!,
                                 logs: String.create(),
                                 logsFor: String.create(),
+                                vmLogs: String.create(),
+                                vmLogsFor: String.create(),
                             },
                             Err(e) => ActionResult {
                                 ok: false,
                                 message: e.message,
                                 logs: String.create(),
                                 logsFor: String.create(),
+                                vmLogs: String.create(),
+                                vmLogsFor: String.create(),
                             },
                         };
                     })) {
@@ -1549,19 +1963,144 @@ public fn runDesktopUi() -> i32 {
                 match (Thread.spawn(move () => {
                     let b = ActiveBackend.configured();
                     return match (b.removeNetwork(nname.view())) {
-                        Ok(_) => ActionResult {
-                            ok: true,
-                            message: String.from("Network deleted.")!,
-                            logs: String.create(),
-                            logsFor: String.create(),
-                        },
-                        Err(e) => ActionResult {
-                            ok: false,
-                            message: e.message,
-                            logs: String.create(),
-                            logsFor: String.create(),
-                        },
+                        Ok(_) => actionResult(true, String.from("Network deleted.")!),
+                        Err(e) => actionResult(false, e.message),
                     };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.startVm.length > 0) {
+                let vmName = a.startVm;
+                statusMsg = String.from("Starting VM…")!;
+                match (Thread.spawn(move () => {
+                    let vb = CeeVmBackend.default();
+                    return match (vb.startContainer(vmName.view())) {
+                        Ok(_) => actionResult(true, String.from("VM started.")!),
+                        Err(e) => actionResult(false, e.message),
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.stopVm.length > 0) {
+                let vmName = a.stopVm;
+                statusMsg = String.from("Stopping VM…")!;
+                match (Thread.spawn(move () => {
+                    let vb = CeeVmBackend.default();
+                    return match (vb.stopContainer(vmName.view())) {
+                        Ok(_) => actionResult(true, String.from("VM stopped.")!),
+                        Err(e) => actionResult(false, e.message),
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.pauseVm.length > 0) {
+                let vmName = a.pauseVm;
+                statusMsg = String.from("Pausing VM…")!;
+                match (Thread.spawn(move () => {
+                    let vb = CeeVmBackend.default();
+                    return match (vb.pauseVm(vmName.view())) {
+                        Ok(_) => actionResult(true, String.from("VM paused.")!),
+                        Err(e) => actionResult(false, e.message),
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.resumeVm.length > 0) {
+                let vmName = a.resumeVm;
+                statusMsg = String.from("Resuming VM…")!;
+                match (Thread.spawn(move () => {
+                    let vb = CeeVmBackend.default();
+                    return match (vb.resumeVm(vmName.view())) {
+                        Ok(_) => actionResult(true, String.from("VM resumed.")!),
+                        Err(e) => actionResult(false, e.message),
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.killVm.length > 0) {
+                let vmName = a.killVm;
+                statusMsg = String.from("Killing VM…")!;
+                match (Thread.spawn(move () => {
+                    let vb = CeeVmBackend.default();
+                    return match (vb.killContainer(vmName.view(), "")) {
+                        Ok(_) => actionResult(true, String.from("VM killed.")!),
+                        Err(e) => actionResult(false, e.message),
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.loadVmLogs.length > 0) {
+                let vmName = a.loadVmLogs;
+                statusMsg = String.from("Fetching VM logs…")!;
+                match (Thread.spawn(move () => {
+                    let vb = CeeVmBackend.default();
+                    return match (vb.containerLogs(vmName.view(), 100)) {
+                        Ok(txt) => ActionResult {
+                            ok: true,
+                            message: String.from("VM logs updated.")!,
+                            logs: String.create(),
+                            logsFor: String.create(),
+                            vmLogs: txt,
+                            vmLogsFor: vmName,
+                        },
+                        Err(e) => actionResult(false, e.message),
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.k8sStart) {
+                statusMsg = String.from("Starting local Kubernetes cluster…")!;
+                match (Thread.spawn(move () => {
+                    let b = ActiveBackend.configured();
+                    return match (k8sStartAuto(b, 6443)) {
+                        Ok(msg) => actionResult(true, msg),
+                        Err(e) => actionResult(false, e.message),
+                    };
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.k8sStop) {
+                statusMsg = String.from("Stopping local Kubernetes cluster…")!;
+                match (Thread.spawn(move () => {
+                    let b = ActiveBackend.configured();
+                    return actionResult(true, k8sStopAll(b));
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.k8sDelete) {
+                statusMsg = String.from("Deleting local Kubernetes resources…")!;
+                match (Thread.spawn(move () => {
+                    let b = ActiveBackend.configured();
+                    return actionResult(true, k8sDeleteAll(b));
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.startShareLan) {
+                let target = String.from(inputTextOf(shareTargetBuf[..], shareTargetLen))!;
+                let lp = String.from(inputTextOf(sharePortBuf[..], sharePortLen))!;
+                statusMsg = String.from("Starting LAN relay…")!;
+                match (Thread.spawn(move () => match (startShareLanBackground(target.view(), lp.view())) {
+                    Ok(msg) => actionResult(true, msg),
+                    Err(err) => actionResult(false, err),
+                })) {
+                    Ok(t) => { actionWorkers.push(t)!; }
+                    Err(_) => {}
+                }
+            } else if (a.stopShareLan) {
+                statusMsg = String.from("Stopping LAN relay…")!;
+                match (Thread.spawn(move () => {
+                    let _ = stopShareBackground();
+                    return actionResult(true, String.from("LAN relay stopped.")!);
                 })) {
                     Ok(t) => { actionWorkers.push(t)!; }
                     Err(_) => {}

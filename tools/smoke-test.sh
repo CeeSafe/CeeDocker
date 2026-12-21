@@ -196,10 +196,10 @@ curl -sf --max-time 5 --cacert "$HOME/.ceedocker/certs/ca.crt" \
 pass "HTTP & HTTPS proxies (verified with --cacert, no -k)"
 
 echo "==> 6. Headless UI screenshots"
-for tab in containers compose images volumes networks engine; do
+for tab in containers compose images volumes networks machines k8s engine; do
     "$BIN" ui --tab "$tab" --screenshot "$TMP/ui/$tab.ppm" >/dev/null
     [ -s "$TMP/ui/$tab.ppm" ] || fail "empty screenshot for $tab"
 done
-pass "headless UI screenshots (all 6 tabs)"
+pass "headless UI screenshots (all 8 tabs)"
 
 echo "ALL SMOKE TESTS PASSED"

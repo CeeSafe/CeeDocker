@@ -163,6 +163,8 @@ ceedocker ui --tab compose    --screenshot compose.ppm
 ceedocker ui --tab images     --screenshot images.ppm
 ceedocker ui --tab volumes    --screenshot volumes.ppm
 ceedocker ui --tab networks   --screenshot networks.ppm
+ceedocker ui --tab machines   --screenshot machines.ppm
+ceedocker ui --tab k8s        --screenshot k8s.ppm
 ceedocker ui --tab engine     --screenshot engine.ppm
 ```
 
@@ -377,7 +379,7 @@ It verifies:
 3. Docker Engine API socket (`version`, `info`, filters, `--platform`, `rename`, multiplexed `logs`, `exec -i` piped stdin, stderr frames, `top`, `stats`, `events`, `cp` round-trip, `POST /build`)
 4. Built-in `compose` (`depends_on`, `env_file`, `mem_limit`, relative bind mount, `restart`, `down`)
 5. HTTP (`:18088`) and HTTPS (`:18448`, verified with `--cacert`, no `-k`) domain proxies
-6. Headless UI screenshot generation for all 6 tabs
+6. Headless UI screenshot generation for all 8 tabs
 
 ---
 
