@@ -8,7 +8,7 @@ on:
 
 env:
   # The version ceesafe.toml requires; change both together, with the sums below from that release's SHA256SUMS.
-  CEESAFEC_VERSION: "0.95.116"
+  CEESAFEC_VERSION: "0.95.117"
 
 jobs:
   build-and-check:
@@ -18,12 +18,10 @@ jobs:
         include:
           - os: ubuntu-latest
             asset: ceesafec-linux-x64.tar.gz
-            sha256: 57de54abc6efd946d95e3ad30af70916f0447a3b86c302f360f0d96156d869e9
-            # GCC 15.2 at -O2 breaks the wait for a database lock without this (CEESAFE_FINDINGS.md 1.2).
-            cflags: --cflag -fno-ipa-cp
+            sha256: 7943d0f3d6ac72cb76778e475cf361053301cc391b969fe1f5c8f40951c5debb
           - os: macos-15
             asset: ceesafec-osx-arm64.tar.gz
-            sha256: 7bdf8f80479af14e6c34bde05fb72bc258a01f6fc387ca6a46831e2f72d78ff0
+            sha256: 1c96463dd153329422dea6689aba234d7a52f491c31bba34a061d92c2aaba953
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out CeeDocker
@@ -72,8 +70,8 @@ jobs:
         run: |
           ceesafec check
           ceesafec fmt --check
-          ceesafec test ${{ matrix.cflags }}
-          ceesafec build ${{ matrix.cflags }}
+          ceesafec test
+          ceesafec build
 
       - name: Validate OCI Runtime Spec output
         working-directory: ws/CeeSafeApps/CeeDocker

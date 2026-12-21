@@ -74,7 +74,7 @@ flowchart TD
 - **OS:**
   - **macOS** on Apple Silicon (macOS 15+ recommended for Apple `container` CLI at `/usr/local/bin/container`, tested with `0.5.0` and `1.8.0`; override via `CEEDOCKER_CONTAINER_BIN`)
   - **Linux** `x86_64` / `arm64` (bare-metal or **WSL2** on Windows 11): `crun` (preferred) or `runc`, plus optional `skopeo` + `umoci` (registry pulls), `containernetworking-plugins` (bridge/`portmap`), and `pasta` or `slirp4netns` (rootless networking)
-- **[CeeSafe](https://github.com/CeeSafe/CeeSafe)** compiler, exactly `ceesafec 0.95.116` (pinned in `ceesafe.toml` and CI)
+- **[CeeSafe](https://github.com/CeeSafe/CeeSafe)** compiler, exactly `ceesafec 0.95.117` (pinned in `ceesafe.toml` and CI)
 - **Sibling CeeSafe packages** matching the relative paths in `ceesafe.toml`:
   ```text
   <root>/
@@ -102,9 +102,6 @@ ceesafec fetch
 ceesafec check
 ceesafec build            # produces out/ceedocker
 ```
-
-With GCC 15 on Linux (Ubuntu 26.04's default), use `ceesafec build --cflag -fno-ipa-cp` or `--cc clang`. GCC 15.2's
-default optimization can make CeeDocker fail with "database is locked" instead of waiting (CEESAFE_FINDINGS.md 1.2).
 
 Optional — bundle & sign the macOS `.app` (defaults to ad-hoc signing; set `CEEDOCKER_SIGN_IDENTITY` for a Developer ID certificate):
 
