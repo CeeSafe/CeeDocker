@@ -1,12 +1,13 @@
 // Local metadata CeeDocker keeps itself in ~/.ceedocker/meta.db: container creation times (Apple `container` 0.5.0
-// does not report them), containers the user stopped (the restart supervisor skips them), and Docker exec sessions.
+// does not report them), and containers the user stopped (the restart supervisor skips them).
 // The database is the CeeSafe SQLite engine's (../sqlite). The CLI, the daemon and the desktop app all write it at
 // once; SQLite's file locks and transactions keep one process's change from losing another's.
 
 import sqlite;
 
-/// How long a metadata statement waits for another process's lock, in milliseconds.
-const META_BUSY_TIMEOUT: i64 = 5000;
+/// How long a metadata statement waits for another process's lock, in milliseconds. SQLite's waiters do not queue: on a
+/// slow disk, with several writers, one can miss its turn for more than 5 seconds.
+const META_BUSY_TIMEOUT: i64 = 30000;
 
 const META_SCHEMA: StringView = """
     CREATE TABLE container_created(id TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
@@ -19,6 +20,13 @@ const META_SCHEMA: StringView = """
       cmd BLOB NOT NULL
     );
     PRAGMA user_version = 1;
+    """;
+
+/// Version 2 no longer uses exec_session, which grew by a row for each `docker exec`: the daemon keeps them in memory
+/// (execs.cee). The table stays, for an older version still running.
+const META_UPGRADE_2: StringView = """
+    DELETE FROM exec_session;
+    PRAGMA user_version = 2;
     """;
 
 public fn metaNowUnixSeconds() -> u64 {
@@ -38,15 +46,6 @@ fn parseU64Simple(text: StringView) -> u64 {
     return v;
 }
 
-/// Persisted exec spec for Docker Engine API (`POST /containers/{id}/exec` -> `POST /exec/{execId}/start`).
-public struct ExecRecord {
-    public id: String;
-    public containerId: String;
-    public tty: bool;
-    public interactive: bool;
-    public cmd: Vector<String>;
-}
-
 /// The metadata database in one directory. Each operation is one transaction.
 public struct MetaStore {
     connection: Connection;
@@ -58,6 +57,9 @@ public struct MetaStore {
         if (store.schemaVersion()? == 0) {
             store.initialize(root)?;
         }
+        if (store.schemaVersion()? == 1) {
+            store.upgrade()?;
+        }
         return Ok(store);
     }
 
@@ -67,6 +69,14 @@ public struct MetaStore {
             Some(SqliteValue.Integer(n)) => Ok(n),
             _ => Ok(0),
         };
+    }
+
+    fn upgrade(borrow mut this) -> Result<void, SqliteError> {
+        this.connection.executeScript("BEGIN IMMEDIATE")?;
+        if (this.schemaVersion()? == 1) {
+            this.connection.executeScript(META_UPGRADE_2)?;
+        }
+        return this.connection.commit();
     }
 
     fn initialize(borrow mut this, root: StringView) -> Result<void, SqliteError> {
@@ -157,55 +167,6 @@ public struct MetaStore {
         let found = this.connection.scalar("SELECT 1 FROM container_stopped WHERE id = ?", borrow params)?;
         return Ok(found.isSome());
     }
-
-    public fn saveExec(borrow mut this, record: borrow ExecRecord) -> Result<void, SqliteError> {
-        // Each argument ends with a NUL, which no argument can contain, so tabs, newlines and "" survive.
-        var cmd = Vector<u8>.create();
-        for (part in record.cmd.view()) {
-            cmd.extend(part.view().bytes())?;
-            cmd.push(0)?;
-        }
-        var params = Params.create();
-        params.add(SqliteValue.text(record.id.view())?)?;
-        params.add(SqliteValue.text(record.containerId.view())?)?;
-        params.add(SqliteValue.Integer(if (record.tty) 1 else 0))?;
-        params.add(SqliteValue.Integer(if (record.interactive) 1 else 0))?;
-        params.add(SqliteValue.Blob(cmd))?;
-        let _ = this.connection.execute("INSERT OR REPLACE INTO exec_session VALUES (?, ?, ?, ?, ?)", borrow params)?;
-        return Ok();
-    }
-
-    public fn loadExec(borrow mut this, execId: StringView) -> Result<ExecRecord?, SqliteError> {
-        let params = idParams(execId)?;
-        let result = this.connection.query(
-            "SELECT container_id, tty, interactive, cmd FROM exec_session WHERE id = ?",
-            borrow params,
-        )?;
-        if (result.rows.length == 0) {
-            return Ok(null);
-        }
-        let row = borrow result.rows[0];
-        var cmd = Vector<String>.create();
-        match (borrow row[3]) {
-            SqliteValue.Blob(bytes) => {
-                var start: usize = 0;
-                for (i in 0..bytes.length) {
-                    if (bytes[i] == 0) {
-                        cmd.push(bytesToString(bytes.view()[start..i]))?;
-                        start = i + 1;
-                    }
-                }
-            }
-            _ => {}
-        }
-        return Ok(Some(ExecRecord {
-            id: String.from(execId)?,
-            containerId: String.from(row[0].textView() ?? "")?,
-            tty: isOne(borrow row[1]),
-            interactive: isOne(borrow row[2]),
-            cmd: cmd,
-        }));
-    }
 }
 
 fn idParams(id: StringView) -> Result<Params, SqliteError> {
@@ -213,11 +174,6 @@ fn idParams(id: StringView) -> Result<Params, SqliteError> {
     params.add(SqliteValue.text(id)?)?;
     return Ok(params);
 }
-
-fn isOne(value: borrow SqliteValue) -> bool => match (value) {
-    SqliteValue.Integer(n) => n == 1,
-    _ => false,
-};
 
 /// Keep an imported file as `<path>.bak`, out of the way.
 fn retireLegacyFile(path: StringView) {
@@ -302,53 +258,6 @@ public fn removeContainerCreated(id: StringView) {
         Ok(_) => {}
         Err(e) => { warnMeta("removing a creation time", borrow e); }
     }
-}
-
-fn trySaveExec(record: borrow ExecRecord) -> Result<void, SqliteError> {
-    var store = openMetaStore()?;
-    return store.saveExec(record);
-}
-
-public fn saveExecRecord(
-    containerId: StringView,
-    tty: bool,
-    interactive: bool,
-    cmd: borrow Vector<String>,
-) -> String {
-    let nanos = Clock.monotonicNanos();
-    var execId = String.create();
-    execId.add().text("exec-").number(nanos).done()!;
-    var parts = Vector<String>.create();
-    for (part in cmd.view()) {
-        parts.push(String.from(part.view())!)!;
-    }
-    let record = ExecRecord {
-        id: String.from(execId.view())!,
-        containerId: String.from(containerId)!,
-        tty: tty,
-        interactive: interactive,
-        cmd: parts,
-    };
-    match (trySaveExec(borrow record)) {
-        Ok(_) => {}
-        Err(e) => { warnMeta("saving an exec session", borrow e); }
-    }
-    return execId;
-}
-
-fn tryLoadExec(execId: StringView) -> Result<ExecRecord?, SqliteError> {
-    var store = openMetaStore()?;
-    return store.loadExec(execId);
-}
-
-public fn loadExecRecord(execId: StringView) -> ExecRecord? {
-    return match (tryLoadExec(execId)) {
-        Ok(found) => found,
-        Err(e) => {
-            warnMeta("reading an exec session", borrow e);
-            null
-        }
-    };
 }
 
 fn trySetStopped(id: StringView, stopped: bool) -> Result<void, SqliteError> {

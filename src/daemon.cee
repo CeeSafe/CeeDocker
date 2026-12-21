@@ -565,7 +565,7 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
         return Ok();
     }
     let execId = String.from(cleanPath[6..cleanPath.length - 6])!;
-    let recOpt = await Async.blocking(move () => loadExecRecord(execId.view()));
+    let recOpt = await Async.blocking(move () => findExec(execId.view()));
     let rec = match (recOpt) {
         Some(r) => r,
         null => {
@@ -761,9 +761,15 @@ fn pollWait(id: StringView) -> WaitPoll {
 async fn clientLeft(stream: borrow AsyncUnixStream) -> Result<bool, AsyncError> {
     var buf = [0u8; 64];
     loop {
-        let n = (await stream.read(mut buf[..])).ok() ?? 0;
-        if (n == 0) {
-            return Ok(true);
+        match (await stream.read(mut buf[..])) {
+            Ok(n) => {
+                if (n == 0) {
+                    return Ok(true);
+                }
+            }
+            // The caller stopped waiting, which says nothing of the client.
+            Err(AsyncError.Cancelled) => { return Err(AsyncError.Cancelled); }
+            Err(_) => { return Ok(true); }
         }
     }
 }
@@ -782,6 +788,8 @@ async fn handleWait(stream: borrow AsyncUnixStream, target: StringView, id: Stri
     let forNextRun = condition.view() == "next-exit" || condition.view() == "removed";
     var seenRunning = false;
     var headersSent = false;
+    var looks = 0;
+    let startsBefore = await Async.blocking(() => containerStarts(id));
     loop {
         var exitCode: i64? = null;
         match (await Async.blocking(() => pollWait(id))) {
@@ -828,21 +836,26 @@ async fn handleWait(stream: borrow AsyncUnixStream, target: StringView, id: Stri
             }
             continue;
         }
-        // Others are looked at again and again. Between looks, notice a client that has gone.
-        var buf = [0u8; 64];
-        let got: Result<usize, AsyncError> = await Async.timeout(
-            100,
-            AsyncError.TimedOut,
-            async () => await stream.read(mut buf[..]),
-        );
-        match (got) {
-            Ok(n) => {
-                if (n == 0) {
-                    return Ok(true);
-                }
+        // Others are looked at again and again, which starts a process each time: less often after two seconds, and
+        // once a second for one that is yet to start, as this daemon knows of the starts it makes itself.
+        let awaitingStart = forNextRun && !seenRunning;
+        let ticks = if (awaitingStart) 10 else if (looks < 20) 1 else 5;
+        looks += 1;
+        for (_ in 0..ticks) {
+            // Meanwhile, notice a client that has gone.
+            let left: Result<bool, AsyncError> = await Async.timeout(
+                100,
+                AsyncError.TimedOut,
+                async () => await clientLeft(stream),
+            );
+            match (left) {
+                Err(AsyncError.TimedOut) => {}
+                _ => { return Ok(true); }
             }
-            Err(AsyncError.TimedOut) => {}
-            Err(_) => { return Ok(true); }
+            if (awaitingStart && await Async.blocking(() => containerStarts(id)) != startsBefore) {
+                seenRunning = true;
+                break;
+            }
         }
     }
 }

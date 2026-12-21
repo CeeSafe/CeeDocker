@@ -1,5 +1,7 @@
 // The metadata store: what it keeps, what it imports, and that writers at the same time lose nothing.
 
+import sqlite;
+
 fn freshRoot(name: StringView) -> String {
     let root = joinPath("out/test-meta", name);
     ensureDir(root.view());
@@ -31,28 +33,27 @@ fn createdAndStoppedRoundTrip() -> Result<void, TestFailure> {
 }
 
 @test
-fn execArgumentsKeepTabsNewlinesAndEmpties() -> Result<void, TestFailure> {
+fn oldExecSessionsAreCleared() -> Result<void, TestFailure> {
     let root = freshRoot("exec");
-    var store = MetaStore.open(root.view())!;
-    var cmd = Vector<String>.create();
-    for (part in ["sh", "-c", "printf 'a\tb'\necho", ""]) {
-        cmd.push(String.from(part)!)!;
+    let path = joinPath(root.view(), "meta.db");
+    {
+        var store = MetaStore.open(root.view())!;
+        store.setCreated("web", 100)!;
     }
-    let record = ExecRecord {
-        id: String.from("exec-1")!,
-        containerId: String.from("web")!,
-        tty: true,
-        interactive: false,
-        cmd: cmd,
+    {
+        // As version 1 left it.
+        var old = Connection.open(path.view())!;
+        old.executeScript("INSERT INTO exec_session VALUES ('exec-1', 'web', 0, 0, x'00'); PRAGMA user_version = 1;")!;
+    }
+    var store = MetaStore.open(root.view())!;
+    Check.equalU64(100, store.created("web")!)?;
+    var db = Connection.open(path.view())!;
+    let none = Params.create();
+    let left = db.scalar("SELECT COUNT(*) FROM exec_session", borrow none)!;
+    return match (left) {
+        Some(SqliteValue.Integer(n)) => Check.isTrue(n == 0, "the old rows are gone"),
+        _ => Check.isTrue(false, "the table can be read"),
     };
-    store.saveExec(borrow record)!;
-    let found = store.loadExec("exec-1")! ?? { return Check.isTrue(false, "exec-1 is found"); };
-    Check.equalText("web", found.containerId.view())?;
-    Check.isTrue(found.tty && !found.interactive, "the flags are kept")?;
-    Check.equalU64(4, found.cmd.length as u64)?;
-    Check.equalText("printf 'a\tb'\necho", found.cmd[2].view())?;
-    Check.equalText("", found.cmd[3].view())?;
-    return Check.isTrue(store.loadExec("exec-2")!.isNull(), "exec-2 is unknown");
 }
 
 @test
@@ -71,32 +72,40 @@ fn olderTsvFilesAreImportedOnce() -> Result<void, TestFailure> {
     return Check.isTrue(fileExists(backup.view()), "created.tsv.bak is there");
 }
 
-fn writeMany(writer: u64) -> bool {
+/// The error that stopped the writer, or nothing.
+fn writeMany(writer: u64) -> String {
     for (i in 0u64..20) {
         var id = String.create();
         id.add().text("c").number(writer).text("-").number(i).done()!;
         var store = match (MetaStore.open("out/test-meta/concurrent")) {
             Ok(s) => s,
-            Err(_) => { return false; }
+            Err(e) => { return failureText("open", i, borrow e); }
         };
         match (store.setCreated(id.view(), i + 1)) {
             Ok(_) => {}
-            Err(_) => { return false; }
+            Err(e) => { return failureText("write", i, borrow e); }
         }
     }
-    return true;
+    return String.create();
+}
+
+fn failureText(what: StringView, turn: u64, e: borrow SqliteError) -> String {
+    let message = e.messageText()!;
+    var text = String.create();
+    text.add().text(what).text(" ").number(turn).text(": ").text(message.view()).done()!;
+    return text;
 }
 
 @test
 fn writersAtTheSameTimeLoseNothing() -> Result<void, TestFailure> {
     let root = freshRoot("concurrent");
-    var threads = Vector<Thread<bool>>.create();
+    var threads = Vector<Thread<String>>.create();
     for (w in 0u64..8) {
         let writer = w;
         threads.push(Thread.spawn(move () => writeMany(writer))!)!;
     }
     while (threads.pop() is Some(t)) {
-        Check.isTrue(t.join(), "a writer finished without an error")?;
+        Check.equalText("", t.join().view())?;
     }
     var store = MetaStore.open(root.view())!;
     for (w in 0u64..8) {

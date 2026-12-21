@@ -198,3 +198,38 @@ public fn attachedState(id: StringView) -> AttachedState {
     }
     return AttachedState.Unknown;
 }
+
+struct StartCount {
+    id: String;
+    count: u64;
+}
+
+/// How often this daemon has started each container without a client attached, for those waiting for a next exit:
+/// one that starts and ends between two looks at it was never seen running.
+static STARTS: Mutex<Vector<StartCount>> = Mutex<Vector<StartCount>>.constant(Vector<StartCount>.empty());
+
+public fn noteContainerStart(id: StringView) {
+    var guard = STARTS.lock();
+    let starts = guard.data();
+    for (i in 0..starts.length) {
+        if (starts[i].id.view() == id) {
+            starts[i].count += 1;
+            return;
+        }
+    }
+    if (starts.length >= ATTACHED_RUNS_KEPT) {
+        let _ = starts.remove(0);
+    }
+    starts.push(StartCount { id: String.from(id)!, count: 1 })!;
+}
+
+public fn containerStarts(id: StringView) -> u64 {
+    var guard = STARTS.lock();
+    let starts = guard.data();
+    for (i in 0..starts.length) {
+        if (starts[i].id.view() == id) {
+            return starts[i].count;
+        }
+    }
+    return 0;
+}

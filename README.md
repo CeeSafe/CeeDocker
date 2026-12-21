@@ -49,10 +49,10 @@ flowchart TD
 | `src/docker_api.cee` | Docker Engine API v1.45 router (filters, multiplexed logs, `101 UPGRADED` exec, `top`, `stats`, `wait`, `events`, `cp`, `rename`, `POST /build`, image `tag`/`push`/`get`/`load`/`prune`) |
 | `src/daemon.cee` | Concurrent `AsyncUnixListener` daemon (`Async.tasks`) with binary HTTP/chunked decoding and live bidirectional streaming `exec` relay |
 | `src/attach.cee` | Registry tying together the attach, wait and start requests of a foreground `docker run` |
-| `src/execs.cee` | Exit codes of `docker exec` commands, kept for the client that asks after the output ends |
+| `src/execs.cee` | `docker exec` commands and their exit codes, in the daemon's memory |
 | `src/compose.cee` | Zero-dependency Compose YAML subset parser & runner (`up`, `build`, `exec`, `stop`, `restart`, `down`, `ps`, `logs`, `--profile`) |
 | `src/proxy.cee` | Dynamic `Host`-routed `*.ceedocker.local` HTTP (`:8080`) and native `ceetls_tls` HTTPS (`:8443`) proxies, lifecycle management, and local Root CA / wildcard cert generator |
-| `src/meta.cee` | Local persistence in `~/.ceedocker/meta.db` (the CeeSafe `sqlite` engine) for container creation timestamps, explicitly stopped containers, and Docker exec specs |
+| `src/meta.cee` | Local persistence in `~/.ceedocker/meta.db` (the CeeSafe `sqlite` engine) for container creation timestamps and explicitly stopped containers |
 | `src/extras.cee` | Cross-platform `diag report`, `import`, `share` (`cloudflared`/`ssh`/`bore`/built-in LAN TCP relay), and `k8s` (`kind`/`k3s`/`minikube`/container-backed `rancher/k3s` + `kubectl` wrappers) |
 | `src/cli.cee` | CLI command dispatcher, `engine`, `doctor`, `setup`, `machine`, and CRUD commands |
 | `src/desktop.cee` | Native `CeeUI` dark-mode Control Center and `--screenshot` headless renderer |
@@ -101,6 +101,9 @@ ceesafec fetch
 ceesafec check
 ceesafec build            # produces out/ceedocker
 ```
+
+With GCC 15 on Linux (Ubuntu 26.04's default), use `ceesafec build --cflag -fno-ipa-cp` or `--cc clang`. GCC 15.2's
+default optimization can make CeeDocker fail with "database is locked" instead of waiting (CEESAFE_FINDINGS.md 1.2).
 
 Optional — bundle & sign the macOS `.app` (defaults to ad-hoc signing; set `CEEDOCKER_SIGN_IDENTITY` for a Developer ID certificate):
 
@@ -369,7 +372,7 @@ Local runtime state is stored under `~/.ceedocker/`:
 ├── linux/          # images/, containers/, volumes/, networks/ for LinuxNativeBackend
 ├── logs/           # daemon & k3s logs
 ├── run/            # docker.sock, daemon.pid, proxy.pid, https-proxy.pid, k3s.pid, share.{pid,meta}
-└── meta.db         # SQLite: container Created timestamps, explicitly stopped containers, exec session specs
+└── meta.db         # SQLite: container Created timestamps, explicitly stopped containers
 ```
 
 Older versions kept the `meta.db` data in `created.tsv`, `stopped.tsv` and `exec.tsv`. The first run imports the first
