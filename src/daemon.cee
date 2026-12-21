@@ -235,8 +235,9 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
     return Ok(request);
 }
 
-/// Start `cmd` in a container by the runtime's own `exec`. A TTY is opened under `terminalKey`, for the caller to close. With `isDetached` nobody reads what it writes. On linux-native
-/// the runtime then writes `<notes>.pid` once the command runs, and why it could not start into `<notes>.log`.
+/// Start `cmd` in a container by the runtime's own `exec`. A TTY is opened under `terminalKey`, for the caller to close.
+/// With `isDetached` nobody reads what it writes. On linux-native the runtime writes `<notes>.pid` once the command
+/// runs, and why it could not start into `<notes>.log`.
 fn spawnExecProcess(
     containerId: StringView,
     options: borrow ExecOptions,
@@ -308,7 +309,7 @@ fn spawnExecProcess(
         var line = script;
         line.append("exec ")!;
         line.append(shellQuote(backend.binaryPath()).view())!;
-        if (isDetached) {
+        if (notes.length > 0) {
             line.append(" --log ")!;
             line.append(shellQuote(logFile.view()).view())!;
             line.append(" --log-format json exec --pid-file ")!;
@@ -333,7 +334,7 @@ fn spawnExecProcess(
         return Process.spawn("script", args, opts);
     }
 
-    if (isDetached && backend.isLinuxNative()) {
+    if (notes.length > 0) {
         args.push("--log")!;
         args.push(logFile.view())!;
         args.push("--log-format")!;
@@ -357,8 +358,8 @@ fn spawnExecProcess(
     return Process.spawn(backend.binaryPath(), args, opts);
 }
 
-/// How a detached exec's process ended.
-struct DetachedEnd {
+/// How a child process ended.
+struct ChildEnd {
     code: i64;
     /// The beginning of what it wrote, where that is read.
     said: String;
@@ -381,7 +382,7 @@ fn readBeginning(output: ChildOutput) -> String {
 }
 
 /// See a detached exec to its end, and record its exit code.
-fn superviseDetachedExec(process: ChildProcess, id: StringView, ended: borrow Channel<DetachedEnd>) {
+fn superviseDetachedExec(process: ChildProcess, id: StringView, ended: borrow Channel<ChildEnd>) {
     var child = process;
     // Held while the command runs: its TTY would type a ^D at the end of this.
     let _input = child.takeInput();
@@ -398,7 +399,7 @@ fn superviseDetachedExec(process: ChildProcess, id: StringView, ended: borrow Ch
     };
     closeTerminal(id);
     finishExecRun(id, code);
-    let _ = ended.send(DetachedEnd { code: code, said: said });
+    let _ = ended.send(ChildEnd { code: code, said: said });
 }
 
 /// Why the runtime did not start a command, from its JSON log; "" if it does not say.
@@ -412,6 +413,57 @@ public fn runtimeLogError(log: StringView) -> String {
     return message;
 }
 
+/// Where the runtime of linux-native notes how the start of `rec` went; "" for Apple's `container`, which only says it.
+fn execNotes(backend: borrow ActiveBackend, rec: borrow ExecRecord) -> String =>
+    if (backend.isLinuxNative()) joinPath(
+        backend.linux.paths.containerDir(rec.containerId.view()).view(),
+        rec.id.view(),
+    ) else String.create();
+
+fn notesFile(notes: StringView, suffix: StringView) -> String {
+    var path = String.from(notes)!;
+    path.append(suffix)!;
+    return path;
+}
+
+/// The runtime writes the file as the command starts, so it stands once the command has ended.
+fn hasStarted(notes: StringView) -> bool =>
+    (readFileText(notesFile(notes, ".pid").view()).ok() ?? String.create()).length > 0;
+
+fn removeNotes(notes: StringView) {
+    if (notes.length > 0) {
+        let _ = File.remove(notesFile(notes, ".pid").view());
+        let _ = File.remove(notesFile(notes, ".log").view());
+    }
+}
+
+/// Whether `said` is Apple's `container exec` on a command it could not start, and not the command's own words.
+public fn isAppleStartFailure(said: StringView) -> bool {
+    let at = said.indexOf("Error: failed to start process ") ?? { return false; };
+    return said[at..].indexOf(" in container ").isSome();
+}
+
+/// Why the command of an exec that ended never ran, or null if it did.
+fn startFailure(notes: StringView, end: borrow ChildEnd) -> String? {
+    if (notes.length == 0) {
+        return if (end.code != 0 && isAppleStartFailure(end.said.view())) Some(String.from(end.said.view())!) else null;
+    }
+    if (hasStarted(notes)) {
+        return null;
+    }
+    let log = readFileText(notesFile(notes, ".log").view()).ok() ?? String.create();
+    return Some(runtimeLogError(log.view()));
+}
+
+/// The exit code for a command that could not start, as a shell and Docker have it: 127 if there is no such command,
+/// else 126.
+public fn startFailureCode(why: StringView) -> i64 {
+    let isMissing = why.indexOf("not found").isSome() || why.indexOf("o such file or directory").isSome() ||
+        why.indexOf("failed to find").isSome();
+    // A working directory may be what is missing.
+    return if (isMissing && why.indexOf("chdir").isNull()) 127 else 126;
+}
+
 /// How long a runtime may take to say that a command runs, on linux-native.
 const DETACHED_START_MS: u64 = 10000;
 
@@ -421,10 +473,7 @@ const DETACHED_FAILURE_MS: u64 = 500;
 /// Start an exec for a client that does not wait for its end (`docker exec -d`). Returns once the command runs.
 public fn startDetachedExec(backend: borrow ActiveBackend, rec: borrow ExecRecord) -> Result<void, BackendError> {
     let isLinux = backend.isLinuxNative();
-    var notes = String.create();
-    if (isLinux) {
-        notes = joinPath(backend.linux.paths.containerDir(rec.containerId.view()).view(), rec.id.view());
-    }
+    let notes = execNotes(backend, rec);
     startExecRun(rec.id.view());
     let child = match (spawnExecProcess(
         rec.containerId.view(),
@@ -443,7 +492,7 @@ public fn startDetachedExec(backend: borrow ActiveBackend, rec: borrow ExecRecor
             return Err(BackendError.of(BackendErrorKind.CommandFailed, e.message()));
         }
     };
-    let endCh = Channel<DetachedEnd>.create(1)!;
+    let endCh = Channel<ChildEnd>.create(1)!;
     let tx = endCh.clone();
     let id = String.from(rec.id.view())!;
     // Not joined: it lasts as long as the command, and the daemon does not wait for that when it stops.
@@ -455,39 +504,23 @@ public fn startDetachedExec(backend: borrow ActiveBackend, rec: borrow ExecRecor
         }
     }
 
-    var pidFile = String.from(notes.view())!;
-    pidFile.append(".pid")!;
-    var logFile = String.from(notes.view())!;
-    logFile.append(".log")!;
     var failure: String? = null;
     let pause: u64 = 10;
     var waited: u64 = 0;
     while (waited < (if (isLinux) DETACHED_START_MS else DETACHED_FAILURE_MS)) {
         let end = endCh.recvTimeout(pause).ok() ?? null;
         waited += pause;
-        // The runtime writes it before the command can end, so it is looked for after the end.
-        if (isLinux && (readFileText(pidFile.view()).ok() ?? String.create()).length > 0) {
+        if (isLinux && hasStarted(notes.view())) {
             break;
         }
         if (end is Some(e)) {
-            if (isLinux) {
-                let log = readFileText(logFile.view()).ok() ?? String.create();
-                failure = Some(runtimeLogError(log.view()));
-            } else if (e.code != 0 && e.said.view().indexOf("failed to start process").isSome()) {
-                failure = Some(e.said);
-            }
+            failure = startFailure(notes.view(), borrow e);
             break;
         }
     }
-    if (isLinux) {
-        let _ = File.remove(pidFile.view());
-        let _ = File.remove(logFile.view());
-    }
+    removeNotes(notes.view());
     if (failure is Some(why)) {
-        let isMissing = why.view().indexOf("not found").isSome() || why.view().indexOf("no such file").isSome() ||
-            why.view().indexOf("failed to find").isSome();
-        // The codes a shell gives, and Docker.
-        finishExecRun(rec.id.view(), if (isMissing) 127 else 126);
+        finishExecRun(rec.id.view(), startFailureCode(why.view()));
         return Err(
             BackendError.of(
                 BackendErrorKind.CommandFailed,
@@ -509,9 +542,16 @@ fn outputChunk(streamType: u8, isTty: bool, bytes: Slice<u8>) -> Vector<u8> {
     return chunk;
 }
 
-/// Send what a child writes to `tx`, and add it to the file `logPath` too unless that is empty.
-fn pipeReaderWorker(output: ChildOutput, streamType: u8, isTty: bool, tx: Channel<Vector<u8>>, logPath: String) {
+/// Send what a child writes to `tx`, and add it to the file `logPath` too unless that is empty. Returns its beginning.
+fn pipeReaderWorker(
+    output: ChildOutput,
+    streamType: u8,
+    isTty: bool,
+    tx: Channel<Vector<u8>>,
+    logPath: String,
+) -> String {
     var r = output;
+    var kept = Vector<u8>.create();
     var log: File? = if (logPath.length > 0) File.openAppend(logPath.view()).ok() else null;
     var buf = [0u8; 4096];
     loop {
@@ -523,6 +563,9 @@ fn pipeReaderWorker(output: ChildOutput, streamType: u8, isTty: bool, tx: Channe
                 if (borrow mut log is Some(file)) {
                     let _ = file.write(buf[..n]);
                 }
+                if (kept.length < buf.length) {
+                    let _ = kept.extend(buf[..n]);
+                }
                 match (tx.send(outputChunk(streamType, isTty, buf[..n]))) {
                     Ok() => {}
                     Err(_) => { break; }
@@ -531,6 +574,7 @@ fn pipeReaderWorker(output: ChildOutput, streamType: u8, isTty: bool, tx: Channe
             Err(_) => { break; }
         }
     }
+    return bytesToString(kept.view());
 }
 
 fn pipeWriterWorker(input: ChildInput, rx: Channel<Vector<u8>>) {
@@ -599,7 +643,7 @@ fn runAttached(
     let holdInput = isInteractive || isTty;
     if (!backend.isLinuxNative()) {
         let spawned = spawnAttachedStart(id, isTty, isInteractive);
-        let code = superviseChild(spawned, isTty, holdInput, "", borrow outputCh, stdinCh);
+        let code = superviseChild(spawned, isTty, holdInput, "", borrow outputCh, stdinCh).code;
         closeTerminal(id);
         outputCh.close();
         finishAttachedRun(token, code);
@@ -620,7 +664,7 @@ fn runAttached(
     }
     let spawned = spawnLinuxAttachedRun(borrow backend.linux, id, isTty);
     let logPath = backend.linux.paths.logPath(id);
-    let code = superviseChild(spawned, isTty, holdInput, logPath.view(), borrow outputCh, stdinCh);
+    let code = superviseChild(spawned, isTty, holdInput, logPath.view(), borrow outputCh, stdinCh).code;
     closeTerminal(id);
     outputCh.close();
     backend.linux.finishAttachedRun(id, code);
@@ -658,7 +702,7 @@ fn spawnAttachedStart(containerId: StringView, isTty: bool, isInteractive: bool)
 }
 
 /// Carry a child's stdio over the channels until it ends, its output also into `logPath` unless that is empty.
-/// Returns its exit code: 128 and the number for a signal. The caller closes `outputCh`, which ends the client's
+/// Its exit code is 128 and the number for a signal. The caller closes `outputCh`, which ends the client's
 /// stream, once the code is where the client will look for it.
 fn superviseChild(
     spawned: Result<ChildProcess, IoError>,
@@ -667,23 +711,24 @@ fn superviseChild(
     logPath: StringView,
     outputCh: borrow Channel<Vector<u8>>,
     stdinCh: Channel<Vector<u8>>,
-) -> i64 {
+) -> ChildEnd {
     var child = match (spawned) {
         Ok(p) => p,
         Err(e) => {
             let _ = outputCh.send(outputChunk(2, isTty, e.message().bytes()));
             stdinCh.close();
-            return 127;
+            return ChildEnd { code: 127, said: String.create() };
         }
     };
 
+    var readers = Vector<Thread<String>>.create();
     var workers = Vector<Thread<void>>.create();
     match (child.takeOutput()) {
         Some(outPipe) => {
             let tx = outputCh.clone();
             let log = String.from(logPath)!;
             match (Thread.spawn(move () => pipeReaderWorker(outPipe, 1, isTty, tx, log))) {
-                Ok(t) => { workers.push(t)!; }
+                Ok(t) => { readers.push(t)!; }
                 Err(_) => {}
             }
         }
@@ -694,7 +739,7 @@ fn superviseChild(
             let tx = outputCh.clone();
             let log = String.from(logPath)!;
             match (Thread.spawn(move () => pipeReaderWorker(errPipe, 2, isTty, tx, log))) {
-                Ok(t) => { workers.push(t)!; }
+                Ok(t) => { readers.push(t)!; }
                 Err(_) => {}
             }
         }
@@ -726,7 +771,12 @@ fn superviseChild(
         let t = workers.pop()!;
         t.join();
     }
-    return exitCode;
+    var said = String.create();
+    while (readers.length > 0) {
+        let t = readers.pop()!;
+        said.append(t.join().view())!;
+    }
+    return ChildEnd { code: exitCode, said: said };
 }
 
 /// Write a child's output to its client until the child ends. The output of a client that has gone is still taken:
@@ -820,6 +870,7 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
 
     let supOut = outputCh.clone();
     let supIn = stdinCh.clone();
+    let notes = await Async.blocking(() => execNotes(ActiveBackend.configured(), rec));
     let recId = rec.id;
     let containerId = rec.containerId;
     let cmd = rec.cmd;
@@ -831,6 +882,7 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
         async (set) => {
             let supCid = String.from(containerId.view())!;
             let supExec = String.from(recId.view())!;
+            let supNotes = String.from(notes.view())!;
             var supCmd = Vector<String>.create();
             for (c in cmd.view()) {
                 supCmd.push(String.from(c.view())!)!;
@@ -849,12 +901,18 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
                             isInteractive,
                             supCmd,
                             false,
-                            "",
+                            supNotes.view(),
                             supExec.view(),
                         );
                         // As in runAttached, a TTY's input stays open while the command runs.
-                        let code = superviseChild(spawned, isTty, isInteractive || isTty, "", borrow cOut, cIn);
+                        let end = superviseChild(spawned, isTty, isInteractive || isTty, "", borrow cOut, cIn);
                         closeTerminal(supExec.view());
+                        // The runtime itself has told the client why.
+                        let code = match (startFailure(supNotes.view(), borrow end)) {
+                            Some(why) => startFailureCode(why.view()),
+                            null => end.code,
+                        };
+                        removeNotes(supNotes.view());
                         finishExecRun(supExec.view(), code);
                         cOut.close();
                     });

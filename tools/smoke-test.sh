@@ -115,6 +115,8 @@ echo "STDIN_SMOKE_OK" | docker -H "unix://$SOCK" exec -i "$C_NEW" cat | grep -q 
 docker -H "unix://$SOCK" exec "$C_NEW" /bin/sh -c "echo STDERR_SMOKE_OK >&2" 2>&1 | grep -q "STDERR_SMOKE_OK" || fail "docker exec stderr"
 EXEC_RC=0; docker -H "unix://$SOCK" exec "$C_NEW" /bin/sh -c "exit 7" >/dev/null 2>&1 || EXEC_RC=$?
 [ "$EXEC_RC" = 7 ] || fail "docker exec exit code: got $EXEC_RC, want 7"
+EXEC_RC=0; docker -H "unix://$SOCK" exec "$C_NEW" /no/such/command >/dev/null 2>&1 || EXEC_RC=$?
+[ "$EXEC_RC" = 127 ] || fail "docker exec of a missing command: got $EXEC_RC, want 127"
 SECONDS=0
 docker -H "unix://$SOCK" exec -d "$C_NEW" /bin/sh -c "echo DETACHED >/tmp/detached; exec sleep 20" || fail "docker exec -d"
 [ "$SECONDS" -lt 10 ] || fail "docker exec -d waited for its command"
