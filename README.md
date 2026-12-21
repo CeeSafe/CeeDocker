@@ -230,6 +230,8 @@ Supported keys:
 - `services.<name>.environment` (map or list) and `env_file` (string or list)
 - `services.<name>.labels` (map or list)
 - `services.<name>.extra_hosts` (list of `host:ip`; written to `/etc/hosts` on `linux-native`)
+- `services.<name>.secrets` / top-level `secrets:` (`file:` or `environment:`; staged read-only with `0700`/`0600` permissions and mounted at `/run/secrets/<name>`, cleaned up on `compose down`)
+- `services.<name>.configs` / top-level `configs:` (`file:` or `environment:`; staged read-only at `/run/configs/<name>` on macOS VirtioFS or exact `target:` file bind on `linux-native`, cleaned up on `compose down`)
 - `services.<name>.networks` (attaches service to the listed network, otherwise `<project>_default`)
 - `services.<name>.profiles` (services with profiles start only when matching `--profile NAME`)
 - `services.<name>.healthcheck.test` (polled via exec before proceeding to dependent services)
@@ -388,7 +390,7 @@ It verifies:
 - **Rename on running containers:** `docker rename` requires stopping the container first (Apple `container 0.5.0` does not expose native rename).
 - **Created timestamps:** persisted locally in `~/.ceedocker/created.tsv` because Apple `container 0.5.0` JSON does not include a creation timestamp; pre-existing containers created outside CeeDocker report `0`.
 - **Events stream & Apple `stats`:** `GET /events` returns a filtered snapshot of running containers rather than a long-lived event stream. `GET /containers/{id}/stats` returns live cgroup v2 metrics on `linux-native`, and minimal zeroed metrics on macOS until Apple `container` exposes per-VM live stats.
-- **Compose subset:** covers common single-host workflows including `build`, `exec`, `depends_on`, `healthcheck.test`, `extra_hosts`, and `--profile`; `configs`/`secrets` and automatic `restart:` policy respawning are not yet implemented.
+- **Compose subset:** covers common single-host workflows including `build`, `exec`, `depends_on`, `healthcheck.test`, `extra_hosts`, `secrets`, `configs`, and `--profile`; automatic `restart:` policy respawning is not yet implemented.
 - **Windows native build:** `ceesafec check` passes on `win-x64`, while `ceesafec build` is currently blocked by an upstream `ceesafec 0.95.115` `rt.h` MSVC alignment bug (`ceesafe_u32x4` missing `__declspec(align(16))`). Running inside **WSL2** on Windows 11 works end-to-end.
 - **CeeVM backend:** supports VM lifecycle (`start`, `stop`, `kill`, `pause`, `resume`, `suspend`, `compact`, `resize`, `clone`, `snapshot`, `snapshots`, `revert`, `snapshot-delete`, `rm`), full `inspect` metadata, `logs` (reading `.ceevm/serial.log` with `engine.log` fallback), SSH `exec` over forwarded guest port `22` (`CEEDOCKER_CEEVM_SSH_USER`), and `virtiofs` shared-folder volumes (`~/.ceedocker/ceevm/volumes/` + active VM shares). OCI registry pulls and custom networks remain `Unsupported` (CeeVM uses VM disk images and built-in `ceevm-nat`/`ceevm-shared`).
 - **Local `k8s` & `share`:** `share --via lan` uses a built-in CeeSafe TCP relay; public tunneling delegates to `cloudflared`, `ssh`, or `bore`. `k8s` supports `kind`, `k3s`, `minikube`, and container-backed `docker.io/rancher/k3s:latest` (extracting `~/.ceedocker/k8s/kubeconfig.yaml`). Note: `rancher/k3s` container startup requires a privileged/cgroup-capable container runtime (not yet live-pulled in this session).

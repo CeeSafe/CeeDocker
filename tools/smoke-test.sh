@@ -148,8 +148,10 @@ docker -H "unix://$SOCK" stop "$C_NEW" >/dev/null
 docker -H "unix://$SOCK" rm -f "$C_NEW" >/dev/null
 pass "Docker Engine API socket (filters, platform, rename, logs, exec -i, stderr, top, stats, events, cp, POST /build, image tag/get/load)"
 
-echo "==> 4. Built-in compose (depends_on, env_file, mem_limit, bind mount, restart)"
+echo "==> 4. Built-in compose (depends_on, env_file, mem_limit, bind mount, secrets, configs, restart)"
 echo "MOUNT_SMOKE_OK" > "$TMP/comp/data/m.txt"
+printf "SECRET_SMOKE_OK" > "$TMP/comp/db_pass.txt"
+printf "CONFIG_SMOKE_OK" > "$TMP/comp/app.conf"
 cat > "$TMP/comp/app.env" <<'ENV'
 SMOKE_ENV=from-env-file
 ENV
@@ -163,16 +165,28 @@ services:
     mem_limit: 2g
     volumes:
       - ./data:/mntdata
-    command: "/bin/sh -c 'echo $SMOKE_ENV; cat /mntdata/m.txt; sleep 30'"
+    secrets:
+      - db_pass
+    configs:
+      - app_cfg
+    command: "/bin/sh -c 'echo $SMOKE_ENV; cat /mntdata/m.txt; cat /run/secrets/db_pass; echo; cat /run/configs/app_cfg; echo; sleep 30'"
   db:
     image: docker.io/library/ubuntu:latest
     command: "/bin/sh -c 'echo DB_OK; sleep 30'"
+secrets:
+  db_pass:
+    file: ./db_pass.txt
+configs:
+  app_cfg:
+    file: ./app.conf
 YAML
 "$BIN" compose -f "$TMP/comp/compose.yml" up -d >/dev/null
 sleep 1
 CLOGS=$("$BIN" compose -f "$TMP/comp/compose.yml" logs)
 echo "$CLOGS" | grep -q "from-env-file" || fail "compose env_file"
 echo "$CLOGS" | grep -q "MOUNT_SMOKE_OK" || fail "compose relative bind mount"
+echo "$CLOGS" | grep -q "SECRET_SMOKE_OK" || fail "compose secret mount"
+echo "$CLOGS" | grep -q "CONFIG_SMOKE_OK" || fail "compose config mount"
 echo "$CLOGS" | grep -q "DB_OK" || fail "compose depends_on db"
 "$BIN" compose -f "$TMP/comp/compose.yml" restart >/dev/null
 "$BIN" compose -f "$TMP/comp/compose.yml" down >/dev/null
