@@ -1070,7 +1070,7 @@ public fn routeDockerApiBytes(
     }
     if (cleanPath.startsWith("/exec/") && cleanPath.endsWith("/start") && method == "POST") {
         let execId = cleanPath[6..cleanPath.length - 6];
-        let rec = loadExecRecord(execId) ?? {
+        let rec = findExec(execId) ?? {
             return HttpResponse.notFound("Exec instance not found");
         };
         let inputOpt: Slice<u8>? = if (stdinBytes.length > 0) Some(stdinBytes) else null;
@@ -1131,7 +1131,12 @@ fn awaitAttachedStart(backend: borrow ActiveBackend, id: StringView) -> HttpResp
             }
             Err(_) => {}
         }
-        Thread.sleep(20);
+        // Apple's runtime takes over half a second, and a look starts a process. The run's end cuts the pause short.
+        let pause: u64 = if (backend.isLinuxNative()) 20 else 100;
+        match (attachedEndSignal(id)) {
+            Some(ended) => { let _ = ended.recvTimeout(pause); }
+            null => { Thread.sleep(pause); }
+        }
     }
     return HttpResponse.error(
         BackendError.of(BackendErrorKind.CommandFailed, "the container did not start within 60 seconds"),
@@ -1288,7 +1293,10 @@ public fn routeDockerApi(
                 return awaitAttachedStart(backend, id.view());
             }
             return match (backend.startContainer(id.view())) {
-                Ok(_) => HttpResponse.empty(204, "No Content"),
+                Ok(_) => {
+                    noteContainerStart(id.view());
+                    HttpResponse.empty(204, "No Content")
+                }
                 Err(e) => HttpResponse.error(e),
             };
         }
@@ -1304,7 +1312,10 @@ public fn routeDockerApi(
             let _ = backend.stopContainer(id.view());
             forgetAttachedRuns(id.view());
             return match (backend.startContainer(id.view())) {
-                Ok(_) => HttpResponse.empty(204, "No Content"),
+                Ok(_) => {
+                    noteContainerStart(id.view());
+                    HttpResponse.empty(204, "No Content")
+                }
                 Err(e) => HttpResponse.error(e),
             };
         }
@@ -1318,15 +1329,22 @@ public fn routeDockerApi(
         }
         if (sub == "/logs" && method == "GET") {
             let tail = parseU32(queryParam(query, "tail").view());
-            let info = match (backend.inspectContainer(id.view())) {
+            // Each of the two starts a process, so they run at once.
+            var isTty: Result<bool, BackendError> = Ok(false);
+            var fetched: Result<String, BackendError> = Ok(String.create());
+            Thread.both(
+                () => { isTty = backend.inspectContainer(id.view()).map((info) => info.tty); },
+                () => { fetched = backend.containerLogs(id.view(), tail); },
+            );
+            let rawStream = match (isTty) {
                 Ok(v) => v,
                 Err(e) => { return HttpResponse.error(e); }
             };
-            let logs = match (backend.containerLogs(id.view(), tail)) {
+            let logs = match (fetched) {
                 Ok(v) => v,
                 Err(e) => { return HttpResponse.error(e); }
             };
-            if (info.tty) {
+            if (rawStream) {
                 return HttpResponse.text(200, "OK", logs.view());
             }
             let framed = dockerMultiplexFrame(1, logs.view().bytes());
@@ -1383,7 +1401,7 @@ public fn routeDockerApi(
             }
             let tty = jsonBool(parsed, "Tty");
             let interactive = jsonBool(parsed, "AttachStdin");
-            let execId = saveExecRecord(id.view(), tty, interactive, cmd);
+            let execId = createExec(id.view(), tty, interactive, cmd);
             var b = String.create();
             b.append("{")!;
             appendJsonKvString(mut b, "Id", execId.view(), false);
@@ -1554,7 +1572,7 @@ public fn routeDockerApi(
             }
             null => {}
         }
-        let rec = loadExecRecord(execId) ?? {
+        let rec = findExec(execId) ?? {
             return HttpResponse.notFound("Exec instance not found");
         };
         if (sub == "/json" && method == "GET") {
@@ -1571,7 +1589,7 @@ public fn routeDockerApi(
                     appendJsonKvBool(mut b, "Running", true, true);
                     b.append(",\"ExitCode\":null")!;
                 }
-                ExecState.Unknown => {
+                _ => {
                     appendJsonKvBool(mut b, "Running", false, true);
                     b.append(",\"ExitCode\":null")!;
                 }

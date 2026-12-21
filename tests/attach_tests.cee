@@ -61,3 +61,12 @@ fn signalsCloseWhenTheirMomentComes() -> Result<void, TestFailure> {
     Check.isTrue(lost.isClosed(), "forgetting a run closes its signals")?;
     return Check.isTrue(attachedEndSignal("s").isNull(), "a forgotten run has no signal");
 }
+
+@test
+fn startsAreCounted() -> Result<void, TestFailure> {
+    Check.equalU64(0, containerStarts("n"))?;
+    noteContainerStart("n");
+    noteContainerStart("n");
+    Check.equalU64(2, containerStarts("n"))?;
+    return Check.equalU64(0, containerStarts("other"));
+}
