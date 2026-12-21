@@ -20,6 +20,10 @@ struct AttachedRun {
     id: String;
     phase: RunPhase;
     exitCode: i64;
+    /// Closed when the start is requested, and when the run is forgotten.
+    started: Channel<bool>;
+    /// Closed when the run ends, and when it is forgotten.
+    ended: Channel<bool>;
 }
 
 /// Finished runs are kept, so that a wait which comes late still learns the exit code, up to this many entries.
@@ -34,12 +38,19 @@ fn isExited(run: borrow AttachedRun) -> bool => match (run.phase) {
     _ => false,
 };
 
+/// Take run `index` out of `runs`, and wake whoever waits for it.
+fn removeRun(runs: borrow mut Vector<AttachedRun>, index: usize) {
+    runs[index].started.close();
+    runs[index].ended.close();
+    let _ = runs.remove(index);
+}
+
 /// Take every run of container `id` out of `runs`.
 fn removeRunsOf(runs: borrow mut Vector<AttachedRun>, id: StringView) {
     var i: usize = 0;
     while (i < runs.length) {
         if (runs[i].id.view() == id) {
-            let _ = runs.remove(i);
+            removeRun(mut runs, i);
         } else {
             i += 1;
         }
@@ -55,12 +66,19 @@ public fn registerAttachedRun(id: StringView) -> u64 {
     if (runs.length >= ATTACHED_RUNS_KEPT) {
         for (i in 0..runs.length) {
             if (isExited(borrow runs[i])) {
-                let _ = runs.remove(i);
+                removeRun(mut runs, i);
                 break;
             }
         }
     }
-    runs.push(AttachedRun { token: token, id: String.from(id)!, phase: RunPhase.Attached, exitCode: 0 })!;
+    runs.push(AttachedRun {
+        token: token,
+        id: String.from(id)!,
+        phase: RunPhase.Attached,
+        exitCode: 0,
+        started: Channel<bool>.create(1)!,
+        ended: Channel<bool>.create(1)!,
+    })!;
     return token;
 }
 
@@ -74,11 +92,12 @@ public fn requestAttachedStart(id: StringView) -> bool {
             match (runs[i].phase) {
                 RunPhase.Attached => {
                     runs[i].phase = RunPhase.StartRequested;
+                    runs[i].started.close();
                     return true;
                 }
                 RunPhase.StartRequested => { return false; }
                 RunPhase.Exited => {
-                    let _ = runs.remove(i);
+                    removeRun(mut runs, i);
                     return false;
                 }
             }
@@ -102,6 +121,30 @@ public fn attachedStartRequested(token: u64) -> bool {
     return false;
 }
 
+/// A channel that closes when the run `token` names is asked to start or is forgotten; null when it already is.
+public fn attachedStartSignal(token: u64) -> Channel<bool>? {
+    var guard = ATTACHED_RUNS.lock();
+    let runs = guard.data();
+    for (i in 0..runs.length) {
+        if (runs[i].token == token) {
+            return Some(runs[i].started.clone());
+        }
+    }
+    return null;
+}
+
+/// A channel that closes when container `id`'s attached run ends or is forgotten; null when it has none.
+public fn attachedEndSignal(id: StringView) -> Channel<bool>? {
+    var guard = ATTACHED_RUNS.lock();
+    let runs = guard.data();
+    for (i in 0..runs.length) {
+        if (runs[i].id.view() == id) {
+            return Some(runs[i].ended.clone());
+        }
+    }
+    return null;
+}
+
 /// Record the exit code the run `token` names ended with.
 public fn finishAttachedRun(token: u64, exitCode: i64) {
     var guard = ATTACHED_RUNS.lock();
@@ -110,6 +153,7 @@ public fn finishAttachedRun(token: u64, exitCode: i64) {
         if (runs[i].token == token) {
             runs[i].phase = RunPhase.Exited;
             runs[i].exitCode = exitCode;
+            runs[i].ended.close();
             return;
         }
     }
@@ -121,7 +165,7 @@ public fn dropAttachedRun(token: u64) {
     let runs = guard.data();
     for (i in 0..runs.length) {
         if (runs[i].token == token) {
-            let _ = runs.remove(i);
+            removeRun(mut runs, i);
             return;
         }
     }

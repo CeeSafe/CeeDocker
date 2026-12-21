@@ -108,3 +108,19 @@ fn writersAtTheSameTimeLoseNothing() -> Result<void, TestFailure> {
     }
     return Ok();
 }
+
+@test
+fn fingerprintFollowsContainers() -> Result<void, TestFailure> {
+    let root = freshRoot("fingerprint");
+    var store = MetaStore.open(root.view())!;
+    let empty = store.createdFingerprint()!;
+    Check.isTrue(empty.length > 0, "an empty store has a fingerprint")?;
+    store.setCreated("a", 100)!;
+    let one = store.createdFingerprint()!;
+    Check.isFalse(one.view() == empty.view(), "a new container goes unseen")?;
+    Check.equalText(one.view(), store.createdFingerprint()!.view())?;
+    // Made again within the same second.
+    store.setCreated("b", 100)!;
+    store.removeCreated("a")!;
+    return Check.isFalse(store.createdFingerprint()!.view() == one.view(), "a replaced container goes unseen");
+}

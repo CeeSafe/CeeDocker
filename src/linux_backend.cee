@@ -244,47 +244,64 @@ fn currentHostId(flag: StringView) -> u32 {
     };
 }
 
+/// The OCI runtime found on the PATH, once there is one; "" before.
+static FOUND_RUNTIME: Mutex<String> = Mutex<String>.constant(String.empty());
+
+/// Whether this process is not root, once it is known.
+static ROOTLESS: Mutex<bool?> = Mutex<bool?>.constant(null);
+
+/// `crun`, else `runc`, from the PATH. A miss is not remembered: one may be installed while the daemon runs.
+fn foundRuntime() -> String {
+    var guard = FOUND_RUNTIME.lock();
+    let known = guard.data();
+    if (known.length > 0 && fileExists(known.view())) {
+        return String.from(known.view())!;
+    }
+    let found = findOnPath("crun") ?? findOnPath("runc") ?? { return String.from("crun")!; };
+    *known = String.from(found.view())!;
+    return found;
+}
+
+fn isRootlessProcess() -> bool {
+    var guard = ROOTLESS.lock();
+    let known = guard.data();
+    if (*known is Some(answer)) {
+        return answer;
+    }
+    let answer = currentHostId("-u") != 0;
+    *known = Some(answer);
+    return answer;
+}
+
 public struct LinuxNativeBackend {
     public runtimePath: String;
     public runtimeName: String;
     public rootless: bool;
     public paths: LinuxNativePaths;
 
+    /// The backend on the runtime `CEEDOCKER_OCI_RUNTIME` names, else `crun` or `runc` from the PATH.
     public fn default() -> LinuxNativeBackend {
-        let envBin = Environment.variable("CEEDOCKER_OCI_RUNTIME");
-        var bin = String.create();
-        var rname = String.create();
-        if (envBin.isSome()) {
-            bin = String.from(envBin ?? "")!;
-            rname = String.from(baseNameOf(bin.view()))!;
-        } else {
-            match (findOnPath("crun")) {
-                Some(p) => {
-                    bin = p;
-                    rname = String.from("crun")!;
-                }
-                null => {
-                    match (findOnPath("runc")) {
-                        Some(p) => {
-                            bin = p;
-                            rname = String.from("runc")!;
-                        }
-                        null => {
-                            bin = String.from("crun")!;
-                            rname = String.from("crun")!;
-                        }
-                    }
-                }
-            }
+        var bin = String.from(Environment.variable("CEEDOCKER_OCI_RUNTIME") ?? "")!;
+        if (bin.length == 0) {
+            bin = foundRuntime();
         }
-        let isRootless = currentHostId("-u") != 0;
+        let rname = String.from(baseNameOf(bin.view()))!;
         return LinuxNativeBackend {
             runtimePath: bin,
             runtimeName: rname,
-            rootless: isRootless,
+            rootless: isRootlessProcess(),
             paths: LinuxNativePaths.default(),
         };
     }
+
+    /// A stand-in for hosts whose backend is another one. It looks nothing up, which would start processes.
+    public fn unprobed() -> LinuxNativeBackend =>
+        LinuxNativeBackend {
+            runtimePath: String.from("crun")!,
+            runtimeName: String.from("crun")!,
+            rootless: false,
+            paths: LinuxNativePaths.default(),
+        };
 
     public fn execRuntime(borrow this, args: borrow Vector<StringView>) -> Result<ProcessOutput, BackendError> {
         return match (Process.capture(this.runtimePath.view(), args, null)) {
