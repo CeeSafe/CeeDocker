@@ -7,14 +7,19 @@ Concrete compiler, runtime, stdlib, and tooling observations recorded while buil
 - **Windows 11 — WSL2 `x86_64`** (Build `26200.9974`, `Ubuntu 26.04.1 LTS`, `6.6.87.2-microsoft-standard-WSL2`, `crun 1.21` / `runc 1.4.0`)
 - **Windows 11 — Native `AMD64`** (Build `26200.9974`, MSVC `cl`)
 
-All entries below were hit directly during this port.
+All entries below were hit directly during this port. On 2026-12-21 they were checked against `ceesafec 0.95.115`'s
+source and with small test programs, and corrected where the check disagreed. Not rechecked: the Linux and WSL2 results,
+`N0364` (§2.1), `N0241` and where a `TaskSet` child's locals are declared (§4), and the binary sizes and notary times (§5).
 
 ---
 
 ## 1. Compiler Bugs
 
-### 1.1 MSVC `rt.h`: `ceesafe_u32x4` / `ceesafe_u64x2` missing 16-byte alignment (Blocker on native Windows)
+### 1.1 MSVC `rt.h`: `ceesafe_u32x4` / `ceesafe_u64x2` missing 16-byte alignment (fixed in 0.95.116)
 
+- **Status:** fixed in `ceesafec 0.95.116` (CeeSafe PR #37). CeeDocker `059fd6e` builds natively on Windows 11 `AMD64` with
+  a pre-release compiler that has the fix, and `ceedocker.exe --help` runs; the UI, the daemon and the backends are untested there. CeeDocker still pins
+  `=0.95.115`, which has the bug.
 - **Observed on:** `ceesafec 0.95.115`, Windows 11 `AMD64`, MSVC `cl`.
 - **Frontend status:** `ceesafec check` passes with **zero errors** across `CeeDocker`, `CeeSafeLibs/json`, `ceetls`, and `CeeUI`.
 - **Backend failure:** `ceesafec build` fails while compiling the generated C:
@@ -23,7 +28,7 @@ All entries below were hit directly during this port.
   ceesafec: the C compiler 'cl' failed (exit code 2)
   ```
 - **Trigger:** `ceetls/src/crypto/chacha20.cee` uses `[U32x4; 16]`.
-- **Root cause:** In generated `rt.h` (non-GCC/Clang `#else` branch, lines ~742–743):
+- **Root cause:** In generated `rt.h` (non-GCC/Clang `#else` branch, lines 753–754):
   ```c
   typedef struct { uint32_t l[4]; } ceesafe_u32x4;
   typedef struct { uint64_t l[2]; } ceesafe_u64x2;
@@ -32,7 +37,7 @@ All entries below were hit directly during this port.
   ```c
   _Static_assert(_Alignof(ceeA16_U32x4) == 16, "ceesafec layout: alignof([U32x4; 16])");
   ```
-- **Suggested upstream fix:** Add `__declspec(align(16))` under `#elif defined(_MSC_VER)` for `ceesafe_u32x4` and `ceesafe_u64x2`.
+- **Fix:** `_Alignas(16)` on the lanes of both structs, as ADR 0333 §2.3 specifies.
 
 ---
 
@@ -45,9 +50,10 @@ All entries below were hit directly during this port.
 - **Workaround:** Use `COPYFILE_DISABLE=1 tar ...` and/or `find ... -name '._*' -delete` after extraction.
 - **Suggested improvement:** Ignore `._*` dot-underscore metadata files in `ceesafec`'s source directory discovery.
 
-### 2.2 No way to keep generated C on failure without extra flags (minor)
+### 2.2 The generated C is deleted when the C compiler fails (minor)
 
 - **Observed on:** Windows 11 MSVC failure — `ceesafec` deleted its temp directory (`AppData\Local\Temp\ceesafe-*\main.c`) after `cl` exited non-zero, so we had to locate the corresponding `rt.h` line in a sibling benchmark's emitted output.
+- **Workaround:** `ceesafec build --emit c -o <dir>` writes the same C, with `rt.h` and the runtime, without calling the C compiler.
 
 ---
 
@@ -57,11 +63,16 @@ All entries below were hit directly during this port.
 |---|---|
 | **No recursive directory creation (`mkdir -p`)** | `Directory.createWith` only creates a single directory level; failed when `HOME` was fresh (`~/.ceedocker/linux/images/...`). Implemented a prefix-walking `ensureDir` in `src/paths.cee`. |
 | **No blocking `UnixStream`** | Only `AsyncUnixStream` is available. Synchronous Unix socket checks (`pingSocket` in `src/daemon.cee`) and `slirp4netns` `add_hostfwd` (`sendSlirpCommand` in `src/linux_net.cee`) have to spin up `Async.run(...)`. |
-| **No `Process` env-override parameter** | `Process.capture` / `Process.runWith` cannot pass custom environment variables directly. CNI plugin calls in `src/linux_net.cee` invoke `env CNI_COMMAND=... <plugin>`. |
 | **No file-handle stdio redirection in `ChildOptions`** | To capture detached `crun`/`runc` stdout/stderr straight into a regular file (`stdio.log`) without pipe EOF hangs, `src/linux_backend.cee` launches via `sh -c 'exec "$1" create ... </dev/null >>"$4" 2>&1'`. |
-| **No `Process` identity / filesystem utilities** | Had to shell out for `id -u`/`id -g`, `which`, `cp -a`, `rm -rf`, `du -sb`/`du -sk`, `kill`, `mount`/`umount`, `tar`. |
-| **No `StringView` `lastIndexOf` used/obvious** | Used byte loops where scanning from the end or splitting paths was needed. |
+| **No `Process` identity / filesystem utilities** | No API for the current user's ID, a `PATH` lookup, or a signal to a process that is not one's own child (`ChildProcess` has `terminate` and `kill`). Had to shell out for `id -u`/`id -g`, `which`, `cp -a`, `rm -rf`, `du -sb`/`du -sk`, `kill`, `mount`/`umount`, `tar`. |
 | **No recursive directory copy/delete/size** | Implemented small `copyDirContents`, `cleanupDir`, and `dirSizeBytes` helpers wrapping host tools. |
+
+**Not gaps** (listed here before, but the library has them):
+
+- **A child's environment:** `ChildOptions.setEnvironment(name, value)`, `removeEnvironment` and `clearEnvironment`, with
+  `Process.runWith`, `Process.captureWith` (which also takes standard input) or `Process.spawn`. The CNI plugin calls in
+  `src/linux_net.cee` can use `captureWith` in place of `env CNI_COMMAND=... <plugin>`.
+- **`StringView.lastIndexOf(needle)`** returns `usize?`.
 
 ---
 
@@ -69,11 +80,11 @@ All entries below were hit directly during this port.
 
 | Behavior | Error / Detail | Workaround |
 |---|---|---|
-| **Methods inside `enum { ... }`** | `N0100`: `expected '}', found 'public'` when placing `public fn` after variants inside `enum ActiveBackend { ... }`. | Used `struct ActiveBackend { isLinux: bool; apple: ...; linux: ...; }` in `src/backends.cee`. |
+| **Methods inside `enum { ... }`** | `N0100`: `expected '}', found 'public'` when placing `public fn` after variants inside `enum ActiveBackend { ... }`. | An enum's methods come from an interface: `impl Backend for ActiveBackend { ... }`. `src/backends.cee` uses `struct ActiveBackend { isLinux: bool; apple: ...; linux: ...; }`. |
 | **Tuple indexing (`.0`, `.1`)** | `N0100`: `expected identifier, found integer literal`. | Destructure with `let (a, b) = fn();`. |
-| **`mut` in pattern bindings** | `N0100`: `expected identifier, found 'mut', which is a reserved word`. | Bind immutable first: `Ok(opened) => { var f = opened; ... }`. |
-| **No local shadowing** | `N0203`: `'netName' is already declared in this function; locals cannot be shadowed`. | Use distinct variable names. |
-| **`Interpolation` has no `.view()`** | `N0200`: `'Interpolation' has no method named 'view'; it has 'of', 'into' and 'show'`. | Use `String.create(); s.add()...done()!` when building reusable strings. |
+| **`mut` in pattern bindings** | `N0100`: `expected identifier, found 'mut', which is a reserved word`. | Write `var`: `Ok(var opened) => { ... }`. |
+| **No local shadowing** | `N0203`: `'netName' is already declared in this function; locals cannot be shadowed`. | Use distinct names. Blocks beside each other may use the same name; a nested one may not. |
+| **`Interpolation` has no `.view()`** | `N0200`: `'Interpolation' has no method named 'view'; it has 'of', 'into' and 'show'`. | `String.format($"n={x}")!` gives a `String`; `s.add()...done()!` appends to one. |
 | **`$"..."` holes only take bare names/fields** | Complex expressions like `e.message()` or `s.trim()` cannot sit directly inside `{...}`. | Bind to a local first. |
 | **`Optional<T>.isNull()` (not `.isNone()`)** | `N0234` (helpfully lists all available methods). | Use `.isNull()` / `.isSome()`. |
 | **`match` statement arms require `{ ... }`** | `N0100`: `expected '{'` for bare expression arm in statement position. | Wrap arm body in `{ ... }` or use `return match (...) { ... };`. |
