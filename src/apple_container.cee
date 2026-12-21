@@ -328,7 +328,7 @@ public struct AppleContainerBackend {
         if (spec.detach && subcmd == "run") {
             args.push(String.from("--detach")!)!;
         }
-        if (spec.removeAfter && subcmd == "run") {
+        if (spec.removeAfter) {
             args.push(String.from("--rm")!)!;
         }
         if (spec.interactive) {

@@ -48,6 +48,7 @@ flowchart TD
 | `src/linux_backend.cee` | Linux native daemonless backend wrapping `crun` (preferred) or `runc` with OverlayFS layering, `stdio.log` capture, cgroup v2 `stats`, `stop` timeout, `pruneImages`, and `tag`/`push`/`save`/`load` |
 | `src/docker_api.cee` | Docker Engine API v1.45 router (filters, multiplexed logs, `101 UPGRADED` exec, `top`, `stats`, `wait`, `events`, `cp`, `rename`, `POST /build`, image `tag`/`push`/`get`/`load`/`prune`) |
 | `src/daemon.cee` | Concurrent `AsyncUnixListener` daemon (`Async.tasks`) with binary HTTP/chunked decoding and live bidirectional streaming `exec` relay |
+| `src/attach.cee` | Registry tying together the attach, wait and start requests of a foreground `docker run` |
 | `src/compose.cee` | Zero-dependency Compose YAML subset parser & runner (`up`, `build`, `exec`, `stop`, `restart`, `down`, `ps`, `logs`, `--profile`) |
 | `src/proxy.cee` | Dynamic `Host`-routed `*.ceedocker.local` HTTP (`:8080`) and native `ceetls_tls` HTTPS (`:8443`) proxies, lifecycle management, and local Root CA / wildcard cert generator |
 | `src/meta.cee` | Local persistence in `~/.ceedocker/meta.db` (the CeeSafe `sqlite` engine) for container creation timestamps, explicitly stopped containers, and Docker exec specs |
@@ -324,7 +325,7 @@ Auto-defaults on Linux when `CEEDOCKER_BACKEND` is unset (override with `CEEDOCK
 
 | Endpoint / Feature | Status | Notes |
 |---|---|---|
-| `GET/HEAD /_ping`, `GET /version`, `GET /info` | Supported | Negotiates API `1.45` |
+| `GET/HEAD /_ping`, `GET /version`, `GET /info` | Supported | Negotiates API `1.45`; `_ping` answers for the daemon itself and does not check that the engine runs |
 | `GET /containers/json` | Supported | Supports `?all=1` and `?filters=` (both array & v1.45+ object formats: `id`, `name`, `status`, `label`), persisted `Created` timestamps |
 | `GET /containers/{id}/json` | Supported | Full inspect view |
 | `POST /containers/create` | Supported | Honors `?name=`, `?platform=`, `Image`, `Cmd`, `Entrypoint`, `Env`, `WorkingDir`, `Labels`, `Tty`, `OpenStdin`, `HostConfig.{Binds,PortBindings,AutoRemove,Memory,NanoCpus,NetworkMode,RestartPolicy}` |
@@ -332,8 +333,8 @@ Auto-defaults on Linux when `CEEDOCKER_BACKEND` is unset (override with `CEEDOCK
 | `POST /containers/{id}/rename` | Supported | Recreates stopped containers preserving exact `initExecutable`/`initArgs`, mounts, ports, env, labels, platform, resources, and `Created` timestamp |
 | `GET /containers/{id}/logs` | Supported | Raw bytes for TTY containers; 8-byte multiplexed frames for non-TTY |
 | `POST /containers/{id}/exec`, `GET /exec/{id}/json`, `POST /exec/{id}/start`, `POST /exec/{id}/resize` | Supported | Sends `HTTP/1.1 101 UPGRADED` first; live bidirectional streaming relay via `Channel` + pipe threads (stdout + stderr multiplexed frames for non-TTY; `/usr/bin/script` PTY on macOS, `-t` on `linux-native`) |
-| `POST /containers/{id}/attach`, `POST /containers/{id}/resize` | Supported | `101 UPGRADED` log stream |
-| `GET /containers/{id}/top`, `GET /containers/{id}/stats`, `POST /containers/{id}/wait` | Supported | `top` runs `ps -ef` inside container; `stats` reads live cgroup v2 metrics on `linux-native` (minimal zeroed payload on macOS) |
+| `POST /containers/{id}/attach`, `POST /containers/{id}/resize` | Supported | On macOS, attaching before the start (`docker run`, `docker start -a`) streams stdin, stdout and stderr live, with a TTY for `-t`; attaching to a running container, and any attach on `linux-native`, returns a `101 UPGRADED` log snapshot. `resize` is accepted and ignored |
+| `GET /containers/{id}/top`, `GET /containers/{id}/stats`, `POST /containers/{id}/wait` | Supported | `top` runs `ps -ef` inside container; `stats` reads live cgroup v2 metrics on `linux-native` (minimal zeroed payload on macOS); `wait` on macOS returns the exit code of runs a client was attached to, and `0` for others, whose code Apple `container` does not report |
 | `HEAD\|GET\|PUT /containers/{id}/archive` | Supported | Full `docker cp` round-trip via `tar` inside container + base64 `X-Docker-Container-Path-Stat` header |
 | `POST /build` | Supported | Extracts binary tar context to a temp dir and invokes Apple `container build` (macOS) or pure-CeeSafe multi-stage Dockerfile builder (`linux-native`) |
 | `GET /events` | Supported | Snapshot by default; long-lived chunked streaming when `?stream=1`, `?follow=1`, `?since=`, or `?until=` is set (emits live `create`, `start`, `die`, `destroy` transitions with `?filters=` and `timeNano`) |
@@ -376,6 +377,8 @@ two and renames all three to `*.tsv.bak`.
 
 ## Testing
 
+`tools/bench-kiri.py` compares CeeDocker with [Kiri](https://github.com/libracoder/kiri) on the same Mac: container lifecycle, API latency, CPU, disk, network and memory. Kiri must be running.
+
 Run the unit tests (`tests/`):
 
 ```sh
@@ -400,6 +403,9 @@ It verifies:
 
 ## Known Limitations & Roadmap
 
+- **Foreground `docker run` on `linux-native`:** `attach` and `wait` are not live there yet: use `docker run -d` with `docker logs`, or `ceedocker run`.
+- **Published ports on macOS:** Apple `container 0.5.0` forwards nothing from a published port until the client has sent something, so servers that speak first (MySQL, SMTP) stay silent through `-p`. The container's own IP address works.
+- **Starting again at once on macOS:** Apple `container 0.5.0` can fail to start a container within a moment of its exit ("got: shuttingDown") and then deletes it.
 - **Rename on running containers:** `docker rename` / `ceedocker rename` requires stopping the container first on both `apple-container` and `linux-native` (recreates from the container spec while preserving the original `Created` timestamp).
 - **Created timestamps:** persisted locally in `~/.ceedocker/meta.db` because Apple `container 0.5.0` JSON does not include a creation timestamp; pre-existing containers created outside CeeDocker report `0`.
 - **Events & Apple `stats`:** `GET /events` polls backend state every 500ms in streaming mode (`?stream=1`/`?until=`). `GET /containers/{id}/stats` returns live cgroup v2 metrics on `linux-native`, and minimal zeroed metrics on macOS until Apple `container` exposes per-VM live stats.

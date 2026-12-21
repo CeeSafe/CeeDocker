@@ -305,16 +305,41 @@ fn pipeWriterWorker(input: ChildInput, rx: Channel<Vector<u8>>) {
     // Dropping w closes the child's stdin pipe (EOF).
 }
 
-fn superviseExec(
-    containerId: StringView,
-    isTty: bool,
+/// Start container `containerId` with its stdio on pipes, by Apple's `container start --attach`.
+fn spawnAttachedStart(containerId: StringView, isTty: bool, isInteractive: bool) -> Result<ChildProcess, IoError> {
+    let backend = ActiveBackend.configured();
+    var args = Vector<StringView>.create();
+    var opts = ChildOptions.inherit();
+    opts.input = ChildStream.Piped;
+    opts.output = ChildStream.Piped;
+    opts.error = ChildStream.Piped;
+    if (isTty) {
+        // A TTY container needs a terminal on our side, which script(1) makes. Standard error goes round it (by way
+        // of descriptor 3): on a terminal, `container` draws a progress spinner there.
+        args.push("-c")!;
+        args.push(
+            "exec /usr/bin/script -q /dev/null /bin/sh -c 'exec \"$0\" \"$@\" 2>&3' \"$0\" \"$@\" 3>&2",
+        )!;
+        args.push(backend.binaryPath())!;
+    }
+    args.push("start")!;
+    args.push("--attach")!;
+    if (isInteractive) {
+        args.push("--interactive")!;
+    }
+    args.push(containerId)!;
+    return Process.spawn(if (isTty) "/bin/sh" else backend.binaryPath(), args, opts);
+}
+
+/// Carry a child's stdio over the channels until it ends. Returns its exit code: 128 and the number for a signal.
+fn superviseChild(
+    spawned: Result<ChildProcess, IoError>,
     isInteractive: bool,
-    cmd: borrow Vector<String>,
     stdoutCh: Channel<Vector<u8>>,
     stderrCh: Channel<Vector<u8>>,
     stdinCh: Channel<Vector<u8>>,
-) {
-    var child = match (spawnExecProcess(containerId, isTty, isInteractive, cmd)) {
+) -> i64 {
+    var child = match (spawned) {
         Ok(p) => p,
         Err(e) => {
             var errChunk = Vector<u8>.create();
@@ -323,7 +348,7 @@ fn superviseExec(
             stdoutCh.close();
             stderrCh.close();
             stdinCh.close();
-            return;
+            return 127;
         }
     };
 
@@ -363,7 +388,11 @@ fn superviseExec(
         null => { stdinCh.close(); }
     }
 
-    let _ = child.wait();
+    let exitCode: i64 = match (child.wait()) {
+        Ok(ChildExit.Status(code)) => code as i64,
+        Ok(ChildExit.Signal(signal)) => 128 + signal as i64,
+        Err(_) => 1,
+    };
     while (workers.length > 0) {
         let t = workers.pop()!;
         t.join();
@@ -371,6 +400,7 @@ fn superviseExec(
     stdoutCh.close();
     stderrCh.close();
     stdinCh.close();
+    return exitCode;
 }
 
 async fn relayExecStream(
@@ -536,7 +566,8 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
             let _ = await set.spawn(
                 async move () => {
                     await Async.blocking(move () => {
-                        superviseExec(supCid.view(), isTty, isInteractive, supCmd, cOut, cErr, cIn);
+                        let spawned = spawnExecProcess(supCid.view(), isTty, isInteractive, supCmd);
+                        let _ = superviseChild(spawned, isInteractive, cOut, cErr, cIn);
                     });
                     return Ok();
                 },
@@ -552,6 +583,211 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
             return Ok();
         },
     );
+}
+
+/// The container a request `/containers/{id}<action>` is for; null for any other path.
+fn containerActionId(target: StringView, action: StringView) -> String? {
+    let parts = splitTargetQuery(target);
+    let cleanPath = stripApiVersion(parts.path.view());
+    if (!cleanPath.startsWith("/containers/") || !cleanPath.endsWith(action)) {
+        return null;
+    }
+    if (cleanPath.length <= 12 + action.length) {
+        return null;
+    }
+    return Some(urlDecode(cleanPath[12..cleanPath.length - action.length]));
+}
+
+/// How long an attached client's container may stay unstarted: `docker compose up` attaches to every service before
+/// it starts the first, and may wait for health checks in between.
+const ATTACH_START_POLLS: i32 = 60000;
+
+/// What attaching to a container finds.
+enum AttachTarget {
+    /// Not started yet: this connection is to start it. Whether it has a TTY.
+    Waiting(bool),
+    /// Running, unknown, or on another backend: the router answers.
+    Other,
+}
+
+fn attachTarget(id: StringView) -> AttachTarget {
+    let backend = ActiveBackend.configured();
+    if (backend.isLinuxNative()) {
+        return AttachTarget.Other;
+    }
+    return match (backend.inspectContainer(id)) {
+        Ok(info) => if (info.isRunning()) AttachTarget.Other else AttachTarget.Waiting(info.tty),
+        Err(_) => AttachTarget.Other,
+    };
+}
+
+/// Serve an attach to container `id`, which is not running: wait for its start request, then run it on this
+/// connection (see attach.cee).
+async fn handleAttachedRun(
+    stream: AsyncUnixStream,
+    target: StringView,
+    id: StringView,
+    isTty: bool,
+) -> Result<void, AsyncError> {
+    let parts = splitTargetQuery(target);
+    let stdinParam = queryParam(parts.query.view(), "stdin");
+    let isInteractive = stdinParam.view() == "1" || stdinParam.view() == "true";
+    let token = await Async.blocking(() => registerAttachedRun(id));
+
+    let ctype = if (isTty) "application/vnd.docker.raw-stream" else "application/vnd.docker.multiplexed-stream";
+    var hdr = String.create();
+    hdr.append("HTTP/1.1 101 UPGRADED\r\nContent-Type: ")!;
+    hdr.append(ctype)!;
+    hdr.append("\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nApi-Version: 1.45\r\n\r\n")!;
+    match (await stream.write(hdr.view().bytes())) {
+        Ok(_) => {}
+        Err(e) => {
+            await Async.blocking(() => dropAttachedRun(token));
+            return Err(e);
+        }
+    }
+
+    // The client's end of stdin says nothing here: `echo x | docker run -i` closes it before the start.
+    var polls = 0;
+    while (!await Async.blocking(() => attachedStartRequested(token))) {
+        if (polls >= ATTACH_START_POLLS) {
+            await Async.blocking(() => dropAttachedRun(token));
+            let _ = stream.shutdownWrite();
+            return Ok();
+        }
+        polls += 1;
+        let _ = await Timer.sleep(10);
+    }
+
+    let stdoutCh = Channel<Vector<u8>>.create(64)!;
+    let stderrCh = Channel<Vector<u8>>.create(64)!;
+    let stdinCh = Channel<Vector<u8>>.create(64)!;
+    return await Async.tasks(
+        2,
+        AsyncError.Io(IoError.OutOfMemory),
+        async (set) => {
+            let runId = String.from(id)!;
+            let cOut = stdoutCh.clone();
+            let cErr = stderrCh.clone();
+            let cIn = stdinCh.clone();
+            let _ = await set.spawn(
+                async move () => {
+                    await Async.blocking(move () => {
+                        let spawned = spawnAttachedStart(runId.view(), isTty, isInteractive);
+                        // script(1) types a ^D when its input ends, so a TTY's stays open while the container runs.
+                        let code = superviseChild(spawned, isInteractive || isTty, cOut, cErr, cIn);
+                        finishAttachedRun(token, code);
+                    });
+                    return Ok();
+                },
+            );
+            let _ = await relayExecStream(
+                stream,
+                isTty,
+                isInteractive,
+                stdoutCh.clone(),
+                stderrCh.clone(),
+                stdinCh.clone(),
+            );
+            // A client that left early must not stop the container: keep taking its output.
+            while (!stdoutCh.isClosed() || !stderrCh.isClosed()) {
+                while (stdoutCh.tryRecv().isSome()) {}
+                while (stderrCh.tryRecv().isSome()) {}
+                let _ = await Timer.sleep(10);
+            }
+            return Ok();
+        },
+    );
+}
+
+/// One look at whether a container has ended.
+enum WaitPoll {
+    /// It has, with this exit code: 0 when Apple's runtime does not say (only attached runs know theirs).
+    Ended(i64),
+    Running,
+    /// It is not running, and may not have been started yet.
+    Stopped,
+    Missing,
+    /// The backend answers wait itself, through the router.
+    Unsupported,
+}
+
+fn pollWait(id: StringView) -> WaitPoll {
+    let backend = ActiveBackend.configured();
+    if (backend.isLinuxNative()) {
+        return WaitPoll.Unsupported;
+    }
+    return match (attachedState(id)) {
+        AttachedState.Exited(code) => WaitPoll.Ended(code),
+        AttachedState.Active => WaitPoll.Running,
+        AttachedState.Unknown => match (backend.inspectContainer(id)) {
+            Ok(info) => if (info.isRunning()) WaitPoll.Running else WaitPoll.Stopped,
+            Err(_) => WaitPoll.Missing,
+        },
+    };
+}
+
+/// Serve `POST /containers/{id}/wait`. The headers go out at once, as dockerd's do: the docker CLI starts the
+/// container only after it has them. Returns false, having sent nothing, when the router should answer.
+async fn handleWait(stream: borrow AsyncUnixStream, target: StringView, id: StringView) -> Result<bool, AsyncError> {
+    let parts = splitTargetQuery(target);
+    let condition = queryParam(parts.query.view(), "condition");
+    let forNextRun = condition.view() == "next-exit" || condition.view() == "removed";
+    var seenRunning = false;
+    var headersSent = false;
+    loop {
+        var exitCode: i64? = null;
+        match (await Async.blocking(() => pollWait(id))) {
+            WaitPoll.Unsupported => { return Ok(false); }
+            WaitPoll.Missing => {
+                if (!headersSent) {
+                    return Ok(false);
+                }
+                exitCode = Some(0);
+            }
+            WaitPoll.Ended(code) => { exitCode = Some(code); }
+            WaitPoll.Running => { seenRunning = true; }
+            WaitPoll.Stopped => {
+                if (seenRunning || !forNextRun) {
+                    exitCode = Some(0);
+                }
+            }
+        }
+        if (!headersSent) {
+            let hdr =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nApi-Version: 1.45\r\n\r\n";
+            await stream.write(hdr.bytes())?;
+            headersSent = true;
+        }
+        match (exitCode) {
+            Some(code) => {
+                var body = String.create();
+                body.add().text("{\"StatusCode\":").number(truncate<u64>(code)).text("}\n").done()!;
+                let chunk = encodeHttpChunk(body.view());
+                await stream.write(chunk.view())?;
+                await stream.write("0\r\n\r\n".bytes())?;
+                let _ = stream.shutdownWrite();
+                return Ok(true);
+            }
+            null => {}
+        }
+        // Between looks, notice a client that has gone.
+        var buf = [0u8; 64];
+        let got: Result<usize, AsyncError> = await Async.timeout(
+            100,
+            AsyncError.TimedOut,
+            async () => await stream.read(mut buf[..]),
+        );
+        match (got) {
+            Ok(n) => {
+                if (n == 0) {
+                    return Ok(true);
+                }
+            }
+            Err(AsyncError.TimedOut) => {}
+            Err(_) => { return Ok(true); }
+        }
+    }
 }
 
 fn formatHexLower(val: usize) -> String {
@@ -891,6 +1127,7 @@ fn superviseRestartPoliciesLoop() {
             if (limit > 0 && trackers[ti].count >= limit) {
                 continue;
             }
+            forgetAttachedRuns(c.id.view());
             match (restartContainerWithRecreateFallback(backend, c)) {
                 Ok(_) => {
                     trackers[ti].count += 1;
@@ -911,6 +1148,21 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
     }
     if (req.upgrade && req.target.view().indexOf("/exec/").isSome() && req.target.view().indexOf("/start").isSome()) {
         return await handleExecUpgrade(stream, req.target.view());
+    }
+    if (req.method.view() == "POST") {
+        if (req.upgrade && containerActionId(req.target.view(), "/attach") is Some(id)) {
+            match (await Async.blocking(() => attachTarget(id.view()))) {
+                AttachTarget.Waiting(isTty) => {
+                    return await handleAttachedRun(stream, req.target.view(), id.view(), isTty);
+                }
+                AttachTarget.Other => {}
+            }
+        }
+        if (containerActionId(req.target.view(), "/wait") is Some(id)) {
+            if (await handleWait(stream, req.target.view(), id.view())?) {
+                return Ok();
+            }
+        }
     }
     if (isStreamingEventsRequest(req.method.view(), req.target.view())) {
         return await handleEventsStream(stream, req.target.view());
