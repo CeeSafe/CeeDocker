@@ -19,7 +19,7 @@ source and with small test programs, and corrected where the check disagreed. No
 
 - **Status:** fixed in `ceesafec 0.95.116` (CeeSafe PR #37). CeeDocker `059fd6e` builds natively on Windows 11 `AMD64` with
   a pre-release compiler that has the fix, and `ceedocker.exe --help` runs; the UI, the daemon and the backends are untested there. CeeDocker
-  requires `=0.95.116` since.
+  has required at least that version since.
 - **Observed on:** `ceesafec 0.95.115`, Windows 11 `AMD64`, MSVC `cl`.
 - **Frontend status:** `ceesafec check` passes with **zero errors** across `CeeDocker`, `CeeSafeLibs/json`, `ceetls`, and `CeeUI`.
 - **Backend failure:** `ceesafec build` fails while compiling the generated C:
@@ -39,17 +39,19 @@ source and with small test programs, and corrected where the check disagreed. No
   ```
 - **Fix:** `_Alignas(16)` on the lanes of both structs, as ADR 0333 §2.3 specifies.
 
-### 1.2 GCC 15.2 at `-O2`: a wait for a database lock gives up at once
+### 1.2 GCC 15.2 at `-O2`: a wait for a database lock gives up at once (fixed in 0.95.117)
 
+- **Status:** fixed in `ceesafec 0.95.117` (CeeSafe issue #39, PR #40), which turns the faulty GCC pass off. CeeDocker requires
+  `=0.95.117` since, and builds without a workaround.
 - **Observed on:** `ceesafec 0.95.115`, Ubuntu 26.04 `x86_64` (GitHub's `ubuntu-latest`), `gcc 15.2.0-16ubuntu1`.
 - **Symptom:** `Connection.openWaiting(path, 30000)` returns "database is locked" after its first try. A system call trace
   shows no sleep and no second try. `writersAtTheSameTimeLoseNothing` fails on every run.
 - **Depends on the program:** the same code in a small package passes on the same machine, as did CeeDocker `457e296`.
 - **C compiler settings** (one run each): fails with `-O2`; passes with `-O2 -fno-ipa-cp`, `-O2 -fno-inline`, `-O1`, `-O0`,
   `gcc-14` and `clang 21`. `-fno-strict-aliasing` does not help.
-- **Cause:** not known. The generated `busyWait` in `sqlite` reads correctly, which points to GCC's interprocedural constant
-  propagation, but undefined behaviour elsewhere in the generated C is not ruled out.
-- **Workaround:** `ceesafec build --cflag -fno-ipa-cp`. A manifest key for C flags would let a package set it itself.
+- **Cause:** a fault in GCC 15, not in the generated C. Its `-fipa-bit-cp` takes a signed `x.max(constant)` for a single value
+  when every caller passes a constant, so `busyTimeout.max(0)` in `sqlite`'s `openWaiting` was 0.
+- **Workaround before 0.95.117:** `ceesafec build --cflag -fno-ipa-cp`.
 
 ---
 
