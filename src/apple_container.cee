@@ -498,7 +498,7 @@ public struct AppleContainerBackend {
         }
         let _ = this.createContainer(spec)?;
         if (created > 0) {
-            recordContainerCreated(newName);
+            recordContainerCreatedAt(newName, created);
         }
         let _ = this.removeContainer(oldId, true)?;
         return Ok();

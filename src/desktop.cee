@@ -1574,6 +1574,7 @@ public fn runDesktopUi() -> i32 {
                 statusMsg = String.from("Starting container…")!;
                 match (Thread.spawn(move () => {
                     let b = ActiveBackend.configured();
+                    clearContainerStopped(id.view());
                     return match (b.startContainer(id.view())) {
                         Ok(_) => ActionResult {
                             ok: true,
@@ -1601,6 +1602,7 @@ public fn runDesktopUi() -> i32 {
                 statusMsg = String.from("Stopping container…")!;
                 match (Thread.spawn(move () => {
                     let b = ActiveBackend.configured();
+                    markContainerStopped(id.view());
                     return match (b.stopContainer(id.view())) {
                         Ok(_) => ActionResult {
                             ok: true,
@@ -1628,6 +1630,7 @@ public fn runDesktopUi() -> i32 {
                 statusMsg = String.from("Killing container…")!;
                 match (Thread.spawn(move () => {
                     let b = ActiveBackend.configured();
+                    markContainerStopped(id.view());
                     return match (b.killContainer(id.view(), "")) {
                         Ok(_) => ActionResult {
                             ok: true,
@@ -1655,6 +1658,7 @@ public fn runDesktopUi() -> i32 {
                 statusMsg = String.from("Removing container…")!;
                 match (Thread.spawn(move () => {
                     let b = ActiveBackend.configured();
+                    clearContainerStopped(id.view());
                     return match (b.removeContainer(id.view(), false)) {
                         Ok(_) => ActionResult {
                             ok: true,

@@ -24,13 +24,12 @@ fn parseU64Simple(text: StringView) -> u64 {
     return v;
 }
 
-/// Record the creation timestamp for container `id` (overwrites any previous entry for `id`).
-public fn recordContainerCreated(id: StringView) {
+/// Record an explicit Unix creation timestamp for container `id` (overwrites any previous entry for `id`).
+public fn recordContainerCreatedAt(id: StringView, timestamp: u64) {
     if (id.length == 0) {
         return;
     }
     let path = metaCreatedPath();
-    let now = metaNowUnixSeconds();
     var out = String.create();
     match (readFileText(path.view())) {
         Ok(existing) => {
@@ -54,8 +53,13 @@ public fn recordContainerCreated(id: StringView) {
         Err(_) => {}
     }
     out.append(id)!;
-    out.add().text("\t").number(now).text("\n").done()!;
+    out.add().text("\t").number(timestamp).text("\n").done()!;
     let _ = writeFileText(path.view(), out.view());
+}
+
+/// Record the creation timestamp for container `id` (overwrites any previous entry for `id`).
+public fn recordContainerCreated(id: StringView) {
+    recordContainerCreatedAt(id, metaNowUnixSeconds());
 }
 
 /// Return the stored Unix timestamp (seconds) for container `id`, or 0 if unknown.

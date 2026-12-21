@@ -1170,6 +1170,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
     }
     if (command == "start") {
         let id = Process.argument(2) ?? { printUsage(); return 1; };
+        clearContainerStopped(id);
         return match (backend.startContainer(id)) {
             Ok(_) => { Console.writeLine(id); 0 }
             Err(e) => dieBackend(e),
@@ -1177,6 +1178,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
     }
     if (command == "stop") {
         let id = Process.argument(2) ?? { printUsage(); return 1; };
+        markContainerStopped(id);
         return match (backend.stopContainer(id)) {
             Ok(_) => { Console.writeLine(id); 0 }
             Err(e) => dieBackend(e),
@@ -1184,6 +1186,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
     }
     if (command == "kill") {
         let id = Process.argument(2) ?? { printUsage(); return 1; };
+        markContainerStopped(id);
         return match (backend.killContainer(id, "KILL")) {
             Ok(_) => { Console.writeLine(id); 0 }
             Err(e) => dieBackend(e),
@@ -1203,6 +1206,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             printUsage();
             return 1;
         }
+        clearContainerStopped(id);
         return match (backend.removeContainer(id, force)) {
             Ok(_) => { Console.writeLine(id); 0 }
             Err(e) => dieBackend(e),
@@ -1570,6 +1574,7 @@ public fn dispatchCli(command: StringView) -> i32 {
     }
     if (command == "start") {
         let id = Process.argument(2) ?? { printUsage(); return 1; };
+        clearContainerStopped(id);
         return match (backend.startContainer(id)) {
             Ok(_) => { Console.writeLine(id); 0 }
             Err(e) => dieBackend(e),
@@ -1577,6 +1582,7 @@ public fn dispatchCli(command: StringView) -> i32 {
     }
     if (command == "stop") {
         let id = Process.argument(2) ?? { printUsage(); return 1; };
+        markContainerStopped(id);
         return match (backend.stopContainer(id)) {
             Ok(_) => { Console.writeLine(id); 0 }
             Err(e) => dieBackend(e),
@@ -1584,6 +1590,7 @@ public fn dispatchCli(command: StringView) -> i32 {
     }
     if (command == "kill") {
         let id = Process.argument(2) ?? { printUsage(); return 1; };
+        markContainerStopped(id);
         return match (backend.killContainer(id, "")) {
             Ok(_) => { Console.writeLine(id); 0 }
             Err(e) => dieBackend(e),
@@ -1603,6 +1610,7 @@ public fn dispatchCli(command: StringView) -> i32 {
             printUsage();
             return 1;
         }
+        clearContainerStopped(id);
         return match (backend.removeContainer(id, force)) {
             Ok(_) => { Console.writeLine(id); 0 }
             Err(e) => dieBackend(e),

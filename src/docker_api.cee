@@ -1548,17 +1548,6 @@ public fn routeDockerApi(
         }
     }
 
-    // POST /build (direct users to Apple container build / ceedocker build)
-    if (cleanPath == "/build" && method == "POST") {
-        return HttpResponse.json(
-            501,
-            "Not Implemented",
-            String.from(
-                "{\"message\":\"streaming tar /build is not implemented; use 'ceedocker build' or 'container build'\"}",
-            )!,
-        );
-    }
-
     if (cleanPath == "/events" && method == "GET") {
         let running = backend.listContainers(false).ok() ?? Vector<ContainerInfo>.create();
         let filtersJson = queryParam(query, "filters");

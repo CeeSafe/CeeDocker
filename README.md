@@ -149,7 +149,9 @@ Launch with `ceedocker`, `ceedocker ui`, or `open out/CeeDocker.app`.
 | **Images** | List cached OCI images, **Pull image**, **Build dir + Tag + Build** (via Apple BuildKit), Delete |
 | **Volumes** | List, Create, and Delete volumes |
 | **Networks** | List (mode, subnet, gateway), Create, and Delete networks |
-| **Engine** | Apple `container` status + Start/Stop, Docker API socket daemon toggle, HTTP & HTTPS proxy toggles, and **Start All Services** / **Stop All Services** |
+| **Machines** | Lists CeeVM virtual machines (CPUs, RAM, OS, forwarded ports) with Start, Pause, Resume, Stop, Kill, and Logs controls |
+| **K8s & Share** | Live status for `kubectl`/`kind`/`k3s`/`minikube`/kubeconfig with Start/Stop/Delete cluster actions, plus tunnel tools and built-in LAN TCP relay controls |
+| **Engine** | Container runtime status + Start/Stop, Docker API socket daemon toggle, HTTP & HTTPS proxy toggles, and **Start All Services** / **Stop All Services** |
 
 The sidebar shows live status indicators for the engine, Docker socket daemon, HTTP proxy, and HTTPS proxy, refreshing automatically every 3 seconds via background threads.
 
@@ -358,11 +360,14 @@ Local runtime state is stored under `~/.ceedocker/`:
 ~/.ceedocker/
 ├── certs/          # ca.crt, ca.key, wildcard.crt, wildcard.key
 ├── ceevm/volumes/  # virtiofs shared-folder volumes for CeeVmBackend
+├── compose/        # staged read-only Compose configs/ & secrets/ (removed on down)
+├── k8s/            # kubeconfig.yaml for local k3s/container clusters
 ├── linux/          # images/, containers/, volumes/, networks/ for LinuxNativeBackend
-├── logs/           # daemon logs
-├── run/            # docker.sock, daemon.pid, proxy.pid, https-proxy.pid
+├── logs/           # daemon & k3s logs
+├── run/            # docker.sock, daemon.pid, proxy.pid, https-proxy.pid, k3s.pid, share.{pid,meta}
 ├── created.tsv     # persisted container Created Unix timestamps
-└── exec.tsv        # Docker Engine API exec session specs
+├── exec.tsv        # Docker Engine API exec session specs
+└── stopped.tsv     # explicitly stopped/killed container IDs (for restart policy supervisor)
 ```
 
 ---
@@ -387,14 +392,15 @@ It verifies:
 
 ## Known Limitations & Roadmap
 
-- **Rename on running containers:** `docker rename` requires stopping the container first (Apple `container 0.5.0` does not expose native rename).
+- **Rename on running containers:** `docker rename` / `ceedocker rename` requires stopping the container first on both `apple-container` and `linux-native` (recreates from the container spec while preserving the original `Created` timestamp).
 - **Created timestamps:** persisted locally in `~/.ceedocker/created.tsv` because Apple `container 0.5.0` JSON does not include a creation timestamp; pre-existing containers created outside CeeDocker report `0`.
 - **Events & Apple `stats`:** `GET /events` polls backend state every 500ms in streaming mode (`?stream=1`/`?until=`). `GET /containers/{id}/stats` returns live cgroup v2 metrics on `linux-native`, and minimal zeroed metrics on macOS until Apple `container` exposes per-VM live stats.
-- **Restart policy supervisor:** `ceedocker daemon` supervises containers with `com.ceedocker.restart` (from Compose `restart:` or `HostConfig.RestartPolicy`), skipping containers explicitly stopped/killed via `~/.ceedocker/stopped.tsv`; because Apple `container 0.5.0` list JSON omits exit codes, `on-failure` currently restarts stopped containers up to optional `:N` retries.
-- **Compose subset:** covers common single-host workflows including `build`, `exec`, `depends_on`, `healthcheck.test`, `extra_hosts`, `secrets`, `configs`, `restart` (via `ceedocker daemon`), and `--profile`.
+- **Restart policy supervisor:** `ceedocker daemon` supervises containers with `com.ceedocker.restart` (from Compose `restart:` or `HostConfig.RestartPolicy`), skipping containers explicitly stopped/killed via `~/.ceedocker/stopped.tsv` (recorded across Docker API, Compose, CLI, and Desktop UI); `on-failure` currently restarts stopped containers up to optional `:N` retries without exit-code filtering on both `apple-container` and `linux-native`.
+- **Compose subset:** covers common single-host workflows including `build`, `exec`, `depends_on`, `healthcheck.test`, `extra_hosts`, `secrets`, `configs`, `restart` (via `ceedocker daemon`), and `--profile`. On macOS VirtioFS (which requires directory mounts), `configs:` mounts read-only under `/run/configs/<name>` rather than arbitrary absolute `target:` paths (direct absolute `target:` file bind works on `linux-native`).
+- **Linux `push`:** `ceedocker push` / `POST /images/{name}/push` on `linux-native` requires a local `oci/` layout directory (`skopeo`-pulled images only; `linux_build`-generated or tarball-loaded images are not yet pushable directly).
 - **Windows native build:** `ceesafec check` passes on `win-x64`, while `ceesafec build` is currently blocked by an upstream `ceesafec 0.95.115` `rt.h` MSVC alignment bug (`ceesafe_u32x4` missing `__declspec(align(16))`). Running inside **WSL2** on Windows 11 works end-to-end.
-- **CeeVM backend:** supports VM lifecycle (`start`, `stop`, `kill`, `pause`, `resume`, `suspend`, `compact`, `resize`, `clone`, `snapshot`, `snapshots`, `revert`, `snapshot-delete`, `rm`), full `inspect` metadata, `logs` (reading `.ceevm/serial.log` with `engine.log` fallback), SSH `exec` over forwarded guest port `22` (`CEEDOCKER_CEEVM_SSH_USER`), and `virtiofs` shared-folder volumes (`~/.ceedocker/ceevm/volumes/` + active VM shares). OCI registry pulls and custom networks remain `Unsupported` (CeeVM uses VM disk images and built-in `ceevm-nat`/`ceevm-shared`).
-- **Local `k8s` & `share`:** `share --via lan` uses a built-in CeeSafe TCP relay; public tunneling delegates to `cloudflared`, `ssh`, or `bore`. `k8s` supports `kind`, `k3s`, `minikube`, and container-backed `docker.io/rancher/k3s:latest` (extracting `~/.ceedocker/k8s/kubeconfig.yaml`). Note: `rancher/k3s` container startup requires a privileged/cgroup-capable container runtime (not yet live-pulled in this session).
+- **CeeVM backend:** supports VM lifecycle (`start`, `stop`, `kill`, `pause`, `resume`, `suspend`, `compact`, `resize`, `clone`, `snapshot`, `snapshots`, `revert`, `snapshot-delete`, `rm`), full `inspect` metadata, `logs` (reading `.ceevm/serial.log` with `engine.log` fallback), SSH `exec` over forwarded guest port `22` (`CEEDOCKER_CEEVM_SSH_USER`), and `virtiofs` shared-folder volumes (`~/.ceedocker/ceevm/volumes/` + active VM shares). OCI registry pulls, image removal (`removeImage`), and custom networks remain `Unsupported` (CeeVM uses VM disk images and built-in `ceevm-nat`/`ceevm-shared`).
+- **Local `k8s` & `share`:** `share --via lan` uses a built-in CeeSafe TCP relay; public tunneling delegates to `cloudflared`, `ssh`, or `bore`. `k8s` detects `minikube` in `status`, and supports `start`/`stop`/`delete` for `kind`, `k3s`, and container-backed `docker.io/rancher/k3s:latest` (extracting `~/.ceedocker/k8s/kubeconfig.yaml`). Note: `rancher/k3s` container startup requires a privileged/cgroup-capable container runtime (not yet live-pulled in this session).
 
 ---
 
