@@ -101,7 +101,7 @@ public fn parseOciImageConfig(raw: StringView) -> LinuxImageConfig? {
 }
 
 /// The strings under `key`: a list, or one string alone.
-fn jsonStrList(obj: borrow JsonValue, key: StringView) -> Vector<String> {
+public fn jsonStrList(obj: borrow JsonValue, key: StringView) -> Vector<String> {
     var out = Vector<String>.create();
     let v = obj.get(key) ?? { return out; };
     match (v.asArray()) {
@@ -266,7 +266,7 @@ public fn imageUserIds(user: StringView, rootfs: StringView, rootless: bool) -> 
     let passwd = readFileText(joinPath(rootfs, "etc/passwd").view()).ok() ?? String.create();
     let group = readFileText(joinPath(rootfs, "etc/group").view()).ok() ?? String.create();
     let ids = resolveUser(user, passwd.view(), group.view()) ?? {
-        var msg = String.from("The image has no user or group named ")!;
+        var msg = String.from("There is no user or group in the container named ")!;
         msg.append(user)!;
         return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
     };

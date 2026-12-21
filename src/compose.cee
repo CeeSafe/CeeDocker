@@ -35,7 +35,7 @@ struct ComposeService {
     containerName: String;
     platform: String;
     memoryBytes: u64;
-    entrypoint: String;
+    entrypoint: Vector<String>;
     user: String;
     restartPolicy: String;
     healthcheckCmd: String;
@@ -72,7 +72,7 @@ fn emptyService(name: StringView) -> ComposeService => ComposeService {
     containerName: String.create(),
     platform: String.create(),
     memoryBytes: 0,
-    entrypoint: String.create(),
+    entrypoint: Vector<String>.create(),
     user: String.create(),
     restartPolicy: String.create(),
     healthcheckCmd: String.create(),
@@ -126,16 +126,246 @@ fn stripYamlComment(line: StringView) -> StringView {
     return line;
 }
 
+/// The text of a YAML scalar: without its quotes, and with what they escape.
+fn yamlScalar(raw: StringView) -> String {
+    let t = raw.trim();
+    let inner = stripYamlQuotes(t);
+    if (inner.length == t.length) {
+        return String.from(t)!;
+    }
+    let isDouble = t[0] == '"';
+    var out = Vector<u8>.create();
+    var i: usize = 0;
+    while (i < inner.length) {
+        let ch = inner[i];
+        if (i + 1 < inner.length && isDouble && ch == '\\') {
+            let next = inner[i + 1];
+            out.push(if (next == 'n') '\n' else if (next == 't') '\t' else next)!;
+            i += 2;
+        } else if (i + 1 < inner.length && !isDouble && ch == '\'' && inner[i + 1] == '\'') {
+            out.push(ch)!;
+            i += 2;
+        } else {
+            out.push(ch)!;
+            i += 1;
+        }
+    }
+    return bytesToString(out.view());
+}
+
+/// Where in `text` byte `wanted` stands outside quotes and brackets, from `from` on; its length if nowhere.
+fn findOutside(text: StringView, wanted: u8, from: usize) -> usize {
+    var quote: u8 = 0;
+    var depth: usize = 0;
+    var i = from;
+    while (i < text.length) {
+        let ch = text[i];
+        if (quote != 0) {
+            if (ch == '\\' && quote == '"') {
+                i += 1;
+            } else if (ch == quote) {
+                quote = 0;
+            }
+        } else if (depth == 0 && ch == wanted) {
+            return i;
+        } else if (ch == '"' || ch == '\'') {
+            quote = ch;
+        } else if (ch == '[' || ch == '{') {
+            depth += 1;
+        } else if ((ch == ']' || ch == '}') && depth > 0) {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    return text.length;
+}
+
+/// The parts of a one-line list or map, `[a, "b, c"]` or `{a: 1, b: 2}`, as they are written.
+fn flowParts<region r>(flow: StringView<r>) -> Vector<StringView<r>> {
+    var out = Vector<StringView<r>>.create();
+    let t = flow.trim();
+    if (t.length < 2) {
+        return out;
+    }
+    let inner = t[1..t.length - 1];
+    var start: usize = 0;
+    while (start < inner.length) {
+        let end = findOutside(inner, ',', start);
+        let part = inner[start..end].trim();
+        if (part.length > 0) {
+            out.push(part)!;
+        }
+        start = end + 1;
+    }
+    return out;
+}
+
+/// Whether `value` opens a list or map that it does not close.
+fn isOpenFlow(value: StringView) -> bool {
+    let v = value.trim();
+    if (!v.startsWith("[") && !v.startsWith("{")) {
+        return false;
+    }
+    return findOutside(v[1..], if (v[0] == '[') ']' else '}', 0) == v.length - 1;
+}
+
+/// The value after a line's `key:`, or "".
+fn valueOf(line: StringView) -> StringView {
+    let colon = line.indexOf(":") ?? { return ""; };
+    return line[colon + 1..].trim();
+}
+
+/// `yaml` with every list or map in brackets on one line, and without comments.
+fn joinFlowLines(yaml: StringView) -> String {
+    var out = String.create();
+    var pending = String.create();
+    for (rawLine in yaml.split("\n")) {
+        let line = stripYamlComment(rawLine);
+        if (pending.length > 0) {
+            pending.append(" ")!;
+            pending.append(line.trim())!;
+        } else {
+            pending = String.from(line)!;
+        }
+        if (isOpenFlow(valueOf(pending.view()))) {
+            continue;
+        }
+        out.append(pending.view())!;
+        out.append("\n")!;
+        pending.clear();
+    }
+    out.append(pending.view())!;
+    return out;
+}
+
+/// Put an item of the list `field` into its service.
+fn addListItem(svc: borrow mut ComposeService, field: StringView, item: StringView) {
+    if (field == "ports") {
+        svc.ports.push(String.from(item)!)!;
+    } else if (field == "volumes") {
+        svc.volumes.push(String.from(item)!)!;
+    } else if (field == "environment") {
+        svc.env.push(String.from(item)!)!;
+    } else if (field == "env_file") {
+        svc.envFiles.push(String.from(item)!)!;
+    } else if (field == "depends_on") {
+        svc.dependsOn.push(String.from(item)!)!;
+    } else if (field == "networks") {
+        svc.networks.push(String.from(item)!)!;
+    } else if (field == "extra_hosts") {
+        svc.extraHosts.push(String.from(item)!)!;
+    } else if (field == "profiles") {
+        svc.profiles.push(String.from(item)!)!;
+    } else if (field == "labels") {
+        match (item.indexOf("=")) {
+            Some(eq) => {
+                svc.labels.push(LabelEntry {
+                    key: String.from(item[..eq].trim())!,
+                    value: String.from(item[eq + 1..].trim())!,
+                })!;
+            }
+            null => {}
+        }
+    } else if (field == "entrypoint") {
+        svc.entrypoint.push(String.from(item)!)!;
+    } else if (field == "command") {
+        svc.command.push(String.from(item)!)!;
+    } else if (field == "secrets" || field == "configs") {
+        let isSec = field == "secrets";
+        if (item.startsWith("source:")) {
+            let sname = stripYamlQuotes(item[7..]);
+            let mref = ComposeMountRef { source: String.from(sname)!, target: String.create() };
+            if (isSec) {
+                svc.secrets.push(mref)!;
+            } else {
+                svc.configs.push(mref)!;
+            }
+        } else if (item.length > 0) {
+            let mref = ComposeMountRef { source: String.from(item)!, target: String.create() };
+            if (isSec) {
+                svc.secrets.push(mref)!;
+            } else {
+                svc.configs.push(mref)!;
+            }
+        }
+    }
+}
+
+/// Put a list or map in brackets, the whole value of `field`, into its service.
+fn addFlowValue(svc: borrow mut ComposeService, field: StringView, value: StringView) {
+    let parts = flowParts(value);
+    if (value.startsWith("[")) {
+        if (field == "command" || field == "entrypoint") {
+            // Two lists do not add up: this is the field's whole value.
+            if (field == "command") {
+                svc.command.clear();
+            } else {
+                svc.entrypoint.clear();
+            }
+        }
+        for (part in parts.view()) {
+            addListItem(mut svc, field, yamlScalar(part).view());
+        }
+        return;
+    }
+    for (part in parts.view()) {
+        let colon = findOutside(part, ':', 0);
+        let key = yamlScalar(part[..colon]);
+        let val = if (colon < part.length) yamlScalar(part[colon + 1..]) else String.create();
+        if (field == "environment") {
+            var kv = String.from(key.view())!;
+            kv.append("=")!;
+            kv.append(val.view())!;
+            svc.env.push(kv)!;
+        } else if (field == "labels") {
+            svc.labels.push(LabelEntry { key: key, value: val })!;
+        } else if (field == "depends_on") {
+            svc.dependsOn.push(key)!;
+        } else if (field == "networks") {
+            svc.networks.push(key)!;
+        } else if (field == "build" && key.view() == "context") {
+            svc.buildContext = val;
+        } else if (field == "build" && key.view() == "dockerfile") {
+            svc.buildDockerfile = val;
+        } else if (field == "healthcheck" && key.view() == "test") {
+            svc.healthcheckCmd = healthcheckCommand(part[colon + 1..].trim());
+        }
+    }
+}
+
+/// The shell command of a healthcheck's `test`: text, or a list that begins with CMD or CMD-SHELL.
+fn healthcheckCommand(value: StringView) -> String {
+    if (!value.startsWith("[")) {
+        return yamlScalar(value);
+    }
+    let parts = flowParts(value);
+    var out = String.create();
+    for (i in 0..parts.length) {
+        let word = yamlScalar(parts[i]);
+        if (i == 0) {
+            if (word.view() == "NONE") {
+                return out;
+            }
+            if (word.view() == "CMD-SHELL") {
+                return if (parts.length > 1) yamlScalar(parts[1]) else out;
+            }
+            continue;
+        }
+        if (out.length > 0) {
+            out.append(" ")!;
+        }
+        out.append(shellQuote(word.view()).view())!;
+    }
+    return out;
+}
+
 fn splitCommandWords(raw: StringView) -> Vector<String> {
     var out = Vector<String>.create();
     let trimmed = stripYamlQuotes(raw);
     if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-        let inner = trimmed[1..trimmed.length - 1];
-        for (part in inner.split(",")) {
-            let w = stripYamlQuotes(part);
-            if (w.length > 0) {
-                out.push(String.from(w)!)!;
-            }
+        let parts = flowParts(trimmed);
+        for (part in parts.view()) {
+            out.push(yamlScalar(part))!;
         }
         return out;
     }
@@ -305,7 +535,8 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
     var curSvcIdx: usize? = null;
     var svcIndent: usize = 0;
 
-    for (rawLine in yaml.split("\n")) {
+    let joined = joinFlowLines(yaml);
+    for (rawLine in joined.view().split("\n")) {
         let withoutComment = stripYamlComment(rawLine);
         let trimmed = withoutComment.trim();
         if (trimmed.length == 0) {
@@ -412,54 +643,7 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
 
         // List item inside current service field
         if (trimmed.startsWith("- ")) {
-            let item = stripYamlQuotes(trimmed[2..]);
-            if (svcField.view() == "ports") {
-                cf.services[sidx].ports.push(String.from(item)!)!;
-            } else if (svcField.view() == "volumes") {
-                cf.services[sidx].volumes.push(String.from(item)!)!;
-            } else if (svcField.view() == "environment") {
-                cf.services[sidx].env.push(String.from(item)!)!;
-            } else if (svcField.view() == "env_file") {
-                cf.services[sidx].envFiles.push(String.from(item)!)!;
-            } else if (svcField.view() == "depends_on") {
-                cf.services[sidx].dependsOn.push(String.from(item)!)!;
-            } else if (svcField.view() == "networks") {
-                cf.services[sidx].networks.push(String.from(item)!)!;
-            } else if (svcField.view() == "extra_hosts") {
-                cf.services[sidx].extraHosts.push(String.from(item)!)!;
-            } else if (svcField.view() == "profiles") {
-                cf.services[sidx].profiles.push(String.from(item)!)!;
-            } else if (svcField.view() == "labels") {
-                match (item.indexOf("=")) {
-                    Some(eq) => {
-                        cf.services[sidx].labels.push(LabelEntry {
-                            key: String.from(item[..eq].trim())!,
-                            value: String.from(item[eq + 1..].trim())!,
-                        })!;
-                    }
-                    null => {}
-                }
-            } else if (svcField.view() == "command") {
-                cf.services[sidx].command.push(String.from(item)!)!;
-            } else if (svcField.view() == "secrets" || svcField.view() == "configs") {
-                let isSec = svcField.view() == "secrets";
-                if (item.startsWith("source:")) {
-                    let sname = stripYamlQuotes(item[7..]);
-                    let mref = ComposeMountRef { source: String.from(sname)!, target: String.create() };
-                    if (isSec) {
-                        cf.services[sidx].secrets.push(mref)!;
-                    } else {
-                        cf.services[sidx].configs.push(mref)!;
-                    }
-                } else if (item.length > 0) {
-                    let mref = ComposeMountRef { source: String.from(item)!, target: String.create() };
-                    if (isSec) {
-                        cf.services[sidx].secrets.push(mref)!;
-                    } else {
-                        cf.services[sidx].configs.push(mref)!;
-                    }
-                }
-            }
+            addListItem(mut cf.services[sidx], svcField.view(), yamlScalar(trimmed[2..]).view());
             continue;
         }
 
@@ -509,7 +693,7 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
                     continue;
                 }
                 if (svcField.view() == "healthcheck" && indent > svcIndent + 2 && k == "test" && v.length > 0) {
-                    cf.services[sidx].healthcheckCmd = String.from(stripYamlQuotes(v))!;
+                    cf.services[sidx].healthcheckCmd = healthcheckCommand(v);
                     continue;
                 }
                 if (svcField.view() == "labels" && indent > svcIndent + 2 && v.length > 0) {
@@ -522,6 +706,11 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
 
                 // Service-level property
                 svcField = String.from(k)!;
+                if (v.startsWith("[") || v.startsWith("{")) {
+                    addFlowValue(mut cf.services[sidx], k, v);
+                    svcField.clear();
+                    continue;
+                }
                 if (k == "image" && v.length > 0) {
                     cf.services[sidx].image = String.from(stripYamlQuotes(v))!;
                     svcField.clear();
@@ -547,7 +736,7 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
                     cf.services[sidx].command = splitCommandWords(v);
                     svcField.clear();
                 } else if (k == "entrypoint" && v.length > 0) {
-                    cf.services[sidx].entrypoint = String.from(stripYamlQuotes(v))!;
+                    cf.services[sidx].entrypoint = splitCommandWords(v);
                     svcField.clear();
                 } else if (k == "user" && v.length > 0) {
                     cf.services[sidx].user = String.from(stripYamlQuotes(v))!;
@@ -755,7 +944,7 @@ fn waitForHealthcheck(backend: borrow ActiveBackend, cname: StringView, cmdStr: 
     cmd.push(String.from(cmdStr)!)!;
     var tries: usize = 0;
     while (tries < 15) {
-        match (backend.execContainerRaw(cname, false, cmd, null)) {
+        match (backend.execContainerRaw(cname, ExecOptions.none(), false, cmd, null)) {
             Ok(o) => {
                 if (o.status == 0) {
                     Console.writeLine($"[+] Service {cname} healthy");
@@ -840,7 +1029,7 @@ fn applyPendingFileCopies(
         cmd.push(String.from("_")!)!;
         cmd.push(String.from(cp.destPath.view())!)!;
         cmd.push(String.from(mode)!)!;
-        match (backend.execContainerRaw(cname, true, cmd, Some(data.view()))) {
+        match (backend.execContainerRaw(cname, ExecOptions.root(), true, cmd, Some(data.view()))) {
             Ok(o) => {
                 if (o.status != 0) {
                     let err = bytesToString(o.stderr.view());
@@ -1050,7 +1239,14 @@ fn composeUp(
         spec.name = String.from(cname.view())!;
         spec.detach = true;
         spec.workdir = String.from(svc.workdir.view())!;
-        spec.entrypoint = String.from(svc.entrypoint.view())!;
+        spec.user = String.from(svc.user.view())!;
+        for (i in 0..svc.entrypoint.length) {
+            if (i == 0) {
+                spec.entrypoint = String.from(svc.entrypoint[0].view())!;
+            } else {
+                spec.args.push(String.from(svc.entrypoint[i].view())!)!;
+            }
+        }
         spec.network = if (svc.networks.length > 0) {
             String.from(svc.networks[0].view())!
         } else {
@@ -1082,7 +1278,11 @@ fn composeUp(
         for (p in svc.ports.view()) {
             match (parsePortSpec(p.view())) {
                 Some(pm) => { spec.ports.push(pm)!; }
-                null => {}
+                null => {
+                    Console.writeErrorLine(
+                        $"ceedocker compose: warning: {svc.name}: port '{p}' is not HOST:CONTAINER, so it is not published",
+                    );
+                }
             }
         }
         for (v in svc.volumes.view()) {
@@ -1263,8 +1463,14 @@ fn composeExec(backend: borrow ActiveBackend, cf: borrow ComposeFile, startIdx: 
     let n = Process.argumentCount();
     var svcName = String.create();
     var cmdIdx = startIdx;
+    var options = ExecOptions.none();
     while (cmdIdx < n) {
         let a = Process.argument(cmdIdx) ?? "";
+        let taken = takeExecOption(cmdIdx, mut options);
+        if (taken > 0) {
+            cmdIdx += taken;
+            continue;
+        }
         if (a == "-T" || a == "-i" || a == "-t" || a == "-it") {
             cmdIdx += 1;
         } else {
@@ -1290,6 +1496,16 @@ fn composeExec(backend: borrow ActiveBackend, cf: borrow ComposeFile, startIdx: 
     }
     var args = Vector<StringView>.create();
     args.push("exec")!;
+    let flags = match (backend.execFlags(cname.view(), options)) {
+        Ok(v) => v,
+        Err(e) => {
+            Console.writeErrorLine($"ceedocker compose: {e.message}");
+            return 1;
+        }
+    };
+    for (flag in flags.view()) {
+        args.push(flag.view())!;
+    }
     args.push(cname.view())!;
     while (cmdIdx < n) {
         args.push(Process.argument(cmdIdx) ?? "")!;

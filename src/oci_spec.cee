@@ -92,6 +92,13 @@ public fn processUserOf(configJson: StringView) -> String {
     return out;
 }
 
+/// The environment in a runtime `config.json`.
+public fn processEnvOf(configJson: StringView) -> Vector<String> {
+    let parsed = Json.parse(configJson.bytes()).ok() ?? { return Vector<String>.create(); };
+    let process = parsed.get("process") ?? { return Vector<String>.create(); };
+    return jsonStrList(process, "env");
+}
+
 /// The digest of the image tagged `latest` in the `index.json` of an OCI layout, or "".
 public fn ociLayoutDigest(indexJson: StringView) -> String {
     let parsed = Json.parse(indexJson.bytes()).ok() ?? { return String.create(); };

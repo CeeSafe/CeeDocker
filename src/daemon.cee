@@ -235,12 +235,17 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
 
 fn spawnExecProcess(
     containerId: StringView,
+    options: borrow ExecOptions,
     isTty: bool,
     isInteractive: bool,
     cmd: borrow Vector<String>,
 ) -> Result<ChildProcess, IoError> {
     let backend = ActiveBackend.configured();
-    let user = backend.execUser(containerId);
+    // They were found good when the exec was made; a user removed since must not turn into another one.
+    let flags = match (backend.execFlags(containerId, options)) {
+        Ok(v) => v,
+        Err(_) => { return Err(IoError.NotFound); }
+    };
     var args = Vector<StringView>.create();
     var opts = ChildOptions.inherit();
     opts.input = ChildStream.Piped;
@@ -257,6 +262,9 @@ fn spawnExecProcess(
             args.push("-i")!;
         }
         args.push("-t")!;
+        for (flag in flags.view()) {
+            args.push(flag.view())!;
+        }
         args.push(containerId)!;
         for (c in cmd.view()) {
             args.push(c.view())!;
@@ -269,9 +277,8 @@ fn spawnExecProcess(
         var line = String.from("exec ")!;
         line.append(shellQuote(backend.binaryPath()).view())!;
         line.append(" exec -t ")!;
-        if (user.length > 0) {
-            line.append("--user ")!;
-            line.append(user.view())!;
+        for (flag in flags.view()) {
+            line.append(shellQuote(flag.view()).view())!;
             line.append(" ")!;
         }
         line.append(shellQuote(containerId).view())!;
@@ -290,9 +297,8 @@ fn spawnExecProcess(
     if (!backend.isLinuxNative() && isInteractive) {
         args.push("-i")!;
     }
-    if (user.length > 0) {
-        args.push("--user")!;
-        args.push(user.view())!;
+    for (flag in flags.view()) {
+        args.push(flag.view())!;
     }
     args.push(containerId)!;
     for (c in cmd.view()) {
@@ -616,6 +622,7 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
     let recId = rec.id;
     let containerId = rec.containerId;
     let cmd = rec.cmd;
+    let options = rec.options;
 
     return await Async.tasks(
         2,
@@ -627,13 +634,14 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
             for (c in cmd.view()) {
                 supCmd.push(String.from(c.view())!)!;
             }
+            let supOptions = options.copy();
             let cOut = supOut.clone();
             let cIn = supIn.clone();
             let _ = await set.spawn(
                 async move () => {
                     await Async.blocking(move () => {
                         startExecRun(supExec.view());
-                        let spawned = spawnExecProcess(supCid.view(), isTty, isInteractive, supCmd);
+                        let spawned = spawnExecProcess(supCid.view(), supOptions, isTty, isInteractive, supCmd);
                         // As in runAttached, a TTY's input stays open while the command runs.
                         let code = superviseChild(spawned, isTty, isInteractive || isTty, "", borrow cOut, cIn);
                         finishExecRun(supExec.view(), code);
@@ -1114,6 +1122,7 @@ fn buildSpecFromContainerInfo(info: borrow ContainerInfo) -> CreateSpec {
     spec.name = String.from(info.id.view())!;
     spec.detach = true;
     spec.workdir = String.from(info.workingDir.view())!;
+    spec.user = String.from(info.user.view())!;
     spec.tty = info.tty;
     spec.cpus = info.cpus;
     spec.memoryBytes = info.memoryBytes;

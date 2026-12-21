@@ -76,6 +76,8 @@ public struct ContainerInfo {
     public initExecutable: String;
     public initArgs: Vector<String>;
     public workingDir: String;
+    /// The user it was made to run as, or "" for its image's.
+    public user: String;
     public cpus: u32;
     public memoryBytes: u64;
     public platformOs: String;
@@ -147,6 +149,8 @@ public struct CreateSpec {
     public args: Vector<String>;
     public env: Vector<String>;
     public workdir: String;
+    /// A name or number, with `:group` or not; "" for the image's own.
+    public user: String;
     public ports: Vector<PortMapping>;
     public mounts: Vector<MountInfo>;
     public labels: Vector<LabelEntry>;
@@ -166,6 +170,7 @@ public struct CreateSpec {
         args: Vector<String>.create(),
         env: Vector<String>.create(),
         workdir: String.create(),
+        user: String.create(),
         ports: Vector<PortMapping>.create(),
         mounts: Vector<MountInfo>.create(),
         labels: Vector<LabelEntry>.create(),

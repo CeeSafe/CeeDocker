@@ -2,12 +2,45 @@
 // its exit code (`GET /exec/{id}/json`), so the code is recorded here before the output is closed. All of this is one
 // daemon's business within seconds, so it is kept in memory.
 
+/// How a command added to a container is to run, where that differs from the container itself.
+public struct ExecOptions {
+    /// A name or number, with `:group` or not; "" for the container's own user.
+    public user: String;
+    public workdir: String;
+    public env: Vector<String>;
+
+    /// As the container itself runs.
+    public fn none() -> ExecOptions => ExecOptions {
+        user: String.create(),
+        workdir: String.create(),
+        env: Vector<String>.create(),
+    };
+
+    /// As root, for CeeDocker's own work on a container's files.
+    public fn root() -> ExecOptions {
+        var options = ExecOptions.none();
+        options.user = String.from("0:0")!;
+        return options;
+    }
+
+    public fn copy(borrow this) -> ExecOptions {
+        var out = ExecOptions.none();
+        out.user = String.from(this.user.view())!;
+        out.workdir = String.from(this.workdir.view())!;
+        for (e in this.env.view()) {
+            out.env.push(String.from(e.view())!)!;
+        }
+        return out;
+    }
+}
+
 /// What a client asked to run in a container.
 public struct ExecRecord {
     public id: String;
     public containerId: String;
     public tty: bool;
     public interactive: bool;
+    public options: ExecOptions;
     public cmd: Vector<String>;
 }
 
@@ -46,12 +79,19 @@ fn copyRecord(from: borrow ExecRecord) -> ExecRecord {
         containerId: String.from(from.containerId.view())!,
         tty: from.tty,
         interactive: from.interactive,
+        options: from.options.copy(),
         cmd: cmd,
     };
 }
 
 /// Keep a command to run in container `containerId`. Returns its exec ID.
-public fn createExec(containerId: StringView, tty: bool, interactive: bool, cmd: Vector<String>) -> String {
+public fn createExec(
+    containerId: StringView,
+    tty: bool,
+    interactive: bool,
+    options: ExecOptions,
+    cmd: Vector<String>,
+) -> String {
     // The clock keeps the IDs of a restarted daemon apart from those before, and the count those of one moment.
     var id = String.create();
     id.add().text("exec-").number(Clock.monotonicNanos()).text("-").number(NEXT_EXEC.fetchAdd(1)).done()!;
@@ -71,6 +111,7 @@ public fn createExec(containerId: StringView, tty: bool, interactive: bool, cmd:
             containerId: String.from(containerId)!,
             tty: tty,
             interactive: interactive,
+            options: options,
             cmd: cmd,
         },
         running: false,
