@@ -50,6 +50,7 @@ flowchart TD
 | `src/daemon.cee` | Concurrent `AsyncUnixListener` daemon (`Async.tasks`) with binary HTTP/chunked decoding and live bidirectional streaming `exec` relay |
 | `src/attach.cee` | Registry tying together the attach, wait and start requests of a foreground `docker run` |
 | `src/http_body.cee` | Decoder for chunked HTTP request bodies, as they arrive |
+| `src/terminals.cee` | The terminals of `docker run -t` and `docker exec -t`, and their sizes |
 | `src/execs.cee` | `docker exec` commands and their exit codes, in the daemon's memory |
 | `src/compose.cee` | Zero-dependency Compose YAML subset parser & runner (`up`, `build`, `exec`, `stop`, `restart`, `down`, `ps`, `logs`, `--profile`) |
 | `src/proxy.cee` | Dynamic `Host`-routed `*.ceedocker.local` HTTP (`:8080`) and native `ceetls_tls` HTTPS (`:8443`) proxies, lifecycle management, and local Root CA / wildcard cert generator |
@@ -338,8 +339,8 @@ Auto-defaults on Linux when `CEEDOCKER_BACKEND` is unset (override with `CEEDOCK
 | `POST /containers/{id}/start\|stop\|restart\|kill`, `DELETE /containers/{id}` | Supported | Lifecycle operations |
 | `POST /containers/{id}/rename` | Supported | Recreates stopped containers preserving exact `initExecutable`/`initArgs`, mounts, ports, env, labels, platform, resources, and `Created` timestamp |
 | `GET /containers/{id}/logs` | Supported | Raw bytes for TTY containers; 8-byte multiplexed frames for non-TTY |
-| `POST /containers/{id}/exec`, `GET /exec/{id}/json`, `POST /exec/{id}/start`, `POST /exec/{id}/resize` | Supported | With `Detach`, returns once the command runs, or says why it cannot start. Otherwise sends `HTTP/1.1 101 UPGRADED` first; live bidirectional streaming relay via `Channel` + pipe threads (stdout + stderr multiplexed frames for non-TTY; a PTY from `script` for `-t`); `/json` returns the command's exit code |
-| `POST /containers/{id}/attach`, `POST /containers/{id}/resize` | Supported | Attaching before the start (`docker run`, `docker start -a`) streams stdin, stdout and stderr live, with a TTY for `-t`; attaching to a running container returns a `101 UPGRADED` log snapshot. `resize` is accepted and ignored |
+| `POST /containers/{id}/exec`, `GET /exec/{id}/json`, `POST /exec/{id}/start`, `POST /exec/{id}/resize` | Supported | A `-t` command starts at the size of the client's terminal and follows it. With `Detach`, returns once the command runs, or says why it cannot start. Otherwise sends `HTTP/1.1 101 UPGRADED` first; live bidirectional streaming relay via `Channel` + pipe threads (stdout + stderr multiplexed frames for non-TTY; a PTY from `script` for `-t`); `/json` returns the command's exit code |
+| `POST /containers/{id}/attach`, `POST /containers/{id}/resize` | Supported | Attaching before the start (`docker run`, `docker start -a`) streams stdin, stdout and stderr live, with a TTY for `-t`; attaching to a running container returns a `101 UPGRADED` log snapshot. `resize` sets the size of the terminal of a `docker run -t` or `docker start -a`; on any other container it does nothing |
 | `GET /containers/{id}/top`, `GET /containers/{id}/stats`, `POST /containers/{id}/wait` | Supported | `top` runs `ps -ef` inside container; `stats` reads live cgroup v2 metrics on `linux-native` (minimal zeroed payload on macOS); `wait` returns the exit code of runs a client was attached to, and `0` for others, whose code the runtimes do not report |
 | `HEAD\|GET\|PUT /containers/{id}/archive` | Supported | Full `docker cp` round-trip via `tar` inside container + base64 `X-Docker-Container-Path-Stat` header |
 | `POST /build` | Supported | Extracts binary tar context to a temp dir and invokes Apple `container build` (macOS) or pure-CeeSafe multi-stage Dockerfile builder (`linux-native`) |
@@ -417,6 +418,7 @@ It verifies:
 - **Starting again at once on macOS:** Apple `container 0.5.0` can fail to start a container within a moment of its exit ("got: shuttingDown") and then deletes it. `1.8.0` starts it.
 - **Large uploads:** images (`docker load`) and build contexts go to a file in `/tmp` as they arrive, at any size. `docker cp` into a container is kept in memory, up to 256 MB, and refused above that.
 - **`docker exec -dt`:** the daemon holds the terminal, so such a command loses it when the daemon stops. Without `-t` a command goes on.
+- **Terminal size on macOS:** Apple `container` starts a command first and gives its terminal a size a moment later, so a command that asks at once (`docker exec -t ID stty size`) may see none.
 - **`docker exec -d` on macOS:** Apple `container` does not say when a command has started, so a start waits half a second for it to fail. A command that fails later than that is only seen in the exit code of `GET /exec/{id}/json`.
 - **`--rm` on macOS:** Apple `container` leaves a `--rm` container behind when it cannot start, such as for a command or user the image does not have. Remove it with `docker rm`.
 - **Rename on running containers:** `docker rename` / `ceedocker rename` requires stopping the container first on both `apple-container` and `linux-native` (recreates from the container spec while preserving the original `Created` timestamp).

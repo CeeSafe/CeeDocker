@@ -1,0 +1,35 @@
+// The sizes kept for the terminals of `docker run -t` and `docker exec -t`.
+
+import json;
+
+fn sizeText(key: StringView) -> String {
+    let (rows, cols) = terminalSize(key);
+    var out = String.create();
+    out.add().number(rows as u64).text("x").number(cols as u64).done()!;
+    return out;
+}
+
+@test
+fn theClientsSizeIsKeptForTheStart() -> Result<void, TestFailure> {
+    noteConsoleSize("t1", Json.parse("{\"ConsoleSize\":[31,91]}".bytes())!);
+    Check.equalText("31x91", sizeText("t1").view())?;
+    // Not open: the size is for the start.
+    resizeTerminal("t1", 44, 133, true);
+    Check.equalText("44x133", sizeText("t1").view())?;
+    noteTerminalSize("t1", 0, 80);
+    Check.equalText("44x133", sizeText("t1").view())?;
+    noteConsoleSize("t2", Json.parse("{\"ConsoleSize\":null}".bytes())!);
+    return Check.equalText("0x0", sizeText("t2").view());
+}
+
+@test
+fn oldSizesMakeRoom() -> Result<void, TestFailure> {
+    noteTerminalSize("oldest", 1, 1);
+    for (i in 0u64..300) {
+        var key = String.create();
+        key.add().text("many-").number(i).done()!;
+        noteTerminalSize(key.view(), 24, 80);
+    }
+    Check.equalText("0x0", sizeText("oldest").view())?;
+    return Check.equalText("24x80", sizeText("many-299").view());
+}

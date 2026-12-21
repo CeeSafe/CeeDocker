@@ -1,0 +1,201 @@
+// The terminals of `docker run -t` and `docker exec -t`, and their sizes.
+//
+// script(1) makes a terminal for the runtime's own command. A size set on it with stty(1) reaches the runtime as a
+// signal, and the runtime sets it in the container. The shell that script starts writes the terminal's name to a file, and
+// its process ID, which the runtime's command takes over.
+
+struct Terminal {
+    /// The exec's ID, or the container's for a run.
+    key: String;
+    /// Where its name is; "" while it is not open.
+    file: String;
+    openedAt: u64;
+    /// 0 while the client has not said.
+    rows: u32;
+    cols: u32;
+}
+
+/// What a terminal is opened with.
+public struct TerminalSetup {
+    public file: String;
+    public rows: u32;
+    public cols: u32;
+}
+
+/// Sizes of terminals that are not open are kept, for a later start, up to this many entries.
+const TERMINALS_KEPT: usize = 256;
+
+/// How long a terminal may take to appear, in steps of 10 ms.
+const TERMINAL_WAIT_STEPS: usize = 300;
+
+static NEXT_TERMINAL: AtomicU64 = AtomicU64.constant(1);
+
+/// The oldest come first.
+static TERMINALS: Mutex<Vector<Terminal>> = Mutex<Vector<Terminal>>.constant(Vector<Terminal>.empty());
+
+/// For the shell in a new terminal, before its command: set the size, and say which terminal it is. It has no single
+/// quotes, so it can stand between some. `setTerminalEnvironment` gives it its values.
+public const TERMINAL_PRELUDE: StringView =
+    "[ -z \"$CEEDOCKER_TTY_ROWS\" ] || stty rows \"$CEEDOCKER_TTY_ROWS\" cols \"$CEEDOCKER_TTY_COLS\" 2>/dev/null; echo \"$(tty) $$\" >\"$CEEDOCKER_TTY_FILE\"; ";
+
+fn indexOfTerminal(terminals: borrow Vector<Terminal>, key: StringView) -> usize? {
+    for (i in 0..terminals.length) {
+        if (terminals[i].key.view() == key) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+/// The entry of `key`, made if there is none.
+fn terminalEntry(terminals: borrow mut Vector<Terminal>, key: StringView) -> usize {
+    if (indexOfTerminal(terminals, key) is Some(found)) {
+        return found;
+    }
+    var i: usize = 0;
+    while (i < terminals.length && terminals.length >= TERMINALS_KEPT) {
+        if (terminals[i].file.length > 0) {
+            i += 1;
+        } else {
+            let _ = terminals.remove(i);
+        }
+    }
+    terminals.push(Terminal { key: String.from(key)!, file: String.create(), openedAt: 0, rows: 0, cols: 0 })!;
+    return terminals.length - 1;
+}
+
+/// Remember the size the client's terminal has, for the start of `key`.
+public fn noteTerminalSize(key: StringView, rows: u32, cols: u32) {
+    if (rows == 0 || cols == 0) {
+        return;
+    }
+    var guard = TERMINALS.lock();
+    let terminals = guard.data();
+    let i = terminalEntry(mut terminals, key);
+    terminals[i].rows = rows;
+    terminals[i].cols = cols;
+}
+
+/// The last size noted for `key`, as rows and columns; 0 and 0 if there is none.
+public fn terminalSize(key: StringView) -> (u32, u32) {
+    var guard = TERMINALS.lock();
+    let terminals = guard.data();
+    let i = indexOfTerminal(terminals, key) ?? { return (0, 0); };
+    return (terminals[i].rows, terminals[i].cols);
+}
+
+/// Get ready to open the terminal of `key`. `closeTerminal` ends it.
+public fn openTerminal(key: StringView) -> TerminalSetup {
+    let paths = CeeDockerPaths.default();
+    // The clock keeps the files of two daemons apart.
+    var name = String.create();
+    name.add().text("tty-").number(Clock.monotonicNanos()).text("-").number(NEXT_TERMINAL.fetchAdd(1)).done()!;
+    let file = joinPath(paths.runDir.view(), name.view());
+    ensureDir(paths.runDir.view());
+    var guard = TERMINALS.lock();
+    let terminals = guard.data();
+    let i = terminalEntry(mut terminals, key);
+    terminals[i].file = String.from(file.view())!;
+    terminals[i].openedAt = Clock.monotonicNanos();
+    return TerminalSetup { file: file, rows: terminals[i].rows, cols: terminals[i].cols };
+}
+
+/// Give the command that `opts` is for what `TERMINAL_PRELUDE` needs.
+public fn setTerminalEnvironment(opts: borrow mut ChildOptions, terminal: borrow TerminalSetup) {
+    opts.setEnvironment("CEEDOCKER_TTY_FILE", terminal.file.view())!;
+    var rows = String.create();
+    var cols = String.create();
+    if (terminal.rows > 0) {
+        rows.add().number(terminal.rows as u64).done()!;
+        cols.add().number(terminal.cols as u64).done()!;
+    }
+    opts.setEnvironment("CEEDOCKER_TTY_ROWS", rows.view())!;
+    opts.setEnvironment("CEEDOCKER_TTY_COLS", cols.view())!;
+}
+
+/// The terminal of `key` is gone.
+public fn closeTerminal(key: StringView) {
+    var guard = TERMINALS.lock();
+    let terminals = guard.data();
+    let i = indexOfTerminal(terminals, key) ?? { return; };
+    if (terminals[i].file.length > 0) {
+        let _ = File.remove(terminals[i].file.view());
+        terminals[i].file.clear();
+    }
+}
+
+/// The file of `key`'s terminal, or "" if it is not open.
+fn terminalFile(key: StringView) -> String {
+    var guard = TERMINALS.lock();
+    let terminals = guard.data();
+    let i = indexOfTerminal(terminals, key) ?? { return String.create(); };
+    return String.from(terminals[i].file.view())!;
+}
+
+/// Whether the terminal of `key` that `file` stands for was opened less than ten seconds ago, and is still there.
+fn isNewTerminal(key: StringView, file: StringView) -> bool {
+    var guard = TERMINALS.lock();
+    let terminals = guard.data();
+    let i = indexOfTerminal(terminals, key) ?? { return false; };
+    return terminals[i].file.view() == file && Clock.monotonicNanos() - terminals[i].openedAt < 10000000000;
+}
+
+/// Apple's `container` misses a size that comes while it starts a command. Tell process `pid` of it again for a while:
+/// where the container has the size already, nothing in it is told.
+fn repeatResize(key: StringView, file: StringView, pid: StringView) {
+    var pause: u64 = 150;
+    for (_ in 0..5) {
+        Thread.sleep(pause);
+        pause *= 2;
+        if (!isNewTerminal(key, file)) {
+            return;
+        }
+        var args = Vector<StringView>.create();
+        args.push("-WINCH")!;
+        args.push(pid)!;
+        let _ = Process.capture("kill", args, null);
+    }
+}
+
+/// Give the terminal of `key` a new size, now or, if it is not open, at its start. `isLinux` picks the stty(1) options.
+public fn resizeTerminal(key: StringView, rows: u32, cols: u32, isLinux: bool) {
+    if (rows == 0 || cols == 0) {
+        return;
+    }
+    noteTerminalSize(key, rows, cols);
+    for (_ in 0..TERMINAL_WAIT_STEPS) {
+        let file = terminalFile(key);
+        if (file.length == 0) {
+            return;
+        }
+        let text = readFileText(file.view()).ok() ?? String.create();
+        if (text.view().endsWith("\n")) {
+            let line = text.view().trim();
+            let space = line.indexOf(" ") ?? { return; };
+            let device = line[..space];
+            if (!device.startsWith("/dev/")) {
+                return;
+            }
+            var height = String.create();
+            height.add().number(rows as u64).done()!;
+            var width = String.create();
+            width.add().number(cols as u64).done()!;
+            var args = Vector<StringView>.create();
+            args.push(if (isLinux) "-F" else "-f")!;
+            args.push(device)!;
+            args.push("rows")!;
+            args.push(height.view())!;
+            args.push("cols")!;
+            args.push(width.view())!;
+            let _ = Process.capture("stty", args, null);
+            if (!isLinux && isNewTerminal(key, file.view())) {
+                let k = String.from(key)!;
+                let f = String.from(file.view())!;
+                let pid = String.from(line[space + 1..])!;
+                let _ = Thread.service("resize", move () => repeatResize(k.view(), f.view(), pid.view()));
+            }
+            return;
+        }
+        Thread.sleep(10);
+    }
+}
