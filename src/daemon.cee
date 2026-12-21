@@ -927,7 +927,8 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
     return Ok();
 }
 
-async fn serveSocket(socketPath: StringView) -> Result<void, AsyncError> {
+/// Serve `socketPath`, naming this process in `pidPath` once the socket is bound; an empty `pidPath` writes none.
+async fn serveSocket(socketPath: StringView, pidPath: StringView) -> Result<void, AsyncError> {
     // Remove stale socket file if present and nobody is listening
     let exists = await Async.blocking(() => fileExists(socketPath));
     if (exists) {
@@ -958,6 +959,9 @@ async fn serveSocket(socketPath: StringView) -> Result<void, AsyncError> {
     };
 
     let _ = await Async.blocking(() => {
+        if (pidPath.length > 0) {
+            writeOwnPidFile(pidPath);
+        }
         Console.writeLine($"ceedocker daemon listening on unix://{socketPath}");
     });
     return await Async.tasks(
@@ -981,10 +985,8 @@ public fn runDaemon(socketOverride: StringView) -> i32 {
     let paths = CeeDockerPaths.default();
     paths.ensureDirs();
     let sock = if (socketOverride.length > 0) socketOverride else paths.socketPath.view();
-    let pid = Process.id();
-    var pidText = String.create();
-    pidText.add().number(pid as u64).text("\n").done()!;
-    let _ = writeFileText(paths.pidPath.view(), pidText.view());
+    // The PID file stands for the default socket's daemon, the one `engine stop` stops.
+    let pidPath = if (sock == paths.socketPath.view()) paths.pidPath.view() else "";
 
     if (daemonIsListening(sock)) {
         Console.writeErrorLine($"ceedocker daemon: already listening on {sock}");
@@ -994,8 +996,10 @@ public fn runDaemon(socketOverride: StringView) -> i32 {
         superviseRestartPoliciesLoop();
     });
 
-    let res = Async.run(serveSocket(sock));
-    let _ = File.remove(paths.pidPath.view());
+    let res = Async.run(serveSocket(sock, pidPath));
+    if (pidPath.length > 0) {
+        removeOwnPidFile(pidPath);
+    }
     return match (res) {
         Ok() => 0,
         Err(_) => 1,
@@ -1054,25 +1058,28 @@ public fn startDaemonBackground() -> Result<void, String> {
     };
 }
 
-/// Stop the background daemon using its PID file (best effort).
+/// Stop the background daemon named by the PID file. The socket is removed only once nothing answers on it: removing
+/// a live daemon's socket would leave it running where no client can reach it.
 public fn stopDaemonBackground() -> Result<void, String> {
     let paths = CeeDockerPaths.default();
-    let pidStr = match (readFileText(paths.pidPath.view())) {
-        Ok(s) => s,
-        Err(_) => {
-            let _ = File.remove(paths.socketPath.view());
-            return Ok();
+    let sock = paths.socketPath.view();
+    if (daemonIsListening(sock)) {
+        if (!terminatePidFile(paths.pidPath.view())) {
+            var msg = String.from("a daemon is listening on ")!;
+            msg.append(sock)!;
+            msg.append(", but its process ID is not known; stop that process yourself")!;
+            return Err(msg);
         }
-    };
-    let pid = pidStr.view().trim();
-    if (pid.length > 0) {
-        var args = Vector<StringView>.create();
-        args.push("-TERM")!;
-        args.push(pid)!;
-        let _ = Process.capture("kill", args, null);
-        Thread.sleep(200);
+        var waited = 0;
+        while (daemonIsListening(sock)) {
+            if (waited >= 20) {
+                return Err(String.from("the daemon did not stop within 2 seconds")!);
+            }
+            Thread.sleep(100);
+            waited += 1;
+        }
     }
     let _ = File.remove(paths.pidPath.view());
-    let _ = File.remove(paths.socketPath.view());
+    let _ = File.remove(sock);
     return Ok();
 }

@@ -50,7 +50,7 @@ flowchart TD
 | `src/daemon.cee` | Concurrent `AsyncUnixListener` daemon (`Async.tasks`) with binary HTTP/chunked decoding and live bidirectional streaming `exec` relay |
 | `src/compose.cee` | Zero-dependency Compose YAML subset parser & runner (`up`, `build`, `exec`, `stop`, `restart`, `down`, `ps`, `logs`, `--profile`) |
 | `src/proxy.cee` | Dynamic `Host`-routed `*.ceedocker.local` HTTP (`:8080`) and native `ceetls_tls` HTTPS (`:8443`) proxies, lifecycle management, and local Root CA / wildcard cert generator |
-| `src/meta.cee` | Local persistence in `~/.ceedocker/{created,exec}.tsv` for container creation timestamps and Docker exec specs |
+| `src/meta.cee` | Local persistence in `~/.ceedocker/meta.db` (the CeeSafe `sqlite` engine) for container creation timestamps, explicitly stopped containers, and Docker exec specs |
 | `src/extras.cee` | Cross-platform `diag report`, `import`, `share` (`cloudflared`/`ssh`/`bore`/built-in LAN TCP relay), and `k8s` (`kind`/`k3s`/`minikube`/container-backed `rancher/k3s` + `kubectl` wrappers) |
 | `src/cli.cee` | CLI command dispatcher, `engine`, `doctor`, `setup`, `machine`, and CRUD commands |
 | `src/desktop.cee` | Native `CeeUI` dark-mode Control Center and `--screenshot` headless renderer |
@@ -71,7 +71,7 @@ flowchart TD
 - **OS:**
   - **macOS** on Apple Silicon (macOS 15+ recommended for Apple `container` CLI at `/usr/local/bin/container`, tested with `0.5.0`; override via `CEEDOCKER_CONTAINER_BIN`)
   - **Linux** `x86_64` / `arm64` (bare-metal or **WSL2** on Windows 11): `crun` (preferred) or `runc`, plus optional `skopeo` + `umoci` (registry pulls), `containernetworking-plugins` (bridge/`portmap`), and `pasta` or `slirp4netns` (rootless networking)
-- **[CeeSafe](https://github.com/CeeSafe/CeeSafe)** compiler (`ceesafec >= 0.95.115`, required by `ceeui`; tested with `0.95.115`)
+- **[CeeSafe](https://github.com/CeeSafe/CeeSafe)** compiler, exactly `ceesafec 0.95.115` (pinned in `ceesafe.toml` and CI)
 - **Sibling CeeSafe packages** matching the relative paths in `ceesafe.toml`:
   ```text
   <root>/
@@ -80,6 +80,7 @@ flowchart TD
       ├── CeeDocker/     # this repo
       ├── CeeUI/         # ceeui, ceeui-desktop, ceeui-fonts
       ├── ceetls/        # ceetls/tls
+      ├── sqlite/        # metadata store
       └── CeeVM/         # optional, for CeeVmBackend / `ceedocker machine`
   ```
 - **Optional host tools:**
@@ -298,7 +299,7 @@ Auto-defaults on Linux when `CEEDOCKER_BACKEND` is unset (override with `CEEDOCK
 - **Pure-CeeSafe Dockerfile builder (`src/linux_build.cee`):** supports multi-stage builds (`FROM ... AS stage` + `COPY --from=stage`), `ARG` substitution, `USER` (`uid:gid`), `.dockerignore` filtering, `WORKDIR`, `ENV`, `LABEL`, `COPY`/`ADD`, `RUN` (with `\` line continuations), `CMD`, and `ENTRYPOINT`, persisting defaults in `image.json` and powering `ceedocker build`, `POST /build`, and `compose build:`.
 - **Image management (`tag`, `push`, `save`, `load`):** CLI commands and Docker Engine API endpoints (`POST /images/{name}/tag`, `POST /images/{name}/push` via `skopeo`, `GET /images/{name}/get`, `POST /images/load`).
 - **OCI security hardening (`src/oci_spec.cee`):** drops `CAP_MKNOD` and `CAP_AUDIT_WRITE` from default capabilities and applies a baseline `linux.seccomp` policy (`SCMP_ACT_ERRNO` `EPERM` on high-risk syscalls like `kexec_load`, `mount`, `umount2`, `pivot_root`, `init_module`, `bpf`, `ptrace`, `userfaultfd`), verified live with `Seccomp: 2` under `crun 1.21`, `runc 1.3.6`, and `runc 1.4.0`.
-- **Linux packaging & CI:** install on Linux with `./packaging/linux/install.sh` (pass `--systemd` to enable `ceedocker-daemon.service`). Matrix CI runs `ceesafec check`, `fmt --check`, `build`, and `oci-spec` assertions on both Linux and macOS.
+- **Linux packaging & CI:** install on Linux with `./packaging/linux/install.sh` (pass `--systemd` to enable `ceedocker-daemon.service`). Matrix CI runs `ceesafec check`, `fmt --check`, `test`, `build`, and `oci-spec` assertions on both Linux and macOS.
 - **Shared `ActiveBackend` (`src/backends.cee`):** `desktop.cee` (CeeUI desktop & headless), `daemon.cee` (Docker Engine API v1.45), `compose.cee`, and `proxy.cee` all route seamlessly to `LinuxNativeBackend`.
 - **Bridge `/etc/hosts` peer discovery:** containers on the same bridge network automatically get bidirectional `/etc/hosts` entries for container names and `com.docker.compose.service` aliases.
 - **Live cgroup v2 `stats`, real image sizes & `pruneImages`:** `GET /containers/{id}/stats` reads real `memory.current`/`max`, `cpu.stat`, and `io.stat`; `images/index.tsv` records real directory sizes via `du -sb` (`du -sk` fallback); `POST /images/prune` removes unreferenced images and returns actual `ImagesDeleted` & `SpaceReclaimed`.
@@ -365,14 +366,21 @@ Local runtime state is stored under `~/.ceedocker/`:
 ├── linux/          # images/, containers/, volumes/, networks/ for LinuxNativeBackend
 ├── logs/           # daemon & k3s logs
 ├── run/            # docker.sock, daemon.pid, proxy.pid, https-proxy.pid, k3s.pid, share.{pid,meta}
-├── created.tsv     # persisted container Created Unix timestamps
-├── exec.tsv        # Docker Engine API exec session specs
-└── stopped.tsv     # explicitly stopped/killed container IDs (for restart policy supervisor)
+└── meta.db         # SQLite: container Created timestamps, explicitly stopped containers, exec session specs
 ```
+
+Older versions kept the `meta.db` data in `created.tsv`, `stopped.tsv` and `exec.tsv`. The first run imports the first
+two and renames all three to `*.tsv.bak`.
 
 ---
 
 ## Testing
+
+Run the unit tests (`tests/`):
+
+```sh
+ceesafec test
+```
 
 Run the repeatable end-to-end smoke suite (non-destructive; cleans up all temporary resources on exit):
 
@@ -393,9 +401,9 @@ It verifies:
 ## Known Limitations & Roadmap
 
 - **Rename on running containers:** `docker rename` / `ceedocker rename` requires stopping the container first on both `apple-container` and `linux-native` (recreates from the container spec while preserving the original `Created` timestamp).
-- **Created timestamps:** persisted locally in `~/.ceedocker/created.tsv` because Apple `container 0.5.0` JSON does not include a creation timestamp; pre-existing containers created outside CeeDocker report `0`.
+- **Created timestamps:** persisted locally in `~/.ceedocker/meta.db` because Apple `container 0.5.0` JSON does not include a creation timestamp; pre-existing containers created outside CeeDocker report `0`.
 - **Events & Apple `stats`:** `GET /events` polls backend state every 500ms in streaming mode (`?stream=1`/`?until=`). `GET /containers/{id}/stats` returns live cgroup v2 metrics on `linux-native`, and minimal zeroed metrics on macOS until Apple `container` exposes per-VM live stats.
-- **Restart policy supervisor:** `ceedocker daemon` supervises containers with `com.ceedocker.restart` (from Compose `restart:` or `HostConfig.RestartPolicy`), skipping containers explicitly stopped/killed via `~/.ceedocker/stopped.tsv` (recorded across Docker API, Compose, CLI, and Desktop UI); `on-failure` currently restarts stopped containers up to optional `:N` retries without exit-code filtering on both `apple-container` and `linux-native`.
+- **Restart policy supervisor:** `ceedocker daemon` supervises containers with `com.ceedocker.restart` (from Compose `restart:` or `HostConfig.RestartPolicy`), skipping containers explicitly stopped/killed via `~/.ceedocker/meta.db` (recorded across Docker API, Compose, CLI, and Desktop UI); `on-failure` currently restarts stopped containers up to optional `:N` retries without exit-code filtering on both `apple-container` and `linux-native`.
 - **Compose subset:** covers common single-host workflows including `build`, `exec`, `depends_on`, `healthcheck.test`, `extra_hosts`, `secrets`, `configs`, `restart` (via `ceedocker daemon`), and `--profile`. On macOS VirtioFS (which requires directory mounts), `configs:` mounts read-only under `/run/configs/<name>` and copies any absolute `target:` file into the running container right after start (`chmod 0444`; `0400` for secrets). Direct absolute `target:` file bind mounts are used on `linux-native`.
 - **Linux `push`:** `skopeo`-pulled images push directly from their local `oci/` layout; built/loaded images automatically pack a temporary OCI layer via `umoci raw add-layer` before pushing with `skopeo` (not yet live-pushed against a remote registry without credentials).
 - **Windows native build:** `ceesafec check` passes on `win-x64`, while `ceesafec build` is currently blocked by an upstream `ceesafec 0.95.115` `rt.h` MSVC alignment bug (`ceesafe_u32x4` missing `__declspec(align(16))`). Running inside **WSL2** on Windows 11 works end-to-end.
@@ -409,6 +417,7 @@ It verifies:
 - [CeeSafe](https://github.com/CeeSafe/CeeSafe) — memory-safe systems programming language
 - [CeeUI](https://github.com/CeeSafe/CeeUI) — cross-platform native & headless UI toolkit
 - [CeeVM](https://github.com/CeeSafe/CeeVM) — virtual machines on Apple Silicon
+- [sqlite](https://github.com/CeeSafe/sqlite) — SQLite engine in pure CeeSafe
 - [ceetls](https://github.com/CeeSafe/ceetls) — pure CeeSafe TLS 1.3/1.2 stack
 - [libracoder/kiri](https://github.com/libracoder/kiri) — inspiration for the DX and feature set
 - [apple/container](https://github.com/apple/container) — Apple's native macOS container platform

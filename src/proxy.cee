@@ -293,16 +293,7 @@ public fn startProxyBackground(port: u16) -> Result<void, String> {
 
 public fn stopProxyBackground() -> Result<void, String> {
     let paths = CeeDockerPaths.default();
-    let pidStr = match (readFileText(paths.proxyPidPath.view())) {
-        Ok(s) => s,
-        Err(_) => { return Ok(); }
-    };
-    let pid = pidStr.view().trim();
-    if (pid.length > 0) {
-        var args = Vector<StringView>.create();
-        args.push("-TERM")!;
-        args.push(pid)!;
-        let _ = Process.capture("kill", args, null);
+    if (terminatePidFile(paths.proxyPidPath.view())) {
         Thread.sleep(150);
     }
     let _ = File.remove(paths.proxyPidPath.view());
@@ -571,16 +562,7 @@ public fn startHttpsProxyBackground(port: u16) -> Result<void, String> {
 
 public fn stopHttpsProxyBackground() -> Result<void, String> {
     let paths = CeeDockerPaths.default();
-    let pidStr = match (readFileText(paths.httpsProxyPidPath.view())) {
-        Ok(s) => s,
-        Err(_) => { return Ok(); }
-    };
-    let pid = pidStr.view().trim();
-    if (pid.length > 0) {
-        var args = Vector<StringView>.create();
-        args.push("-TERM")!;
-        args.push(pid)!;
-        let _ = Process.capture("kill", args, null);
+    if (terminatePidFile(paths.httpsProxyPidPath.view())) {
         Thread.sleep(150);
     }
     let _ = File.remove(paths.httpsProxyPidPath.view());
@@ -740,15 +722,16 @@ public fn cmdDomains(backend: borrow ActiveBackend) -> i32 {
         }
         let paths = CeeDockerPaths.default();
         paths.ensureDirs();
-        let pid = Process.id();
-        var pidText = String.create();
-        pidText.add().number(pid as u64).text("\n").done()!;
-        let _ = writeFileText(paths.proxyPidPath.view(), pidText.view());
+        if (proxyIsListening(port)) {
+            Console.writeErrorLine($"ceedocker domains serve: port {port} is already in use");
+            return 1;
+        }
+        writeOwnPidFile(paths.proxyPidPath.view());
         let rc = match (Async.run(serveProxy(port))) {
             Ok() => 0,
             Err(_) => 1,
         };
-        let _ = File.remove(paths.proxyPidPath.view());
+        removeOwnPidFile(paths.proxyPidPath.view());
         return rc;
     }
     if (sub == "status-https") {
@@ -843,15 +826,16 @@ public fn cmdDomains(backend: borrow ActiveBackend) -> i32 {
             }
         };
         paths.ensureDirs();
-        let pid = Process.id();
-        var pidText = String.create();
-        pidText.add().number(pid as u64).text("\n").done()!;
-        let _ = writeFileText(paths.httpsProxyPidPath.view(), pidText.view());
+        if (httpsProxyIsListening(port)) {
+            Console.writeErrorLine($"ceedocker domains serve-https: port {port} is already in use");
+            return 1;
+        }
+        writeOwnPidFile(paths.httpsProxyPidPath.view());
         let rc = match (Async.run(serveHttpsProxy(port, tlsCfg))) {
             Ok() => 0,
             Err(_) => 1,
         };
-        let _ = File.remove(paths.httpsProxyPidPath.view());
+        removeOwnPidFile(paths.httpsProxyPidPath.view());
         return rc;
     }
     if (sub == "ca") {

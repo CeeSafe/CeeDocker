@@ -144,3 +144,51 @@ public fn bytesToString(bytes: Slice<u8>) -> String {
         }
     };
 }
+
+/// Write this process's ID to `path`. Call it only once the process owns the socket or port the file stands for.
+public fn writeOwnPidFile(path: StringView) {
+    let pid = Process.id();
+    var text = String.create();
+    text.add().number(pid as u64).text("\n").done()!;
+    let _ = writeFileText(path, text.view());
+}
+
+/// Remove the PID file at `path` if it still names this process, and leave another process's alone.
+public fn removeOwnPidFile(path: StringView) {
+    let pid = Process.id();
+    var own = String.create();
+    own.add().number(pid as u64).done()!;
+    let text = readFileText(path).ok() ?? String.create();
+    if (text.view().trim() == own.view()) {
+        let _ = File.remove(path);
+    }
+}
+
+/// Send SIGTERM to the process the PID file at `path` names, if it is a running ceedocker. A stale file's ID may
+/// have been given to an unrelated program since. Returns whether a signal was sent.
+public fn terminatePidFile(path: StringView) -> bool {
+    let text = readFileText(path).ok() ?? String.create();
+    let pid = text.view().trim();
+    if (pid.length == 0) {
+        return false;
+    }
+    var psArgs = Vector<StringView>.create();
+    psArgs.push("-p")!;
+    psArgs.push(pid)!;
+    psArgs.push("-o")!;
+    psArgs.push("comm=")!;
+    let name = match (Process.capture("ps", psArgs, null)) {
+        Ok(out) => bytesToString(out.stdout.view()),
+        Err(_) => String.create(),
+    };
+    if (name.view().indexOf("ceedocker").isNull()) {
+        return false;
+    }
+    var args = Vector<StringView>.create();
+    args.push("-TERM")!;
+    args.push(pid)!;
+    return match (Process.capture("kill", args, null)) {
+        Ok(out) => out.status == 0,
+        Err(_) => false,
+    };
+}
