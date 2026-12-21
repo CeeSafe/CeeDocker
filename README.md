@@ -296,7 +296,7 @@ Auto-defaults on Linux when `CEEDOCKER_BACKEND` is unset (override with `CEEDOCK
 
 - Uses `crun` (preferred) or `runc` directly — daemonless, storing state under `~/.ceedocker/linux/{images,containers,volumes,networks}/`.
 - Generates OCI Runtime Spec v1.0.2 bundles via `src/oci_spec.cee`, including rootless user namespaces (`uidMappings`/`gidMappings` using the host UID/GID and omitting unmapped `gid=5` on `/dev/pts`), bind/tmpfs mounts, annotations (`io.ceedocker.image` + labels), and CPU/memory resource limits.
-- `ceedocker pull <path.tar>` unpacks local rootfs tarballs via `tar -xf`; registry pulls (`ceedocker pull docker.io/...`) use optional `skopeo` + `umoci` (`unpack --rootless` when non-root).
+- `ceedocker pull <path.tar>` unpacks local rootfs tarballs via `tar -xf`; registry pulls (`ceedocker pull docker.io/...`) use optional `skopeo` + `umoci` (`unpack --rootless` when non-root). Short names work as in Docker: `alpine` is `docker.io/library/alpine:latest`. Pulling a tag that has moved leaves running containers on the files they started with.
 - Supports `engine status|start|stop`, `doctor [--json]`, `daemon`, `build`, `compose`, `domains`, `ps [-a]`, `inspect`, `create`, `run`, `start`, `stop`, `kill`, `rename`, `rm [-f]`, `logs [-n N]`, `exec [-i] [-t] [-it]`, `images`, `pull`, `tag`, `push`, `save`, `load`, `rmi`, `networks`/`network`, and `volumes`/`volume`.
 - **OverlayFS rootfs layering:** rootful runs automatically mount `overlay` (`lowerdir`/`upperdir`/`workdir` -> `bundle/rootfs`) with clean `umount` on removal; rootless or unsupported kernels fall back cleanly to `cp -a`.
 - **`stdio.log` capture:** `createContainer` redirects container stdout/stderr directly into `~/.ceedocker/linux/containers/<id>/stdio.log` (file-backed to avoid pipe EOF hangs), so `ceedocker logs`, `compose logs`, and `docker logs` all work. An attached run's output goes to the client and to that file.
@@ -410,6 +410,7 @@ It verifies:
 ## Known Limitations & Roadmap
 
 - **Attached runs on `linux-native`:** `docker run` without `-d` needs the daemon to stay up: it runs `crun`/`runc run` as its child. `-t`, for `docker exec` too, needs `script` (util-linux). A container that has run cannot be started again.
+- **A pulled image's own settings on `linux-native`:** the command, entrypoint, environment, user and working directory stored in an image from a registry are ignored: `docker run nginx` needs its command given. Images built locally keep theirs.
 - **`--rm` on detached `linux-native` containers** is carried out by `ceedocker daemon`, a few seconds after the container ends; without a daemon it stays until `ceedocker rm`.
 - **Published ports on macOS:** Apple `container 0.5.0` forwards nothing from a published port until the client has sent something, so servers that speak first (MySQL, SMTP) stay silent through `-p`. The container's own IP address works. `1.8.0` has no such limit.
 - **Large input with `-i` on macOS:** Apple `container 0.5.0` hangs when a container writes output while it is still being sent a lot of input: `run -i` or `exec -i` of `cat` with 1 MB does it, with Apple's own CLI too. `1.8.0` does not hang.

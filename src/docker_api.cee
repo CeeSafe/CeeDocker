@@ -1494,11 +1494,7 @@ public fn routeDockerApi(
         if (fromImage.length == 0) {
             return HttpResponse.badRequest("Missing fromImage parameter");
         }
-        var refStr = String.from(fromImage.view())!;
-        if (tag.length > 0 && fromImage.view().indexOf(":").isNull()) {
-            refStr.append(":")!;
-            refStr.append(tag.view())!;
-        }
+        let refStr = imageRefWithTag(fromImage.view(), tag.view());
         match (backend.pullImage(refStr.view())) {
             Ok(_) => {
                 var b = String.create();
@@ -1653,7 +1649,7 @@ public fn routeDockerApi(
             Err(e) => { return HttpResponse.error(e); }
         };
         for (img in imgs.view()) {
-            if (img.reference.view() == imgRef.view() || img.digest.view() == imgRef.view() ||
+            if (sameImageRef(img.reference.view(), imgRef.view()) || img.digest.view() == imgRef.view() ||
                 img.shortId() == imgRef.view()) {
                 var b = String.create();
                 b.append("{")!;

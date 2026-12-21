@@ -1,0 +1,45 @@
+// Image references: Docker's short names, tags and digests, and the digest of a pulled layout.
+
+@test
+fn shortNamesMeanDockerHub() -> Result<void, TestFailure> {
+    Check.equalText("docker.io/library/alpine:latest", canonicalImageRef("alpine").view())?;
+    Check.equalText("docker.io/library/alpine:3.20", canonicalImageRef("alpine:3.20").view())?;
+    Check.equalText("docker.io/library/alpine:3.20", canonicalImageRef("docker.io/alpine:3.20").view())?;
+    Check.equalText("docker.io/library/alpine:3.20", canonicalImageRef("index.docker.io/library/alpine:3.20").view())?;
+    Check.equalText("docker.io/me/app:latest", canonicalImageRef("me/app").view())?;
+    Check.equalText("ghcr.io/me/app:1", canonicalImageRef("ghcr.io/me/app:1").view())?;
+    Check.equalText("localhost/app:latest", canonicalImageRef("localhost/app").view())?;
+    Check.equalText("localhost:5000/app:latest", canonicalImageRef("localhost:5000/app").view())?;
+    Check.equalText("docker.io/library/a@sha256:12", canonicalImageRef("a@sha256:12").view())?;
+    return Check.equalText("docker.io/library/:latest", canonicalImageRef("").view());
+}
+
+@test
+fn onlyTheSameImageMatches() -> Result<void, TestFailure> {
+    Check.isTrue(sameImageRef("alpine:3.20", "docker.io/library/alpine:3.20"), "short and full")?;
+    Check.isTrue(sameImageRef("alpine", "alpine:latest"), "latest is implied")?;
+    Check.isFalse(sameImageRef("alpine:3.20", "alpine:3.21"), "another tag")?;
+    Check.isFalse(sameImageRef("alpine", "me/alpine"), "another owner")?;
+    return Check.isFalse(sameImageRef("alpine", "ghcr.io/library/alpine"), "another registry");
+}
+
+@test
+fn pullRequestsJoinNameAndTag() -> Result<void, TestFailure> {
+    Check.equalText("alpine:3.20", imageRefWithTag("alpine", "3.20").view())?;
+    Check.equalText("alpine:3.20", imageRefWithTag("alpine:3.20", "latest").view())?;
+    Check.equalText("alpine", imageRefWithTag("alpine", "").view())?;
+    Check.equalText("localhost:5000/app:2", imageRefWithTag("localhost:5000/app", "2").view())?;
+    return Check.equalText("alpine@sha256:12", imageRefWithTag("alpine", "sha256:12").view());
+}
+
+@test
+fn layoutDigestIsTheOneTaggedLatest() -> Result<void, TestFailure> {
+    let index = """
+        {"schemaVersion": 2, "manifests": [
+          {"digest": "sha256:old", "size": 1},
+          {"digest": "sha256:new", "annotations": {"org.opencontainers.image.ref.name": "latest"}}]}
+        """;
+    Check.equalText("sha256:new", ociLayoutDigest(index).view())?;
+    Check.equalText("", ociLayoutDigest("{\"manifests\":[]}").view())?;
+    return Check.equalText("", ociLayoutDigest("not json").view());
+}
