@@ -113,6 +113,8 @@ sleep 1
 docker -H "unix://$SOCK" logs "$C_NEW" | grep -q "DK_LOG_OK" || fail "docker logs multiplexed"
 echo "STDIN_SMOKE_OK" | docker -H "unix://$SOCK" exec -i "$C_NEW" cat | grep -q "STDIN_SMOKE_OK" || fail "docker exec -i stdin"
 docker -H "unix://$SOCK" exec "$C_NEW" /bin/sh -c "echo STDERR_SMOKE_OK >&2" 2>&1 | grep -q "STDERR_SMOKE_OK" || fail "docker exec stderr"
+EXEC_RC=0; docker -H "unix://$SOCK" exec "$C_NEW" /bin/sh -c "exit 7" >/dev/null 2>&1 || EXEC_RC=$?
+[ "$EXEC_RC" = 7 ] || fail "docker exec exit code: got $EXEC_RC, want 7"
 docker -H "unix://$SOCK" top "$C_NEW" | grep -q "sleep 60" || fail "docker top"
 docker -H "unix://$SOCK" stats --no-stream "$C_NEW" >/dev/null || fail "docker stats"
 curl -sf --max-time 3 --unix-socket "$SOCK" http://localhost/events | grep -q "$C_NEW" || fail "GET /events snapshot"
