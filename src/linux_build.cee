@@ -477,7 +477,7 @@ public fn buildLinuxImageFromDockerfile(
                         return Err(e);
                     }
                 }
-                match (loadLinuxImageConfig(backend.paths, baseImg)) {
+                match (loadLinuxImageConfig(backend.paths, backend.imageName(baseImg).view())) {
                     Some(baseCfg) => { cfg = baseCfg; }
                     null => {}
                 }
@@ -660,7 +660,9 @@ public fn buildLinuxImageFromDockerfile(
     }
 
     // Install resulting rootfs into ~/.ceedocker/linux/images/<safeTag>/rootfs
-    let safeName = safeImageDirName(finalTag.view());
+    let oldRootfs = backend.lookupImageRootfs(finalTag.view()) ?? String.create();
+    let finalName = backend.imageName(finalTag.view());
+    let safeName = safeImageDirName(finalName.view());
     let imgDir = joinPath(backend.paths.imagesDir.view(), safeName.view());
     let finalRootfs = joinPath(imgDir.view(), "rootfs");
     let _ = cleanupDir(finalRootfs.view());
@@ -673,8 +675,11 @@ public fn buildLinuxImageFromDockerfile(
             return Err(e);
         }
     }
-    saveLinuxImageConfig(backend.paths, finalTag.view(), cfg);
-    backend.recordImage(finalTag.view(), "local-build", dirSizeBytes(finalRootfs.view()), finalRootfs.view());
+    saveLinuxImageConfig(backend.paths, finalName.view(), cfg);
+    // The layout of a pulled image this one replaces, which a push would send.
+    let _ = cleanupDir(joinPath(imgDir.view(), "oci").view());
+    backend.recordImage(finalName.view(), "local-build", dirSizeBytes(finalRootfs.view()), finalRootfs.view());
+    backend.retireRootfs(oldRootfs.view(), finalRootfs.view());
     let _ = cleanupDir(workRoot.view());
 
     var doneLine = String.create();
@@ -705,7 +710,7 @@ fn copyDirContents(srcDir: StringView, dstDir: StringView) -> Result<void, Backe
     };
 }
 
-fn cleanupDir(path: StringView) -> Result<void, BackendError> {
+public fn cleanupDir(path: StringView) -> Result<void, BackendError> {
     var args = Vector<StringView>.create();
     args.push("-rf")!;
     args.push(path)!;

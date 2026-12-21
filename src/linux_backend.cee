@@ -273,6 +273,13 @@ fn isRootlessProcess() -> bool {
     return answer;
 }
 
+/// A line of `images/index.tsv`.
+struct StoredImage {
+    name: String;
+    digest: String;
+    rootfs: String;
+}
+
 public struct LinuxNativeBackend {
     public runtimePath: String;
     public runtimeName: String;
@@ -332,29 +339,70 @@ public struct LinuxNativeBackend {
         return Ok(stdout);
     }
 
-    public fn lookupImageRootfs(borrow this, reference: StringView) -> String? {
+    /// The stored image `reference` names: the one recorded under exactly that name, else the same image in Docker's
+    /// short or full form.
+    fn findImage(borrow this, reference: StringView) -> StoredImage? {
         let content = readFileText(this.paths.imagesIndex.view()).ok() ?? { return null; };
+        var found: StoredImage? = null;
         for (rawLine in content.view().split("\n")) {
             let line = rawLine.trim();
-            if (line.length == 0) {
-                continue;
-            }
+            var img = StoredImage { name: String.create(), digest: String.create(), rootfs: String.create() };
             var idx: usize = 0;
-            var matched = false;
-            var rootfs = String.create();
             for (part in line.split("\t")) {
-                if (idx == 0 && part == reference) {
-                    matched = true;
-                } else if (idx == 3 && matched) {
-                    rootfs = String.from(part)!;
+                if (idx == 0) {
+                    img.name = String.from(part)!;
+                } else if (idx == 1) {
+                    img.digest = String.from(part)!;
+                } else if (idx == 3) {
+                    img.rootfs = String.from(part)!;
                 }
                 idx += 1;
             }
-            if (matched && rootfs.length > 0) {
-                return Some(rootfs);
+            if (img.rootfs.length == 0) {
+                continue;
+            }
+            if (img.name.view() == reference) {
+                return Some(img);
+            }
+            if (found.isNull() && sameImageRef(img.name.view(), reference)) {
+                found = Some(img);
             }
         }
-        return null;
+        return found;
+    }
+
+    /// The name `reference` is stored under, or `reference` itself for an image that is not here yet.
+    public fn imageName(borrow this, reference: StringView) -> String => match (this.findImage(reference)) {
+        Some(img) => img.name,
+        null => String.from(reference)!,
+    };
+
+    public fn lookupImageRootfs(borrow this, reference: StringView) -> String? => match (this.findImage(reference)) {
+        Some(img) => Some(img.rootfs),
+        null => null,
+    };
+
+    /// Delete the files an image had before it was replaced, unless a container's overlay is still on them.
+    /// Those that stay go when the image is removed.
+    public fn retireRootfs(borrow this, old: StringView, current: StringView) {
+        if (old == current || !old.startsWith(
+            this.paths.imagesDir.view(),
+        ) || old.length == this.paths.imagesDir.length) {
+            return;
+        }
+        let mounts = readFileText("/proc/self/mountinfo").ok() ?? { return; };
+        if (mounts.view().indexOf(old).isSome()) {
+            return;
+        }
+        // A pulled image's root is `<image>/<bundle>/rootfs`, and the bundle goes with it; others are `<image>/rootfs`.
+        var slashes: usize = 0;
+        for (ch in old[this.paths.imagesDir.length + 1..].bytes()) {
+            if (ch == '/') {
+                slashes += 1;
+            }
+        }
+        let dir = if (slashes == 2 && old.endsWith("/rootfs")) old[..old.length - 7] else old;
+        let _ = cleanupDir(dir);
     }
 
     public fn recordImage(borrow this, reference: StringView, digest: StringView, sizeBytes: u64, rootfs: StringView) {
@@ -937,18 +985,26 @@ public struct LinuxNativeBackend {
         let srcRootfs = this.lookupImageRootfs(srcRef) ?? {
             return Err(BackendError.of(BackendErrorKind.NotFound, "Source image not found"));
         };
-        let dstSafe = safeImageDirName(dstRef);
+        let srcName = this.imageName(srcRef);
+        let dstName = this.imageName(dstRef);
+        if (srcName.view() == dstName.view()) {
+            return Ok();
+        }
+        let dstOld = this.lookupImageRootfs(dstRef) ?? String.create();
+        let dstSafe = safeImageDirName(dstName.view());
         let dstImgDir = joinPath(this.paths.imagesDir.view(), dstSafe.view());
         let dstRootfs = joinPath(dstImgDir.view(), "rootfs");
         let _ = cleanupDir(dstRootfs.view());
         ensureDir(dstImgDir.view());
         ensureDir(dstRootfs.view());
         copyDirContents(srcRootfs.view(), dstRootfs.view())?;
-        match (loadLinuxImageConfig(this.paths, srcRef)) {
-            Some(cfg) => { saveLinuxImageConfig(this.paths, dstRef, cfg); }
-            null => {}
+        match (loadLinuxImageConfig(this.paths, srcName.view())) {
+            Some(cfg) => { saveLinuxImageConfig(this.paths, dstName.view(), cfg); }
+            null => { let _ = File.remove(linuxImageConfigPath(this.paths, dstName.view()).view()); }
         }
-        this.recordImage(dstRef, "local-tag", dirSizeBytes(dstRootfs.view()), dstRootfs.view());
+        let _ = cleanupDir(joinPath(dstImgDir.view(), "oci").view());
+        this.recordImage(dstName.view(), "local-tag", dirSizeBytes(dstRootfs.view()), dstRootfs.view());
+        this.retireRootfs(dstOld.view(), dstRootfs.view());
         return Ok();
     }
 
@@ -962,7 +1018,7 @@ public struct LinuxNativeBackend {
                 ),
             );
         };
-        let safeName = safeImageDirName(reference);
+        let safeName = safeImageDirName(this.imageName(reference).view());
         let imgDir = joinPath(this.paths.imagesDir.view(), safeName.view());
         let ociDir = joinPath(imgDir.view(), "oci");
         var tempOciRoot = String.create();
@@ -1247,7 +1303,7 @@ public struct LinuxNativeBackend {
         }
         var procUid: u32 = 0;
         var procGid: u32 = 0;
-        match (loadLinuxImageConfig(this.paths, spec.image.view())) {
+        match (loadLinuxImageConfig(this.paths, this.imageName(spec.image.view()).view())) {
             Some(imgCfg) => {
                 if (effSpec.entrypoint.length == 0 && imgCfg.entrypoint.length > 0) {
                     effSpec.entrypoint = imgCfg.entrypoint;
@@ -1361,10 +1417,15 @@ public struct LinuxNativeBackend {
             );
         };
         this.paths.ensureDirs();
-        let safeName = safeImageDirName(reference);
+        let old = this.findImage(reference);
+        let name = this.imageName(reference);
+        let safeName = safeImageDirName(name.view());
         let imgDir = joinPath(this.paths.imagesDir.view(), safeName.view());
         let ociDir = joinPath(imgDir.view(), "oci");
-        let bundleDir = joinPath(imgDir.view(), "unpacked");
+        // A directory of its own for each version: containers may still run on the last one.
+        var bundleName = String.from("unpacked-")!;
+        bundleName.add().number(Clock.monotonicNanos()).done()!;
+        let bundleDir = joinPath(imgDir.view(), bundleName.view());
         let rootfs = joinPath(bundleDir.view(), "rootfs");
         ensureDir(imgDir.view());
 
@@ -1389,6 +1450,19 @@ public struct LinuxNativeBackend {
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
         }
 
+        let layoutIndex = readFileText(joinPath(ociDir.view(), "index.json").view()).ok() ?? String.create();
+        let digest = ociLayoutDigest(layoutIndex.view());
+        var oldRootfs = String.create();
+        match (old) {
+            Some(img) => {
+                if (digest.length > 0 && img.digest.view() == digest.view() && fileExists(img.rootfs.view())) {
+                    return Ok(img.rootfs);
+                }
+                oldRootfs = img.rootfs;
+            }
+            null => {}
+        }
+
         var imageArg = String.from(ociDir.view())!;
         imageArg.append(":latest")!;
         var uArgs = Vector<StringView>.create();
@@ -1402,6 +1476,7 @@ public struct LinuxNativeBackend {
         match (Process.capture(umoci.view(), uArgs, null)) {
             Ok(o) => {
                 if (o.status != 0) {
+                    let _ = cleanupDir(bundleDir.view());
                     return Err(
                         BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
                     );
@@ -1410,7 +1485,18 @@ public struct LinuxNativeBackend {
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
         }
 
-        this.recordImage(reference, "oci-unpacked", dirSizeBytes(rootfs.view()), rootfs.view());
+        // What a local build under the same name left.
+        let _ = File.remove(linuxImageConfigPath(this.paths, name.view()).view());
+        let shownDigest = if (digest.length > 0) digest.view() else "oci-unpacked";
+        this.recordImage(name.view(), shownDigest, dirSizeBytes(rootfs.view()), rootfs.view());
+        if (oldRootfs.length > 0) {
+            this.retireRootfs(oldRootfs.view(), rootfs.view());
+            var gcArgs = Vector<StringView>.create();
+            gcArgs.push("gc")!;
+            gcArgs.push("--layout")!;
+            gcArgs.push(ociDir.view())!;
+            let _ = Process.capture(umoci.view(), gcArgs, null);
+        }
         return Ok(String.from(rootfs.view())!);
     }
 }
@@ -1755,7 +1841,10 @@ impl RuntimeBackend for LinuxNativeBackend {
     }
 
     fn removeImage(borrow this, reference: StringView) -> Result<void, BackendError> {
-        let safeName = safeImageDirName(reference);
+        let stored = this.findImage(reference) ?? {
+            return Err(BackendError.of(BackendErrorKind.NotFound, "Image not found"));
+        };
+        let safeName = safeImageDirName(stored.name.view());
         let imgDir = joinPath(this.paths.imagesDir.view(), safeName.view());
         var rmArgs = Vector<StringView>.create();
         rmArgs.push("-rf")!;
@@ -1771,7 +1860,7 @@ impl RuntimeBackend for LinuxNativeBackend {
             }
             match (line.indexOf("\t")) {
                 Some(tab) => {
-                    if (line[..tab] != reference) {
+                    if (line[..tab] != stored.name.view()) {
                         out.append(line)!;
                         out.append("\n")!;
                     }
@@ -1805,7 +1894,7 @@ impl RuntimeBackend for LinuxNativeBackend {
         for (img in imgs.view()) {
             var inUse = false;
             for (u in used.view()) {
-                if (u.view() == img.reference.view()) {
+                if (sameImageRef(u.view(), img.reference.view())) {
                     inUse = true;
                     break;
                 }

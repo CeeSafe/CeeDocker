@@ -1,6 +1,8 @@
 // Pure CeeSafe OCI Runtime Specification v1.0.2 (config.json) generator for crun / runc.
 // Unit-testable on macOS and Linux with zero host syscalls.
 
+import json;
+
 public struct OciOptions {
     public rootless: bool;
     public hostname: String;
@@ -23,6 +25,71 @@ public struct OciOptions {
         processUid: 0,
         processGid: 0,
     };
+}
+
+/// Where the last part of an image reference starts: after its last `/`.
+fn lastRefPart(reference: StringView) -> usize {
+    var start: usize = 0;
+    for (i in 0..reference.length) {
+        if (reference[i] == '/') {
+            start = i + 1;
+        }
+    }
+    return start;
+}
+
+/// The full name Docker means by `reference`: `alpine` is `docker.io/library/alpine:latest`.
+public fn canonicalImageRef(reference: StringView) -> String {
+    var name = reference;
+    var registry: StringView = "docker.io";
+    match (reference.indexOf("/")) {
+        Some(slash) => {
+            let first = reference[..slash];
+            if (first == "localhost" || first.indexOf(".").isSome() || first.indexOf(":").isSome()) {
+                name = reference[slash + 1..];
+                registry = if (first == "index.docker.io") "docker.io" else first;
+            }
+        }
+        null => {}
+    }
+    var out = String.from(registry)!;
+    out.append("/")!;
+    if (registry == "docker.io" && name.indexOf("/").isNull()) {
+        out.append("library/")!;
+    }
+    out.append(name)!;
+    if (name[lastRefPart(name)..].indexOf(":").isNull()) {
+        out.append(":latest")!;
+    }
+    return out;
+}
+
+/// Whether two references name the same image, whichever of them is short.
+public fn sameImageRef(a: StringView, b: StringView) -> bool =>
+    a == b || canonicalImageRef(a).view() == canonicalImageRef(b).view();
+
+/// `image` with the `tag` a pull request gives beside it, which may be a digest.
+public fn imageRefWithTag(image: StringView, tag: StringView) -> String {
+    var out = String.from(image)!;
+    if (tag.length > 0 && image[lastRefPart(image)..].indexOf(":").isNull()) {
+        out.append(if (tag.indexOf(":").isSome()) "@" else ":")!;
+        out.append(tag)!;
+    }
+    return out;
+}
+
+/// The digest of the image tagged `latest` in the `index.json` of an OCI layout, or "".
+public fn ociLayoutDigest(indexJson: StringView) -> String {
+    let parsed = Json.parse(indexJson.bytes()).ok() ?? { return String.create(); };
+    let manifests = parsed.get("manifests") ?? { return String.create(); };
+    let items = manifests.asArray() ?? { return String.create(); };
+    for (m in items.view()) {
+        let notes = m.get("annotations") ?? { continue; };
+        if (jsonStr(notes, "org.opencontainers.image.ref.name").view() == "latest") {
+            return jsonStr(m, "digest");
+        }
+    }
+    return String.create();
 }
 
 /// Convert an OCI image reference (e.g. "docker.io/library/alpine:latest") into a safe directory name.
