@@ -5,8 +5,9 @@
 
 import sqlite;
 
-/// How long a metadata statement waits for another process's lock, in milliseconds.
-const META_BUSY_TIMEOUT: i64 = 5000;
+/// How long a metadata statement waits for another process's lock, in milliseconds. SQLite's waiters do not queue: on a
+/// slow disk, with several writers, one can miss its turn for more than 5 seconds.
+const META_BUSY_TIMEOUT: i64 = 30000;
 
 const META_SCHEMA: StringView = """
     CREATE TABLE container_created(id TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
