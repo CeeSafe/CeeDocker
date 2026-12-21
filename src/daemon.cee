@@ -554,6 +554,356 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
     );
 }
 
+fn formatHexLower(val: usize) -> String {
+    if (val == 0) {
+        return String.from("0")!;
+    }
+    let digits = "0123456789abcdef";
+    var rev = Vector<u8>.create();
+    var v = val;
+    while (v > 0) {
+        rev.push(digits[v & 0xF])!;
+        v = v >> 4;
+    }
+    var out = Vector<u8>.create();
+    var i = rev.length;
+    while (i > 0) {
+        i -= 1;
+        out.push(rev[i])!;
+    }
+    return bytesToString(out.view());
+}
+
+fn encodeHttpChunk(data: StringView) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    let hexLen = formatHexLower(data.length);
+    let _ = out.extend(hexLen.view().bytes());
+    let _ = out.extend("\r\n".bytes());
+    let _ = out.extend(data.bytes());
+    let _ = out.extend("\r\n".bytes());
+    return out;
+}
+
+struct TargetParts {
+    path: String;
+    query: String;
+}
+
+fn splitTargetQuery(target: StringView) -> TargetParts => match (target.indexOf("?")) {
+    Some(q) => TargetParts { path: String.from(target[..q])!, query: String.from(target[q + 1..])! },
+    null => TargetParts { path: String.from(target)!, query: String.create() },
+};
+
+fn isStreamingEventsRequest(method: StringView, target: StringView) -> bool {
+    if (method != "GET") {
+        return false;
+    }
+    let parts = splitTargetQuery(target);
+    let cleanPath = stripApiVersion(parts.path.view());
+    if (cleanPath != "/events" || parts.query.length == 0) {
+        return false;
+    }
+    let s = queryParam(parts.query.view(), "stream");
+    let f = queryParam(parts.query.view(), "follow");
+    let u = queryParam(parts.query.view(), "until");
+    let si = queryParam(parts.query.view(), "since");
+    return s == "1" || s == "true" || f == "1" || f == "true" || u.length > 0 || si.length > 0;
+}
+
+struct EventSnapItem {
+    id: String;
+    name: String;
+    image: String;
+    running: bool;
+}
+
+struct EventPollResult {
+    prev: Vector<EventSnapItem>;
+    lines: Vector<String>;
+}
+
+fn findEventSnap(items: borrow Vector<EventSnapItem>, id: StringView) -> usize? {
+    for (i in 0..items.length) {
+        if (items[i].id.view() == id) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+fn pollEventTransitions(
+    prev: borrow mut Vector<EventSnapItem>,
+    filtersJson: StringView,
+    isFirst: bool,
+) -> Vector<String> {
+    var lines = Vector<String>.create();
+    let backend = ActiveBackend.configured();
+    let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
+    let nowSec = metaNowUnixSeconds();
+
+    var next = Vector<EventSnapItem>.create();
+    for (c in all.view()) {
+        let running = c.isRunning();
+        if (isFirst) {
+            if (running && eventMatchesFilterRaw(filtersJson, c.id.view(), c.name.view(), "start")) {
+                lines.push(formatContainerEventLine(c.id.view(), c.name.view(), c.image.view(), "start", nowSec))!;
+            }
+        } else {
+            match (findEventSnap(prev, c.id.view())) {
+                Some(idx) => {
+                    let wasRunning = prev[idx].running;
+                    if (!wasRunning && running) {
+                        if (eventMatchesFilterRaw(filtersJson, c.id.view(), c.name.view(), "start")) {
+                            lines.push(
+                                formatContainerEventLine(c.id.view(), c.name.view(), c.image.view(), "start", nowSec),
+                            )!;
+                        }
+                    } else if (wasRunning && !running) {
+                        if (eventMatchesFilterRaw(filtersJson, c.id.view(), c.name.view(), "die")) {
+                            lines.push(
+                                formatContainerEventLine(c.id.view(), c.name.view(), c.image.view(), "die", nowSec),
+                            )!;
+                        }
+                    }
+                }
+                null => {
+                    if (eventMatchesFilterRaw(filtersJson, c.id.view(), c.name.view(), "create")) {
+                        lines.push(
+                            formatContainerEventLine(c.id.view(), c.name.view(), c.image.view(), "create", nowSec),
+                        )!;
+                    }
+                    if (running && eventMatchesFilterRaw(filtersJson, c.id.view(), c.name.view(), "start")) {
+                        lines.push(
+                            formatContainerEventLine(c.id.view(), c.name.view(), c.image.view(), "start", nowSec),
+                        )!;
+                    }
+                }
+            }
+        }
+        next.push(EventSnapItem {
+            id: String.from(c.id.view())!,
+            name: String.from(c.name.view())!,
+            image: String.from(c.image.view())!,
+            running: running,
+        })!;
+    }
+
+    if (!isFirst) {
+        for (old in prev.view()) {
+            if (findEventSnap(next, old.id.view()).isNull()) {
+                if (eventMatchesFilterRaw(filtersJson, old.id.view(), old.name.view(), "destroy")) {
+                    lines.push(
+                        formatContainerEventLine(old.id.view(), old.name.view(), old.image.view(), "destroy", nowSec),
+                    )!;
+                }
+            }
+        }
+    }
+    *prev = next;
+    return lines;
+}
+
+async fn handleEventsStream(stream: AsyncUnixStream, target: StringView) -> Result<void, AsyncError> {
+    let parts = splitTargetQuery(target);
+    let filtersJson = queryParam(parts.query.view(), "filters");
+    let untilStr = queryParam(parts.query.view(), "until");
+    let untilSec = parseU64Simple(untilStr.view());
+
+    let hdr =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nApi-Version: 1.45\r\n\r\n";
+    await stream.write(hdr.bytes())?;
+
+    var prev = Vector<EventSnapItem>.create();
+    var first = true;
+    loop {
+        let fj = String.from(filtersJson.view())!;
+        let prevCopy = prev;
+        let wasFirst = first;
+        let res = await Async.blocking(move () => {
+            var p = prevCopy;
+            let lines = pollEventTransitions(mut p, fj.view(), wasFirst);
+            return EventPollResult { prev: p, lines: lines };
+        });
+        prev = res.prev;
+        first = false;
+        for (line in res.lines.view()) {
+            let chunk = encodeHttpChunk(line.view());
+            match (await stream.write(chunk.view())) {
+                Ok(_) => {}
+                Err(_) => { return Ok(); }
+            }
+        }
+        let nowSec = metaNowUnixSeconds();
+        if (untilSec > 0 && nowSec >= untilSec) {
+            let _ = await stream.write("0\r\n\r\n".bytes());
+            let _ = stream.shutdownWrite();
+            return Ok();
+        }
+        await Async.blocking(() => {
+            Thread.sleep(500);
+        });
+    }
+    return Ok();
+}
+
+struct RestartTracker {
+    id: String;
+    count: u64;
+}
+
+fn parseRestartMaxRetries(policy: StringView) -> u64? {
+    if (policy == "always" || policy == "unless-stopped") {
+        return Some(0); // 0 = unlimited
+    }
+    if (policy == "on-failure") {
+        return Some(0);
+    }
+    if (policy.startsWith("on-failure:")) {
+        let n = parseU64Simple(policy[11..]);
+        return Some(if (n > 0) n else 0);
+    }
+    return null;
+}
+
+fn buildSpecFromContainerInfo(info: borrow ContainerInfo) -> CreateSpec {
+    var spec = CreateSpec.empty(info.image.view());
+    spec.name = String.from(info.id.view())!;
+    spec.detach = true;
+    spec.workdir = String.from(info.workingDir.view())!;
+    spec.tty = info.tty;
+    spec.cpus = info.cpus;
+    spec.memoryBytes = info.memoryBytes;
+    if (info.platformOs.length > 0 && info.platformArch.length > 0) {
+        var plat = String.create();
+        plat.append(info.platformOs.view())!;
+        plat.append("/")!;
+        plat.append(info.platformArch.view())!;
+        spec.platform = plat;
+    }
+    if (info.networkNames.length > 0) {
+        spec.network = String.from(info.networkNames[0].view())!;
+    }
+    if (info.initExecutable.length > 0) {
+        spec.entrypoint = String.from(info.initExecutable.view())!;
+    }
+    for (a in info.initArgs.view()) {
+        spec.args.push(String.from(a.view())!)!;
+    }
+    for (e in info.env.view()) {
+        spec.env.push(String.from(e.view())!)!;
+    }
+    for (p in info.ports.view()) {
+        spec.ports.push(PortMapping {
+            hostIp: String.from(p.hostIp.view())!,
+            hostPort: p.hostPort,
+            containerPort: p.containerPort,
+            protocol: String.from(p.protocol.view())!,
+        })!;
+    }
+    for (m in info.mounts.view()) {
+        spec.mounts.push(MountInfo {
+            source: String.from(m.source.view())!,
+            destination: String.from(m.destination.view())!,
+            mountType: String.from(m.mountType.view())!,
+            readOnly: m.readOnly,
+        })!;
+    }
+    for (l in info.labels.view()) {
+        spec.labels.push(LabelEntry {
+            key: String.from(l.key.view())!,
+            value: String.from(l.value.view())!,
+        })!;
+    }
+    return spec;
+}
+
+fn restartContainerWithRecreateFallback(
+    backend: borrow ActiveBackend,
+    info: borrow ContainerInfo,
+) -> Result<void, BackendError> {
+    let id = info.id.view();
+    let spec = buildSpecFromContainerInfo(info);
+    match (backend.startContainer(id)) {
+        Ok(_) => { return Ok(); }
+        Err(firstErr) => {
+            if (isContainerManuallyStopped(id)) {
+                return Err(firstErr);
+            }
+            let retryRecreate = !backend.isLinuxNative() ||
+                firstErr.message.view().indexOf("shuttingDown").isSome() ||
+                firstErr.message.view().indexOf("invalidState").isSome();
+            if (!retryRecreate) {
+                return Err(firstErr);
+            }
+            if (isContainerManuallyStopped(id)) {
+                return Err(firstErr);
+            }
+            let _ = backend.stopContainer(id);
+            let _ = backend.removeContainer(id, true);
+            let _ = backend.runContainer(spec)?;
+            return Ok();
+        }
+    }
+}
+
+fn superviseRestartPoliciesLoop() {
+    var trackers = Vector<RestartTracker>.create();
+    loop {
+        Thread.sleep(2000);
+        let backend = ActiveBackend.configured();
+        let all = match (backend.listContainers(true)) {
+            Ok(v) => v,
+            Err(_) => { continue; }
+        };
+        for (c in all.view()) {
+            let policy = c.primaryLabel("com.ceedocker.restart");
+            if (policy.length == 0) {
+                continue;
+            }
+            let maxOpt = parseRestartMaxRetries(policy);
+            if (maxOpt.isNull()) {
+                continue;
+            }
+            if (c.status.view() != "stopped") {
+                continue;
+            }
+            let createdAt = lookupContainerCreated(c.id.view());
+            let nowSec = metaNowUnixSeconds();
+            if (createdAt > 0 && nowSec >= createdAt && nowSec - createdAt < 5) {
+                continue;
+            }
+            if (isContainerManuallyStopped(c.id.view())) {
+                continue;
+            }
+            let limit = maxOpt ?? 0;
+            var tIdx: usize? = null;
+            for (i in 0..trackers.length) {
+                if (trackers[i].id.view() == c.id.view()) {
+                    tIdx = Some(i);
+                    break;
+                }
+            }
+            if (tIdx.isNull()) {
+                trackers.push(RestartTracker { id: String.from(c.id.view())!, count: 0 })!;
+                tIdx = Some(trackers.length - 1);
+            }
+            let ti = tIdx ?? 0;
+            if (limit > 0 && trackers[ti].count >= limit) {
+                continue;
+            }
+            match (restartContainerWithRecreateFallback(backend, c)) {
+                Ok(_) => {
+                    trackers[ti].count += 1;
+                    Console.writeLine($"[restart-policy] restarted {c.id} ({policy})");
+                }
+                Err(e) => {
+                    Console.writeErrorLine($"[restart-policy] failed to restart {c.id}: {e.message}");
+                }
+            }
+        }
+    }
+}
+
 async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
     let req = await readHttpRequest(stream)?;
     if (req.method.length == 0 || req.target.length == 0) {
@@ -561,6 +911,9 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
     }
     if (req.upgrade && req.target.view().indexOf("/exec/").isSome() && req.target.view().indexOf("/start").isSome()) {
         return await handleExecUpgrade(stream, req.target.view());
+    }
+    if (isStreamingEventsRequest(req.method.view(), req.target.view())) {
+        return await handleEventsStream(stream, req.target.view());
     }
     let isHead = req.method.view() == "HEAD";
     let emptyStdin = Vector<u8>.create();
@@ -632,6 +985,14 @@ public fn runDaemon(socketOverride: StringView) -> i32 {
     var pidText = String.create();
     pidText.add().number(pid as u64).text("\n").done()!;
     let _ = writeFileText(paths.pidPath.view(), pidText.view());
+
+    if (daemonIsListening(sock)) {
+        Console.writeErrorLine($"ceedocker daemon: already listening on {sock}");
+        return 0;
+    }
+    let _supervisor = Thread.spawn(move () => {
+        superviseRestartPoliciesLoop();
+    });
 
     let res = Async.run(serveSocket(sock));
     let _ = File.remove(paths.pidPath.view());

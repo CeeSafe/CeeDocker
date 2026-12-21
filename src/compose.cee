@@ -1068,6 +1068,7 @@ fn composeUp(
         }
 
         // Replace stopped/existing container with same name cleanly
+        clearContainerStopped(cname.view());
         let _ = backend.stopContainer(cname.view());
         let _ = backend.removeContainer(cname.view(), true);
 
@@ -1090,6 +1091,7 @@ fn composeStop(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
     let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
     for (c in all.view()) {
         if (c.primaryLabel("com.docker.compose.project") == cf.project.view() && c.isRunning()) {
+            markContainerStopped(c.id.view());
             match (backend.stopContainer(c.id.view())) {
                 Ok(_) => { Console.writeLine($"[-] Container {c.id} stopped"); }
                 Err(e) => { Console.writeErrorLine($"ceedocker compose: {c.id}: {e.message}"); }
@@ -1113,6 +1115,7 @@ fn composeDown(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
     let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
     for (c in all.view()) {
         if (c.primaryLabel("com.docker.compose.project") == cf.project.view()) {
+            clearContainerStopped(c.id.view());
             let _ = backend.stopContainer(c.id.view());
             match (backend.removeContainer(c.id.view(), true)) {
                 Ok(_) => { Console.writeLine($"[-] Container {c.id} removed"); }

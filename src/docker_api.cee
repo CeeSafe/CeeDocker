@@ -132,7 +132,7 @@ fn dockerMultiplexFrame(streamType: u8, payload: Slice<u8>) -> Vector<u8> {
 }
 
 /// Strip optional Docker API version prefix like `/v1.45` from a path.
-fn stripApiVersion(path: StringView) -> StringView {
+public fn stripApiVersion(path: StringView) -> StringView {
     if (path.length > 2 && path[0] == '/' && path[1] == 'v' && path[2] >= '0' && path[2] <= '9') {
         var i: usize = 2;
         while (i < path.length && path[i] != '/') {
@@ -147,7 +147,7 @@ fn stripApiVersion(path: StringView) -> StringView {
 }
 
 /// Extract a query parameter value from `a=1&b=2` (minimal percent-decoding for `%3A`, `%2F`, `%20`).
-fn queryParam(query: StringView, name: StringView) -> String {
+public fn queryParam(query: StringView, name: StringView) -> String {
     if (query.length == 0) {
         return String.create();
     }
@@ -457,6 +457,23 @@ fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, Str
             let netMode = jsonStr(hc, "NetworkMode");
             if (netMode.length > 0 && netMode.view() != "default") {
                 spec.network = netMode;
+            }
+            match (hc.get("RestartPolicy")) {
+                Some(rp) => {
+                    let rpName = jsonStr(rp, "Name");
+                    if (rpName.length > 0 && rpName.view() != "no") {
+                        var rpVal = String.from(rpName.view())!;
+                        let maxRetries = jsonU64(rp, "MaximumRetryCount");
+                        if (rpName.view() == "on-failure" && maxRetries > 0) {
+                            rpVal.add().text(":").number(maxRetries).done()!;
+                        }
+                        spec.labels.push(LabelEntry {
+                            key: String.from("com.ceedocker.restart")!,
+                            value: rpVal,
+                        })!;
+                    }
+                }
+                null => {}
             }
             match (hc.get("Binds")) {
                 Some(bindsVal) => {
@@ -1231,18 +1248,21 @@ public fn routeDockerApi(
             return HttpResponse.json(200, "OK", b);
         }
         if (sub == "/start" && method == "POST") {
+            clearContainerStopped(id.view());
             return match (backend.startContainer(id.view())) {
                 Ok(_) => HttpResponse.empty(204, "No Content"),
                 Err(e) => HttpResponse.error(e),
             };
         }
         if (sub == "/stop" && method == "POST") {
+            markContainerStopped(id.view());
             return match (backend.stopContainer(id.view())) {
                 Ok(_) => HttpResponse.empty(204, "No Content"),
                 Err(e) => HttpResponse.error(e),
             };
         }
         if (sub == "/restart" && method == "POST") {
+            clearContainerStopped(id.view());
             let _ = backend.stopContainer(id.view());
             return match (backend.startContainer(id.view())) {
                 Ok(_) => HttpResponse.empty(204, "No Content"),
@@ -1250,6 +1270,7 @@ public fn routeDockerApi(
             };
         }
         if (sub == "/kill" && method == "POST") {
+            markContainerStopped(id.view());
             let sig = queryParam(query, "signal");
             return match (backend.killContainer(id.view(), sig.view())) {
                 Ok(_) => HttpResponse.empty(204, "No Content"),
@@ -1386,6 +1407,7 @@ public fn routeDockerApi(
             return HttpResponse.raw(101, "UPGRADED", "application/vnd.docker.multiplexed-stream", framed);
         }
         if (sub == "" && method == "DELETE") {
+            clearContainerStopped(id.view());
             let force = isTruthy(queryParam(query, "force").view());
             return match (backend.removeContainer(id.view(), force)) {
                 Ok(_) => HttpResponse.empty(204, "No Content"),
@@ -1540,36 +1562,14 @@ public fn routeDockerApi(
     if (cleanPath == "/events" && method == "GET") {
         let running = backend.listContainers(false).ok() ?? Vector<ContainerInfo>.create();
         let filtersJson = queryParam(query, "filters");
-        let parsedFilters = if (filtersJson.length > 0) Json.parse(filtersJson.view().bytes()).ok() else null;
         let nowSec = metaNowUnixSeconds();
         var b = String.create();
         for (c in running.view()) {
-            var keep = true;
-            match (parsedFilters.asBorrow()) {
-                Some(fobj) => {
-                    if (!matchesFilterValues(fobj, "type", "container", false)) {
-                        keep = false;
-                    } else if (!matchesFilterValues(fobj, "container", c.id.view(), true) &&
-                        !matchesFilterValues(fobj, "container", c.name.view(), true)) {
-                        keep = false;
-                    } else if (!matchesFilterValues(fobj, "event", "start", false)) {
-                        keep = false;
-                    }
-                }
-                null => {}
-            }
-            if (!keep) {
+            if (!eventMatchesFilterRaw(filtersJson.view(), c.id.view(), c.name.view(), "start")) {
                 continue;
             }
-            b.append("{\"Type\":\"container\",\"Action\":\"start\",\"Actor\":{")!;
-            appendJsonKvString(mut b, "ID", c.id.view(), false);
-            b.append(",\"Attributes\":{")!;
-            appendJsonKvString(mut b, "image", c.image.view(), false);
-            appendJsonKvString(mut b, "name", c.name.view(), true);
-            b.append("}},")!;
-            appendJsonKvString(mut b, "id", c.id.view(), false);
-            appendJsonKvU64(mut b, "time", nowSec, true);
-            b.append("}\n")!;
+            let line = formatContainerEventLine(c.id.view(), c.name.view(), c.image.view(), "start", nowSec);
+            b.append(line.view())!;
         }
         return HttpResponse.json(200, "OK", b);
     }
@@ -1808,4 +1808,53 @@ public fn routeDockerApi(
     }
 
     return HttpResponse.notFound("Endpoint not supported by CeeDocker yet");
+}
+
+public fn eventMatchesFilterRaw(
+    filtersJson: StringView,
+    id: StringView,
+    name: StringView,
+    action: StringView,
+) -> bool {
+    if (filtersJson.length == 0) {
+        return true;
+    }
+    let parsed = match (Json.parse(filtersJson.bytes())) {
+        Ok(v) => v,
+        Err(_) => { return true; }
+    };
+    if (!matchesFilterValues(parsed, "type", "container", false)) {
+        return false;
+    }
+    if (!matchesFilterValues(parsed, "container", id, true) &&
+        !matchesFilterValues(parsed, "container", name, true)) {
+        return false;
+    }
+    if (!matchesFilterValues(parsed, "event", action, false)) {
+        return false;
+    }
+    return true;
+}
+
+public fn formatContainerEventLine(
+    id: StringView,
+    name: StringView,
+    image: StringView,
+    action: StringView,
+    nowSec: u64,
+) -> String {
+    var b = String.create();
+    b.append("{\"Type\":\"container\",\"Action\":")!;
+    appendJsonString(mut b, action);
+    b.append(",\"Actor\":{")!;
+    appendJsonKvString(mut b, "ID", id, false);
+    b.append(",\"Attributes\":{")!;
+    appendJsonKvString(mut b, "image", image, false);
+    appendJsonKvString(mut b, "name", name, true);
+    b.append("}},")!;
+    appendJsonKvString(mut b, "id", id, false);
+    appendJsonKvU64(mut b, "time", nowSec, true);
+    appendJsonKvU64(mut b, "timeNano", nowSec * 1000000000, true);
+    b.append("}\n")!;
+    return b;
 }

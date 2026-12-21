@@ -205,3 +205,87 @@ public fn loadExecRecord(execId: StringView) -> ExecRecord? {
     }
     return null;
 }
+
+fn metaStoppedPath() -> String {
+    let paths = CeeDockerPaths.default();
+    paths.ensureDirs();
+    return joinPath(paths.root.view(), "stopped.tsv");
+}
+
+/// Record that container `id` was explicitly stopped/killed by the user so restart policies skip it.
+public fn markContainerStopped(id: StringView) {
+    if (id.length == 0) {
+        return;
+    }
+    let path = metaStoppedPath();
+    var out = String.create();
+    var seen = false;
+    match (readFileText(path.view())) {
+        Ok(existing) => {
+            for (raw in existing.view().split("\n")) {
+                let line = raw.trim();
+                if (line.length == 0) {
+                    continue;
+                }
+                if (line == id) {
+                    seen = true;
+                }
+                out.append(line)!;
+                out.append("\n")!;
+            }
+        }
+        Err(_) => {}
+    }
+    if (!seen) {
+        out.append(id)!;
+        out.append("\n")!;
+        let _ = writeFileText(path.view(), out.view());
+    }
+}
+
+/// Clear the explicit-stop flag for container `id` (on start, restart, or delete).
+public fn clearContainerStopped(id: StringView) {
+    if (id.length == 0) {
+        return;
+    }
+    let path = metaStoppedPath();
+    let existing = match (readFileText(path.view())) {
+        Ok(s) => s,
+        Err(_) => { return; }
+    };
+    var out = String.create();
+    var changed = false;
+    for (raw in existing.view().split("\n")) {
+        let line = raw.trim();
+        if (line.length == 0) {
+            continue;
+        }
+        if (line == id) {
+            changed = true;
+        } else {
+            out.append(line)!;
+            out.append("\n")!;
+        }
+    }
+    if (changed) {
+        let _ = writeFileText(path.view(), out.view());
+    }
+}
+
+/// Return true if container `id` was explicitly stopped/killed by the user.
+public fn isContainerManuallyStopped(id: StringView) -> bool {
+    if (id.length == 0) {
+        return false;
+    }
+    let path = metaStoppedPath();
+    let existing = match (readFileText(path.view())) {
+        Ok(s) => s,
+        Err(_) => { return false; }
+    };
+    for (raw in existing.view().split("\n")) {
+        if (raw.trim() == id) {
+            return true;
+        }
+    }
+    return false;
+}

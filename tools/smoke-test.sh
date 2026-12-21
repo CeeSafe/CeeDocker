@@ -113,7 +113,10 @@ echo "STDIN_SMOKE_OK" | docker -H "unix://$SOCK" exec -i "$C_NEW" cat | grep -q 
 docker -H "unix://$SOCK" exec "$C_NEW" /bin/sh -c "echo STDERR_SMOKE_OK >&2" 2>&1 | grep -q "STDERR_SMOKE_OK" || fail "docker exec stderr"
 docker -H "unix://$SOCK" top "$C_NEW" | grep -q "sleep 60" || fail "docker top"
 docker -H "unix://$SOCK" stats --no-stream "$C_NEW" >/dev/null || fail "docker stats"
-curl -sf --max-time 3 --unix-socket "$SOCK" http://localhost/events | grep -q "$C_NEW" || fail "GET /events"
+curl -sf --max-time 3 --unix-socket "$SOCK" http://localhost/events | grep -q "$C_NEW" || fail "GET /events snapshot"
+NOW_TS=$(date +%s)
+UNTIL_TS=$((NOW_TS + 2))
+curl -sf --max-time 5 --unix-socket "$SOCK" "http://localhost/events?until=$UNTIL_TS" | grep -q "$C_NEW" || fail "GET /events streaming ?until="
 
 echo "CP_SMOKE_OK" > "$TMP/in.txt"
 docker -H "unix://$SOCK" cp "$TMP/in.txt" "$C_NEW:/tmp/smoke.txt" >/dev/null
