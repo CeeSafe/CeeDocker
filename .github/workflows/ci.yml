@@ -19,6 +19,8 @@ jobs:
           - os: ubuntu-latest
             asset: ceesafec-linux-x64.tar.gz
             sha256: b8f7015189c7ad23250a9d7733c8c2d4f288d1925684650eb24c3d7787c47f48
+            # GCC 15.2 at -O2 breaks the wait for a database lock without this (CEESAFE_FINDINGS.md 1.2).
+            cflags: --cflag -fno-ipa-cp
           - os: macos-15
             asset: ceesafec-osx-arm64.tar.gz
             sha256: 8430b80a197e7a6b9d67e1fe8fdb10b0f934f73b83a06a38226e41b9998bc49c
@@ -70,8 +72,8 @@ jobs:
         run: |
           ceesafec check
           ceesafec fmt --check
-          ceesafec test
-          ceesafec build
+          ceesafec test ${{ matrix.cflags }}
+          ceesafec build ${{ matrix.cflags }}
 
       - name: Validate OCI Runtime Spec output
         working-directory: ws/CeeSafeApps/CeeDocker

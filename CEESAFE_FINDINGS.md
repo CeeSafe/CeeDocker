@@ -39,6 +39,18 @@ source and with small test programs, and corrected where the check disagreed. No
   ```
 - **Fix:** `_Alignas(16)` on the lanes of both structs, as ADR 0333 §2.3 specifies.
 
+### 1.2 GCC 15.2 at `-O2`: a wait for a database lock gives up at once
+
+- **Observed on:** `ceesafec 0.95.115`, Ubuntu 26.04 `x86_64` (GitHub's `ubuntu-latest`), `gcc 15.2.0-16ubuntu1`.
+- **Symptom:** `Connection.openWaiting(path, 30000)` returns "database is locked" after its first try. A system call trace
+  shows no sleep and no second try. `writersAtTheSameTimeLoseNothing` fails on every run.
+- **Depends on the program:** the same code in a small package passes on the same machine, as did CeeDocker `457e296`.
+- **C compiler settings** (one run each): fails with `-O2`; passes with `-O2 -fno-ipa-cp`, `-O2 -fno-inline`, `-O1`, `-O0`,
+  `gcc-14` and `clang 21`. `-fno-strict-aliasing` does not help.
+- **Cause:** not known. The generated `busyWait` in `sqlite` reads correctly, which points to GCC's interprocedural constant
+  propagation, but undefined behaviour elsewhere in the generated C is not ruled out.
+- **Workaround:** `ceesafec build --cflag -fno-ipa-cp`. A manifest key for C flags would let a package set it itself.
+
 ---
 
 ## 2. Tooling Gaps

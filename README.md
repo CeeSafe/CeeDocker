@@ -102,6 +102,9 @@ ceesafec check
 ceesafec build            # produces out/ceedocker
 ```
 
+With GCC 15 on Linux (Ubuntu 26.04's default), use `ceesafec build --cflag -fno-ipa-cp` or `--cc clang`. GCC 15.2's
+default optimization can make CeeDocker fail with "database is locked" instead of waiting (CEESAFE_FINDINGS.md 1.2).
+
 Optional — bundle & sign the macOS `.app` (defaults to ad-hoc signing; set `CEEDOCKER_SIGN_IDENTITY` for a Developer ID certificate):
 
 ```sh
