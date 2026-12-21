@@ -18,8 +18,8 @@ source and with small test programs, and corrected where the check disagreed. No
 ### 1.1 MSVC `rt.h`: `ceesafe_u32x4` / `ceesafe_u64x2` missing 16-byte alignment (fixed in 0.95.116)
 
 - **Status:** fixed in `ceesafec 0.95.116` (CeeSafe PR #37). CeeDocker `059fd6e` builds natively on Windows 11 `AMD64` with
-  a pre-release compiler that has the fix, and `ceedocker.exe --help` runs; the UI, the daemon and the backends are untested there. CeeDocker still pins
-  `=0.95.115`, which has the bug.
+  a pre-release compiler that has the fix, and `ceedocker.exe --help` runs; the UI, the daemon and the backends are untested there. CeeDocker
+  requires `=0.95.116` since.
 - **Observed on:** `ceesafec 0.95.115`, Windows 11 `AMD64`, MSVC `cl`.
 - **Frontend status:** `ceesafec check` passes with **zero errors** across `CeeDocker`, `CeeSafeLibs/json`, `ceetls`, and `CeeUI`.
 - **Backend failure:** `ceesafec build` fails while compiling the generated C:
