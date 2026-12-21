@@ -319,3 +319,16 @@ fn progressIsNotPartOfAnError() -> Result<void, TestFailure> {
     Check.equalText("Error: no", withoutProgress("[0/6] [0s]\n[1/6] Fetching image [0s]\nError: no"))?;
     return Check.equalText("Error: [x]\nError: y", withoutProgress("Error: [x]\nError: y"));
 }
+
+@test
+fn aContainerMadeWithInputIsKnownByItsLabel() -> Result<void, TestFailure> {
+    let marked = Json.parse(
+        "{\"configuration\":{\"id\":\"x\",\"labels\":{\"com.ceedocker.open-stdin\":\"true\",\"k\":\"v\"}}}".bytes(),
+    )!;
+    let info = parseContainerObject(borrow marked);
+    Check.isTrue(info.openStdin, "marked")?;
+    Check.equalU64(1, info.labels.length as u64)?;
+    Check.equalText("k", info.labels[0].key.view())?;
+    let plain = Json.parse(CONTAINER_1X.bytes())!;
+    return Check.isFalse(parseContainerObject(borrow plain).openStdin, "not marked");
+}

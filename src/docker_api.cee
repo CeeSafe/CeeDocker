@@ -318,6 +318,7 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo) {
     appendJsonKvString(mut out, "WorkingDir", c.workingDir.view(), true);
     appendJsonKvString(mut out, "User", c.user.view(), true);
     appendJsonKvBool(mut out, "Tty", c.tty, true);
+    appendJsonKvBool(mut out, "OpenStdin", c.openStdin, true);
     out.append(",\"Env\":[")!;
     for (i in 0..c.env.length) {
         if (i > 0) {

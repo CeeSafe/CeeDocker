@@ -135,6 +135,7 @@ public struct CeeVmBackend {
             mounts: Vector<MountInfo>.create(),
             labels: Vector<LabelEntry>.create(),
             tty: false,
+            openStdin: false,
             hostname: String.from(name)!,
         };
 

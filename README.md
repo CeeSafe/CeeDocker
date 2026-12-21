@@ -417,6 +417,9 @@ It verifies:
 - **Large input with `-i` on macOS:** Apple `container 0.5.0` hangs when a container writes output while it is still being sent a lot of input: `run -i` or `exec -i` of `cat` with 1 MB does it, with Apple's own CLI too. `1.8.0` does not hang.
 - **Starting again at once on macOS:** Apple `container 0.5.0` can fail to start a container within a moment of its exit ("got: shuttingDown") and then deletes it. `1.8.0` starts it.
 - **Large uploads:** images (`docker load`) and build contexts go to a file in `/tmp` as they arrive, at any size. `docker cp` into a container is kept in memory, up to 256 MB, and refused above that.
+- **Containers made by older versions:** `docker start -ai` only connects the keyboard of a container that was made with `-i` by a version that notes it. Make an older one again.
+- **`docker attach` to a running container** shows its last output, then neither its new output nor what is typed goes through, and it only ends with the container. Use `docker exec -it`.
+- **`docker run -dt` on Linux:** a detached container gets no terminal and no input, so a shell in it ends at once.
 - **`docker exec -dt`:** the daemon holds the terminal, so such a command loses it when the daemon stops. Without `-t` a command goes on.
 - **Terminal size on macOS:** Apple `container` starts a command first and gives its terminal a size a moment later, so a command that asks at once (`docker exec -t ID stty size`) may see none.
 - **`docker exec -d` on macOS:** Apple `container` does not say when a command has started, so a start waits half a second for it to fail. A command that fails later than that is only seen in the exit code of `GET /exec/{id}/json`.

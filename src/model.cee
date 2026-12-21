@@ -89,6 +89,8 @@ public struct ContainerInfo {
     public mounts: Vector<MountInfo>;
     public labels: Vector<LabelEntry>;
     public tty: bool;
+    /// Whether it was made to take input (`-i`): the docker CLI connects its own only then.
+    public openStdin: bool;
     public hostname: String;
 
     public fn isRunning(borrow this) -> bool => this.status == "running";
@@ -160,6 +162,8 @@ public struct CreateSpec {
     public memoryBytes: u64;
     public tty: bool;
     public interactive: bool;
+    /// For a container made again from one that was `interactive`: note that, without connecting our own input.
+    public openStdin: bool;
     public removeAfter: bool;
     public detach: bool;
 
@@ -180,6 +184,7 @@ public struct CreateSpec {
         memoryBytes: 0,
         tty: false,
         interactive: false,
+        openStdin: false,
         removeAfter: false,
         detach: true,
     };

@@ -1335,6 +1335,7 @@ fn buildSpecFromContainerInfo(info: borrow ContainerInfo) -> CreateSpec {
     spec.workdir = String.from(info.workingDir.view())!;
     spec.user = String.from(info.user.view())!;
     spec.tty = info.tty;
+    spec.openStdin = info.openStdin;
     spec.cpus = info.cpus;
     spec.memoryBytes = info.memoryBytes;
     if (info.platformOs.length > 0 && info.platformArch.length > 0) {
