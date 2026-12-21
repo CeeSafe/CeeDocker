@@ -15,7 +15,7 @@ jobs:
           - os: ubuntu-latest
             asset: ceesafec-linux-x64.tar.gz
           - os: macos-15
-            asset: ceesafec-macos-arm64.tar.gz
+            asset: ceesafec-osx-arm64.tar.gz
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out CeeDocker
