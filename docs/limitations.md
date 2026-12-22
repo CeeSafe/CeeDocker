@@ -43,6 +43,7 @@ Version 1.8.0 has none of these problems:
 ## `linux-native` without root
 
 - **Files made by other users** of a container belong to IDs from your ranges. In a mounted folder, you need `sudo` or a container to delete them.
+- **Without ID ranges, builds stop at files that their owner cannot read**, such as after `chmod 000`: your own user has to copy them.
 - **Containers cannot reach each other by name**, and not the host's `127.0.0.1`.
 - **Images pulled by an old version** have all files owned by root. Pull them again.
 

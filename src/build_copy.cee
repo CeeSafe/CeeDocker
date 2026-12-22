@@ -288,12 +288,7 @@ public fn copyIntoImage(
 
     var owner = String.create();
     if (copy.owner.length > 0 && !containersHaveOnlyRoot()) {
-        // A number alone is the group too.
-        var name = String.from(copy.owner.view())!;
-        if (isNumber(copy.owner.view())) {
-            name.add().text(":").text(copy.owner.view()).done()!;
-        }
-        let ids = imageUserIds(name.view(), rootfs, false)?;
+        let ids = imageUserIds(withGroup(copy.owner.view()).view(), rootfs, false)?;
         owner.add().number(ids.uid as u64).text(":").number(ids.gid as u64).done()!;
     }
 
@@ -341,6 +336,16 @@ public fn copyIntoImage(
         cleanupDir(scratch)?;
     }
     return Ok();
+}
+
+/// The owner of `--chown`, where a number without a group is the group too.
+fn withGroup(owner: StringView) -> String {
+    let user = if (owner.endsWith(":")) owner[..owner.length - 1] else owner;
+    var out = String.from(user)!;
+    if (isNumber(user)) {
+        out.add().text(":").text(user).done()!;
+    }
+    return out;
 }
 
 fn noSuchSource(path: StringView) -> BackendError {

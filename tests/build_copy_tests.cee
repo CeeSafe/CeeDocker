@@ -33,6 +33,15 @@ fn copyInstructionsAreRead() -> Result<void, TestFailure> {
 }
 
 @test
+fn aNumberIsTheGroupToo() -> Result<void, TestFailure> {
+    Check.equalText("1000:1000", withGroup("1000").view())?;
+    Check.equalText("1000:1000", withGroup("1000:").view())?;
+    Check.equalText("1000:5", withGroup("1000:5").view())?;
+    Check.equalText("app", withGroup("app:").view())?;
+    return Check.equalText("app:web", withGroup("app:web").view());
+}
+
+@test
 fn namesMatchPatterns() -> Result<void, TestFailure> {
     for (yes in [
         "package*.json|package.json", "package*.json|package-lock.json", "*|.env", "a?c|abc", "[a-c]x|bx", "[^a]x|bx",
