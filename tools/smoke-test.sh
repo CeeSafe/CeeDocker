@@ -149,13 +149,16 @@ ENV FIRST="a b" \
 FROM base AS wanted
 COPY --chown=33:33 a*.txt folder /copied/
 RUN test "$(stat -c %u /copied/a1.txt /copied/inner.txt | tr '\n' ' ')" = "33 33 "
+COPY . /all/
+RUN test -f /all/folder/inner.txt && test ! -e /all/folder/secret.txt
 CMD ["/bin/sh", "-c", "echo BUILT_API_$SAID"]
 FROM wanted
 RUN exit 3
 DF
 mkdir -p "$TMP/ctx/folder"
-touch "$TMP/ctx/a1.txt" "$TMP/ctx/a2.txt" "$TMP/ctx/folder/inner.txt"
-tar -cf "$TMP/ctx.tar" -C "$TMP/ctx" Dockerfile a1.txt a2.txt folder
+touch "$TMP/ctx/a1.txt" "$TMP/ctx/a2.txt" "$TMP/ctx/folder/inner.txt" "$TMP/ctx/folder/secret.txt"
+echo '**/secret*' > "$TMP/ctx/.dockerignore"
+tar -cf "$TMP/ctx.tar" -C "$TMP/ctx" .dockerignore Dockerfile a1.txt a2.txt folder
 curl -sf --max-time 90 --unix-socket "$SOCK" -X POST -H "Content-Type: application/x-tar" \
     --data-binary "@$TMP/ctx.tar" \
     "http://localhost/build?t=$IMG_BUILD&dockerfile=Dockerfile&target=wanted&buildargs=%7B%22RELEASE%22%3A%22latest%22%2C%22WORD%22%3A%22OK%22%7D" |
