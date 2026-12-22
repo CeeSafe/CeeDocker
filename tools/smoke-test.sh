@@ -194,6 +194,7 @@ services:
     mem_limit: 2g
     volumes:
       - ./data:/mntdata
+      - kept:/kept
     secrets:
       - db_pass
     configs:
@@ -206,6 +207,8 @@ services:
     command: "/bin/sh -c 'echo ${SMOKE_WORD:-DB_OK}; sleep 30'"
 networks:
   inner:
+volumes:
+  kept:
 secrets:
   db_pass:
     file: ./db_pass.txt
@@ -216,6 +219,7 @@ YAML
 CUP=$("$BIN" compose -f "$TMP/comp/compose.yml" up -d)
 echo "$CUP" | grep -q "comp-app.ceedocker.local" || fail "compose up prints the address"
 "$BIN" networks | grep -q "comp_inner" || fail "compose makes the file's networks"
+"$BIN" volumes | grep -q "comp_kept" || fail "compose makes the project's volumes"
 sleep 1
 CLOGS=$("$BIN" compose -f "$TMP/comp/compose.yml" logs)
 echo "$CLOGS" | grep -q "from-env-file" || fail "compose env_file"
@@ -227,6 +231,7 @@ echo "$CLOGS" | grep -q "DB_OK" || fail "compose depends_on db"
 "$BIN" compose -f "$TMP/comp/compose.yml" restart >/dev/null
 "$BIN" compose -f "$TMP/comp/compose.yml" down >/dev/null
 "$BIN" networks | grep -q "comp_inner" && fail "compose down removes the file's networks"
+"$BIN" volume rm comp_kept >/dev/null || fail "compose down keeps volumes"
 pass "built-in compose"
 
 echo "==> 5. HTTP & HTTPS local domain proxies"

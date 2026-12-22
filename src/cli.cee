@@ -1216,6 +1216,9 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             Console.writeErrorLine("ceedocker create: missing IMAGE");
             return 1;
         };
+        if (pullMissingLinuxImage(backend, spec.image.view()) is Err(e)) {
+            return dieBackend(e);
+        }
         return match (backend.createContainer(spec)) {
             Ok(cid) => { Console.writeLine(cid.view()); 0 }
             Err(e) => dieBackend(e),
@@ -1226,6 +1229,9 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             Console.writeErrorLine("ceedocker run: missing IMAGE");
             return 1;
         };
+        if (pullMissingLinuxImage(backend, spec.image.view()) is Err(e)) {
+            return dieBackend(e);
+        }
         return match (backend.runContainer(spec)) {
             Ok(cid) => { Console.writeLine(cid.view()); 0 }
             Err(e) => dieBackend(e),

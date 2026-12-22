@@ -218,6 +218,15 @@ public struct ActiveBackend {
             reference,
         ) else if (this.isLinux) this.linux.pullImage(reference) else this.apple.pullImage(reference);
 
+    /// Pulls an image that a container needs and that is not here. Apple's `container` does that by itself, and what
+    /// makes containers in the shared VM runs there, as `linux-native`.
+    public fn pullIfMissing(borrow this, reference: StringView) -> Result<void, BackendError> {
+        if (this.isLinux && !this.isShared) {
+            return pullMissingLinuxImage(this.linux, reference);
+        }
+        return Ok();
+    }
+
     public fn removeImage(borrow this, reference: StringView) -> Result<void, BackendError> =>
         if (this.isShared) this.shared.removeImage(
             reference,

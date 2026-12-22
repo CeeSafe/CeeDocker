@@ -16,14 +16,14 @@ ceedocker compose up
 
 | Command | What it does |
 |---|---|
-| `up` | Builds images, then makes and starts all services in the background |
+| `up` | Pulls the images you do not have, builds the others, and starts all services in the background |
 | `ps` | Lists the project's containers |
 | `logs` | Shows the last 100 lines of each service |
 | `exec SERVICE CMD...` | Runs a command in a service |
 | `build` | Builds the images only |
 | `stop` | Stops the services |
 | `restart` | Makes all containers anew, without building |
-| `down` | Removes the containers and the project's network. Volumes are kept. |
+| `down` | Removes the containers and the project's networks. Volumes are kept. |
 
 | Option | Meaning |
 |---|---|
@@ -51,12 +51,15 @@ services:
     image: redis:8
     env_file: cache.env
     volumes:
-      - shop-cache-data:/data
+      - data:/data
     healthcheck:
       test: redis-cli ping
+
+volumes:
+  data:
 ```
 
-In a folder named `shop`, this makes the containers `shop-web` and `shop-cache`. The volume is made when it is first used.
+In a folder named `shop`, this makes the containers `shop-web` and `shop-cache`, the network `shop_default` and the volume `shop_data`.
 
 ## Keys of a service
 
@@ -70,7 +73,7 @@ In a folder named `shop`, this makes the containers `shop-web` and `shop-cache`.
 | `healthcheck` | Only `test`; see below |
 | `environment`, `env_file` | |
 | `ports` | `"[IP:]HOST:CONTAINER[/PROTO]"`. Other forms, such as ranges, are not published, and `up` says so. |
-| `volumes` | `SOURCE:TARGET[:ro]`. Relative folders start with `./` or `../`. The long form is not supported. |
+| `volumes` | `SOURCE:TARGET[:ro]`, where the source is a folder or a [volume](#volumes). Relative folders start with `./` or `../`. The long form is not supported. |
 | `networks` | A service joins only the first; see [networks](#networks) |
 | `secrets`, `configs` | See below |
 | `restart` | `always`, `unless-stopped`, `on-failure[:N]`. Needs the [daemon](configuration.md#restart-policies). |
@@ -83,9 +86,7 @@ Lists and maps can also be in brackets: `ports: ["8080:80"]`.
 
 ## What differs from Docker Compose
 
-- **Images are not pulled on `linux-native` and `shared-vm`.** Before `up`, run `ceedocker pull IMAGE` for each image that you do not have.
 - **A service joins one network**, the first it lists.
-- **Named volumes are not separate for each project.** `data:/var/lib/data` uses the volume `data`, which another project with the same name in its file shares. Use names of your own, as in the example.
 - **A health check is run only by `up`.** After it starts a service, `up` tries `test` up to 15 times, half a second apart, and goes on with a warning if it never succeeds. `interval`, `timeout` and `retries` are ignored.
 - **`restart` leaves out services with a profile.**
 
@@ -126,6 +127,36 @@ networks:
 
 **A service joins only the first network in its list**, and `up` warns if there are more. Services that talk to each other
 need the same one first.
+
+## Volumes
+
+A volume in the file belongs to the project: `data` is made as `<project>_data`. To share a volume, or to use one you have, give its name:
+
+```yaml
+volumes:
+  data:                # made as <project>_data
+  models:
+    name: models       # made if it is not there; the same for all projects
+  backup:
+    external: true     # must exist: ceedocker volume create backup
+```
+
+Other settings, such as `driver` and `driver_opts`, are ignored. `down` never removes volumes; `ceedocker volume rm` does.
+
+### Volumes from earlier versions
+
+Earlier versions used the volume `data` itself, for all projects. **After the update, a project starts with an empty
+`<project>_data`.** Your data is still in `data`, and `up` warns as long as that volume exists. Either:
+
+- **Go on using it:** set `name: data` for the volume in the file.
+- **Copy it:** with the project down, and `shop` as its name:
+
+  ```sh
+  ceedocker compose down
+  docker --context ceedocker run --rm -v data:/from:ro -v shop_data:/to alpine cp -a /from/. /to/
+  ```
+
+  When all projects that used `data` have their copy, `ceedocker volume rm data` ends the warning.
 
 ## Secrets and configs
 
