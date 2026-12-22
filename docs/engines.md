@@ -122,7 +122,7 @@ CeeDocker reads the Dockerfile itself, without BuildKit.
 | `FROM`, with `AS`, `scratch` and an earlier stage; `--target` | `--platform` |
 | `RUN`, `WORKDIR`, `USER`, `ENV`, `LABEL`, `CMD`, `ENTRYPOINT` | `EXPOSE`, `VOLUME`, `HEALTHCHECK`, `SHELL`: skipped without a message |
 | `ARG` and `--build-arg` | Arguments that BuildKit sets, such as `TARGETARCH` |
-| `COPY` and `ADD` of one source, and `COPY --from=STAGE`, by name or number | More than one source, `--chown`, URLs, unpacking archives, `--from=IMAGE` |
+| `COPY` and `ADD`, with `*`, `?` and `[a-z]`, `--chown` and `--chmod`; `COPY --from` a stage or an image; `ADD` of an archive | URLs, `--parents`, `--exclude` and text in the Dockerfile (`<<EOF`): these stop the build |
 | `.dockerignore`: names and `*.ext` | Other patterns, and leaving files out of a folder you copy |
 
 `$NAME`, `${NAME}` and `${NAME:-default}` work as in Docker, also with `-`, `+` and `?`. Other forms stop the build. An `ARG`

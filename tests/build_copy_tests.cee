@@ -1,0 +1,159 @@
+// `COPY` and `ADD` of a Dockerfile: what they say, which files they mean, and where those go.
+
+fn parsed(text: StringView, keyword: StringView) -> String {
+    var variables = BuildVariables.create(Vector<LabelEntry>.create());
+    variables.beginStage(Vector<LabelEntry>.create());
+    var env = Vector<String>.create();
+    env.push(String.from("DIR=my dir")!)!;
+    let copy = parseCopy(keyword, text, mut variables, env);
+    if (variables.problem.length > 0) {
+        return variables.problem;
+    }
+    var out = joinedList(copy.sources);
+    out.add().text("> ").text(copy.target.view()).text(" from=").text(copy.from.view()).text(" owner=").text(
+        copy.owner.view(),
+    ).text(" mode=").text(copy.mode.view()).done()!;
+    return out;
+}
+
+@test
+fn copyInstructionsAreRead() -> Result<void, TestFailure> {
+    Check.equalText("a|b*|> ./ from= owner= mode=", parsed("a  b* ./", "COPY").view())?;
+    Check.equalText(
+        "/x|> /y from=base owner=app:app mode=755",
+        parsed("--from=base --chown=app:app --link --chmod=755 /x /y", "COPY").view(),
+    )?;
+    Check.equalText("a b|c|> d/ from= owner= mode=", parsed("[\"a b\", \"c\", \"d/\"]", "COPY").view())?;
+    Check.equalText("my dir/x|a b|> /my dir/ from= owner= mode=", parsed("$DIR/x \"a b\" /$DIR/", "ADD").view())?;
+    Check.equalText("/y: must end with a / to take more than one file", parsed("a b /y", "COPY").view())?;
+    Check.equalText("COPY: needs a source and a target", parsed("a", "COPY").view())?;
+    Check.equalText("--parents: is not supported", parsed("--parents a b/", "COPY").view())?;
+    Check.equalText("--from=x: is not supported", parsed("--from=x a b/", "ADD").view())?;
+    return Check.equalText("https://x/y: ADD of a URL is not supported", parsed("https://x/y /z", "ADD").view());
+}
+
+@test
+fn aNumberIsTheGroupToo() -> Result<void, TestFailure> {
+    Check.equalText("1000:1000", withGroup("1000").view())?;
+    Check.equalText("1000:1000", withGroup("1000:").view())?;
+    Check.equalText("1000:5", withGroup("1000:5").view())?;
+    Check.equalText("app", withGroup("app:").view())?;
+    return Check.equalText("app:web", withGroup("app:web").view());
+}
+
+@test
+fn namesMatchPatterns() -> Result<void, TestFailure> {
+    for (yes in [
+        "package*.json|package.json", "package*.json|package-lock.json", "*|.env", "a?c|abc", "[a-c]x|bx", "[^a]x|bx",
+        "*.tar.*|x.tar.gz", "\\*|*", "**|x",
+    ]) {
+        let bar = yes.indexOf("|") ?? 0;
+        Check.isTrue(matchesName(yes[..bar], yes[bar + 1..]), yes)?;
+    }
+    for (no in ["*.js|x.json", "a?c|ac", "[a-c]x|dx", "[^a]x|ax", "\\*|x", "a|ab", "[a|a"]) {
+        let bar = no.indexOf("|") ?? 0;
+        Check.isTrue(!matchesName(no[..bar], no[bar + 1..]), no)?;
+    }
+    return Ok();
+}
+
+/// A new directory for a test, with files and links in it. A link is `name -> target`.
+fn tree(name: StringView, entries: Slice<StringView>) -> String {
+    let root = joinPath("out/test-copy", name);
+    var args = Vector<StringView>.create();
+    args.push("-rf")!;
+    args.push(root.view())!;
+    let _ = Process.capture("rm", args, null);
+    ensureDir(root.view());
+    for (entry in entries) {
+        let arrow = entry.indexOf(" -> ") ?? entry.length;
+        let path = joinPath(root.view(), entry[..arrow]);
+        ensureDir(dirNameOf(path.view()));
+        if (arrow < entry.length) {
+            let _ = File.createSymbolicLink(entry[arrow + 4..], path.view());
+        } else if (entry.endsWith("/")) {
+            ensureDir(path.view());
+        } else {
+            let _ = writeFileText(path.view(), entry);
+        }
+    }
+    return root;
+}
+
+@test
+fn linksStayInTheImage() -> Result<void, TestFailure> {
+    let root = tree(
+        "links",
+        [
+            "etc/passwd", "var/cron -> /etc", "up -> ../../../../etc", "deep/a -> b", "deep/b -> /var/cron/passwd",
+            "loop -> loop", "run -> /nowhere/run",
+        ][..],
+    );
+    for (pair in [
+        "/var/cron/x|/etc/x", "/up/passwd|/etc/passwd", "/deep/a|/etc/passwd", "../../etc|/etc", "/run/x|/nowhere/run/x",
+        "/new/dir/|/new/dir", "/|",
+    ]) {
+        let bar = pair.indexOf("|") ?? 0;
+        var expected = String.from(root.view())!;
+        expected.append(pair[bar + 1..])!;
+        Check.equalText(expected.view(), (pathInRoot(root.view(), pair[..bar]) ?? String.create()).view())?;
+    }
+    Check.isTrue(pathInRoot(root.view(), "/loop/x").isNull(), "a loop")?;
+    Check.equalText("/a/c", containerPath("/a/b", "./../c/").view())?;
+    Check.equalText("/c", containerPath("", "c").view())?;
+    return Check.equalText("/", containerPath("/a", "/").view());
+}
+
+/// Copies from the tree `from` into the tree `to`, and says what is then at `look`, a file.
+fn copied(from: StringView, to: StringView, text: StringView, look: StringView) -> String {
+    var variables = BuildVariables.create(Vector<LabelEntry>.create());
+    let copy = parseCopy("COPY", text, mut variables, Vector<String>.create());
+    var ignored = Vector<String>.create();
+    ignored.push(String.from("*.log")!)!;
+    var scratch = String.from(to)!;
+    scratch.append("-scratch")!;
+    if (copyIntoImage(copy, false, from, ignored, to, "/app", scratch.view()) is Err(e)) {
+        return e.message;
+    }
+    return readFileText(joinPath(to, look).view()).ok() ?? String.from("nothing")!;
+}
+
+@test
+fn filesGoWhereDockerPutsThem() -> Result<void, TestFailure> {
+    // The builder uses options of `cp` that only Linux has.
+    if (!fileExists("/proc/version")) {
+        return Ok();
+    }
+    let from = tree(
+        "context",
+        ["package.json", "package-lock.json", "x.log", "src/a.txt", "src/sub/b.txt", "link -> src/a.txt", "out -> /etc"][..],
+    );
+    let to = tree("image", ["app/old.txt", "etc/hosts", "cron -> /etc", "app/hosts -> /etc/hosts"][..]);
+    // What is in a folder is copied, not the folder.
+    Check.equalText("src/a.txt", copied(from.view(), to.view(), "src ./src/", "app/src/a.txt").view())?;
+    Check.equalText("nothing", copied(from.view(), to.view(), "src /app", "app/src/src/a.txt").view())?;
+    Check.equalText("src/sub/b.txt", copied(from.view(), to.view(), "src /app", "app/sub/b.txt").view())?;
+    Check.equalText("app/old.txt", copied(from.view(), to.view(), "src .", "app/old.txt").view())?;
+    Check.equalText(
+        "package-lock.json",
+        copied(from.view(), to.view(), "package*.json ./", "app/package-lock.json").view(),
+    )?;
+    Check.equalText("package.json", copied(from.view(), to.view(), "package.json new", "app/new").view())?;
+    Check.equalText("package.json", copied(from.view(), to.view(), "package.json x.log n/", "app/n/package.json").view())?;
+    Check.equalText("nothing", copied(from.view(), to.view(), "x.log n/", "app/n/x.log").view())?;
+    Check.equalText("src/a.txt", copied(from.view(), to.view(), "link /l/", "l/link").view())?;
+    // Links lead to places in the image, and a file replaces a link of its name.
+    Check.equalText("package.json", copied(from.view(), to.view(), "package.json /cron/job", "etc/job").view())?;
+    Check.equalText("package.json", copied(from.view(), to.view(), "package.json /cron/", "etc/package.json").view())?;
+    Check.equalText("package.json", copied(from.view(), to.view(), "--chmod=600 package.json /m/n", "m/n").view())?;
+    let status = File.status(joinPath(to.view(), "m/n").view()).ok() ?? { return Check.equalText("a file", "nothing"); };
+    Check.equalU64(0o600, status.permissions as u64 & 0o777)?;
+    Check.equalText(
+        "There is no file to copy named out/hosts",
+        copied(from.view(), to.view(), "out/hosts /h", "h").view(),
+    )?;
+    return Check.equalText(
+        "The target must end with a / to take more than one file",
+        copied(from.view(), to.view(), "package*.json /p", "p").view(),
+    );
+}
