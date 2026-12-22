@@ -1243,6 +1243,12 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         }
         return code;
     }
+    if (command == "linux-finish-remove") {
+        // Not for users: `rm` starts it, to finish a removal after it has returned.
+        let dir = Process.argument(2) ?? { return 1; };
+        backend.finishRemoval(dir);
+        return 0;
+    }
     if (command == "linux-tty-run") {
         // Not for users: `startWithTerminal` starts it, to hold a detached container's terminal.
         let id = Process.argument(2) ?? { return 1; };

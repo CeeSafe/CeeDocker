@@ -175,6 +175,41 @@ public fn linuxNetworkInUse(spec: borrow LinuxNetworkSpec) -> bool {
     };
 }
 
+/// Run `iptables` on the masquerade rule of the network of `spec`, the one rule that lets all its containers reach
+/// past the host, as Docker has one for each of its networks. `op` is `-C` to look for it, `-A` or `-D`.
+fn networkMasqueradeRule(spec: borrow LinuxNetworkSpec, op: StringView) -> bool {
+    var comment = String.from("ceedocker network ")!;
+    comment.append(spec.name.view())!;
+    var args = Vector<StringView>.create();
+    args.push("-w")!;
+    args.push("-t")!;
+    args.push("nat")!;
+    args.push(op)!;
+    args.push("POSTROUTING")!;
+    args.push("-s")!;
+    args.push(spec.subnet.view())!;
+    args.push("!")!;
+    args.push("-o")!;
+    args.push(spec.bridge.view())!;
+    args.push("-m")!;
+    args.push("comment")!;
+    args.push("--comment")!;
+    args.push(comment.view())!;
+    args.push("-j")!;
+    args.push("MASQUERADE")!;
+    return match (Process.capture("iptables", args, null)) {
+        Ok(o) => o.status == 0,
+        Err(_) => false,
+    };
+}
+
+/// Make sure the network of `spec` has its masquerade rule.
+fn ensureNetworkMasquerade(spec: borrow LinuxNetworkSpec) {
+    if (!networkMasqueradeRule(spec, "-C")) {
+        let _ = networkMasqueradeRule(spec, "-A");
+    }
+}
+
 /// Take away what the network plugins made for the network of `spec`: its bridge and its record of addresses. A
 /// bridge left behind keeps its address, and takes the traffic of the next network that is given the same subnet.
 /// The default network keeps its own.
@@ -187,6 +222,7 @@ public fn removeLinuxNetworkDevices(spec: borrow LinuxNetworkSpec) {
     del.push("del")!;
     del.push(spec.bridge.view())!;
     let _ = Process.capture("ip", del, null);
+    while (networkMasqueradeRule(spec, "-D")) {}
     let leases = joinPath("/var/lib/cni/networks", spec.name.view());
     var rm = Vector<StringView>.create();
     rm.push("-rf")!;
@@ -194,14 +230,16 @@ public fn removeLinuxNetworkDevices(spec: borrow LinuxNetworkSpec) {
     let _ = Process.capture("rm", rm, null);
 }
 
-fn cniBridgeConfigJson(spec: borrow LinuxNetworkSpec) -> String {
+/// The bridge plugin's configuration. With `perContainerMasq` it adds a firewall chain of its own for each container,
+/// as containers made before CeeDocker kept one rule for each network did; `DEL` must name the same choice as `ADD`.
+fn cniBridgeConfigJson(spec: borrow LinuxNetworkSpec, perContainerMasq: bool) -> String {
     var out = String.create();
     out.append("{\"cniVersion\":\"0.4.0\",")!;
     appendJsonKvString(mut out, "name", spec.name.view(), false);
     appendJsonKvString(mut out, "type", "bridge", true);
     appendJsonKvString(mut out, "bridge", spec.bridge.view(), true);
     appendJsonKvBool(mut out, "isGateway", true, true);
-    appendJsonKvBool(mut out, "ipMasq", true, true);
+    appendJsonKvBool(mut out, "ipMasq", perContainerMasq, true);
     out.append(",\"ipam\":{\"type\":\"host-local\",")!;
     appendJsonKvString(mut out, "subnet", spec.subnet.view(), false);
     out.append(",\"routes\":[{\"dst\":\"0.0.0.0/0\"}]}}")!;
@@ -326,9 +364,12 @@ fn parseCniResultIp(resultJson: StringView) -> String {
 
 /// Set up loopback + CNI bridge (+ optional portmap) inside a container's network namespace.
 /// Returns the assigned container IPv4 address (empty if CNI skipped or unavailable).
+/// Attach the container whose network namespace is `netns` to network `netName`. `cniId` names it to the network
+/// plugins: unlike its name, it is not given to the next container of the same name, whose address and rules the
+/// removal of this one, which ends after `rm` returns, must not take.
 public fn cniSetupContainer(
     paths: borrow LinuxNativePaths,
-    containerId: StringView,
+    cniId: StringView,
     netName: StringView,
     netns: StringView,
     ports: borrow Vector<PortMapping>,
@@ -340,46 +381,59 @@ public fn cniSetupContainer(
     let spec = loadLinuxNetworkSpec(paths, netName);
 
     let loCfg = cniLoopbackConfigJson();
-    let _ = runCniPlugin(cniDir.view(), "loopback", "ADD", containerId, netns, "lo", loCfg.view())?;
+    let _ = runCniPlugin(cniDir.view(), "loopback", "ADD", cniId, netns, "lo", loCfg.view())?;
 
-    let brCfg = cniBridgeConfigJson(spec);
-    let brResult = runCniPlugin(cniDir.view(), "bridge", "ADD", containerId, netns, "eth0", brCfg.view())?;
+    let brCfg = cniBridgeConfigJson(spec, false);
+    let brResult = runCniPlugin(cniDir.view(), "bridge", "ADD", cniId, netns, "eth0", brCfg.view())?;
     let ip = parseCniResultIp(brResult.view());
+    ensureNetworkMasquerade(spec);
 
     if (ports.length > 0) {
         let pmBin = joinPath(cniDir.view(), "portmap");
         if (fileExists(pmBin.view())) {
             let pmCfg = cniPortmapConfigJson(spec, ports, brResult.view().trim());
-            let _ = runCniPlugin(cniDir.view(), "portmap", "ADD", containerId, netns, "eth0", pmCfg.view())?;
+            let _ = runCniPlugin(cniDir.view(), "portmap", "ADD", cniId, netns, "eth0", pmCfg.view())?;
         }
     }
     return Ok(ip);
 }
 
-/// Best-effort CNI teardown (releases IPAM lease & portmap iptables rules).
-public fn cniTeardownContainer(
+/// Take back the published ports of a container, as `cniSetupContainer` set them up. Done before `rm` returns, so that
+/// a container started right after it can have the same ports.
+public fn cniTeardownPorts(
     paths: borrow LinuxNativePaths,
-    containerId: StringView,
+    cniId: StringView,
     netName: StringView,
     netns: StringView,
     ports: borrow Vector<PortMapping>,
+) {
+    if (netName == "host" || netName == "none" || netns.length == 0 || ports.length == 0) {
+        return;
+    }
+    let cniDir = cniPluginsDir() ?? { return; };
+    let spec = loadLinuxNetworkSpec(paths, netName);
+    let pmCfg = cniPortmapConfigJson(spec, ports, "");
+    let _ = runCniPlugin(cniDir.view(), "portmap", "DEL", cniId, netns, "eth0", pmCfg.view());
+}
+
+/// Take back a container's address and interface, and with `perContainerMasq` (see `cniBridgeConfigJson`) its own
+/// firewall chain. Its loopback needs nothing: it goes with the namespace.
+public fn cniTeardownInterface(
+    paths: borrow LinuxNativePaths,
+    cniId: StringView,
+    netName: StringView,
+    netns: StringView,
+    perContainerMasq: bool,
 ) {
     if (netName == "host" || netName == "none" || netns.length == 0) {
         return;
     }
     let cniDir = cniPluginsDir() ?? { return; };
     let spec = loadLinuxNetworkSpec(paths, netName);
-    if (ports.length > 0) {
-        let pmCfg = cniPortmapConfigJson(spec, ports, "");
-        let _ = runCniPlugin(cniDir.view(), "portmap", "DEL", containerId, netns, "eth0", pmCfg.view());
-    }
-    let brCfg = cniBridgeConfigJson(spec);
-    let _ = runCniPlugin(cniDir.view(), "bridge", "DEL", containerId, netns, "eth0", brCfg.view());
-    let loCfg = cniLoopbackConfigJson();
-    let _ = runCniPlugin(cniDir.view(), "loopback", "DEL", containerId, netns, "lo", loCfg.view());
+    let brCfg = cniBridgeConfigJson(spec, perContainerMasq);
+    let _ = runCniPlugin(cniDir.view(), "bridge", "DEL", cniId, netns, "eth0", brCfg.view());
 }
 
-/// Persist a minimal /etc/resolv.conf into a rootfs if absent so bridge-networked containers can resolve DNS.
 public fn ensureContainerResolvConf(rootfs: StringView) {
     let etcDir = joinPath(rootfs, "etc");
     match (File.kind(etcDir.view())) {

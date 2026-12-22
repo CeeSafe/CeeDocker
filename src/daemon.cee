@@ -2019,6 +2019,10 @@ public fn runDaemon(socketOverride: StringView) -> i32 {
         Console.writeErrorLine($"ceedocker daemon: already listening on {sock}");
         return 0;
     }
+    let backend = ActiveBackend.configured();
+    if (backend.isLinuxNative()) {
+        backend.linux.finishPendingRemovals();
+    }
     let _supervisor = Thread.spawn(move () => {
         superviseRestartPoliciesLoop();
     });

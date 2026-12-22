@@ -75,6 +75,15 @@ public struct LinuxNativePaths {
         return joinPath(cdir.view(), "exit");
     }
 
+    /// Where removed containers' directories wait for `finishRemoval`.
+    public fn removingDir(borrow this) -> String => joinPath(this.root.view(), "removing");
+
+    /// Where the runtime writes the process id of container `id`'s first process.
+    public fn pidFilePath(borrow this, id: StringView) -> String {
+        let cdir = this.containerDir(id);
+        return joinPath(cdir.view(), "pid");
+    }
+
     /// Where an attached run's network namespace is mounted.
     public fn netnsPath(borrow this, id: StringView) -> String {
         let cdir = this.containerDir(id);
@@ -446,6 +455,7 @@ public struct LinuxNativeBackend {
         networkName: StringView,
         ipAddress: StringView,
         netns: StringView,
+        cniId: StringView,
     ) {
         var b = String.create();
         b.append("{")!;
@@ -457,6 +467,8 @@ public struct LinuxNativeBackend {
         appendJsonKvString(mut b, "network", networkName, true);
         appendJsonKvString(mut b, "ipAddress", ipAddress, true);
         appendJsonKvString(mut b, "netns", netns, true);
+        // Set by this version and later, whose network has one masquerade rule for all its containers.
+        appendJsonKvString(mut b, "cniId", cniId, true);
         appendJsonKvString(mut b, "workdir", spec.workdir.view(), true);
         appendJsonKvString(mut b, "user", spec.user.view(), true);
         appendJsonKvBool(mut b, "tty", spec.tty, true);
@@ -903,12 +915,7 @@ public struct LinuxNativeBackend {
     /// Let go of the network namespace `holdNetns` held for container `id`.
     fn releaseNetns(borrow this, id: StringView) {
         let held = this.paths.netnsPath(id);
-        if (fileExists(held.view())) {
-            var args = Vector<StringView>.create();
-            args.push(held.view())!;
-            let _ = Process.capture("umount", args, null);
-            let _ = File.remove(held.view());
-        }
+        releaseNetnsAt(held.view());
     }
 
     /// The host path of a mount's source: a volume's directory, made if it is new, when the source is a name.
@@ -977,25 +984,120 @@ public struct LinuxNativeBackend {
 
     fn unmountOverlayIfActive(borrow this, id: StringView) {
         let bdir = this.paths.bundleDir(id);
-        let flag = joinPath(bdir.view(), "overlay.flag");
-        if (!fileExists(flag.view())) {
+        unmountOverlayIn(bdir.view());
+    }
+
+    /// Kill container `id` and wait for its first process to end. False when there was no process to wait for, or it
+    /// did not end within two seconds.
+    fn killAndWait(borrow this, id: StringView) -> bool {
+        // `create` wrote it; a container started with a terminal was not made by `create`.
+        let text = readFileText(this.paths.pidFilePath(id).view()).ok() ?? String.create();
+        let written = parseU64Simple(text.view().trim());
+        let pid = if (written > 0 && !this.hasTerminal(id)) written else this.containerPid(id);
+        if (pid == 0) {
+            return false;
+        }
+        if (this.killContainer(id, "KILL").isErr()) {
+            return false;
+        }
+        return waitForExit(pid, 2000);
+    }
+
+    /// The id container `id` has with the network plugins: its name, for one made before it had an id of its own.
+    fn readMetaCniId(borrow this, id: StringView) -> String {
+        let meta = readFileText(this.paths.metaJsonPath(id).view()).ok() ?? { return String.from(id)!; };
+        let parsed = Json.parse(meta.view().bytes()).ok() ?? { return String.from(id)!; };
+        let cniId = jsonStr(parsed, "cniId");
+        return if (cniId.length > 0) cniId else String.from(id)!;
+    }
+
+    /// Whether container `id` was made with its network's one masquerade rule, and not a firewall chain of its own.
+    fn hasNetworkMasquerade(borrow this, id: StringView) -> bool {
+        let meta = readFileText(this.paths.metaJsonPath(id).view()).ok() ?? { return true; };
+        let parsed = Json.parse(meta.view().bytes()).ok() ?? { return true; };
+        return jsonStr(parsed, "cniId").length > 0;
+    }
+
+    /// Move the directory of removed container `id` out of the way and start `ceedocker linux-finish-remove` on it,
+    /// which takes back its network and mounts and deletes it. False, with nothing done, when it cannot be moved.
+    fn handOffRemoval(borrow this, id: StringView) -> bool {
+        let removing = this.paths.removingDir();
+        ensureDir(removing.view());
+        var moved = joinPath(removing.view(), id);
+        moved.add().text("-").number(Clock.monotonicNanos()).done()!;
+        let cdir = this.paths.containerDir(id);
+        if (File.rename(cdir.view(), moved.view()).isErr()) {
+            return false;
+        }
+        let started = match (Process.executable()) {
+            Ok(exe) => {
+                var args = Vector<StringView>.create();
+                args.push("-c")!;
+                args.push("setsid \"$0\" linux-finish-remove \"$1\" </dev/null >/dev/null 2>&1 &")!;
+                args.push(exe.view())!;
+                args.push(moved.view())!;
+                match (Process.capture("sh", args, null)) {
+                    Ok(o) => o.status == 0,
+                    Err(_) => false,
+                }
+            }
+            Err(_) => false,
+        };
+        if (!started) {
+            this.finishRemoval(moved.view());
+        }
+        return true;
+    }
+
+    /// Finish the removal of the container whose directory `handOffRemoval` moved to `dir`: take back its address and
+    /// interface, let go of its network namespace and file system, and delete the directory. Only directories in
+    /// `removingDir` are touched.
+    public fn finishRemoval(borrow this, dir: StringView) {
+        let removing = this.paths.removingDir();
+        let name = baseNameOf(dir);
+        let expected = joinPath(removing.view(), name);
+        if (expected.view() != dir || !isResourceName(name)) {
             return;
         }
-        let rootfs = this.paths.rootfsPath(id);
-        var uArgs = Vector<StringView>.create();
-        uArgs.push(rootfs.view())!;
-        match (Process.capture("umount", uArgs, null)) {
-            Ok(o) => {
-                if (o.status != 0) {
-                    var lArgs = Vector<StringView>.create();
-                    lArgs.push("-l")!;
-                    lArgs.push(rootfs.view())!;
-                    let _ = Process.capture("umount", lArgs, null);
+        let meta = readFileText(joinPath(dir, "meta.json").view()).ok() ?? String.create();
+        match (Json.parse(meta.view().bytes())) {
+            Ok(parsed) => {
+                let netns = jsonStr(parsed, "netns");
+                let netName = jsonStr(parsed, "network");
+                let cniId = jsonStr(parsed, "cniId");
+                let held = joinPath(dir, "netns");
+                if (!this.rootless && netns.length > 0) {
+                    let live = if (fileExists(held.view())) held.view() else netns.view();
+                    let perContainerMasq = cniId.length == 0;
+                    let netId = if (perContainerMasq) jsonStr(parsed, "id") else cniId;
+                    cniTeardownInterface(this.paths, netId.view(), netName.view(), live, perContainerMasq);
                 }
             }
             Err(_) => {}
         }
-        let _ = File.remove(flag.view());
+        releaseNetnsAt(joinPath(dir, "netns").view());
+        unmountOverlayIn(joinPath(dir, "bundle").view());
+        var rmArgs = Vector<StringView>.create();
+        rmArgs.push("-rf")!;
+        rmArgs.push(dir)!;
+        let _ = Process.capture("rm", rmArgs, null);
+    }
+
+    /// Finish the removals a `linux-finish-remove` left undone, as when the machine stopped first.
+    public fn finishPendingRemovals(borrow this) {
+        let removing = this.paths.removingDir();
+        let entries = Directory.entries(removing.view()).ok() ?? { return; };
+        for (ent in entries.view()) {
+            let dir = joinPath(removing.view(), bytesToString(ent.name.bytes()).view());
+            this.finishRemoval(dir.view());
+        }
+    }
+
+    /// Whether removals handed off by `handOffRemoval` are still going on.
+    public fn hasPendingRemovals(borrow this) -> bool {
+        let removing = this.paths.removingDir();
+        let entries = Directory.entries(removing.view()).ok() ?? { return false; };
+        return entries.length > 0;
     }
 
     public fn containerPid(borrow this, id: StringView) -> u64 {
@@ -1595,7 +1697,7 @@ public struct LinuxNativeBackend {
             Ok(_) => {}
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
         }
-        this.writeMetaJson(id, spec, netName, rlIp.view(), "");
+        this.writeMetaJson(id, spec, netName, rlIp.view(), "", "");
         recordContainerCreated(id);
         return Ok(bdir);
     }
@@ -1810,6 +1912,31 @@ impl RuntimeBackend for LinuxNativeBackend {
     }
 
     fn inspectContainer(borrow this, id: StringView) -> Result<ContainerInfo, BackendError> {
+        // One container's state, and not a list of all of them, which takes longer the more there are.
+        if (isResourceName(id)) {
+            var args = Vector<StringView>.create();
+            args.push("state")!;
+            args.push(id)!;
+            let out = this.execRuntime(args)?;
+            if (out.status == 0) {
+                var json = String.from("[")!;
+                json.append(bytesToString(out.stdout.view()).view())!;
+                json.append("]")!;
+                var one = parseOciRuntimeListJson(json.view(), true)?;
+                match (one.pop()) {
+                    Some(info) => {
+                        var found = info;
+                        this.enrichFromMeta(mut found);
+                        this.addConfiguredLabels(mut found);
+                        return Ok(found);
+                    }
+                    None => {}
+                }
+            }
+            if (!fileExists(this.paths.containerDir(id).view())) {
+                return Err(BackendError.of(BackendErrorKind.NotFound, "Container not found"));
+            }
+        }
         var list = this.listContainers(true)?;
         while (list.length > 0) {
             let c = list.pop()!;
@@ -1849,12 +1976,16 @@ impl RuntimeBackend for LinuxNativeBackend {
         var shArgs = Vector<StringView>.create();
         shArgs.push("-c")!;
         // `crun` gives the log to the container's user; this one must still read it.
-        shArgs.push("chmod 644 \"$4\"; exec \"$1\" create --bundle \"$2\" \"$3\" </dev/null >>\"$4\" 2>&1")!;
+        shArgs.push(
+            "chmod 644 \"$4\"; exec \"$1\" create --bundle \"$2\" --pid-file \"$5\" \"$3\" </dev/null >>\"$4\" 2>&1",
+        )!;
         shArgs.push("_")!;
         shArgs.push(this.runtimePath.view())!;
         shArgs.push(bdir.view())!;
         shArgs.push(cid.view())!;
         shArgs.push(logFile.view())!;
+        let pidFile = this.paths.pidFilePath(cid.view());
+        shArgs.push(pidFile.view())!;
         match (Process.capture("sh", shArgs, null)) {
             Ok(o) => {
                 if (o.status != 0) {
@@ -1884,6 +2015,7 @@ impl RuntimeBackend for LinuxNativeBackend {
             } else "ceedocker0";
         var ipAddr = String.create();
         var netns = String.create();
+        var cniId = String.create();
         if (this.rootless) {
             let meta = readFileText(this.paths.metaJsonPath(cid.view()).view()).ok() ?? String.create();
             match (Json.parse(meta.view().bytes())) {
@@ -1891,10 +2023,13 @@ impl RuntimeBackend for LinuxNativeBackend {
                 Err(_) => {}
             }
         } else if (netName != "host" && netName != "none") {
-            let pid = this.containerPid(cid.view());
+            let pidText = readFileText(pidFile.view()).ok() ?? String.create();
+            let written = parseU64Simple(pidText.view().trim());
+            let pid = if (written > 0) written else this.containerPid(cid.view());
             if (pid > 0) {
                 netns.add().text("/proc/").number(pid).text("/ns/net").done()!;
-                match (cniSetupContainer(this.paths, cid.view(), netName, netns.view(), spec.ports)) {
+                cniId.add().text(cid.view()).text("-").number(Clock.monotonicNanos()).done()!;
+                match (cniSetupContainer(this.paths, cniId.view(), netName, netns.view(), spec.ports)) {
                     Ok(ip) => {
                         ipAddr = ip;
                         let _ = this.holdNetns(cid.view(), netns.view());
@@ -1905,7 +2040,7 @@ impl RuntimeBackend for LinuxNativeBackend {
                 }
             }
         }
-        this.writeMetaJson(cid.view(), spec, netName, ipAddr.view(), netns.view());
+        this.writeMetaJson(cid.view(), spec, netName, ipAddr.view(), netns.view(), cniId.view());
         if (!this.rootless && netName != "host" && netName != "none" && ipAddr.length > 0) {
             var svcAlias = String.create();
             for (l in spec.labels.view()) {
@@ -1937,7 +2072,16 @@ impl RuntimeBackend for LinuxNativeBackend {
     }
 
     fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> {
+        let pid = this.containerPid(id);
         let _ = this.killContainer(id, "TERM")?;
+        if (pid > 0) {
+            if (waitForExit(pid, 10000)) {
+                return Ok();
+            }
+            let _ = this.killContainer(id, "KILL");
+            let _ = waitForExit(pid, 2000);
+            return Ok();
+        }
         var tries: usize = 0;
         while (tries < 100) {
             match (this.inspectContainer(id)) {
@@ -1972,31 +2116,60 @@ impl RuntimeBackend for LinuxNativeBackend {
         let netns = this.readMetaNetns(id);
         var netName = String.create();
         var ports = Vector<PortMapping>.create();
+        var running = false;
         match (this.inspectContainer(id)) {
             Ok(info) => {
                 if (info.networkNames.length > 0) {
                     netName = String.from(info.networkNames[0].view())!;
                 }
+                running = info.isRunning();
                 ports = info.ports;
             }
             Err(_) => {}
+        }
+        // `delete --force` waits for the end of what it kills in steps of 100 ms (runc); this waits closer.
+        let waited = force && running && this.killAndWait(id);
+        var args = Vector<StringView>.create();
+        args.push("delete")!;
+        if (force && !waited) {
+            args.push("--force")!;
+        }
+        args.push(id)!;
+        var delRes = this.execRuntimeChecked(args);
+        if (delRes.isErr() && waited) {
+            args.insert(1, "--force")!;
+            delRes = this.execRuntimeChecked(args);
+        }
+        match (delRes) {
+            Err(e) => {
+                // A run the runtime has forgotten has nothing to delete; any other container is left as it is.
+                if (!force && !finishedRun) {
+                    return Err(e);
+                }
+            }
+            Ok(_) => {}
         }
         if (this.rootless) {
             teardownRootlessNet(this.paths.containerDir(id).view(), 0);
         } else if (netns.length > 0) {
             removeBridgeHostsPeer(this.paths, id, netName.view());
-            // The held namespace is there after the container's processes have gone; the one in /proc is not.
             let held = this.paths.netnsPath(id);
             let live = if (fileExists(held.view())) held.view() else netns.view();
-            cniTeardownContainer(this.paths, id, netName.view(), live, ports);
+            let cniId = this.readMetaCniId(id);
+            cniTeardownPorts(this.paths, cniId.view(), netName.view(), live, ports);
         }
-        var args = Vector<StringView>.create();
-        args.push("delete")!;
-        if (force) {
-            args.push("--force")!;
+        // The rest takes a while, mostly the network's: a process of its own does it after this returns, on the
+        // directory moved out of the way of a new container of the same name.
+        if (!this.rootless && this.handOffRemoval(id)) {
+            removeContainerCreated(id);
+            return Ok();
         }
-        args.push(id)!;
-        let delRes = this.execRuntimeChecked(args);
+        if (!this.rootless && netns.length > 0) {
+            let held = this.paths.netnsPath(id);
+            let live = if (fileExists(held.view())) held.view() else netns.view();
+            let cniId = this.readMetaCniId(id);
+            cniTeardownInterface(this.paths, cniId.view(), netName.view(), live, !this.hasNetworkMasquerade(id));
+        }
         this.unmountOverlayIfActive(id);
         this.releaseNetns(id);
         let cdir = this.paths.containerDir(id);
@@ -2005,9 +2178,6 @@ impl RuntimeBackend for LinuxNativeBackend {
         rmArgs.push(cdir.view())!;
         let _ = captureMapped("rm", rmArgs);
         removeContainerCreated(id);
-        if (!force && !finishedRun) {
-            delRes?;
-        }
         return Ok();
     }
 
@@ -2247,6 +2417,12 @@ impl RuntimeBackend for LinuxNativeBackend {
     fn removeNetwork(borrow this, name: StringView) -> Result<void, BackendError> {
         if (!this.rootless && isResourceName(name)) {
             let spec = loadLinuxNetworkSpec(this.paths, name);
+            // Containers just removed may still be giving their addresses back.
+            var waited = 0;
+            while (waited < 100 && linuxNetworkInUse(spec) && this.hasPendingRemovals()) {
+                Thread.sleep(50);
+                waited += 1;
+            }
             if (spec.bridge.view() != "ceedocker0" && linuxNetworkInUse(spec)) {
                 // Its containers could not give back their addresses and firewall rules without it.
                 var message = String.create();
@@ -2300,4 +2476,63 @@ impl RuntimeBackend for LinuxNativeBackend {
         let _ = captureMapped("rm", rmArgs);
         return Ok();
     }
+}
+
+/// Let go of a network namespace held by a mount at `held`.
+fn releaseNetnsAt(held: StringView) {
+    if (fileExists(held)) {
+        var args = Vector<StringView>.create();
+        args.push(held)!;
+        let _ = Process.capture("umount", args, null);
+        let _ = File.remove(held);
+    }
+}
+
+/// Whether process `pid` has ended: it is gone, or a zombie whose parent has yet to collect it.
+fn processEnded(pid: u64) -> bool {
+    var path = String.create();
+    path.add().text("/proc/").number(pid).text("/stat").done()!;
+    let stat = readFileText(path.view()).ok() ?? { return true; };
+    let close = stat.view().lastIndexOf(")") ?? { return true; };
+    if (close + 2 >= stat.length) {
+        return true;
+    }
+    let state = stat.view().bytes()[close + 2];
+    return state == 'Z' || state == 'X';
+}
+
+/// Wait up to `limitMs` for process `pid` to end; whether it did.
+fn waitForExit(pid: u64, limitMs: u64) -> bool {
+    var waited: u64 = 0;
+    while (waited < limitMs) {
+        if (processEnded(pid)) {
+            return true;
+        }
+        Thread.sleep(2);
+        waited += 2;
+    }
+    return processEnded(pid);
+}
+
+/// Unmount the overlay of bundle directory `bdir`, if it has one.
+fn unmountOverlayIn(bdir: StringView) {
+    let flag = joinPath(bdir, "overlay.flag");
+    if (!fileExists(flag.view())) {
+        return;
+    }
+    let rootfs = joinPath(bdir, "rootfs");
+    var uArgs = Vector<StringView>.create();
+    uArgs.push(rootfs.view())!;
+    match (Process.capture("umount", uArgs, null)) {
+        Ok(o) => {
+            if (o.status != 0) {
+                var lArgs = Vector<StringView>.create();
+                lArgs.push("-l")!;
+                lArgs.push(rootfs.view())!;
+                let _ = Process.capture("umount", lArgs, null);
+            }
+        }
+        Err(_) => {}
+    }
+    let _ = File.remove(flag.view());
 }
