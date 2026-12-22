@@ -143,7 +143,9 @@ cat > "$TMP/ctx/Dockerfile" <<'DF'
 ARG RELEASE=none
 FROM docker.io/library/ubuntu:$RELEASE AS base
 ARG WORD
-ENV SAID=$WORD
+ENV FIRST="a b" \
+    # comments do not end it
+    SAID=$WORD
 FROM base AS wanted
 CMD ["/bin/sh", "-c", "echo BUILT_API_$SAID"]
 FROM wanted
