@@ -851,6 +851,19 @@ fn parseLabelSpec(raw: StringView) -> LabelEntry? {
     }
 }
 
+/// Whether `arg` is several of `run`'s one-letter options that take no value, as `-dit`.
+fn isRunFlagGroup(arg: StringView) -> bool {
+    if (arg.length < 3 || arg[0] != '-') {
+        return false;
+    }
+    for (letter in arg[1..].bytes()) {
+        if (letter != 'd' && letter != 'i' && letter != 't') {
+            return false;
+        }
+    }
+    return true;
+}
+
 fn cmdOciSpec() -> i32 {
     let n = Process.argumentCount();
     var i: usize = 2;
@@ -939,9 +952,16 @@ fn parseCreateSpecFromCli(startIdx: usize) -> CreateSpec? {
         } else if (!imageFound && a == "-t") {
             spec.tty = true;
             i += 1;
-        } else if (!imageFound && (a == "-it" || a == "-ti")) {
-            spec.interactive = true;
-            spec.tty = true;
+        } else if (!imageFound && isRunFlagGroup(a)) {
+            for (letter in a[1..].bytes()) {
+                if (letter == 'd') {
+                    spec.detach = true;
+                } else if (letter == 'i') {
+                    spec.interactive = true;
+                } else {
+                    spec.tty = true;
+                }
+            }
             i += 1;
         } else if (!imageFound && a == "--name" && i + 1 < n) {
             spec.name = String.from(Process.argument(i + 1) ?? "")!;
@@ -1223,6 +1243,11 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         }
         return code;
     }
+    if (command == "linux-tty-run") {
+        // Not for users: `startWithTerminal` starts it, to hold a detached container's terminal.
+        let id = Process.argument(2) ?? { return 1; };
+        return backend.runWithTerminal(id, Process.argument(3) ?? "", Process.argument(4) ?? "");
+    }
     if (command == "stop") {
         let names = namesFromCli(2, false) ?? { return 1; };
         var code: i32 = 0;
@@ -1321,8 +1346,28 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             printUsage();
             return 1;
         }
+        // The runtime notes how the start went, as for the daemon's execs: its own exit code does not tell a command
+        // that could not start from one that failed.
+        var notes = String.create();
+        if (fileExists(backend.paths.containerDir(id).view())) {
+            var name = String.create();
+            name.add().text("exec-cli-").number(Clock.monotonicNanos()).done()!;
+            notes = joinPath(backend.paths.containerDir(id).view(), name.view());
+        }
+        let noteLog = notesFile(notes.view(), ".log");
+        let notePid = notesFile(notes.view(), ".pid");
         var args = Vector<StringView>.create();
+        if (notes.length > 0) {
+            args.push("--log")!;
+            args.push(noteLog.view())!;
+            args.push("--log-format")!;
+            args.push("json")!;
+        }
         args.push("exec")!;
+        if (notes.length > 0) {
+            args.push("--pid-file")!;
+            args.push(notePid.view())!;
+        }
         if (tty) {
             args.push("-t")!;
         }
@@ -1339,13 +1384,23 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             i += 1;
         }
         let opts = ChildOptions.inherit();
-        return match (Process.runWith(backend.runtimePath.view(), args, opts)) {
+        var code = match (Process.runWith(backend.runtimePath.view(), args, opts)) {
             Ok(code) => code,
             Err(e) => {
                 Console.writeErrorLine(e.message());
                 1
             }
         };
+        if (notes.length > 0) {
+            if (code != 0 && !hasStarted(notes.view())) {
+                let log = readFileText(noteLog.view()).ok() ?? String.create();
+                let why = runtimeLogError(log.view());
+                Console.writeErrorLine(if (why.length > 0) why.view() else "the command could not be started");
+                code = truncate<i32>(startFailureCode(why.view()));
+            }
+            removeNotes(notes.view());
+        }
+        return code;
     }
     if (command == "images") {
         let list = match (backend.listImages()) {
@@ -1774,14 +1829,43 @@ public fn dispatchCli(command: StringView) -> i32 {
             args.push(Process.argument(i) ?? "")!;
             i += 1;
         }
-        let opts = ChildOptions.inherit();
-        return match (Process.runWith(backend.binaryPath.view(), args, opts)) {
-            Ok(code) => code,
+        // What `container` says is read on its way to the terminal: only its words tell a command that could not
+        // start from one that failed.
+        var opts = ChildOptions.inherit();
+        opts.error = ChildStream.Piped;
+        var child = match (Process.spawn(backend.binaryPath.view(), args, opts)) {
+            Ok(c) => c,
             Err(e) => {
                 Console.writeErrorLine(e.message());
-                1
+                return 127;
             }
         };
+        var said = Vector<u8>.create();
+        match (child.takeErrors()) {
+            Some(pipe) => {
+                var errors = pipe;
+                var buf = [0u8; 4096];
+                loop {
+                    let got = errors.read(mut buf[..]).ok() ?? 0;
+                    if (got == 0) {
+                        break;
+                    }
+                    Console.writeError(bytesToString(buf[..got]).view());
+                    if (said.length < 16384) {
+                        let _ = said.extend(buf[..got]);
+                    }
+                }
+            }
+            null => {}
+        }
+        let code: i32 = match (child.wait()) {
+            Ok(ChildExit.Status(status)) => status,
+            Ok(ChildExit.Signal(signal)) => 128 + signal,
+            Err(_) => 1,
+        };
+        let words = bytesToString(said.view());
+        return if (code != 0 && isAppleStartFailure(words.view())) truncate<i32>(startFailureCode(words.view()))
+            else code;
     }
     if (command == "pull") {
         let img = Process.argument(2) ?? { printUsage(); return 1; };

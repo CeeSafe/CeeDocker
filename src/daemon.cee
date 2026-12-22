@@ -420,17 +420,17 @@ fn execNotes(backend: borrow ActiveBackend, rec: borrow ExecRecord) -> String =>
         rec.id.view(),
     ) else String.create();
 
-fn notesFile(notes: StringView, suffix: StringView) -> String {
+public fn notesFile(notes: StringView, suffix: StringView) -> String {
     var path = String.from(notes)!;
     path.append(suffix)!;
     return path;
 }
 
 /// The runtime writes the file as the command starts, so it stands once the command has ended.
-fn hasStarted(notes: StringView) -> bool =>
+public fn hasStarted(notes: StringView) -> bool =>
     (readFileText(notesFile(notes, ".pid").view()).ok() ?? String.create()).length > 0;
 
-fn removeNotes(notes: StringView) {
+public fn removeNotes(notes: StringView) {
     if (notes.length > 0) {
         let _ = File.remove(notesFile(notes, ".pid").view());
         let _ = File.remove(notesFile(notes, ".log").view());
@@ -645,6 +645,9 @@ fn runAttached(
         let spawned = spawnAttachedStart(id, isTty, isInteractive);
         let code = superviseChild(spawned, isTty, holdInput, "", borrow outputCh, stdinCh).code;
         closeTerminal(id);
+        if (code != 0) {
+            backend.apple.removeUnstarted(id);
+        }
         outputCh.close();
         finishAttachedRun(token, code);
         return;
@@ -946,7 +949,9 @@ const ATTACH_START_TIMEOUT_MS: u64 = 600000;
 enum AttachTarget {
     /// Not started yet: this connection is to start it. Whether it has a TTY.
     Waiting(bool),
-    /// Running or unknown, or stopped on linux-native, which cannot start a container twice: the router answers.
+    /// Running: this connection follows what it writes. Whether it has a TTY.
+    Running(bool),
+    /// Unknown, or stopped on linux-native, which cannot start a container twice: the router answers.
     Other,
 }
 
@@ -955,7 +960,8 @@ fn attachTarget(id: StringView) -> AttachTarget {
     let onlyCreated = backend.isLinuxNative();
     return match (backend.inspectContainer(id)) {
         Ok(info) =>
-            if (info.isRunning() || onlyCreated && info.status.view() != "created") AttachTarget.Other
+            if (info.isRunning()) AttachTarget.Running(info.tty)
+                else if (onlyCreated && info.status.view() != "created") AttachTarget.Other
                 else AttachTarget.Waiting(
                     info.tty,
                 ),
@@ -1021,6 +1027,292 @@ async fn handleAttachedRun(
                 },
             );
             await relayExecStream(stream, isInteractive, outputCh.clone(), stdinCh.clone());
+            return Ok();
+        },
+    );
+}
+
+/// A client that has nothing to send closes its side at once, so one that has left shows only when it is written to.
+/// While a container without a TTY is silent, an empty frame is sent this often to find out; a TTY's stream has no
+/// frames, so a client that left one is found at the container's next output.
+const ATTACH_PROBE_MS: u64 = 2000;
+
+/// Send `chunk` to a client's stream, waiting while it is full. Returns false once `stop` is closed, which says that the
+/// client has gone and nothing takes what is sent.
+fn sendUnlessStopped(tx: borrow Channel<Vector<u8>>, stop: borrow Channel<Vector<u8>>, chunk: Vector<u8>) -> bool {
+    var pending = chunk;
+    loop {
+        match (tx.trySend(pending)) {
+            Ok() => { return true; }
+            Err(back) => {
+                if (stop.isClosed() || tx.isClosed()) {
+                    return false;
+                }
+                pending = back;
+                Thread.sleep(5);
+            }
+        }
+    }
+}
+
+/// Write what a client types into the FIFO at `path`, which a detached container's terminal reads, until `rx` is closed.
+/// Without the FIFO it is taken and dropped: such a container reads no input.
+fn inputFileWorker(path: String, rx: Channel<Vector<u8>>) {
+    // Opened for reading too, which does not wait for the other end.
+    var file: File? = if (fileExists(path.view())) File.openReadWrite(path.view()).ok() else null;
+    loop {
+        let chunk = rx.recv() ?? { return; };
+        if (borrow mut file is Some(f)) {
+            let _ = f.write(chunk.view());
+        }
+    }
+}
+
+/// Follow the log of linux-native container `id` until it ends or `stdinCh` is closed.
+fn followLinuxContainer(
+    linux: borrow LinuxNativeBackend,
+    id: StringView,
+    isTty: bool,
+    withLogs: bool,
+    outputCh: borrow Channel<Vector<u8>>,
+    stdinCh: Channel<Vector<u8>>,
+) {
+    let rx = stdinCh.clone();
+    let inputPath = linux.inputPath(id);
+    let writer = Thread.spawn(move () => inputFileWorker(inputPath, rx));
+    var procDir = String.create();
+    procDir.add().text("/proc/").number(linux.containerPid(id)).done()!;
+    let logPath = linux.paths.logPath(id);
+    var log = File.open(logPath.view()).ok();
+    var offset: u64 = 0;
+    if (!withLogs && borrow log is Some(f)) {
+        offset = f.length().ok() ?? 0;
+    }
+    var buf = [0u8; 8192];
+    var ended = false;
+    var open = true;
+    var quietFor: u64 = 0;
+    while (open) {
+        // Looked at before the read, so that what it wrote last is not missed.
+        let alive = procDir.length > 6 && fileExists(procDir.view());
+        if (log.isNull()) {
+            log = File.open(logPath.view()).ok();
+        }
+        if (borrow log is Some(f)) {
+            loop {
+                let n = f.readAt(mut buf[..], offset).ok() ?? 0;
+                if (n == 0) {
+                    break;
+                }
+                offset += n as u64;
+                quietFor = 0;
+                if (!sendUnlessStopped(outputCh, borrow stdinCh, outputChunk(1, isTty, buf[..n]))) {
+                    open = false;
+                    break;
+                }
+            }
+        }
+        if (stdinCh.isClosed() || ended) {
+            open = false;
+        } else if (!alive) {
+            // Once more, after what holds its terminal has written the rest.
+            ended = true;
+            Thread.sleep(150);
+        } else {
+            Thread.sleep(40);
+            quietFor += 40;
+            if (quietFor >= ATTACH_PROBE_MS && !isTty) {
+                quietFor = 0;
+                let _ = outputCh.trySend(outputChunk(1, false, "".bytes()));
+            }
+        }
+    }
+    stdinCh.close();
+    match (writer) {
+        Ok(t) => { t.join(); }
+        Err(_) => {}
+    }
+}
+
+/// Follow the log of container `id` of Apple's `container` until it ends or `stdinCh` is closed.
+fn followAppleContainer(
+    backend: borrow ActiveBackend,
+    id: StringView,
+    isTty: bool,
+    withLogs: bool,
+    outputCh: borrow Channel<Vector<u8>>,
+    stdinCh: borrow Channel<Vector<u8>>,
+) {
+    var args = Vector<StringView>.create();
+    args.push("logs")!;
+    args.push("--follow")!;
+    if (!withLogs) {
+        args.push("-n")!;
+        args.push("0")!;
+    }
+    args.push(id)!;
+    var opts = ChildOptions.inherit();
+    opts.input = ChildStream.Null;
+    opts.output = ChildStream.Piped;
+    opts.error = ChildStream.Null;
+    var child = match (Process.spawn(backend.binaryPath(), args, opts)) {
+        Ok(c) => c,
+        Err(_) => { return; }
+    };
+    var reader: Thread<String>? = null;
+    match (child.takeOutput()) {
+        Some(pipe) => {
+            let tx = outputCh.clone();
+            reader = Thread.spawn(move () => pipeReaderWorker(pipe, 1, isTty, tx, String.create())).ok();
+        }
+        null => {}
+    }
+    // `container logs --follow` goes on after the container has ended, so its state is looked at, which starts a
+    // process: once a second.
+    var sinceLook: u64 = 0;
+    var sinceProbe: u64 = 0;
+    loop {
+        Thread.sleep(50);
+        sinceLook += 50;
+        sinceProbe += 50;
+        if (sinceProbe >= ATTACH_PROBE_MS && !isTty) {
+            sinceProbe = 0;
+            let _ = outputCh.trySend(outputChunk(1, false, "".bytes()));
+        }
+        // What the client types has nowhere to go.
+        while (stdinCh.tryRecv() is Some(_typed)) {}
+        if (stdinCh.isClosed()) {
+            break;
+        }
+        if (sinceLook >= 1000) {
+            sinceLook = 0;
+            let running = match (backend.inspectContainer(id)) {
+                Ok(info) => info.isRunning(),
+                Err(_) => false,
+            };
+            if (!running) {
+                // What it wrote last is still on its way.
+                Thread.sleep(300);
+                break;
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    if (reader is Some(t)) {
+        let _ = t.join();
+    }
+}
+
+/// Follow what running container `id` writes into `outputCh`, and pass on what comes by `stdinCh` where the container
+/// takes it, until the container ends or `stdinCh` is closed. Closes `outputCh`.
+fn followContainer(
+    id: StringView,
+    isTty: bool,
+    withLogs: bool,
+    outputCh: Channel<Vector<u8>>,
+    stdinCh: Channel<Vector<u8>>,
+) {
+    let backend = ActiveBackend.configured();
+    if (backend.isLinuxNative()) {
+        followLinuxContainer(borrow backend.linux, id, isTty, withLogs, borrow outputCh, stdinCh);
+    } else {
+        followAppleContainer(borrow backend, id, isTty, withLogs, borrow outputCh, borrow stdinCh);
+    }
+    outputCh.close();
+}
+
+/// Write a running container's output to its attached client. Returns true when the container has ended, or the client
+/// no longer takes what is written.
+async fn attachOutput(
+    stream: borrow AsyncUnixStream,
+    outputCh: borrow Channel<Vector<u8>>,
+) -> Result<bool, AsyncError> {
+    loop {
+        let chunk = await outputCh.recvAsync()? ?? { return Ok(true); };
+        if ((await stream.write(chunk.view())).isErr()) {
+            return Ok(true);
+        }
+    }
+}
+
+/// Take what an attached client sends, passed on only if `forward`. Its end is not the client's: one with nothing to
+/// send closes its side and goes on listening. Only a client that types at a TTY has left when its side ends, which
+/// returns true with `endsWithInput`.
+async fn attachInput(
+    stream: borrow AsyncUnixStream,
+    forward: bool,
+    endsWithInput: bool,
+    stdinCh: borrow Channel<Vector<u8>>,
+) -> Result<bool, AsyncError> {
+    var buf = [0u8; 4096];
+    loop {
+        let n = (await stream.read(mut buf[..])).ok() ?? 0;
+        if (n == 0) {
+            break;
+        }
+        if (forward) {
+            var chunk = Vector<u8>.create();
+            let _ = chunk.extend(buf[..n]);
+            if ((await stdinCh.sendAsync(chunk)).isErr()) {
+                break;
+            }
+        }
+    }
+    if (endsWithInput) {
+        return Ok(true);
+    }
+    loop {
+        await Timer.sleep(3600000)?;
+    }
+}
+
+/// Serve an attach to container `id`, which is running: the client gets what it writes from now on, until it ends
+/// or the client leaves. What the client types reaches a linux-native container that was started detached with a
+/// terminal; no other running container has an input that can be reached.
+async fn handleRunningAttach(
+    stream: AsyncUnixStream,
+    target: StringView,
+    id: StringView,
+    isTty: bool,
+) -> Result<void, AsyncError> {
+    let parts = splitTargetQuery(target);
+    let stdinParam = queryParam(parts.query.view(), "stdin");
+    let logsParam = queryParam(parts.query.view(), "logs");
+    let withLogs = logsParam.view() == "1" || logsParam.view() == "true";
+    let forward = stdinParam.view() == "1" || stdinParam.view() == "true";
+
+    let ctype = if (isTty) "application/vnd.docker.raw-stream" else "application/vnd.docker.multiplexed-stream";
+    var hdr = String.create();
+    hdr.append("HTTP/1.1 101 UPGRADED\r\nContent-Type: ")!;
+    hdr.append(ctype)!;
+    hdr.append("\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nApi-Version: 1.45\r\n\r\n")!;
+    await stream.write(hdr.view().bytes())?;
+
+    let outputCh = Channel<Vector<u8>>.create(64)!;
+    let stdinCh = Channel<Vector<u8>>.create(64)!;
+    return await Async.tasks(
+        2,
+        AsyncError.Io(IoError.OutOfMemory),
+        async (set) => {
+            let runId = String.from(id)!;
+            let cOut = outputCh.clone();
+            let cIn = stdinCh.clone();
+            let _ = await set.spawn(
+                async move () => {
+                    await Async.blocking(move () => {
+                        followContainer(runId.view(), isTty, withLogs, cOut, cIn);
+                    });
+                    return Ok();
+                },
+            );
+            let _ = await Async.race(
+                async () => await attachOutput(stream, borrow outputCh),
+                async () => await attachInput(stream, forward, forward && isTty, borrow stdinCh),
+            );
+            // Tells followContainer that nobody listens any more.
+            stdinCh.close();
+            let _ = stream.shutdownWrite();
             return Ok();
         },
     );
@@ -1605,6 +1897,9 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
             match (await Async.blocking(() => attachTarget(id.view()))) {
                 AttachTarget.Waiting(isTty) => {
                     return await handleAttachedRun(stream, req.target.view(), id.view(), isTty);
+                }
+                AttachTarget.Running(isTty) => {
+                    return await handleRunningAttach(stream, req.target.view(), id.view(), isTty);
                 }
                 AttachTarget.Other => {}
             }

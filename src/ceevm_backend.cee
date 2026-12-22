@@ -136,6 +136,7 @@ public struct CeeVmBackend {
             labels: Vector<LabelEntry>.create(),
             tty: false,
             openStdin: false,
+            autoRemove: false,
             hostname: String.from(name)!,
         };
 

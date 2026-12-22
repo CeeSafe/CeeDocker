@@ -91,6 +91,8 @@ public struct ContainerInfo {
     public tty: bool;
     /// Whether it was made to take input (`-i`): the docker CLI connects its own only then.
     public openStdin: bool;
+    /// Whether it was made with `--rm`.
+    public autoRemove: bool;
     public hostname: String;
 
     public fn isRunning(borrow this) -> bool => this.status == "running";
