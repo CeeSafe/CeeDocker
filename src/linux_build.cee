@@ -286,7 +286,8 @@ fn parseDockerfileLines(raw: StringView) -> Vector<String> {
     var pending = String.create();
     for (rawLine in raw.split("\n")) {
         let trimmed = rawLine.trim();
-        if (pending.length == 0 && (trimmed.length == 0 || trimmed.startsWith("#"))) {
+        // Also in the middle of an instruction, where they do not end it.
+        if (trimmed.length == 0 || trimmed.startsWith("#")) {
             continue;
         }
         if (trimmed.endsWith("\\")) {
@@ -365,30 +366,6 @@ fn stripOuterQuotes(s: StringView) -> StringView {
         return s[1..s.length - 1];
     }
     return s;
-}
-
-fn parseKeyValue(rest: StringView) -> LabelEntry? {
-    let trimmed = rest.trim();
-    if (trimmed.length == 0) {
-        return null;
-    }
-    match (trimmed.indexOf("=")) {
-        Some(eq) => {
-            let k = trimmed[..eq].trim();
-            let v = stripOuterQuotes(trimmed[eq + 1..].trim());
-            return Some(LabelEntry { key: String.from(k)!, value: String.from(v)! });
-        }
-        null => {
-            match (trimmed.indexOf(" ")) {
-                Some(sp) => {
-                    let k = trimmed[..sp].trim();
-                    let v = stripOuterQuotes(trimmed[sp + 1..].trim());
-                    return Some(LabelEntry { key: String.from(k)!, value: String.from(v)! });
-                }
-                null => { return null; }
-            }
-        }
-    }
 }
 
 fn parseTwoTokens(rest: StringView) -> (StringView, StringView) {
@@ -545,9 +522,8 @@ public fn buildLinuxImageFromDockerfile(
         if (kw == "FROM" && hasBase && stages.length == lastStage) {
             break;
         }
-        // In the others, such as RUN and CMD, variables are for the shell of the container.
-        let hasVariables = kw == "FROM" || kw == "WORKDIR" || kw == "USER" || kw == "ENV" || kw == "LABEL" ||
-            kw == "COPY" || kw == "ADD";
+        // In RUN, CMD and ENTRYPOINT, variables are for the shell of the container.
+        let hasVariables = kw == "FROM" || kw == "WORKDIR" || kw == "USER" || kw == "COPY" || kw == "ADD";
         if (kw == "FROM") {
             variables.isInStage = false;
         }
@@ -563,6 +539,10 @@ public fn buildLinuxImageFromDockerfile(
         if (kw == "ARG") {
             variables.declare(rawRest, cfg.env);
         }
+        let pairs = if (kw == "ENV" || kw == "LABEL") variables.pairs(
+            rawRest,
+            cfg.env,
+        ) else Vector<LabelEntry>.create();
         if (variables.problem.length > 0) {
             let _ = cleanupDir(workRoot.view());
             return Err(BackendError.of(BackendErrorKind.InvalidInput, variables.problem.view()));
@@ -669,20 +649,15 @@ public fn buildLinuxImageFromDockerfile(
         } else if (kw == "USER") {
             cfg.user = String.from(stripOuterQuotes(rest))!;
         } else if (kw == "ENV") {
-            match (parseKeyValue(rest)) {
-                Some(kv) => {
-                    var entry = String.create();
-                    entry.append(kv.key.view())!;
-                    entry.append("=")!;
-                    entry.append(kv.value.view())!;
-                    setEnv(mut cfg.env, entry.view());
-                }
-                null => {}
+            for (pair in pairs.view()) {
+                setEnv(mut cfg.env, pairText(pair).view());
             }
         } else if (kw == "LABEL") {
-            match (parseKeyValue(rest)) {
-                Some(kv) => { cfg.labels.push(kv)!; }
-                null => {}
+            for (pair in pairs.view()) {
+                cfg.labels.push(LabelEntry {
+                    key: String.from(pair.key.view())!,
+                    value: String.from(pair.value.view())!,
+                })!;
             }
         } else if (kw == "COPY" || kw == "ADD") {
             var copyRest = rest;
