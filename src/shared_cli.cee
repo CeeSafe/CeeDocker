@@ -80,14 +80,24 @@ fn runInSharedVm(backend: borrow SharedVmBackend, command: StringView) -> i32 {
     }
     args.push("-w")!;
     args.push(if (isShared) cwd else "/")!;
+    var renamed = Vector<String>.create();
     if (command == "compose" && Environment.variables() is Ok(variables)) {
         // Compose files read the caller's variables. Given by name alone, their values stay out of the process list.
         for (v in variables) {
             if (isForCompose(v.name)) {
                 args.push("-e")!;
                 args.push(v.name)!;
+            } else if (!v.name.startsWith("CEEDOCKER_")) {
+                // The VM has its own HOME: `${HOME}` in a file still has to mean the Mac's.
+                var setting = String.from(CALLER_VARIABLE_PREFIX)!;
+                setting.add().text(v.name).text("=").text(v.value).done()!;
+                renamed.push(setting)!;
             }
         }
+    }
+    for (setting in renamed.view()) {
+        args.push("-e")!;
+        args.push(setting.view())!;
     }
     args.push(backend.name.view())!;
     args.push(SHARED_VM_PROGRAM)!;

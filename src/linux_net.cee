@@ -27,23 +27,32 @@ public fn safeBridgeName(netName: StringView) -> String {
     if (netName.length == 0 || netName == "bridge" || netName == "ceedocker0" || netName == "default") {
         return String.from("ceedocker0")!;
     }
-    var out = String.from("cd-")!;
+    var plain = String.create();
     for (ch in netName.bytes()) {
-        if (out.length >= 14) {
-            break;
-        }
-        if (ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9') {
-            let one = [ch];
-            out.append(StringView.fromUtf8(one[..]) ?? "")!;
-        } else if (ch >= 'A' && ch <= 'Z') {
-            let one = [ch + 32];
-            out.append(StringView.fromUtf8(one[..]) ?? "")!;
-        } else if (ch == '-' || ch == '_') {
-            out.append("-")!;
+        let isUpper = ch >= 'A' && ch <= 'Z';
+        if (isUpper || ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9') {
+            let one = [if (isUpper) ch + 32 else ch];
+            plain.append(StringView.fromUtf8(one[..]) ?? "")!;
+        } else {
+            plain.append("-")!;
         }
     }
-    if (out.length <= 3) {
-        return String.from("cd-net")!;
+    var out = String.from("cd-")!;
+    if (plain.view() == netName && plain.length <= 11) {
+        out.append(netName)!;
+        return out;
+    }
+    // Linux allows 15 bytes. What is cut or changed goes into a hash, so that two networks never share a bridge.
+    var hash: u64 = 2166136261;
+    for (ch in netName.bytes()) {
+        hash = (hash ^ (ch as u64)) * 16777619 % 4294967296;
+    }
+    out.append(if (plain.length > 4) plain.view()[..4] else plain.view())!;
+    out.append("-")!;
+    for (_ in 0..6) {
+        let digit = truncate<usize>(hash % 16);
+        out.append("0123456789abcdef"[digit..digit + 1])!;
+        hash /= 16;
     }
     return out;
 }
