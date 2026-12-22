@@ -1969,7 +1969,7 @@ public struct LinuxNativeBackend {
         return Ok(String.from(rootfs.view())!);
     }
 
-    fn pullWithSkopeoUmoci(borrow this, reference: StringView) -> Result<String, BackendError> {
+    public fn pullWithSkopeoUmoci(borrow this, reference: StringView) -> Result<String, BackendError> {
         let skopeo = findOnPath("skopeo") ?? {
             return Err(
                 BackendError.of(
@@ -2644,6 +2644,19 @@ impl RuntimeBackend for LinuxNativeBackend {
         let _ = captureMapped("rm", rmArgs);
         return Ok();
     }
+}
+
+/// Pulls `reference` if it is not here, always from its registry: a folder of the same name is not an image.
+public fn pullMissingLinuxImage(
+    backend: borrow LinuxNativeBackend,
+    reference: StringView,
+) -> Result<void, BackendError> {
+    if (backend.lookupImageRootfs(reference).isSome()) {
+        return Ok();
+    }
+    Console.writeErrorLine($"[+] Pulling {reference}");
+    let _ = backend.pullWithSkopeoUmoci(reference)?;
+    return Ok();
 }
 
 /// What the kernel names this start of the machine; empty where it does not say.

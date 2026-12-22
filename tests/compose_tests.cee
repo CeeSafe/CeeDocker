@@ -274,3 +274,44 @@ fn networksDoNotShareABridge() -> Result<void, TestFailure> {
     Check.equalText("cd-web", safeBridgeName("web").view())?;
     return Check.equalText("ceedocker0", safeBridgeName("default").view());
 }
+
+@test
+fn volumesHaveTheProjectsName() -> Result<void, TestFailure> {
+    var vars = testVariables();
+    let cf = parseComposeYaml(
+        "shop",
+        "/srv/shop",
+        """
+        services:
+          db:
+            volumes: ["data:/data", "./conf:/conf:ro", "/etc/x:/x", loose:/loose]
+          web:
+            volumes:
+              - data:/data:ro
+              - theirs:/theirs
+              - named:/named
+          extra:
+            profiles: [extra]
+            volumes: [unused:/unused]
+        volumes:
+          data:
+            driver: local
+            driver_opts:
+              name: no
+          theirs:
+            external: true
+          named: { name: "vol-${CDT_PORT}" }
+          unused:
+        """,
+        mut vars,
+    );
+    Check.equalU64(4, cf.volumes.length as u64)?;
+    Check.equalText("shop_data", mountSourceName(cf, "data").view())?;
+    Check.equalText("shop_loose", mountSourceName(cf, "loose").view())?;
+    Check.equalText("theirs", mountSourceName(cf, "theirs").view())?;
+    Check.equalText("vol-9090", mountSourceName(cf, "named").view())?;
+    Check.equalText("/srv/shop/conf", mountSourceName(cf, "./conf").view())?;
+    Check.equalText("/etc/x", mountSourceName(cf, "/etc/x").view())?;
+    Check.equalText("data|loose|theirs|named|", joinedList(usedVolumes(cf, "")).view())?;
+    return Check.equalText("data|loose|theirs|named|unused|", joinedList(usedVolumes(cf, "extra")).view());
+}

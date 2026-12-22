@@ -61,7 +61,9 @@
 | `--platform OS/ARCH` | Platform of the image, such as `linux/amd64` |
 | `-i`, `-t` | Keep input open; give it a terminal |
 
-Any other option is taken for the image's name, so check the spelling if you see "image not found".
+Any other option is taken for the image's name, so check the spelling if an image cannot be found or pulled.
+
+An image that you do not have is pulled first.
 
 ### Interactive containers
 
