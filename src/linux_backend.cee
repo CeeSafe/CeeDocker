@@ -298,6 +298,7 @@ public fn specOfContainer(info: borrow ContainerInfo) -> CreateSpec {
     spec.detach = true;
     spec.workdir = String.from(info.workingDir.view())!;
     spec.user = String.from(info.user.view())!;
+    spec.hostname = String.from(info.hostname.view())!;
     spec.tty = info.tty;
     spec.openStdin = info.openStdin;
     spec.cpus = info.cpus;
@@ -536,6 +537,7 @@ public struct LinuxNativeBackend {
         appendJsonKvString(mut b, "bootId", currentBootId().view(), true);
         appendJsonKvString(mut b, "workdir", spec.workdir.view(), true);
         appendJsonKvString(mut b, "user", spec.user.view(), true);
+        appendJsonKvString(mut b, "hostname", spec.hostname.view(), true);
         appendJsonKvBool(mut b, "tty", spec.tty, true);
         appendJsonKvBool(mut b, "openStdin", spec.interactive || spec.openStdin, true);
         appendJsonKvBool(mut b, "autoRemove", spec.removeAfter, true);
@@ -611,6 +613,7 @@ public struct LinuxNativeBackend {
         }
         info.workingDir = jsonStr(parsed, "workdir");
         info.user = jsonStr(parsed, "user");
+        info.hostname = jsonStr(parsed, "hostname");
         info.tty = jsonBool(parsed, "tty");
         info.openStdin = jsonBool(parsed, "openStdin");
         info.autoRemove = jsonBool(parsed, "autoRemove");
@@ -954,7 +957,7 @@ public struct LinuxNativeBackend {
                     break;
                 }
             }
-            syncBridgeHosts(this.paths, cid, netName, ipAddr.view(), svcAlias.view());
+            syncBridgeHosts(this.paths, cid, netName, ipAddr.view(), svcAlias.view(), spec.hostname.view());
         }
         return Ok();
     }
@@ -1921,7 +1924,7 @@ public struct LinuxNativeBackend {
 
         let opts = OciOptions {
             rootless: this.rootless,
-            hostname: String.from(id)!,
+            hostname: String.from(if (spec.hostname.length > 0) spec.hostname.view() else id)!,
             networkNamespace: useNetNs,
             hostUid: if (this.rootless) currentHostId("-u") else 0,
             hostGid: if (this.rootless) currentHostId("-g") else 0,

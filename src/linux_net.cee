@@ -800,6 +800,7 @@ public fn syncBridgeHosts(
     selfNet: StringView,
     selfIp: StringView,
     selfAlias: StringView,
+    selfHostname: StringView,
 ) {
     if (selfNet == "host" || selfNet == "none" || !isIpv4Like(selfIp)) {
         return;
@@ -816,6 +817,9 @@ public fn syncBridgeHosts(
     selfHosts.append(selfId)!;
     selfHosts.append("\n")!;
     appendHostsLine(mut selfHosts, selfIp, selfId, selfAlias);
+    if (selfHostname.length > 0) {
+        appendHostsLine(mut selfHosts, selfIp, selfHostname, "");
+    }
 
     let entries = match (Directory.entries(paths.containersDir.view())) {
         Ok(e) => e,
