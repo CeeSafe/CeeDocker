@@ -315,3 +315,112 @@ fn volumesHaveTheProjectsName() -> Result<void, TestFailure> {
     Check.equalText("data|loose|theirs|named|", joinedList(usedVolumes(cf, "")).view())?;
     return Check.equalText("data|loose|theirs|named|unused|", joinedList(usedVolumes(cf, "extra")).view());
 }
+
+fn read(yaml: StringView) -> ComposeFile {
+    var vars = testVariables();
+    let cf = parseComposeYaml("p", ".", yaml, mut vars);
+    if (vars.problem.length > 0) {
+        Console.writeLine(vars.problem.view());
+    }
+    return cf;
+}
+
+@test
+fn nestedKeysAreNotTheServices() -> Result<void, TestFailure> {
+    let cf = read(
+        """
+        services:
+            web:
+                build:
+                    context: ./app
+                    args:
+                        user: builder
+                        image: base
+                environment:
+                    A: 1
+                    CDT_PORT:
+                    CDT_NOT_SET:
+                    B: 2
+                deploy:
+                    resources:
+                        limits:
+                            memory: 2m
+                        reservations:
+                            memory: 1m
+                image: nginx
+                volumes:
+                    - type: bind
+                      source: ./a
+                      target: /a
+                    - ./b:/b
+                command: >
+                    sh -c 'echo
+                    image: b' ""
+        """,
+    );
+    let web = borrow cf.services[0];
+    Check.equalText("nginx", web.image.view())?;
+    Check.equalText("", web.user.view())?;
+    Check.equalText("./app", web.buildContext.view())?;
+    Check.equalText("A=1|CDT_PORT=9090|B=2|", joinedList(web.env).view())?;
+    Check.equalU64(2 * 1024 * 1024, web.memoryBytes)?;
+    Check.equalText("./b:/b|", joinedList(web.volumes).view())?;
+    Check.equalText("sh|-c|echo image: b||", joinedList(web.command).view())?;
+    return Check.equalText(
+        "build.args|deploy.resources.reservations|volumes (long form)|",
+        joinedList(web.ignored).view(),
+    );
+}
+
+@test
+fn settingsWithoutEffectAreListed() -> Result<void, TestFailure> {
+    let cf = read(
+        """
+        version: "3"
+        name: shop
+        x-common: &common
+          privileged: true
+          restart: always
+        services:
+          web:
+            <<: *common
+            image: nginx
+            expose: [80]
+            ports: [{ target: 80, published: 8080 }, "1:1"]
+            networks: { front: { aliases: [w] } }
+            depends_on:
+              db: { condition: service_healthy, restart: true }
+              job: { condition: service_completed_successfully }
+            healthcheck: { test: "true", interval: 5s }
+          db:
+            image: postgres
+          tool:
+            image: tool
+            tty: true
+            profiles: [tools]
+        networks:
+          front: { driver: bridge }
+        volumes:
+          data: { driver: nfs, driver_opts: { o: x } }
+          plain: { driver: local }
+        configs:
+          c: { content: "x" }
+        """,
+    );
+    Check.equalText("always", cf.services[0].restartPolicy.view())?;
+    Check.equalText("db|job|", joinedList(cf.services[0].dependsOn).view())?;
+    let file = "not supported, so without effect: name, volumes.data.driver, volumes.data.driver_opts, configs.c.content|";
+    let web = "web: not supported, so without effect: ports (long form), networks.front.aliases, depends_on.db.restart, depends_on.job.condition, healthcheck.interval, privileged|";
+    var expected = String.from(file)!;
+    expected.append(web)!;
+    Check.equalText(expected.view(), joinedList(ignoredSettings(cf, "")).view())?;
+    expected.append("tool: not supported, so without effect: tty|")!;
+    return Check.equalText(expected.view(), joinedList(ignoredSettings(cf, "tools")).view());
+}
+
+@test
+fn dotEnvCommentsAreNotValues() -> Result<void, TestFailure> {
+    var vars = ComposeVariables.create();
+    vars.addDotEnv("CDT_A= # only this\nCDT_B=\nCDT_C=#fff\nCDT_D=x # y\nCDT_E=\"q\" # z\n");
+    return Check.equalText("[][][#fff][x][q]", vars.fill("[$CDT_A][$CDT_B][$CDT_C][$CDT_D][$CDT_E]").view());
+}

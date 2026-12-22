@@ -192,6 +192,10 @@ services:
       - db
     env_file: app.env
     mem_limit: 2g
+    hostname: smoke-app
+    healthcheck:
+      test: ["CMD", "true"]
+      interval: 5s
     volumes:
       - ./data:/mntdata
       - kept:/kept
@@ -202,9 +206,12 @@ services:
         target: /etc/smoke-app/app.conf
     command: "/bin/sh -c 'getent hosts db; echo $$SMOKE_ENV; cat /mntdata/m.txt; cat /run/secrets/db_pass; echo; cat /run/configs/app.conf; echo; cat /etc/smoke-app/app.conf; echo; sleep 30'"
   db:
-    image: docker.io/library/ubuntu:latest
-    networks: [inner]
-    command: "/bin/sh -c 'echo ${SMOKE_WORD:-DB_OK}; sleep 30'"
+      networks:
+          inner:
+      command: >
+          /bin/sh -c 'echo ${SMOKE_WORD:-DB_OK};
+          sleep 30'
+      image: docker.io/library/ubuntu:latest
 networks:
   inner:
 volumes:
@@ -216,7 +223,9 @@ configs:
   app_cfg:
     file: ./app.conf
 YAML
-CUP=$("$BIN" compose -f "$TMP/comp/compose.yml" up -d)
+CUP=$("$BIN" compose -f "$TMP/comp/compose.yml" up -d 2>"$TMP/comp/up.err") || fail "compose up: $(cat "$TMP/comp/up.err")"
+grep -q "warning: app: not supported, so without effect: hostname, healthcheck.interval$" "$TMP/comp/up.err" ||
+    fail "compose names settings without effect: $(cat "$TMP/comp/up.err")"
 echo "$CUP" | grep -q "comp-app.ceedocker.local" || fail "compose up prints the address"
 "$BIN" networks | grep -q "comp_inner" || fail "compose makes the file's networks"
 "$BIN" volumes | grep -q "comp_kept" || fail "compose makes the project's volumes"

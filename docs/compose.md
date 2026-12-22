@@ -6,7 +6,7 @@ single-machine projects use.
 Two things to know first:
 
 - **Services find each other by name**, by the service's or the container's, if they are on the same network. This does not work on `linux-native` without root, or on `apple-container` with Apple's `container` before 1.0.
-- **A key that is not listed here is ignored without a message.** Check your file against this page.
+- **Settings that are not supported have no effect, and `up` lists them**; see [settings without effect](#settings-without-effect).
 
 ## Commands
 
@@ -69,9 +69,9 @@ In a folder named `shop`, this makes the containers `shop-web` and `shop-cache`,
 | `build` | A folder, or `context` and `dockerfile`. Not `args` or `target`. |
 | `command`, `entrypoint` | Text or a list |
 | `container_name` | |
-| `depends_on` | Sets the order. Conditions such as `service_healthy` are ignored. |
+| `depends_on` | Sets the order. `up` waits for every [health check](#what-differs-from-docker-compose), whatever the `condition`, but not for a service to complete. |
 | `healthcheck` | Only `test`; see below |
-| `environment`, `env_file` | |
+| `environment`, `env_file` | A variable without a value gets the one from your shell |
 | `ports` | `"[IP:]HOST:CONTAINER[/PROTO]"`. Other forms, such as ranges, are not published, and `up` says so. |
 | `volumes` | `SOURCE:TARGET[:ro]`, where the source is a folder or a [volume](#volumes). Relative folders start with `./` or `../`. The long form is not supported. |
 | `networks` | A service joins only the first; see [networks](#networks) |
@@ -82,7 +82,19 @@ In a folder named `shop`, this makes the containers `shop-web` and `shop-cache`,
 | `extra_hosts` | A list of `host:ip`. `host-gateway` is not supported. On `apple-container`, needs Apple's `container` 1.0 or later. |
 | `profiles` | |
 
-Lists and maps can also be in brackets: `ports: ["8080:80"]`.
+The file can use all common YAML: any indentation, lists and maps in brackets, text over several lines with `|` and `>`, and
+anchors with `&`, `*` and `<<`. If it is not valid, `up` names the line.
+
+### Settings without effect
+
+`up` warns about settings that it does not support, in one line for each service that it starts and one for the rest of the file:
+
+```text
+ceedocker compose: warning: web: not supported, so without effect: hostname, build.args, healthcheck.interval
+```
+
+The services start all the same, so check whether yours can do without them. There is no warning for `version`, `expose` and names that begin
+with `x-`, which change nothing.
 
 ## What differs from Docker Compose
 
@@ -122,8 +134,8 @@ networks:
     external: true     # must exist: ceedocker network create shared
 ```
 
-`name` gives a network a name of its own. `down` keeps such a network, as other projects may use it. Other settings, such as `driver` and
-`ipam`, are ignored.
+`name` gives a network a name of its own. `down` keeps such a network, as other projects may use it. Other settings, such as `internal` and
+`ipam`, have no effect.
 
 **A service joins only the first network in its list**, and `up` warns if there are more. Services that talk to each other
 need the same one first.
@@ -141,7 +153,7 @@ volumes:
     external: true     # must exist: ceedocker volume create backup
 ```
 
-Other settings, such as `driver` and `driver_opts`, are ignored. `down` never removes volumes; `ceedocker volume rm` does.
+Other settings, such as `driver_opts`, have no effect. `down` never removes volumes; `ceedocker volume rm` does.
 
 ### Volumes from earlier versions
 

@@ -1,0 +1,694 @@
+// Reads YAML into a tree: block and flow maps and lists, plain, quoted and block text, comments, anchors, aliases and `<<`.
+// Not here, as Compose files do without: several documents in a file, `? ` keys, and what tags such as `!!int` mean.
+
+@derive(Equal)
+public enum YamlKind {
+    /// Nothing, `~` or `null`.
+    Empty,
+    Text,
+    List,
+    Map,
+    /// An alias in brackets, while the tree is being made. Its text is the anchor's name.
+    Alias,
+}
+
+public struct YamlNode {
+    public kind: YamlKind;
+    public text: String;
+    /// A map's keys, in the order of `items`.
+    public keys: Vector<String>;
+    public items: Vector<YamlNode>;
+
+    public fn of(kind: YamlKind) -> YamlNode => YamlNode {
+        kind: kind,
+        text: String.create(),
+        keys: Vector<String>.create(),
+        items: Vector<YamlNode>.create(),
+    };
+
+    fn ofText(text: String) -> YamlNode {
+        var node = YamlNode.of(YamlKind.Text);
+        node.text = text;
+        return node;
+    }
+
+    /// Where `key` is in a map.
+    public fn find(borrow this, key: StringView) -> usize? {
+        for (i in 0..this.keys.length) {
+            if (this.keys[i].view() == key) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    public fn copy(borrow this) -> YamlNode {
+        var node = YamlNode.of(this.kind);
+        node.text = String.from(this.text.view())!;
+        for (key in this.keys.view()) {
+            node.keys.push(String.from(key.view())!)!;
+        }
+        for (item in this.items.view()) {
+            node.items.push(item.copy())!;
+        }
+        return node;
+    }
+
+    /// Adds what `other`, a map or a list of maps, has and this map does not.
+    fn merge(borrow mut this, other: borrow YamlNode) {
+        for (i in 0..other.items.length) {
+            if (other.kind == YamlKind.List) {
+                this.merge(other.items[i]);
+            } else if (this.find(other.keys[i].view()).isNull()) {
+                this.keys.push(String.from(other.keys[i].view())!)!;
+                this.items.push(other.items[i].copy())!;
+            }
+        }
+    }
+}
+
+/// The tree of `text`, or what is wrong and in which line.
+public fn parseYaml(text: StringView) -> Result<YamlNode, String> {
+    var reader = YamlReader {
+        lines: Vector<String>.create(),
+        at: 0,
+        line: 1,
+        anchors: Vector<YamlAnchor>.create(),
+        problem: String.create(),
+    };
+    for (line in text.split("\n")) {
+        reader.lines.push(String.from(line.trimEnd())!)!;
+    }
+    var root = YamlNode.of(YamlKind.Empty);
+    if (reader.next() is Some(indent)) {
+        root = reader.block(indent);
+        if (reader.next().isSome()) {
+            reader.fail("this does not belong to what is above it");
+        }
+    }
+    return if (reader.problem.length > 0) Err(reader.problem) else Ok(root);
+}
+
+struct YamlAnchor {
+    name: String;
+    node: YamlNode;
+}
+
+struct YamlReader {
+    lines: Vector<String>;
+    /// The next line to read, counted from 0.
+    at: usize;
+    /// The line looked at last, counted from 1.
+    line: usize;
+    anchors: Vector<YamlAnchor>;
+    problem: String;
+
+    fn fail(borrow mut this, reason: StringView) {
+        if (this.problem.length == 0) {
+            this.problem.add().text("line ").number(this.line as u64).text(": ").text(reason).done()!;
+        }
+    }
+
+    /// Goes to the next line that says something. Its indentation, or null at the end and after a problem.
+    fn next(borrow mut this) -> usize? {
+        while (this.problem.length == 0 && this.at < this.lines.length) {
+            let line = String.from(this.lines[this.at].view())!;
+            let text = line.view().trimStart();
+            if (text.length == 0 || text.startsWith("#") || line.view() == "---") {
+                this.at += 1;
+                continue;
+            }
+            if (line.view() == "...") {
+                return null;
+            }
+            this.line = this.at + 1;
+            let indent = line.length - text.length;
+            if (line.view()[..indent].contains("\t")) {
+                this.fail("the indentation has a tab");
+                return null;
+            }
+            return Some(indent);
+        }
+        return null;
+    }
+
+    /// The text of the line that `next` went to.
+    fn current(borrow this, indent: usize) -> String => String.from(this.lines[this.at].view()[indent..])!;
+
+    /// Reads the node that begins with the line at hand.
+    fn block(borrow mut this, indent: usize) -> YamlNode {
+        let text = this.current(indent);
+        if (isListItem(text.view())) {
+            return this.list(indent);
+        }
+        if (keyEnd(text.view()).isSome()) {
+            return this.map(indent);
+        }
+        this.at += 1;
+        return this.value(text.view(), if (indent > 0) indent - 1 else 0, false);
+    }
+
+    fn map(borrow mut this, indent: usize) -> YamlNode {
+        var node = YamlNode.of(YamlKind.Map);
+        var merged = Vector<YamlNode>.create();
+        loop {
+            let found = this.next() ?? { break; };
+            if (found < indent) {
+                break;
+            }
+            let text = this.current(found);
+            if (found > indent) {
+                this.fail("the indentation does not fit the lines above");
+                break;
+            }
+            let end = keyEnd(text.view()) ?? {
+                this.fail("expected `key: value`");
+                break;
+            };
+            let key = keyText(text.view()[..end]);
+            this.at += 1;
+            if (node.find(key.view()).isSome()) {
+                var reason = String.create();
+                reason.add().text("`").text(key.view()).text("` is there twice").done()!;
+                this.fail(reason.view());
+                break;
+            }
+            let value = this.value(text.view()[end + 1..].trim(), indent, true);
+            if (key.view() == "<<") {
+                merged.push(value)!;
+            } else {
+                node.keys.push(key)!;
+                node.items.push(value)!;
+            }
+        }
+        for (other in merged.view()) {
+            node.merge(other);
+        }
+        return node;
+    }
+
+    fn list(borrow mut this, indent: usize) -> YamlNode {
+        var node = YamlNode.of(YamlKind.List);
+        loop {
+            let found = this.next() ?? { break; };
+            if (found < indent) {
+                break;
+            }
+            let text = this.current(found);
+            if (found > indent) {
+                this.fail("the indentation does not fit the lines above");
+                break;
+            }
+            if (!isListItem(text.view())) {
+                break;
+            }
+            let rest = text.view()[1..].trimStart();
+            if (isListItem(rest) || keyEnd(rest).isSome()) {
+                // A map or list that begins beside the dash: read it as if the dash were a space.
+                let column = indent + text.length - rest.length;
+                var line = String.create();
+                for (_ in 0..column) {
+                    line.append(" ")!;
+                }
+                line.append(rest)!;
+                this.lines[this.at] = line;
+                node.items.push(this.block(column))!;
+            } else {
+                this.at += 1;
+                node.items.push(this.value(rest, indent, false))!;
+            }
+        }
+        return node;
+    }
+
+    /// Reads a value whose first line has `text` after its key or dash. `indent` is that of the key or dash.
+    fn value(borrow mut this, text: StringView, indent: usize, isOfKey: bool) -> YamlNode {
+        if (text.startsWith("&") || text.startsWith("!")) {
+            let end = text.indexOf(" ") ?? text.length;
+            let node = this.value(text[end..].trim(), indent, isOfKey);
+            if (text.startsWith("&")) {
+                this.anchors.push(YamlAnchor { name: String.from(text[1..end])!, node: node.copy() })!;
+            }
+            return node;
+        }
+        if (text.length == 0 || text.startsWith("#")) {
+            let found = this.next() ?? { return YamlNode.of(YamlKind.Empty); };
+            if (found > indent) {
+                return this.block(found);
+            }
+            // A key's list may begin right below it.
+            if (isOfKey && found == indent && isListItem(this.current(found).view())) {
+                return this.list(found);
+            }
+            return YamlNode.of(YamlKind.Empty);
+        }
+        if (text.startsWith("*")) {
+            return this.alias(withoutYamlComment(text)[1..]);
+        }
+        if (text.startsWith("|") || text.startsWith(">")) {
+            return YamlNode.ofText(this.blockText(text, indent));
+        }
+        if (text.startsWith("[") || text.startsWith("{") || text.startsWith("\"") || text.startsWith("'")) {
+            return this.flow(text);
+        }
+        var plain = String.from(withoutYamlComment(text))!;
+        loop {
+            let found = this.next() ?? { break; };
+            if (found <= indent) {
+                break;
+            }
+            let more = this.current(found);
+            if (keyEnd(more.view()).isSome()) {
+                this.fail("the indentation does not fit the lines above");
+                break;
+            }
+            plain.append(" ")!;
+            plain.append(withoutYamlComment(more.view()))!;
+            this.at += 1;
+        }
+        return plainNode(plain.view());
+    }
+
+    fn alias(borrow mut this, name: StringView) -> YamlNode {
+        // The last anchor of that name counts.
+        var found: YamlNode? = null;
+        for (anchor in this.anchors.view()) {
+            if (anchor.name.view() == name) {
+                found = Some(anchor.node.copy());
+            }
+        }
+        return found ?? {
+            this.fail("there is no anchor for this alias above it");
+            return YamlNode.of(YamlKind.Empty);
+        };
+    }
+
+    /// Reads text in quotes, or a list or map in brackets, that begins with `text` and may go on in the next lines.
+    fn flow(borrow mut this, text: StringView) -> YamlNode {
+        var all = String.from(text)!;
+        loop {
+            {
+                var reader = FlowReader { text: all.view(), at: 0, isOpen: false, isBad: false };
+                let node = reader.node();
+                if (!reader.isOpen) {
+                    let after = all.view()[reader.at..].trim();
+                    if (reader.isBad || after.length > 0 && !after.startsWith("#")) {
+                        this.fail("cannot read this text in quotes or brackets");
+                    }
+                    return this.withAliases(node);
+                }
+            }
+            if (this.at >= this.lines.length) {
+                this.fail("a quote or bracket is not closed");
+                return YamlNode.of(YamlKind.Empty);
+            }
+            all.append("\n")!;
+            all.append(this.lines[this.at].view().trim())!;
+            this.at += 1;
+        }
+    }
+
+    fn withAliases(borrow mut this, node: YamlNode) -> YamlNode {
+        if (node.kind == YamlKind.Alias) {
+            return this.alias(node.text.view());
+        }
+        var out = YamlNode.of(node.kind);
+        out.text = String.from(node.text.view())!;
+        var merged = Vector<YamlNode>.create();
+        for (i in 0..node.items.length) {
+            let item = this.withAliases(node.items[i].copy());
+            if (node.kind == YamlKind.Map) {
+                if (node.keys[i].view() == "<<") {
+                    merged.push(item)!;
+                    continue;
+                }
+                out.keys.push(String.from(node.keys[i].view())!)!;
+            }
+            out.items.push(item)!;
+        }
+        for (other in merged.view()) {
+            out.merge(other);
+        }
+        return out;
+    }
+
+    /// Reads the lines below `|` or `>`.
+    fn blockText(borrow mut this, header: StringView, indent: usize) -> String {
+        let isFolded = header.startsWith(">");
+        var chomp: u8 = ' ';
+        var column: usize? = null;
+        for (b in header[1..].bytes()) {
+            if (b == '+' || b == '-') {
+                chomp = b;
+            } else if (b >= '1' && b <= '9') {
+                column = Some(indent + ((b - '0') as usize));
+            } else {
+                break;
+            }
+        }
+        var rows = Vector<String>.create();
+        while (this.at < this.lines.length) {
+            let line = this.lines[this.at].view();
+            let lead = line.length - line.trimStart().length;
+            if (lead == line.length) {
+                rows.push(String.create())!;
+                this.at += 1;
+                continue;
+            }
+            let start = column ?? lead;
+            if (lead <= indent || lead < start) {
+                break;
+            }
+            column = Some(start);
+            rows.push(String.from(line[start..])!)!;
+            this.at += 1;
+        }
+        var end = rows.length;
+        while (end > 0 && rows[end - 1].length == 0) {
+            end -= 1;
+        }
+        var out = String.create();
+        for (i in 0..end) {
+            if (i > 0) {
+                let isPlain = !rows[i].view().startsWith(" ") && !rows[i - 1].view().startsWith(" ");
+                if (!isFolded || rows[i].length == 0 || !isPlain) {
+                    out.append("\n")!;
+                } else if (rows[i - 1].length > 0) {
+                    out.append(" ")!;
+                }
+            }
+            out.append(rows[i].view())!;
+        }
+        if (chomp != '-' && end > 0) {
+            out.append("\n")!;
+        }
+        if (chomp == '+') {
+            for (_ in end..rows.length) {
+                out.append("\n")!;
+            }
+        }
+        return out;
+    }
+}
+
+/// Reads one value in quotes or brackets.
+struct FlowReader<region r> {
+    text: StringView<r>;
+    at: usize;
+    /// Whether the text ended too early.
+    isOpen: bool;
+    isBad: bool;
+
+    fn skipSpace(borrow mut this) {
+        while (this.at < this.text.length) {
+            let b = this.text[this.at];
+            if (b == '#' && this.at > 0 && isYamlSpace(this.text[this.at - 1])) {
+                while (this.at < this.text.length && this.text[this.at] != '\n') {
+                    this.at += 1;
+                }
+            } else if (isYamlSpace(b)) {
+                this.at += 1;
+            } else {
+                return;
+            }
+        }
+        this.isOpen = true;
+    }
+
+    fn node(borrow mut this) -> YamlNode {
+        this.skipSpace();
+        if (this.isOpen) {
+            return YamlNode.of(YamlKind.Empty);
+        }
+        let b = this.text[this.at];
+        if (b == '[') {
+            return this.list();
+        }
+        if (b == '{') {
+            return this.map();
+        }
+        if (b == '"' || b == '\'') {
+            return YamlNode.ofText(this.quoted());
+        }
+        let text = this.plain();
+        if (b == '*' && text.length > 1) {
+            var node = YamlNode.of(YamlKind.Alias);
+            node.text = String.from(text.view()[1..])!;
+            return node;
+        }
+        return plainNode(text.view());
+    }
+
+    fn list(borrow mut this) -> YamlNode {
+        var node = YamlNode.of(YamlKind.List);
+        this.at += 1;
+        loop {
+            this.skipSpace();
+            if (this.isOpen || this.isBad) {
+                return node;
+            }
+            let b = this.text[this.at];
+            if (b == ']' || b == ',') {
+                this.at += 1;
+                if (b == ']') {
+                    return node;
+                }
+                continue;
+            }
+            let before = this.at;
+            node.items.push(this.node())!;
+            this.isBad = this.isBad || this.at == before;
+        }
+    }
+
+    fn map(borrow mut this) -> YamlNode {
+        var node = YamlNode.of(YamlKind.Map);
+        this.at += 1;
+        loop {
+            this.skipSpace();
+            if (this.isOpen || this.isBad) {
+                return node;
+            }
+            let b = this.text[this.at];
+            if (b == '}' || b == ',') {
+                this.at += 1;
+                if (b == '}') {
+                    return node;
+                }
+                continue;
+            }
+            let before = this.at;
+            let key = if (b == '"' || b == '\'') this.quoted() else this.plain();
+            if (this.at == before || node.find(key.view()).isSome()) {
+                this.isBad = true;
+                return node;
+            }
+            this.skipSpace();
+            if (this.isOpen) {
+                return node;
+            }
+            node.keys.push(key)!;
+            if (this.text[this.at] != ':') {
+                node.items.push(YamlNode.of(YamlKind.Empty))!;
+                continue;
+            }
+            this.at += 1;
+            this.skipSpace();
+            let isLast = !this.isOpen && (this.text[this.at] == ',' || this.text[this.at] == '}');
+            node.items.push(if (isLast) YamlNode.of(YamlKind.Empty) else this.node())!;
+        }
+    }
+
+    /// Text without quotes, up to what ends it in brackets. The braces of `${NAME}` do not.
+    fn plain(borrow mut this) -> String {
+        let start = this.at;
+        var depth: usize = 0;
+        while (this.at < this.text.length) {
+            let b = this.text[this.at];
+            let next: u8 = if (this.at + 1 < this.text.length) this.text[this.at + 1] else ' ';
+            if (b == '$' && next == '{') {
+                depth += 1;
+                this.at += 2;
+                continue;
+            }
+            if (depth > 0) {
+                if (b == '}') {
+                    depth -= 1;
+                }
+            } else if (isFlowMark(b) || b == ':' && (isYamlSpace(next) || isFlowMark(next)) ||
+                b == '#' && this.at > start && isYamlSpace(this.text[this.at - 1])) {
+                break;
+            }
+            this.at += 1;
+        }
+        if (this.at >= this.text.length) {
+            this.isOpen = true;
+        }
+        return String.from(this.text[start..this.at].trim())!;
+    }
+
+    fn quoted(borrow mut this) -> String {
+        let quote = this.text[this.at];
+        var out = String.create();
+        this.at += 1;
+        while (this.at < this.text.length) {
+            let b = this.text[this.at];
+            let next: u8 = if (this.at + 1 < this.text.length) this.text[this.at + 1] else 0;
+            if (b == quote && quote == '\'' && next == quote) {
+                out.append("'")!;
+                this.at += 2;
+            } else if (b == quote) {
+                this.at += 1;
+                return out;
+            } else if (b == '\\' && quote == '"') {
+                this.at += 1;
+                this.escape(mut out);
+            } else if (b == '\n') {
+                // One line end is a space, more are one fewer.
+                var count: usize = 0;
+                while (this.at < this.text.length && this.text[this.at] == '\n') {
+                    this.at += 1;
+                    count += 1;
+                }
+                if (count == 1) {
+                    out.append(" ")!;
+                }
+                for (_ in 1..count) {
+                    out.append("\n")!;
+                }
+            } else {
+                let start = this.at;
+                while (this.at < this.text.length && this.text[this.at] != quote && this.text[this.at] != '\\' &&
+                    this.text[this.at] != '\n') {
+                    this.at += 1;
+                }
+                if (this.at == start) {
+                    // A backslash in single quotes is only that.
+                    this.at += 1;
+                }
+                out.append(this.text[start..this.at])!;
+            }
+        }
+        this.isOpen = true;
+        return out;
+    }
+
+    /// Reads what follows a backslash.
+    fn escape(borrow mut this, out: borrow mut String) {
+        if (this.at >= this.text.length) {
+            return;
+        }
+        let b = this.text[this.at];
+        let digits: usize = if (b == 'x') 2 else if (b == 'u') 4 else if (b == 'U') 8 else 0;
+        if (digits > 0) {
+            let start = this.at + 1;
+            if (start + digits > this.text.length) {
+                this.at = this.text.length;
+                return;
+            }
+            var code: u32 = 0;
+            for (i in start..start + digits) {
+                let d = hexDigit(this.text[i]) ?? {
+                    this.isBad = true;
+                    return;
+                };
+                code = code % 0x1000000 * 16 + d;
+            }
+            this.at = start + digits;
+            this.isBad = this.isBad || !out.appendChar(code)!;
+            return;
+        }
+        let plain: StringView = if (b == 'n') "\n" else if (b == 't') "\t" else if (b == 'r') "\r" else "";
+        if (plain.length > 0) {
+            out.append(plain)!;
+        } else if (b == '"' || b == '\\' || b == '/' || b == ' ') {
+            out.append(this.text[this.at..this.at + 1])!;
+        } else if (b != '\n') {
+            this.isBad = true;
+            return;
+        }
+        this.at += 1;
+    }
+}
+
+fn hexDigit(b: u8) -> u32? {
+    if (b >= '0' && b <= '9') {
+        return Some((b - '0') as u32);
+    }
+    if (b >= 'a' && b <= 'f') {
+        return Some((b - 'a') as u32 + 10);
+    }
+    if (b >= 'A' && b <= 'F') {
+        return Some((b - 'A') as u32 + 10);
+    }
+    return null;
+}
+
+fn isYamlSpace(b: u8) -> bool => b == ' ' || b == '\t' || b == '\n';
+
+fn isFlowMark(b: u8) -> bool => b == ',' || b == '[' || b == ']' || b == '{' || b == '}';
+
+fn isListItem(text: StringView) -> bool => text == "-" || text.startsWith("- ");
+
+fn plainNode(text: StringView) -> YamlNode =>
+    if (text.length == 0 || text == "~" || text == "null" || text == "Null" || text == "NULL") {
+        YamlNode.of(YamlKind.Empty)
+    } else {
+        YamlNode.ofText(String.from(text)!)
+    };
+
+/// Plain text without the comment after it.
+fn withoutYamlComment(text: StringView) -> StringView {
+    for (i in 1..text.length) {
+        if (text[i] == '#' && isYamlSpace(text[i - 1])) {
+            return text[..i].trim();
+        }
+    }
+    return text.trim();
+}
+
+/// Where the colon is that ends the key at the start of `text`; null if it does not start with one.
+fn keyEnd(text: StringView) -> usize? {
+    if (text.length == 0) {
+        return null;
+    }
+    let first = text[0];
+    var i: usize = 0;
+    if (first == '"' || first == '\'') {
+        i = 1;
+        while (i < text.length && text[i] != first) {
+            i += if (text[i] == '\\' && first == '"') 2 else 1;
+        }
+        i += 1;
+        while (i < text.length && text[i] == ' ') {
+            i += 1;
+        }
+        return if (i < text.length && text[i] == ':' && (i + 1 == text.length || isYamlSpace(text[i + 1]))) {
+            Some(i)
+        } else {
+            null
+        };
+    }
+    if (isFlowMark(first) || first == '#' || first == '|' || first == '>') {
+        return null;
+    }
+    while (i < text.length) {
+        if (text[i] == ':' && (i + 1 == text.length || isYamlSpace(text[i + 1]))) {
+            return Some(i);
+        }
+        if (text[i] == '#' && i > 0 && isYamlSpace(text[i - 1])) {
+            return null;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+fn keyText(raw: StringView) -> String {
+    let key = raw.trim();
+    if (key.startsWith("\"") || key.startsWith("'")) {
+        var reader = FlowReader { text: key, at: 0, isOpen: false, isBad: false };
+        return reader.quoted();
+    }
+    return String.from(key)!;
+}

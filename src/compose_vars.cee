@@ -33,7 +33,8 @@ public struct ComposeVariables {
             } else if (raw.startsWith("\"")) {
                 this.fill(quotedText(raw))
             } else {
-                this.fill(stripYamlComment(raw).trim())
+                // With the `=`, as a `#` right after it is not a comment.
+                this.fill(withoutYamlComment(line[eq..])[1..].trim())
             };
             this.dotEnv.push(LabelEntry { key: String.from(line[..eq].trim())!, value: value })!;
         }
@@ -125,7 +126,7 @@ public struct ComposeVariables {
         };
     }
 
-    fn lookUp(borrow this, name: StringView) -> String? {
+    public fn lookUp(borrow this, name: StringView) -> String? {
         var callers = String.from(CALLER_VARIABLE_PREFIX)!;
         callers.append(name)!;
         if (Environment.variable(callers.view()) is Some(value)) {

@@ -1,0 +1,111 @@
+// The YAML that Compose files are written in.
+
+/// The tree in one line: "text", [list], {key: value}, and ~ for nothing.
+fn shown(node: borrow YamlNode) -> String {
+    var out = String.create();
+    match (node.kind) {
+        YamlKind.Empty => { out.append("~")!; }
+        YamlKind.Text => { out.add().text("\"").text(node.text.view()).text("\"").done()!; }
+        _ => {
+            let isMap = node.kind == YamlKind.Map;
+            out.append(if (isMap) "{" else "[")!;
+            for (i in 0..node.items.length) {
+                if (i > 0) {
+                    out.append(", ")!;
+                }
+                if (isMap) {
+                    out.add().text(node.keys[i].view()).text(": ").done()!;
+                }
+                out.append(shown(node.items[i]).view())!;
+            }
+            out.append(if (isMap) "}" else "]")!;
+        }
+    }
+    return out;
+}
+
+fn yaml(text: StringView) -> String => match (parseYaml(text)) {
+    Ok(node) => shown(node),
+    Err(problem) => problem,
+};
+
+@test
+fn mapsAndListsNest() -> Result<void, TestFailure> {
+    Check.equalText(
+        "{a: {b: \"1\", c: [\"x\", \"y\"]}, d: [\"z\"], e: ~, f: ~}",
+        yaml("---\na:\n    b: 1\n    c:\n        - x\n        - y\nd:\n- z\n\ne:\nf: ~\n").view(),
+    )?;
+    Check.equalText(
+        "{a: [{b: \"1\", c: \"2\"}, {d: {e: \"3\"}}, [\"4\", \"5\"], ~]}",
+        yaml("a:\n  - b: 1\n    c: 2\n  -\n    d:\n      e: 3\n  - - 4\n    - 5\n  -\n").view(),
+    )?;
+    return Check.equalText("~", yaml("# nothing\n\n").view());
+}
+
+@test
+fn plainTextKeepsWhatIsNotYaml() -> Result<void, TestFailure> {
+    Check.equalText(
+        "{a: \"http://x:80/#b\", c: \"it's \"so\"\", d: \"x y z\", ports: [\"8080:80\"]}",
+        yaml("a: http://x:80/#b   # why\nc: it's \"so\"\nd: x\n  y # and\n  z\nports:\n  - 8080:80\n").view(),
+    )?;
+    return Check.equalText("{a b: \"c: d\", q:r: \"1\", x: \"2\"}", yaml("a b: c: d\n\"q:r\": 1\n'x' : 2\r\n").view());
+}
+
+@test
+fn quotedTextIsUnescaped() -> Result<void, TestFailure> {
+    Check.equalText(
+        "{a: \"1\t\"é\"\n#\", b: \"it's \\n\", c: \"one two\nthree\", d: \"\"}",
+        yaml("a: \"1\\t\\\"\\u00e9\\\"\\n#\"   # c\nb: 'it''s \\n'\nc: \"one\n  two\n\n  three\"\nd: ''\n").view(),
+    )?;
+    Check.equalText("line 2: a quote or bracket is not closed", yaml("a: 1\nb: \"x\nc: 2\n").view())?;
+    return Check.equalText("line 1: cannot read this text in quotes or brackets", yaml("a: \"x\" y\n").view());
+}
+
+@test
+fn bracketsNestAndGoOverLines() -> Result<void, TestFailure> {
+    Check.equalText(
+        "{a: [\"1\", \"b, c\", [\"d\"], {e: \"f\", g: ~}], h: {}, i: []}",
+        yaml("a: [1, 'b, c', [d], {e: f, g}]\nh: {}\ni: [ ]\n").view(),
+    )?;
+    Check.equalText(
+        "{a: [\"x\", \"8080:80\", \"${P:-1}/y\"], b: {c: \"http://d\", e: \"1\"}}",
+        yaml("a: [\n  x,  # one\n  8080:80,\n  ${P:-1}/y,\n]\nb: {\"c\": http://d,\n  e: 1}\n").view(),
+    )?;
+    return Check.equalText("line 1: cannot read this text in quotes or brackets", yaml("a: [1, }]\n").view());
+}
+
+@test
+fn blockTextKeepsOrFoldsLines() -> Result<void, TestFailure> {
+    Check.equalText(
+        "{a: \"x: 1\n  y # z\n\nw\n\", b: \"1\"}",
+        yaml("a: |\n  x: 1\n    y # z\n\n  w\n\nb: 1\n").view(),
+    )?;
+    Check.equalText("{a: \"x y\nz\", b: \"1\"}", yaml("a: >-\n    x\n    y\n\n    z\nb: 1\n").view())?;
+    return Check.equalText("[\"x\n\n\", \"y\n\"]", yaml("- |+\n  x\n\n- |\n  y").view());
+}
+
+@test
+fn anchorsAreUsedAgain() -> Result<void, TestFailure> {
+    Check.equalText(
+        "{x: {a: \"1\", b: [\"2\"]}, y: {a: \"3\", b: [\"2\"]}, z: [\"2\"]}",
+        yaml("x: &x\n  a: 1\n  b: &b [2]\ny:\n  <<: *x\n  a: 3\nz: *b\n").view(),
+    )?;
+    Check.equalText(
+        "[{a: \"1\", b: \"2\"}, {c: \"4\", a: \"1\", b: \"2\"}]",
+        yaml("- &m\n  a: 1\n  b: 2\n- c: 4\n  <<: [*m]\n").view(),
+    )?;
+    Check.equalText(
+        "{m: {a: \"1\", b: \"2\"}, n: {a: \"3\", c: \"*m\", b: \"2\"}}",
+        yaml("m: &m {a: 1, b: 2}\nn: {<<: *m, a: 3, c: '*m'}\n").view(),
+    )?;
+    return Check.equalText("line 1: there is no anchor for this alias above it", yaml("a: *b\n").view());
+}
+
+@test
+fn wrongLinesAreNamed() -> Result<void, TestFailure> {
+    Check.equalText("line 3: the indentation does not fit the lines above", yaml("a:\n  b: 1\n   c: 2\n").view())?;
+    Check.equalText("line 2: the indentation does not fit the lines above", yaml("a: 1\n  c: 2\n").view())?;
+    Check.equalText("line 2: expected `key: value`", yaml("a: 1\nb\n").view())?;
+    Check.equalText("line 2: `a` is there twice", yaml("a: 1\na: 2\n").view())?;
+    return Check.equalText("line 2: the indentation has a tab", yaml("a:\n\tb: 1\n").view());
+}

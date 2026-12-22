@@ -1,0 +1,555 @@
+// What CeeDocker takes from a Compose file, and which of the file's settings it does not know.
+
+struct ComposeFileRef {
+    name: String;
+    file: String;
+    envVar: String;
+}
+
+/// A network or volume at the top level of the file.
+struct ComposeResource {
+    key: String;
+    /// Its `name`, or "" for the project's own.
+    name: String;
+    external: bool;
+}
+
+struct ComposeMountRef {
+    source: String;
+    target: String;
+}
+
+struct ComposeService {
+    name: String;
+    image: String;
+    buildContext: String;
+    buildDockerfile: String;
+    containerName: String;
+    platform: String;
+    memoryBytes: u64;
+    entrypoint: Vector<String>;
+    user: String;
+    restartPolicy: String;
+    healthcheckCmd: String;
+    command: Vector<String>;
+    workdir: String;
+    ports: Vector<String>;
+    volumes: Vector<String>;
+    env: Vector<String>;
+    envFiles: Vector<String>;
+    extraHosts: Vector<String>;
+    profiles: Vector<String>;
+    dependsOn: Vector<String>;
+    labels: Vector<LabelEntry>;
+    networks: Vector<String>;
+    secrets: Vector<ComposeMountRef>;
+    configs: Vector<ComposeMountRef>;
+    /// Its settings that have no effect, such as `build.args`.
+    ignored: Vector<String>;
+}
+
+struct ComposeFile {
+    project: String;
+    baseDir: String;
+    services: Vector<ComposeService>;
+    volumes: Vector<ComposeResource>;
+    networks: Vector<ComposeResource>;
+    secrets: Vector<ComposeFileRef>;
+    configs: Vector<ComposeFileRef>;
+    /// Settings outside the services that have no effect.
+    ignored: Vector<String>;
+}
+
+fn emptyService(name: StringView) -> ComposeService => ComposeService {
+    name: String.from(name)!,
+    image: String.create(),
+    buildContext: String.create(),
+    buildDockerfile: String.create(),
+    containerName: String.create(),
+    platform: String.create(),
+    memoryBytes: 0,
+    entrypoint: Vector<String>.create(),
+    user: String.create(),
+    restartPolicy: String.create(),
+    healthcheckCmd: String.create(),
+    command: Vector<String>.create(),
+    workdir: String.create(),
+    ports: Vector<String>.create(),
+    volumes: Vector<String>.create(),
+    env: Vector<String>.create(),
+    envFiles: Vector<String>.create(),
+    extraHosts: Vector<String>.create(),
+    profiles: Vector<String>.create(),
+    dependsOn: Vector<String>.create(),
+    labels: Vector<LabelEntry>.create(),
+    networks: Vector<String>.create(),
+    secrets: Vector<ComposeMountRef>.create(),
+    configs: Vector<ComposeMountRef>.create(),
+    ignored: Vector<String>.create(),
+};
+
+/// Reads the file's text. What is wrong with it is in `vars.problem`.
+fn parseComposeYaml(
+    project: StringView,
+    baseDir: StringView,
+    yaml: StringView,
+    vars: borrow mut ComposeVariables,
+) -> ComposeFile {
+    var cf = ComposeFile {
+        project: String.from(project)!,
+        baseDir: String.from(baseDir)!,
+        services: Vector<ComposeService>.create(),
+        volumes: Vector<ComposeResource>.create(),
+        networks: Vector<ComposeResource>.create(),
+        secrets: Vector<ComposeFileRef>.create(),
+        configs: Vector<ComposeFileRef>.create(),
+        ignored: Vector<String>.create(),
+    };
+    let root = match (parseYaml(yaml)) {
+        Ok(node) => node,
+        Err(problem) => {
+            vars.problem = problem;
+            return cf;
+        }
+    };
+    for (i in 0..root.keys.length) {
+        let key = root.keys[i].view();
+        let node = borrow root.items[i];
+        if (key == "services") {
+            for (s in 0..node.keys.length) {
+                cf.services.push(readService(node.keys[s].view(), node.items[s], mut vars))!;
+            }
+        } else if (key == "volumes") {
+            cf.volumes = readResources(key, node, "local", mut cf.ignored, mut vars);
+        } else if (key == "networks") {
+            cf.networks = readResources(key, node, "bridge", mut cf.ignored, mut vars);
+        } else if (key == "secrets") {
+            cf.secrets = readFileRefs(key, node, mut cf.ignored, mut vars);
+        } else if (key == "configs") {
+            cf.configs = readFileRefs(key, node, mut cf.ignored, mut vars);
+        } else if (key != "version" && !key.startsWith("x-")) {
+            // `version` has no meaning any more, and `x-` marks what is for others.
+            ignore(mut cf.ignored, key, "", "");
+        }
+    }
+    return cf;
+}
+
+/// Notes that the setting `a.b.c` has no effect. `b` and `c` may be "".
+fn ignore(ignored: borrow mut Vector<String>, a: StringView, b: StringView, c: StringView) {
+    var path = String.from(a)!;
+    for (part in [b, c]) {
+        if (part.length > 0) {
+            path.append(".")!;
+            path.append(part)!;
+        }
+    }
+    for (known in ignored.view()) {
+        if (known.view() == path.view()) {
+            return;
+        }
+    }
+    ignored.push(path)!;
+}
+
+fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut ComposeVariables) -> ComposeService {
+    var svc = emptyService(name);
+    var ignored = Vector<String>.create();
+    for (i in 0..node.keys.length) {
+        let key = node.keys[i].view();
+        let value = borrow node.items[i];
+        if (value.kind == YamlKind.Empty) {
+            continue;
+        }
+        if (key == "image") {
+            svc.image = readText(key, value, mut ignored, mut vars);
+        } else if (key == "platform") {
+            svc.platform = readText(key, value, mut ignored, mut vars);
+        } else if (key == "container_name") {
+            svc.containerName = readText(key, value, mut ignored, mut vars);
+        } else if (key == "working_dir") {
+            svc.workdir = readText(key, value, mut ignored, mut vars);
+        } else if (key == "user") {
+            svc.user = readText(key, value, mut ignored, mut vars);
+        } else if (key == "restart") {
+            svc.restartPolicy = readText(key, value, mut ignored, mut vars);
+        } else if (key == "mem_limit") {
+            svc.memoryBytes = parseMemoryBytes(readText(key, value, mut ignored, mut vars).view());
+        } else if (key == "command") {
+            svc.command = readCommand(key, value, mut ignored, mut vars);
+        } else if (key == "entrypoint") {
+            svc.entrypoint = readCommand(key, value, mut ignored, mut vars);
+        } else if (key == "ports") {
+            svc.ports = readTexts(key, value, mut ignored, mut vars);
+        } else if (key == "volumes") {
+            svc.volumes = readTexts(key, value, mut ignored, mut vars);
+        } else if (key == "env_file") {
+            svc.envFiles = readTexts(key, value, mut ignored, mut vars);
+        } else if (key == "profiles") {
+            svc.profiles = readTexts(key, value, mut ignored, mut vars);
+        } else if (key == "environment") {
+            svc.env = readEnvironment(value, mut ignored, mut vars);
+        } else if (key == "labels") {
+            svc.labels = readPairs(key, value, mut ignored, mut vars);
+        } else if (key == "extra_hosts") {
+            if (value.kind == YamlKind.Map) {
+                let pairs = readPairs(key, value, mut ignored, mut vars);
+                for (pair in pairs.view()) {
+                    var entry = String.from(pair.key.view())!;
+                    entry.add().text("=").text(pair.value.view()).done()!;
+                    svc.extraHosts.push(entry)!;
+                }
+            } else {
+                svc.extraHosts = readTexts(key, value, mut ignored, mut vars);
+            }
+        } else if (key == "networks" || key == "depends_on") {
+            let names = readNames(key, value, mut ignored, mut vars);
+            if (key == "networks") {
+                svc.networks = names;
+            } else {
+                svc.dependsOn = names;
+            }
+        } else if (key == "secrets") {
+            svc.secrets = readMountRefs(key, value, mut ignored, mut vars);
+        } else if (key == "configs") {
+            svc.configs = readMountRefs(key, value, mut ignored, mut vars);
+        } else if (key == "build") {
+            if (value.kind == YamlKind.Text) {
+                svc.buildContext = vars.fill(value.text.view());
+            }
+            for (k in 0..value.keys.length) {
+                let part = value.keys[k].view();
+                if (part == "context") {
+                    svc.buildContext = readText("build.context", value.items[k], mut ignored, mut vars);
+                } else if (part == "dockerfile") {
+                    svc.buildDockerfile = readText("build.dockerfile", value.items[k], mut ignored, mut vars);
+                } else {
+                    ignore(mut ignored, key, part, "");
+                }
+            }
+        } else if (key == "healthcheck") {
+            var isDisabled = false;
+            for (k in 0..value.keys.length) {
+                let part = value.keys[k].view();
+                if (part == "test") {
+                    svc.healthcheckCmd = healthcheckCommand(value.items[k], mut vars);
+                } else if (part == "disable") {
+                    isDisabled = vars.fill(value.items[k].text.view()).view() == "true";
+                } else {
+                    ignore(mut ignored, key, part, "");
+                }
+            }
+            if (isDisabled) {
+                svc.healthcheckCmd.clear();
+            }
+        } else if (key == "deploy") {
+            readDeploy(mut svc, value, mut ignored, mut vars);
+        } else if (key != "expose" && !key.startsWith("x-")) {
+            // `expose` only says which ports others use: containers on a network reach all of them.
+            ignore(mut ignored, key, "", "");
+        }
+    }
+    svc.ignored = ignored;
+    return svc;
+}
+
+/// Takes `resources.limits.memory`, and notes the rest.
+fn readDeploy(
+    svc: borrow mut ComposeService,
+    deploy: borrow YamlNode,
+    ignored: borrow mut Vector<String>,
+    vars: borrow mut ComposeVariables,
+) {
+    for (i in 0..deploy.keys.length) {
+        if (deploy.keys[i].view() != "resources") {
+            ignore(mut ignored, "deploy", deploy.keys[i].view(), "");
+            continue;
+        }
+        let resources = borrow deploy.items[i];
+        for (k in 0..resources.keys.length) {
+            if (resources.keys[k].view() != "limits") {
+                ignore(mut ignored, "deploy.resources", resources.keys[k].view(), "");
+                continue;
+            }
+            let limits = borrow resources.items[k];
+            for (n in 0..limits.keys.length) {
+                if (limits.keys[n].view() == "memory") {
+                    svc.memoryBytes = parseMemoryBytes(vars.fill(limits.items[n].text.view()).view());
+                } else {
+                    ignore(mut ignored, "deploy.resources.limits", limits.keys[n].view(), "");
+                }
+            }
+        }
+    }
+}
+
+fn readText(
+    key: StringView,
+    node: borrow YamlNode,
+    ignored: borrow mut Vector<String>,
+    vars: borrow mut ComposeVariables,
+) -> String {
+    if (node.kind == YamlKind.List || node.kind == YamlKind.Map) {
+        ignore(mut ignored, key, "", "");
+    }
+    return vars.fill(node.text.view());
+}
+
+/// A list of texts, or one text. Items that are maps, Compose's long form, are not known.
+fn readTexts(
+    key: StringView,
+    node: borrow YamlNode,
+    ignored: borrow mut Vector<String>,
+    vars: borrow mut ComposeVariables,
+) -> Vector<String> {
+    var out = Vector<String>.create();
+    if (node.kind == YamlKind.Text) {
+        out.push(vars.fill(node.text.view()))!;
+    } else if (node.kind == YamlKind.Map) {
+        ignore(mut ignored, key, "", "");
+    } else {
+        for (item in node.items.view()) {
+            if (item.kind == YamlKind.Text) {
+                out.push(vars.fill(item.text.view()))!;
+            } else if (item.kind != YamlKind.Empty) {
+                var what = String.from(key)!;
+                what.append(" (long form)")!;
+                ignore(mut ignored, what.view(), "", "");
+            }
+        }
+    }
+    return out;
+}
+
+/// The words of a command. An empty text in a list is a word too.
+fn readCommand(
+    key: StringView,
+    node: borrow YamlNode,
+    ignored: borrow mut Vector<String>,
+    vars: borrow mut ComposeVariables,
+) -> Vector<String> =>
+    if (node.kind == YamlKind.Text) {
+        shellWords(vars.fill(node.text.view()).view())
+    } else {
+        readTexts(key, node, mut ignored, mut vars)
+    };
+
+/// `KEY=VALUE` for each variable. One without a value has the caller's, and is left out if that is not set.
+fn readEnvironment(
+    node: borrow YamlNode,
+    ignored: borrow mut Vector<String>,
+    vars: borrow mut ComposeVariables,
+) -> Vector<String> {
+    var out = Vector<String>.create();
+    let isMap = node.kind == YamlKind.Map;
+    for (i in 0..node.items.length) {
+        let item = borrow node.items[i];
+        if (item.kind == YamlKind.List || item.kind == YamlKind.Map) {
+            ignore(mut ignored, "environment", if (isMap) node.keys[i].view() else "", "");
+            continue;
+        }
+        var entry = if (isMap) String.from(node.keys[i].view())! else vars.fill(item.text.view());
+        if (isMap && item.kind == YamlKind.Text) {
+            entry.add().text("=").text(vars.fill(item.text.view()).view()).done()!;
+        } else if (!entry.view().contains("=")) {
+            let value = vars.lookUp(entry.view()) ?? { continue; };
+            entry.add().text("=").text(value.view()).done()!;
+        }
+        out.push(entry)!;
+    }
+    return out;
+}
+
+/// A map of texts, or a list of `KEY=VALUE`.
+fn readPairs(
+    key: StringView,
+    node: borrow YamlNode,
+    ignored: borrow mut Vector<String>,
+    vars: borrow mut ComposeVariables,
+) -> Vector<LabelEntry> {
+    var out = Vector<LabelEntry>.create();
+    if (node.kind == YamlKind.Map) {
+        for (i in 0..node.keys.length) {
+            let name = node.keys[i].view();
+            if (node.items[i].kind == YamlKind.List || node.items[i].kind == YamlKind.Map) {
+                ignore(mut ignored, key, name, "");
+                continue;
+            }
+            out.push(LabelEntry { key: String.from(name)!, value: vars.fill(node.items[i].text.view()) })!;
+        }
+        return out;
+    }
+    let texts = readTexts(key, node, mut ignored, mut vars);
+    for (text in texts.view()) {
+        let eq = text.view().indexOf("=") ?? text.length;
+        let value = if (eq < text.length) text.view()[eq + 1..].trim() else "";
+        out.push(LabelEntry { key: String.from(text.view()[..eq].trim())!, value: String.from(value)! })!;
+    }
+    return out;
+}
+
+/// The names in `networks` or `depends_on`: a list, or the keys of a map.
+fn readNames(
+    key: StringView,
+    node: borrow YamlNode,
+    ignored: borrow mut Vector<String>,
+    vars: borrow mut ComposeVariables,
+) -> Vector<String> {
+    if (node.kind != YamlKind.Map) {
+        return readTexts(key, node, mut ignored, mut vars);
+    }
+    var out = Vector<String>.create();
+    for (i in 0..node.keys.length) {
+        let name = node.keys[i].view();
+        out.push(String.from(name)!)!;
+        let settings = borrow node.items[i];
+        for (k in 0..settings.keys.length) {
+            // `up` starts services in order and waits for their health checks, which is what the other conditions ask.
+            let isMet = key == "depends_on" && settings.keys[k].view() == "condition" &&
+                settings.items[k].text.view() != "service_completed_successfully";
+            if (!isMet) {
+                ignore(mut ignored, key, name, settings.keys[k].view());
+            }
+        }
+    }
+    return out;
+}
+
+fn readMountRefs(
+    key: StringView,
+    node: borrow YamlNode,
+    ignored: borrow mut Vector<String>,
+    vars: borrow mut ComposeVariables,
+) -> Vector<ComposeMountRef> {
+    var out = Vector<ComposeMountRef>.create();
+    for (item in node.items.view()) {
+        var ref = ComposeMountRef { source: vars.fill(item.text.view()), target: String.create() };
+        for (k in 0..item.keys.length) {
+            let part = item.keys[k].view();
+            if (part == "source") {
+                ref.source = vars.fill(item.items[k].text.view());
+            } else if (part == "target") {
+                ref.target = vars.fill(item.items[k].text.view());
+            } else {
+                ignore(mut ignored, key, part, "");
+            }
+        }
+        if (ref.source.length > 0) {
+            out.push(ref)!;
+        }
+    }
+    return out;
+}
+
+/// The file's networks or volumes. `driver` is the one they have anyway.
+fn readResources(
+    section: StringView,
+    node: borrow YamlNode,
+    driver: StringView,
+    ignored: borrow mut Vector<String>,
+    vars: borrow mut ComposeVariables,
+) -> Vector<ComposeResource> {
+    var out = Vector<ComposeResource>.create();
+    for (i in 0..node.keys.length) {
+        let key = node.keys[i].view();
+        var resource = ComposeResource { key: String.from(key)!, name: String.create(), external: false };
+        let settings = borrow node.items[i];
+        for (k in 0..settings.keys.length) {
+            let part = settings.keys[k].view();
+            let value = borrow settings.items[k];
+            if (part == "name") {
+                resource.name = vars.fill(value.text.view());
+            } else if (part == "external") {
+                resource.external = vars.fill(value.text.view()).view() != "false";
+                // The old form, `external: { name: … }`.
+                if (value.find("name") is Some(n)) {
+                    resource.name = vars.fill(value.items[n].text.view());
+                }
+            } else if (part != "driver" || value.text.view() != driver) {
+                ignore(mut ignored, section, key, part);
+            }
+        }
+        out.push(resource)!;
+    }
+    return out;
+}
+
+/// The file's secrets or configs.
+fn readFileRefs(
+    section: StringView,
+    node: borrow YamlNode,
+    ignored: borrow mut Vector<String>,
+    vars: borrow mut ComposeVariables,
+) -> Vector<ComposeFileRef> {
+    var out = Vector<ComposeFileRef>.create();
+    for (i in 0..node.keys.length) {
+        let key = node.keys[i].view();
+        var entry = ComposeFileRef { name: String.from(key)!, file: String.create(), envVar: String.create() };
+        let settings = borrow node.items[i];
+        for (k in 0..settings.keys.length) {
+            let part = settings.keys[k].view();
+            if (part == "file") {
+                entry.file = vars.fill(settings.items[k].text.view());
+            } else if (part == "environment") {
+                entry.envVar = vars.fill(settings.items[k].text.view());
+            } else {
+                ignore(mut ignored, section, key, part);
+            }
+        }
+        out.push(entry)!;
+    }
+    return out;
+}
+
+/// The shell command of a healthcheck's `test`: text, or a list that begins with CMD or CMD-SHELL.
+fn healthcheckCommand(test: borrow YamlNode, vars: borrow mut ComposeVariables) -> String {
+    if (test.kind != YamlKind.List) {
+        return vars.fill(test.text.view());
+    }
+    var out = String.create();
+    for (i in 0..test.items.length) {
+        let word = vars.fill(test.items[i].text.view());
+        if (i == 0) {
+            if (word.view() == "NONE") {
+                return out;
+            }
+            if (word.view() == "CMD-SHELL") {
+                return if (test.items.length > 1) vars.fill(test.items[1].text.view()) else out;
+            }
+            continue;
+        }
+        if (out.length > 0) {
+            out.append(" ")!;
+        }
+        out.append(shellQuote(word.view()).view())!;
+    }
+    return out;
+}
+
+/// What to tell about settings without effect: a line for the file, and one for each service that is to start.
+fn ignoredSettings(cf: borrow ComposeFile, activeProfile: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
+    if (cf.ignored.length > 0) {
+        out.push(ignoredLine("", cf.ignored))!;
+    }
+    for (svc in cf.services.view()) {
+        if (svc.ignored.length > 0 && serviceMatchesProfile(svc, activeProfile)) {
+            out.push(ignoredLine(svc.name.view(), svc.ignored))!;
+        }
+    }
+    return out;
+}
+
+fn ignoredLine(service: StringView, ignored: borrow Vector<String>) -> String {
+    var out = String.from(service)!;
+    out.append(
+        if (service.length > 0) ": not supported, so without effect: " else "not supported, so without effect: ",
+    )!;
+    for (i in 0..ignored.length) {
+        if (i > 0) {
+            out.append(", ")!;
+        }
+        out.append(ignored[i].view())!;
+    }
+    return out;
+}
