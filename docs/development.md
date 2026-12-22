@@ -56,7 +56,9 @@ flowchart TD
 | `ceevm_backend.cee` | `ceevm` |
 | `daemon.cee`, `docker_api.cee`, `http_body.cee` | The daemon, the Docker API, and request bodies |
 | `attach.cee`, `execs.cee`, `terminals.cee` | Attached runs, `exec` commands and terminals |
-| `compose.cee`, `compose_vars.cee` | Compose, and the variables in its files |
+| `compose.cee` | The Compose commands |
+| `compose_file.cee`, `compose_vars.cee` | What is taken from a Compose file, which settings are not, and the variables |
+| `yaml.cee` | Reads YAML into a tree |
 | `proxy.cee` | Local domains and certificates |
 | `extras.cee` | `diag`, `import`, `share` and `k8s` |
 | `desktop.cee` | The desktop app |
