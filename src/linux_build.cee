@@ -383,44 +383,6 @@ fn parseTwoTokens(rest: StringView) -> (StringView, StringView) {
     return (first, second);
 }
 
-fn loadDockerIgnore(contextDir: StringView) -> Vector<String> {
-    var patterns = Vector<String>.create();
-    let p = joinPath(contextDir, ".dockerignore");
-    let txt = readFileText(p.view()).ok() ?? { return patterns; };
-    for (raw in txt.view().split("\n")) {
-        let ln = raw.trim();
-        if (ln.length == 0 || ln.startsWith("#")) {
-            continue;
-        }
-        patterns.push(String.from(ln)!)!;
-    }
-    return patterns;
-}
-
-fn isIgnoredByDockerIgnore(relPath: StringView, patterns: borrow Vector<String>) -> bool {
-    var norm = relPath;
-    if (norm.startsWith("./")) {
-        norm = norm[2..];
-    }
-    let base = baseNameOf(norm);
-    for (p in patterns.view()) {
-        var pat = p.view();
-        if (pat.startsWith("./")) {
-            pat = pat[2..];
-        }
-        if (pat.endsWith("/")) {
-            pat = pat[..pat.length - 1];
-        }
-        if (pat == norm || pat == base) {
-            return true;
-        }
-        if (pat.startsWith("*.") && base.endsWith(pat[1..])) {
-            return true;
-        }
-    }
-    return false;
-}
-
 fn parseFromStage(rest: StringView) -> (StringView, StringView) {
     let (baseImg, rawTail) = parseTwoTokens(rest);
     let tail = rawTail.trim();
@@ -497,6 +459,7 @@ public fn buildLinuxImageFromDockerfile(
         return Err(BackendError.of(BackendErrorKind.InvalidInput, "Dockerfile is empty"));
     }
 
+    let ignoreRules = IgnoreRules.ofBuild(contextDir, dockerfilePath.view())?;
     let stageNames = stageNamesOf(lines);
     var lastStage = stageNames.length;
     if (options.target.length > 0) {
@@ -522,7 +485,6 @@ public fn buildLinuxImageFromDockerfile(
     ensureDir(bundleDir.view());
     ensureDir(buildRootfs.view());
 
-    let ignorePatterns = loadDockerIgnore(contextDir);
     var variables = BuildVariables.create(options.args);
     var stages = Vector<BuiltStage>.create();
 
@@ -691,7 +653,7 @@ public fn buildLinuxImageFromDockerfile(
                 copy,
                 kw == "ADD",
                 sourceRoot.view(),
-                ignorePatterns,
+                ignoreRules,
                 buildRootfs.view(),
                 cfg.workdir.view(),
                 joinPath(workRoot.view(), "copy").view(),

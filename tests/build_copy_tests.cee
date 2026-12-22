@@ -108,11 +108,10 @@ fn linksStayInTheImage() -> Result<void, TestFailure> {
 fn copied(from: StringView, to: StringView, text: StringView, look: StringView) -> String {
     var variables = BuildVariables.create(Vector<LabelEntry>.create());
     let copy = parseCopy("COPY", text, mut variables, Vector<String>.create());
-    var ignored = Vector<String>.create();
-    ignored.push(String.from("*.log")!)!;
+    let rules = IgnoreRules.of("*.log\n**/secret*\n!src/sub/secret.ok\nhidden\n!hidden/shown\n");
     var scratch = String.from(to)!;
     scratch.append("-scratch")!;
-    if (copyIntoImage(copy, false, from, ignored, to, "/app", scratch.view()) is Err(e)) {
+    if (copyIntoImage(copy, false, from, rules, to, "/app", scratch.view()) is Err(e)) {
         return e.message;
     }
     return readFileText(joinPath(to, look).view()).ok() ?? String.from("nothing")!;
@@ -126,7 +125,8 @@ fn filesGoWhereDockerPutsThem() -> Result<void, TestFailure> {
     }
     let from = tree(
         "context",
-        ["package.json", "package-lock.json", "x.log", "src/a.txt", "src/sub/b.txt", "link -> src/a.txt", "out -> /etc"][..],
+        ["package.json", "package-lock.json", "x.log", "src/a.txt", "src/sub/b.txt", "link -> src/a.txt", "out -> /etc", "src/secret.txt",
+            "src/sub/secret.ok", "hidden/shown", "hidden/other", "tolog -> x.log"][..],
     );
     let to = tree("image", ["app/old.txt", "etc/hosts", "cron -> /etc", "app/hosts -> /etc/hosts"][..]);
     // What is in a folder is copied, not the folder.
@@ -139,8 +139,23 @@ fn filesGoWhereDockerPutsThem() -> Result<void, TestFailure> {
         copied(from.view(), to.view(), "package*.json ./", "app/package-lock.json").view(),
     )?;
     Check.equalText("package.json", copied(from.view(), to.view(), "package.json new", "app/new").view())?;
-    Check.equalText("package.json", copied(from.view(), to.view(), "package.json x.log n/", "app/n/package.json").view())?;
-    Check.equalText("nothing", copied(from.view(), to.view(), "x.log n/", "app/n/x.log").view())?;
+    Check.equalText("package.json", copied(from.view(), to.view(), "package.json n/", "app/n/package.json").view())?;
+    Check.equalText(
+        "There is no file to copy named x.log",
+        copied(from.view(), to.view(), "x.log n/", "app/n/x.log").view(),
+    )?;
+    // What the rules leave out is not in the folder either, nor behind a link.
+    Check.equalText("nothing", copied(from.view(), to.view(), ". /all", "all/x.log").view())?;
+    Check.equalText("nothing", copied(from.view(), to.view(), ". /all", "all/src/secret.txt").view())?;
+    Check.equalText("src/sub/b.txt", copied(from.view(), to.view(), ". /all", "all/src/sub/b.txt").view())?;
+    Check.equalText("src/sub/secret.ok", copied(from.view(), to.view(), "src /s", "s/sub/secret.ok").view())?;
+    Check.equalText("hidden/shown", copied(from.view(), to.view(), "hidden /h2", "h2/shown").view())?;
+    Check.equalText("nothing", copied(from.view(), to.view(), "hidden /h2", "h2/other").view())?;
+    Check.equalText("nothing", copied(from.view(), to.view(), "--chmod=755 . /m2", "m2/x.log").view())?;
+    Check.equalText(
+        "There is no file to copy named tolog",
+        copied(from.view(), to.view(), "tolog /t", "t").view(),
+    )?;
     Check.equalText("src/a.txt", copied(from.view(), to.view(), "link /l/", "l/link").view())?;
     // Links lead to places in the image, and a file replaces a link of its name.
     Check.equalText("package.json", copied(from.view(), to.view(), "package.json /cron/job", "etc/job").view())?;

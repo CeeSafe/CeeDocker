@@ -1,0 +1,190 @@
+// Which files of a build context `.dockerignore` leaves out:
+// https://docs.docker.com/build/concepts/context/#dockerignore-files
+
+struct IgnoreRule {
+    /// The pattern's parts between slashes. `**` stands for any number of folders.
+    parts: Vector<String>;
+    /// Begins with `!`: it brings back what rules before it leave out.
+    isException: bool;
+}
+
+public struct IgnoreRules {
+    rules: Vector<IgnoreRule>;
+
+    public fn none() -> IgnoreRules => IgnoreRules { rules: Vector<IgnoreRule>.create() };
+
+    /// Reads the text of a `.dockerignore`.
+    public fn of(text: StringView) -> IgnoreRules {
+        var out = IgnoreRules.none();
+        let mark = "\u{feff}";
+        for (rawLine in (if (text.startsWith(mark)) text[mark.length..] else text).split("\n")) {
+            var line = rawLine.trim();
+            if (line.startsWith("#")) {
+                continue;
+            }
+            let isException = line.startsWith("!");
+            if (isException) {
+                line = line[1..].trim();
+            }
+            var parts = Vector<String>.create();
+            let path = containerPath("", line);
+            for (part in path.view().split("/")) {
+                if (part.startsWith("**") && part.length > 2) {
+                    // `**x` is `**/x`.
+                    parts.push(String.from("**")!)!;
+                    parts.push(String.from(part[2..])!)!;
+                } else if (part.length > 0) {
+                    parts.push(String.from(part)!)!;
+                }
+            }
+            if (parts.length > 0) {
+                out.rules.push(IgnoreRule { parts: parts, isException: isException })!;
+            }
+        }
+        return out;
+    }
+
+    /// The rules for a build: those beside its Dockerfile, in `<name>.dockerignore`, else those of the context.
+    public fn ofBuild(contextDir: StringView, dockerfile: StringView) -> Result<IgnoreRules, BackendError> {
+        var own = String.from(dockerfile)!;
+        own.append(".dockerignore")!;
+        for (path in [own, joinPath(contextDir, ".dockerignore")]) {
+            if (!fileExists(path.view())) {
+                continue;
+            }
+            // Without the rules, files would get into the image that must not.
+            return match (readFileText(path.view())) {
+                Ok(text) => {
+                    // `readFileText` gives "" for a file that is not UTF-8.
+                    if (text.length == 0 && !isEmptyFile(path.view())) {
+                        Err(BackendError.of(BackendErrorKind.InvalidInput, "The .dockerignore file is not UTF-8"))
+                    } else {
+                        Ok(IgnoreRules.of(text.view()))
+                    }
+                }
+                Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+            };
+        }
+        return Ok(IgnoreRules.none());
+    }
+
+    /// Whether the file or folder `path` of the context is left out. The last rule for it or a folder it is in decides.
+    public fn leavesOut(borrow this, path: StringView) -> bool {
+        var parts = Vector<String>.create();
+        for (part in path.split("/")) {
+            if (part.length > 0 && part != ".") {
+                parts.push(String.from(part)!)!;
+            }
+        }
+        var isOut = false;
+        for (rule in this.rules.view()) {
+            if (rule.isException != isOut) {
+                continue;
+            }
+            for (length in 1..parts.length + 1) {
+                if (matchesParts(rule.parts, 0, parts, 0, length)) {
+                    isOut = !rule.isException;
+                    break;
+                }
+            }
+        }
+        return isOut;
+    }
+
+    fn hasExceptions(borrow this) -> bool {
+        for (rule in this.rules.view()) {
+            if (rule.isException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Adds to `listing` what of the folder `path` under `root` is not left out. `name` is the folder's name in the
+    /// listing, "" for the first.
+    fn list(
+        borrow this,
+        root: StringView,
+        path: StringView,
+        name: StringView,
+        listing: borrow mut FolderListing,
+    ) -> Result<void, BackendError> {
+        let entries = match (Directory.entries(joinPath(root, path).view())) {
+            Ok(found) => found,
+            Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+        };
+        for (entry in entries.view()) {
+            let leaf = StringView.fromUtf8(entry.name.bytes()) ?? {
+                return Err(
+                    BackendError.of(
+                        BackendErrorKind.InvalidInput,
+                        "The build folder has a file name that is not UTF-8",
+                    ),
+                );
+            };
+            let entryPath = joinedParts(path, leaf);
+            let entryName = joinedParts(name, leaf);
+            let isOut = this.leavesOut(entryPath.view());
+            listing.isPart = listing.isPart || isOut;
+            let isFolder = entry.kind == FileKind.Directory;
+            if (isOut && !(isFolder && this.hasExceptions())) {
+                continue;
+            }
+            listing.names.push(String.from(entryName.view())!)!;
+            if (isFolder) {
+                let before = listing.names.length;
+                this.list(root, entryPath.view(), entryName.view(), mut listing)?;
+                if (isOut && listing.names.length == before) {
+                    let _ = listing.names.pop();
+                }
+            }
+        }
+        return Ok();
+    }
+}
+
+fn isEmptyFile(path: StringView) -> bool => match (File.status(path)) {
+    Ok(status) => status.size == 0,
+    Err(_) => false,
+};
+
+/// What a build takes of a folder.
+public struct FolderListing {
+    /// Files and folders, each folder before what is in it.
+    public names: Vector<String>;
+    /// Whether something is left out.
+    public isPart: bool;
+}
+
+/// What `rules` leave of the folder `path` under `root`. No link is followed.
+public fn listFolder(
+    root: StringView,
+    path: StringView,
+    rules: borrow IgnoreRules,
+) -> Result<FolderListing, BackendError> {
+    var listing = FolderListing { names: Vector<String>.create(), isPart: false };
+    if (rules.rules.length > 0) {
+        rules.list(root, path, "", mut listing)?;
+    }
+    return Ok(listing);
+}
+
+/// Whether the parts of `pattern` from `p` on describe those of `path` from `n` to `end`.
+fn matchesParts(pattern: borrow Vector<String>, p: usize, path: borrow Vector<String>, n: usize, end: usize) -> bool {
+    if (p == pattern.length) {
+        return n == end;
+    }
+    if (pattern[p].view() == "**") {
+        // At the end it is for what is in a folder, not for the folder.
+        if (p + 1 == pattern.length) {
+            return n < end;
+        }
+        for (next in n..end + 1) {
+            if (matchesParts(pattern, p + 1, path, next, end)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return n < end && matchesName(pattern[p].view(), path[n].view()) && matchesParts(pattern, p + 1, path, n + 1, end);
+}

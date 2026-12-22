@@ -1,0 +1,87 @@
+// Which files of a build context `.dockerignore` leaves out.
+
+fn check(rules: StringView, out: Slice<StringView>, taken: Slice<StringView>) -> Result<void, TestFailure> {
+    let ignore = IgnoreRules.of(rules);
+    for (path in out) {
+        Check.isTrue(ignore.leavesOut(path), path)?;
+    }
+    for (path in taken) {
+        Check.isTrue(!ignore.leavesOut(path), path)?;
+    }
+    return Ok();
+}
+
+@test
+fn ignorePatternsAreFromTheContext() -> Result<void, TestFailure> {
+    check(
+        "# comment\n\nnode_modules\n/dist/\n./tmp\n*.log\r\nsrc/*.o\n",
+        ["node_modules", "node_modules/a/b.js", "dist", "dist/x", "tmp/x", "a.log", "src/a.o"][..],
+        ["src/node_modules", "src/a.log", "src/sub/a.o", "distant", "# comment", "x"][..],
+    )?;
+    check(
+        "**/node_modules\n**/*.pem\n**.key\nlogs/**\na/**/z\n",
+        ["node_modules", "x/y/node_modules/m.js", "k.pem", "x/k.pem", ".key", "x/.key", "logs/a", "logs/a/b", "a/z", "a/b/c/z"][..],
+        ["logs", "a/b", "b/z", "k.pem.txt", "k.key"][..],
+    )?;
+    return check("**", ["a", "a/b"][..], [""][..]);
+}
+
+@test
+fn unreadableRulesStopTheBuild() -> Result<void, TestFailure> {
+    let root = tree("rules", ["Dockerfile", "x/", ".dockerignore"][..]);
+    let path = joinPath(root.view(), ".dockerignore");
+    let dockerfile = joinPath(root.view(), "Dockerfile");
+    let _ = writeFileText(path.view(), "\u{feff}secret\n");
+    let marked = IgnoreRules.ofBuild(root.view(), dockerfile.view()).ok() ?? IgnoreRules.none();
+    Check.isTrue(marked.leavesOut("secret"), "after a byte order mark")?;
+    // The Dockerfile's own rules come first.
+    let _ = writeFileText(joinPath(root.view(), "Dockerfile.dockerignore").view(), "other\n");
+    let own = IgnoreRules.ofBuild(root.view(), dockerfile.view()).ok() ?? IgnoreRules.none();
+    Check.isTrue(own.leavesOut("other") && !own.leavesOut("secret"), "its own")?;
+    var file = File.create(joinPath(root.view(), "Dockerfile.dockerignore").view()).ok() ?? {
+        return Check.equalText("a file", "none");
+    };
+    let _ = file.write([0x61, 0xff, 0x0a][..]);
+    return Check.isTrue(IgnoreRules.ofBuild(root.view(), dockerfile.view()).ok().isNull(), "not UTF-8");
+}
+
+@test
+fn exceptionsBringFilesBack() -> Result<void, TestFailure> {
+    check(
+        "*\n!src\n!package*.json\nsrc/secret\n",
+        ["README.md", ".env", "src/secret", "src/secret/x", ".git/config"][..],
+        ["src", "src/a/b", "package.json", "package-lock.json"][..],
+    )?;
+    // The last rule decides.
+    check("!a\na\n", ["a", "a/b"][..], ["b"][..])?;
+    return check("a\n!a/b\n", ["a", "a/c"][..], ["a/b", "a/b/c"][..]);
+}
+
+fn listed(root: StringView, path: StringView, rules: StringView) -> FolderListing =>
+    listFolder(root, path, IgnoreRules.of(rules)).ok() ?? FolderListing { names: Vector<String>.create(), isPart: false };
+
+@test
+fn foldersAreListedWithoutWhatIsLeftOut() -> Result<void, TestFailure> {
+    let root = tree(
+        "listing",
+        ["a.txt", "b.log", "lib/x/keep", "lib/x/drop", "lib/y/drop", "src/c", "empty/", "out -> /etc"][..],
+    );
+    let all = listed(root.view(), "", "nothing");
+    Check.isTrue(!all.isPart, "all of it")?;
+    let some = listed(root.view(), "", "*.log\nlib\n!lib/x/keep\n");
+    Check.isTrue(some.isPart, "a part")?;
+    var names = Vector<String>.create();
+    for (name in some.names.view()) {
+        names.push(String.from(name.view())!)!;
+    }
+    for (expected in ["a.txt", "lib", "lib/x", "lib/x/keep", "src", "src/c", "empty", "out"]) {
+        var found = false;
+        for (name in names.view()) {
+            found = found || name.view() == expected;
+        }
+        Check.isTrue(found, expected)?;
+    }
+    Check.equalU64(8, names.length as u64)?;
+    let inner = listed(root.view(), "lib/x", "**/drop");
+    return Check.equalText("keep|", joinedList(inner.names).view());
+}

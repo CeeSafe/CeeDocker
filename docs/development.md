@@ -53,7 +53,7 @@ flowchart TD
 | `shared_relay.cee`, `shared_ports.cee`, `shared_cli.cee` | Its Docker API connections, published ports and commands |
 | `linux_backend.cee` | `linux-native`: containers, images and volumes |
 | `dockerfile.cee` | The options of a build, and the variables and stages of a Dockerfile |
-| `build_copy.cee` | `COPY` and `ADD`, and paths inside an image |
+| `build_copy.cee`, `docker_ignore.cee` | `COPY` and `ADD`, paths inside an image, and `.dockerignore` |
 | `linux_net.cee`, `linux_build.cee`, `oci_spec.cee`, `rootless.cee` | Its networks, image builder, OCI configuration and user IDs |
 | `ceevm_backend.cee` | `ceevm` |
 | `daemon.cee`, `docker_api.cee`, `http_body.cee` | The daemon, the Docker API, and request bodies |

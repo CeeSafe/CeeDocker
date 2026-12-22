@@ -252,13 +252,13 @@ fn matchOne(pattern: StringView, b: u8) -> usize {
     return if (i < pattern.length && isIn != isNegated) i + 1 else 0;
 }
 
-/// Carries out `copy`. The sources are under `sourceRoot`, and what `ignored` describes is left out. `scratch` is a
-/// directory that does not exist, which this may make.
+/// Carries out `copy`. The sources are under `sourceRoot`, and what `rules` leave out of a build context is not
+/// taken. `scratch` is a directory that does not exist, which this may make.
 public fn copyIntoImage(
     copy: borrow CopyInstruction,
     unpacks: bool,
     sourceRoot: StringView,
-    ignored: borrow Vector<String>,
+    rules: borrow IgnoreRules,
     rootfs: StringView,
     workdir: StringView,
     scratch: StringView,
@@ -271,10 +271,14 @@ public fn copyIntoImage(
         if (matches.length == 0) {
             return Err(noSuchSource(source.view()));
         }
+        let before = paths.length;
         for (path in matches.view()) {
-            if (keepsOwners || path.length == 0 || !isIgnoredByDockerIgnore(path.view(), ignored)) {
+            if (keepsOwners || isInContext(sourceRoot, path.view(), rules)?) {
                 paths.push(String.from(path.view())!)!;
             }
+        }
+        if (paths.length == before) {
+            return Err(noSuchSource(source.view()));
         }
         if (isPattern && paths.length > 1 && !copy.namesDirectory()) {
             return Err(
@@ -308,6 +312,8 @@ public fn copyIntoImage(
             from = String.from(scratch)!;
             isDirectory = true;
             keeps = true;
+        } else if (isDirectory && !keepsOwners && copyListed(sourceRoot, source.view(), rules, scratch)?) {
+            from = String.from(scratch)!;
         } else if (owner.length > 0 || copy.mode.length > 0) {
             // Set on a copy, as the target may have other files.
             if (isDirectory) {
@@ -321,6 +327,7 @@ public fn copyIntoImage(
             if (owner.length > 0) {
                 runMapped("chown", ["-hR", owner.view(), scratch][..])?;
             }
+            keeps = keeps || owner.length > 0;
             if (copy.mode.length > 0) {
                 runMapped("chmod", ["-R", copy.mode.view(), scratch][..])?;
             }
@@ -346,6 +353,61 @@ fn withGroup(owner: StringView) -> String {
         out.add().text(":").text(user).done()!;
     }
     return out;
+}
+
+/// Where `path`, which is under `root` on this machine, is from there.
+fn pathUnder(root: StringView, path: StringView) -> borrow(path) StringView =>
+    if (path.length > root.length) path[root.length..] else "";
+
+/// Whether the build context has `path`, by its own name and by what it leads to.
+fn isInContext(root: StringView, path: StringView, rules: borrow IgnoreRules) -> Result<bool, BackendError> {
+    let place = pathInRoot(root, path) ?? { return Ok(false); };
+    let real = pathUnder(root, place.view());
+    if (!rules.leavesOut(path) && !rules.leavesOut(real)) {
+        return Ok(true);
+    }
+    // Rules can bring back files of a folder they leave out.
+    return if (File.kind(place.view()).ok() == Some(Some(PathKind.Directory))) Ok(
+        listFolder(root, real, rules)?.names.length > 0,
+    ) else Ok(false);
+}
+
+/// Copies what `rules` leave of the folder `source` to the new directory `to`. Does nothing and says false if that is all
+/// of it.
+fn copyListed(
+    root: StringView,
+    source: StringView,
+    rules: borrow IgnoreRules,
+    to: StringView,
+) -> Result<bool, BackendError> {
+    let listing = listFolder(root, pathUnder(root, source), rules)?;
+    if (!listing.isPart) {
+        return Ok(false);
+    }
+    var names = String.create();
+    for (name in listing.names.view()) {
+        names.append(name.view())!;
+        names.append("\0")!;
+    }
+    var list = String.from(to)!;
+    list.append(".list")!;
+    if (writeFileText(list.view(), names.view()) is Err(e)) {
+        return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+    }
+    ensureDirMapped(to);
+    // The first `tar` ends with 1 when a file changes while it reads it.
+    runMapped(
+        "sh",
+        [
+            "-c",
+            "s=$({ { tar -C \"$1\" --null --no-recursion -T \"$2\" -cf -; echo $? >&3; } | tar -C \"$3\" -xpf - >&2; } 3>&1) && [ \"$s\" -le 1 ]",
+            "sh",
+            source,
+            list.view(),
+            to,
+        ][..],
+    )?;
+    return Ok(true);
 }
 
 fn noSuchSource(path: StringView) -> BackendError {
