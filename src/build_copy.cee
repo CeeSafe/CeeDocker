@@ -366,6 +366,12 @@ fn isInContext(root: StringView, path: StringView, rules: borrow IgnoreRules) ->
     if (!rules.leavesOut(path) && !rules.leavesOut(real)) {
         return Ok(true);
     }
+    // A link that is left out leads nowhere, whatever the rules say about the place.
+    let named = containerPath("", path);
+    let found = containerPath("", real);
+    if (rules.leavesOut(path) && named.view() != found.view()) {
+        return Ok(false);
+    }
     // Rules can bring back files of a folder they leave out.
     return if (File.kind(place.view()).ok() == Some(Some(PathKind.Directory))) Ok(
         listFolder(root, real, rules)?.names.length > 0,

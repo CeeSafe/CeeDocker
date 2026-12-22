@@ -45,6 +45,23 @@ fn unreadableRulesStopTheBuild() -> Result<void, TestFailure> {
     return Check.isTrue(IgnoreRules.ofBuild(root.view(), dockerfile.view()).ok().isNull(), "not UTF-8");
 }
 
+fn isTaken(root: StringView, path: StringView, rules: StringView) -> bool =>
+    isInContext(root, path, IgnoreRules.of(rules)).ok() ?? false;
+
+@test
+fn linksThatAreLeftOutAreNotFollowed() -> Result<void, TestFailure> {
+    let root = tree("links", ["public/data", "public/in/deep", "private -> public", "open -> public"][..]);
+    let at = root.view();
+    Check.isTrue(!isTaken(at, "private", "private"), "a link that is left out")?;
+    Check.isTrue(!isTaken(at, "private/data", "private"), "a file behind it")?;
+    Check.isTrue(!isTaken(at, "private/in", "private\n!private/in/deep"), "a folder behind it")?;
+    Check.isTrue(isTaken(at, "public", "private"), "the folder")?;
+    Check.isTrue(isTaken(at, "open", "private"), "another link")?;
+    Check.isTrue(!isTaken(at, "open", "public"), "a link to what is left out")?;
+    Check.isTrue(isTaken(at, "./public/", "public\n!public/data"), "a folder with an exception")?;
+    return Check.isTrue(isTaken(at, "open", "public\n!public/data"), "a link to it");
+}
+
 @test
 fn exceptionsBringFilesBack() -> Result<void, TestFailure> {
     check(
