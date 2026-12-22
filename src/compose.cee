@@ -22,6 +22,13 @@ struct ComposeFileRef {
     envVar: String;
 }
 
+struct ComposeNetwork {
+    key: String;
+    /// Its `name`, or "" for the project's own.
+    name: String;
+    external: bool;
+}
+
 struct ComposeMountRef {
     source: String;
     target: String;
@@ -59,7 +66,7 @@ struct ComposeFile {
     baseDir: String;
     services: Vector<ComposeService>;
     volumes: Vector<String>;
-    networks: Vector<String>;
+    networks: Vector<ComposeNetwork>;
     secrets: Vector<ComposeFileRef>;
     configs: Vector<ComposeFileRef>;
 }
@@ -153,6 +160,9 @@ fn yamlScalar(raw: StringView) -> String {
     return bytesToString(out.view());
 }
 
+/// The text of a YAML scalar, with its variables filled in.
+fn filledScalar(vars: borrow mut ComposeVariables, raw: StringView) -> String => vars.fill(yamlScalar(raw).view());
+
 /// Where in `text` byte `wanted` stands outside quotes and brackets, from `from` on; its length if nowhere.
 fn findOutside(text: StringView, wanted: u8, from: usize) -> usize {
     var quote: u8 = 0;
@@ -198,6 +208,12 @@ fn flowParts<region r>(flow: StringView<r>) -> Vector<StringView<r>> {
         start = end + 1;
     }
     return out;
+}
+
+/// Whether `value` is a list or map in brackets.
+fn isFlow(value: StringView) -> bool {
+    let v = value.trim();
+    return v.startsWith("[") || v.startsWith("{");
 }
 
 /// Whether `value` opens a list or map that it does not close.
@@ -292,7 +308,12 @@ fn addListItem(svc: borrow mut ComposeService, field: StringView, item: StringVi
 }
 
 /// Put a list or map in brackets, the whole value of `field`, into its service.
-fn addFlowValue(svc: borrow mut ComposeService, field: StringView, value: StringView) {
+fn addFlowValue(
+    svc: borrow mut ComposeService,
+    field: StringView,
+    value: StringView,
+    vars: borrow mut ComposeVariables,
+) {
     let parts = flowParts(value);
     if (value.startsWith("[")) {
         if (field == "command" || field == "entrypoint") {
@@ -304,14 +325,18 @@ fn addFlowValue(svc: borrow mut ComposeService, field: StringView, value: String
             }
         }
         for (part in parts.view()) {
-            addListItem(mut svc, field, yamlScalar(part).view());
+            addListItem(mut svc, field, filledScalar(mut vars, part).view());
         }
         return;
     }
     for (part in parts.view()) {
         let colon = findOutside(part, ':', 0);
         let key = yamlScalar(part[..colon]);
-        let val = if (colon < part.length) yamlScalar(part[colon + 1..]) else String.create();
+        let val = if (colon < part.length && !isFlow(part[colon + 1..])) {
+            filledScalar(mut vars, part[colon + 1..])
+        } else {
+            String.create()
+        };
         if (field == "environment") {
             var kv = String.from(key.view())!;
             kv.append("=")!;
@@ -328,26 +353,26 @@ fn addFlowValue(svc: borrow mut ComposeService, field: StringView, value: String
         } else if (field == "build" && key.view() == "dockerfile") {
             svc.buildDockerfile = val;
         } else if (field == "healthcheck" && key.view() == "test") {
-            svc.healthcheckCmd = healthcheckCommand(part[colon + 1..].trim());
+            svc.healthcheckCmd = healthcheckCommand(part[colon + 1..].trim(), mut vars);
         }
     }
 }
 
 /// The shell command of a healthcheck's `test`: text, or a list that begins with CMD or CMD-SHELL.
-fn healthcheckCommand(value: StringView) -> String {
+fn healthcheckCommand(value: StringView, vars: borrow mut ComposeVariables) -> String {
     if (!value.startsWith("[")) {
-        return yamlScalar(value);
+        return filledScalar(mut vars, value);
     }
     let parts = flowParts(value);
     var out = String.create();
     for (i in 0..parts.length) {
-        let word = yamlScalar(parts[i]);
+        let word = filledScalar(mut vars, parts[i]);
         if (i == 0) {
             if (word.view() == "NONE") {
                 return out;
             }
             if (word.view() == "CMD-SHELL") {
-                return if (parts.length > 1) yamlScalar(parts[1]) else out;
+                return if (parts.length > 1) filledScalar(mut vars, parts[1]) else out;
             }
             continue;
         }
@@ -369,10 +394,16 @@ fn splitCommandWords(raw: StringView) -> Vector<String> {
         }
         return out;
     }
+    return shellWords(trimmed);
+}
+
+/// The words of a command as a shell splits them.
+fn shellWords(text: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
     var cur = Vector<u8>.create();
     var inSingle = false;
     var inDouble = false;
-    for (ch in trimmed.bytes()) {
+    for (ch in text.bytes()) {
         if (ch == '\'' && !inDouble) {
             inSingle = !inSingle;
         } else if (ch == '"' && !inSingle) {
@@ -518,13 +549,32 @@ fn resolveBindMountSource(baseDir: StringView, src: StringView) -> String {
     return String.from(src)!;
 }
 
-fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) -> ComposeFile {
+/// Sets what `key: value` in the file says about a network.
+fn setNetworkKey(
+    network: borrow mut ComposeNetwork,
+    key: StringView,
+    value: StringView,
+    vars: borrow mut ComposeVariables,
+) {
+    if (key == "name") {
+        network.name = filledScalar(mut vars, value);
+    } else if (key == "external") {
+        network.external = filledScalar(mut vars, value).view() != "false";
+    }
+}
+
+fn parseComposeYaml(
+    project: StringView,
+    baseDir: StringView,
+    yaml: StringView,
+    vars: borrow mut ComposeVariables,
+) -> ComposeFile {
     var cf = ComposeFile {
         project: String.from(project)!,
         baseDir: String.from(baseDir)!,
         services: Vector<ComposeService>.create(),
         volumes: Vector<String>.create(),
-        networks: Vector<String>.create(),
+        networks: Vector<ComposeNetwork>.create(),
         secrets: Vector<ComposeFileRef>.create(),
         configs: Vector<ComposeFileRef>.create(),
     };
@@ -534,6 +584,9 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
     var svcField = String.create();
     var curSvcIdx: usize? = null;
     var svcIndent: usize = 0;
+    var networkIndent: usize = 0;
+    var settingIndent: usize = 0;
+    var isNewNetwork = false;
 
     let joined = joinFlowLines(yaml);
     for (rawLine in joined.view().split("\n")) {
@@ -566,15 +619,33 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
         }
 
         if (topSection.view() == "networks") {
-            match (trimmed.indexOf(":")) {
-                Some(c) => {
-                    let nn = trimmed[..c].trim();
-                    if (nn.length > 0) {
-                        cf.networks.push(String.from(nn)!)!;
-                    }
-                }
-                null => {}
+            let colon = findOutside(trimmed, ':', 0);
+            let v = if (colon < trimmed.length) trimmed[colon + 1..].trim() else "";
+            if (cf.networks.length == 0) {
+                networkIndent = indent;
             }
+            if (indent > networkIndent) {
+                if (isNewNetwork) {
+                    settingIndent = indent;
+                    isNewNetwork = false;
+                }
+                if (indent > settingIndent) {
+                    continue;
+                }
+                let last = cf.networks.length - 1;
+                setNetworkKey(mut cf.networks[last], trimmed[..colon].trim(), v, mut vars);
+                continue;
+            }
+            var network = ComposeNetwork { key: yamlScalar(trimmed[..colon]), name: String.create(), external: false };
+            if (v.startsWith("{")) {
+                let parts = flowParts(v);
+                for (part in parts.view()) {
+                    let c = findOutside(part, ':', 0);
+                    setNetworkKey(mut network, part[..c].trim(), if (c < part.length) part[c + 1..] else "", mut vars);
+                }
+            }
+            cf.networks.push(network)!;
+            isNewNetwork = true;
             continue;
         }
 
@@ -583,7 +654,7 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
             match (trimmed.indexOf(":")) {
                 Some(c) => {
                     let k = trimmed[..c].trim();
-                    let v = stripYamlQuotes(trimmed[c + 1..].trim());
+                    let v = filledScalar(mut vars, trimmed[c + 1..]);
                     if (indent <= 2 && trimmed.endsWith(":")) {
                         if (k.length > 0) {
                             let entry = ComposeFileRef {
@@ -603,15 +674,15 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
                         let ridx = topRefIdx ?? 0;
                         if (k == "file") {
                             if (isSecret) {
-                                cf.secrets[ridx].file = String.from(v)!;
+                                cf.secrets[ridx].file = String.from(v.view())!;
                             } else {
-                                cf.configs[ridx].file = String.from(v)!;
+                                cf.configs[ridx].file = String.from(v.view())!;
                             }
                         } else if (k == "environment") {
                             if (isSecret) {
-                                cf.secrets[ridx].envVar = String.from(v)!;
+                                cf.secrets[ridx].envVar = String.from(v.view())!;
                             } else {
-                                cf.configs[ridx].envVar = String.from(v)!;
+                                cf.configs[ridx].envVar = String.from(v.view())!;
                             }
                         }
                     }
@@ -643,7 +714,15 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
 
         // List item inside current service field
         if (trimmed.startsWith("- ")) {
-            addListItem(mut cf.services[sidx], svcField.view(), yamlScalar(trimmed[2..]).view());
+            if (svcField.view() == "networks") {
+                if (cf.services[sidx].networks.length == 0) {
+                    networkIndent = indent;
+                }
+                if (indent != networkIndent) {
+                    continue;
+                }
+            }
+            addListItem(mut cf.services[sidx], svcField.view(), filledScalar(mut vars, trimmed[2..]).view());
             continue;
         }
 
@@ -656,13 +735,13 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
                     indent > svcIndent + 2 &&
                     k == "target" &&
                     v.length > 0) {
-                    let tv = stripYamlQuotes(v);
+                    let tv = filledScalar(mut vars, v);
                     if (svcField.view() == "secrets" && cf.services[sidx].secrets.length > 0) {
                         let last = cf.services[sidx].secrets.length - 1;
-                        cf.services[sidx].secrets[last].target = String.from(tv)!;
+                        cf.services[sidx].secrets[last].target = String.from(tv.view())!;
                     } else if (svcField.view() == "configs" && cf.services[sidx].configs.length > 0) {
                         let last = cf.services[sidx].configs.length - 1;
-                        cf.services[sidx].configs[last].target = String.from(tv)!;
+                        cf.services[sidx].configs[last].target = String.from(tv.view())!;
                     }
                     continue;
                 }
@@ -670,15 +749,25 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
                     var kv = String.create();
                     kv.append(k)!;
                     kv.append("=")!;
-                    kv.append(stripYamlQuotes(v))!;
+                    kv.append(filledScalar(mut vars, v).view())!;
                     cf.services[sidx].env.push(kv)!;
                     continue;
                 }
                 if (svcField.view() == "build" && indent > svcIndent + 2 && v.length > 0) {
                     if (k == "context") {
-                        cf.services[sidx].buildContext = String.from(stripYamlQuotes(v))!;
+                        cf.services[sidx].buildContext = filledScalar(mut vars, v);
                     } else if (k == "dockerfile") {
-                        cf.services[sidx].buildDockerfile = String.from(stripYamlQuotes(v))!;
+                        cf.services[sidx].buildDockerfile = filledScalar(mut vars, v);
+                    }
+                    continue;
+                }
+                if (svcField.view() == "networks" && indent > svcIndent + 2) {
+                    if (cf.services[sidx].networks.length == 0) {
+                        networkIndent = indent;
+                    }
+                    // Deeper lines are settings of the network, such as `aliases`.
+                    if (indent == networkIndent) {
+                        cf.services[sidx].networks.push(yamlScalar(k))!;
                     }
                     continue;
                 }
@@ -688,18 +777,18 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
                 }
                 if (svcField.view() == "deploy" && indent > svcIndent + 2) {
                     if (k == "memory" && v.length > 0) {
-                        cf.services[sidx].memoryBytes = parseMemoryBytes(v);
+                        cf.services[sidx].memoryBytes = parseMemoryBytes(filledScalar(mut vars, v).view());
                     }
                     continue;
                 }
                 if (svcField.view() == "healthcheck" && indent > svcIndent + 2 && k == "test" && v.length > 0) {
-                    cf.services[sidx].healthcheckCmd = healthcheckCommand(v);
+                    cf.services[sidx].healthcheckCmd = healthcheckCommand(v, mut vars);
                     continue;
                 }
                 if (svcField.view() == "labels" && indent > svcIndent + 2 && v.length > 0) {
                     cf.services[sidx].labels.push(LabelEntry {
                         key: String.from(k)!,
-                        value: String.from(stripYamlQuotes(v))!,
+                        value: filledScalar(mut vars, v),
                     })!;
                     continue;
                 }
@@ -707,42 +796,42 @@ fn parseComposeYaml(project: StringView, baseDir: StringView, yaml: StringView) 
                 // Service-level property
                 svcField = String.from(k)!;
                 if (v.startsWith("[") || v.startsWith("{")) {
-                    addFlowValue(mut cf.services[sidx], k, v);
+                    addFlowValue(mut cf.services[sidx], k, v, mut vars);
                     svcField.clear();
                     continue;
                 }
                 if (k == "image" && v.length > 0) {
-                    cf.services[sidx].image = String.from(stripYamlQuotes(v))!;
+                    cf.services[sidx].image = filledScalar(mut vars, v);
                     svcField.clear();
                 } else if (k == "platform" && v.length > 0) {
-                    cf.services[sidx].platform = String.from(stripYamlQuotes(v))!;
+                    cf.services[sidx].platform = filledScalar(mut vars, v);
                     svcField.clear();
                 } else if (k == "mem_limit" && v.length > 0) {
-                    cf.services[sidx].memoryBytes = parseMemoryBytes(v);
+                    cf.services[sidx].memoryBytes = parseMemoryBytes(filledScalar(mut vars, v).view());
                     svcField.clear();
                 } else if (k == "build" && v.length > 0) {
-                    cf.services[sidx].buildContext = String.from(stripYamlQuotes(v))!;
+                    cf.services[sidx].buildContext = filledScalar(mut vars, v);
                     svcField.clear();
                 } else if (k == "env_file" && v.length > 0) {
-                    cf.services[sidx].envFiles.push(String.from(stripYamlQuotes(v))!)!;
+                    cf.services[sidx].envFiles.push(filledScalar(mut vars, v))!;
                     svcField.clear();
                 } else if (k == "container_name" && v.length > 0) {
-                    cf.services[sidx].containerName = String.from(stripYamlQuotes(v))!;
+                    cf.services[sidx].containerName = filledScalar(mut vars, v);
                     svcField.clear();
                 } else if (k == "working_dir" && v.length > 0) {
-                    cf.services[sidx].workdir = String.from(stripYamlQuotes(v))!;
+                    cf.services[sidx].workdir = filledScalar(mut vars, v);
                     svcField.clear();
                 } else if (k == "command" && v.length > 0) {
-                    cf.services[sidx].command = splitCommandWords(v);
+                    cf.services[sidx].command = shellWords(filledScalar(mut vars, v).view());
                     svcField.clear();
                 } else if (k == "entrypoint" && v.length > 0) {
-                    cf.services[sidx].entrypoint = splitCommandWords(v);
+                    cf.services[sidx].entrypoint = shellWords(filledScalar(mut vars, v).view());
                     svcField.clear();
                 } else if (k == "user" && v.length > 0) {
-                    cf.services[sidx].user = String.from(stripYamlQuotes(v))!;
+                    cf.services[sidx].user = filledScalar(mut vars, v);
                     svcField.clear();
                 } else if (k == "restart" && v.length > 0) {
-                    cf.services[sidx].restartPolicy = String.from(stripYamlQuotes(v))!;
+                    cf.services[sidx].restartPolicy = filledScalar(mut vars, v);
                     svcField.clear();
                 }
             }
@@ -783,10 +872,103 @@ fn serviceContainerName(project: StringView, svc: borrow ComposeService) -> Stri
     return out;
 }
 
-fn defaultProjectNetwork(project: StringView) -> String {
-    var out = String.create();
-    out.append(project)!;
-    out.append("_default")!;
+/// The network that the file calls `key`, as the engine knows it.
+fn networkName(cf: borrow ComposeFile, key: StringView) -> String {
+    for (network in cf.networks.view()) {
+        if (network.key.view() == key) {
+            if (network.name.length > 0) {
+                return String.from(network.name.view())!;
+            }
+            if (network.external) {
+                return String.from(key)!;
+            }
+        }
+    }
+    var out = String.from(cf.project.view())!;
+    out.append("_")!;
+    out.append(key)!;
+    return out;
+}
+
+/// The file's name for the network a service joins. CeeDocker's containers have one network.
+fn serviceNetwork(svc: borrow ComposeService) -> StringView =>
+    if (svc.networks.length > 0) svc.networks[0].view() else "default";
+
+/// What is wrong with the networks the file's services name, or null.
+fn networkProblem(cf: borrow ComposeFile) -> String? {
+    for (svc in cf.services.view()) {
+        for (key in svc.networks.view()) {
+            var isKnown = key.view() == "default";
+            for (network in cf.networks.view()) {
+                isKnown = isKnown || network.key.view() == key.view();
+            }
+            if (!isKnown) {
+                var out = String.create();
+                out.add().text(svc.name.view()).text(": network '").text(key.view()).done()!;
+                out.append("' is not in the file's top-level networks")!;
+                return Some(out);
+            }
+        }
+    }
+    return null;
+}
+
+/// Makes the networks that the services to start need and that are not there.
+fn makeNetworks(
+    backend: borrow ActiveBackend,
+    cf: borrow ComposeFile,
+    activeProfile: StringView,
+) -> Result<void, BackendError> {
+    var present = Vector<String>.create();
+    let existing = backend.listNetworks()?;
+    for (n in existing.view()) {
+        present.push(String.from(n.id.view())!)!;
+    }
+    for (svc in cf.services.view()) {
+        if (!serviceMatchesProfile(svc, activeProfile)) {
+            continue;
+        }
+        let key = serviceNetwork(svc);
+        if (svc.networks.length > 1) {
+            Console.writeErrorLine(
+                $"ceedocker compose: warning: {svc.name} joins only the first of its networks, '{key}'",
+            );
+        }
+        let name = networkName(cf, key);
+        var isPresent = false;
+        for (p in present.view()) {
+            isPresent = isPresent || p.view() == name.view();
+        }
+        if (isPresent) {
+            continue;
+        }
+        for (network in cf.networks.view()) {
+            if (network.external && network.key.view() == key) {
+                var message = String.create();
+                message.add().text("external network '").text(name.view()).text("' does not exist").done()!;
+                return Err(BackendError.of(BackendErrorKind.NotFound, message.view()));
+            }
+        }
+        backend.createNetwork(name.view())?;
+        Console.writeLine($"[+] Network {name} created");
+        present.push(name)!;
+    }
+    return Ok();
+}
+
+/// The networks that belong to the project alone: not those with a `name`, which others may use too.
+fn ownNetworks(cf: borrow ComposeFile) -> Vector<String> {
+    var out = Vector<String>.create();
+    var hasDefault = false;
+    for (network in cf.networks.view()) {
+        hasDefault = hasDefault || network.key.view() == "default";
+        if (!network.external && network.name.length == 0) {
+            out.push(networkName(cf, network.key.view()))!;
+        }
+    }
+    if (!hasDefault) {
+        out.push(networkName(cf, "default"))!;
+    }
     return out;
 }
 
@@ -1164,22 +1346,9 @@ fn composeUp(
     rebuild: bool,
     activeProfile: StringView,
 ) -> i32 {
-    let projNet = defaultProjectNetwork(cf.project.view());
-    let existingNets = backend.listNetworks().ok() ?? Vector<NetworkInfo>.create();
-    var hasProjNet = false;
-    for (n in existingNets.view()) {
-        if (n.id.view() == projNet.view()) {
-            hasProjNet = true;
-        }
-    }
-    if (!hasProjNet) {
-        match (backend.createNetwork(projNet.view())) {
-            Ok(_) => { Console.writeLine($"[+] Network {projNet} created"); }
-            Err(e) => {
-                Console.writeErrorLine($"ceedocker compose: network error: {e.message}");
-                return 1;
-            }
-        }
+    if (makeNetworks(backend, cf, activeProfile) is Err(e)) {
+        Console.writeErrorLine($"ceedocker compose: network error: {e.message}");
+        return 1;
     }
 
     // Ensure named volumes
@@ -1247,11 +1416,7 @@ fn composeUp(
                 spec.args.push(String.from(svc.entrypoint[i].view())!)!;
             }
         }
-        spec.network = if (svc.networks.length > 0) {
-            String.from(svc.networks[0].view())!
-        } else {
-            String.from(projNet.view())!
-        };
+        spec.network = networkName(cf, serviceNetwork(svc));
         if (svc.restartPolicy.length > 0) {
             spec.labels.push(LabelEntry {
                 key: String.from("com.ceedocker.restart")!,
@@ -1344,7 +1509,7 @@ fn composeUp(
                 }
                 appendExtraHosts(backend, cname.view(), svc.extraHosts);
                 waitForHealthcheck(backend, cname.view(), svc.healthcheckCmd.view());
-                Console.writeLine($"[+] Container {cname} started ({svc.name}.ceedocker.local)");
+                Console.writeLine($"[+] Container {cname} started ({cname}.ceedocker.local)");
             }
             Err(e) => {
                 Console.writeErrorLine($"ceedocker compose: failed to start {cname}: {e.message}");
@@ -1391,10 +1556,17 @@ fn composeDown(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
             }
         }
     }
-    let projNet = defaultProjectNetwork(cf.project.view());
-    match (backend.removeNetwork(projNet.view())) {
-        Ok(_) => { Console.writeLine($"[-] Network {projNet} removed"); }
-        Err(_) => {}
+    let existingNets = backend.listNetworks().ok() ?? Vector<NetworkInfo>.create();
+    let own = ownNetworks(cf);
+    for (name in own.view()) {
+        for (n in existingNets.view()) {
+            if (n.id.view() == name.view()) {
+                match (backend.removeNetwork(name.view())) {
+                    Ok(_) => { Console.writeLine($"[-] Network {name} removed"); }
+                    Err(e) => { Console.writeErrorLine($"ceedocker compose: network {name}: {e.message}"); }
+                }
+            }
+        }
     }
     let stageDir = composeStageRoot(cf.project.view());
     if (fileExists(stageDir.view())) {
@@ -1563,7 +1735,19 @@ public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
     };
     let project = inferProjectName(path.view());
     let baseDir = dirNameOf(path.view());
-    let cf = parseComposeYaml(project.view(), baseDir, yaml.view());
+    var vars = ComposeVariables.create();
+    if (readFileText(joinPath(baseDir, ".env").view()) is Ok(dotEnv)) {
+        vars.addDotEnv(dotEnv.view());
+    }
+    let cf = parseComposeYaml(project.view(), baseDir, yaml.view(), mut vars);
+    if (vars.problem.length > 0) {
+        Console.writeErrorLine($"ceedocker compose: {path}: {vars.problem}");
+        return 1;
+    }
+    if (networkProblem(cf) is Some(problem)) {
+        Console.writeErrorLine($"ceedocker compose: {path}: {problem}");
+        return 1;
+    }
     if (sub.view() == "up") {
         return composeUp(backend, cf, true, activeProfile.view());
     }

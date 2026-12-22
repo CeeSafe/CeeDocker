@@ -11,6 +11,7 @@ fn joinedList(items: borrow Vector<String>) -> String {
 
 @test
 fn listsInBracketsAreRead() -> Result<void, TestFailure> {
+    var vars = ComposeVariables.create();
     let cf = parseComposeYaml(
         "p",
         ".",
@@ -31,6 +32,7 @@ fn listsInBracketsAreRead() -> Result<void, TestFailure> {
           db:
             image: postgres
         """,
+        mut vars,
     );
     Check.equalU64(2, cf.services.length as u64)?;
     let web = borrow cf.services[0];
@@ -49,6 +51,7 @@ fn listsInBracketsAreRead() -> Result<void, TestFailure> {
 
 @test
 fn mapsInBracesAreRead() -> Result<void, TestFailure> {
+    var vars = ComposeVariables.create();
     let cf = parseComposeYaml(
         "p",
         ".",
@@ -61,6 +64,7 @@ fn mapsInBracesAreRead() -> Result<void, TestFailure> {
             depends_on: { db: { condition: service_started }, cache: {} }
             healthcheck: { test: ["CMD", "curl", "-f", "http://localhost/a b"], interval: 5s }
         """,
+        mut vars,
     );
     let web = borrow cf.services[0];
     Check.equalText("./app", web.buildContext.view())?;
@@ -73,6 +77,7 @@ fn mapsInBracesAreRead() -> Result<void, TestFailure> {
 
 @test
 fn bracketsMayGoOverSeveralLines() -> Result<void, TestFailure> {
+    var vars = ComposeVariables.create();
     let cf = parseComposeYaml(
         "p",
         ".",
@@ -90,6 +95,7 @@ fn bracketsMayGoOverSeveralLines() -> Result<void, TestFailure> {
             healthcheck:
               test: ["CMD-SHELL", "a || exit 1"]
         """,
+        mut vars,
     );
     let web = borrow cf.services[0];
     Check.equalText("8080:80|8443:443|", joinedList(web.ports).view())?;
@@ -119,4 +125,152 @@ fn portsMayNameAnAddress() -> Result<void, TestFailure> {
     Check.equalText("[::1]|8080|80|tcp", port("[::1]:8080:80").view())?;
     Check.equalText("none", port("80").view())?;
     return Check.equalText("none", port("target: 80").view());
+}
+
+fn testVariables() -> ComposeVariables {
+    var vars = ComposeVariables.create();
+    vars.addDotEnv(
+        """
+        # settings
+        CDT_PORT=8080   # the port
+        export CDT_NAME="my app"
+        CDT_RAW='$CDT_PORT # kept'
+        CDT_BOTH=${CDT_PORT}-${CDT_NAME}
+        CDT_EMPTY=
+        CDT_CODE=a: b # "c
+        CDT_PORT=9090
+        """,
+    );
+    return vars;
+}
+
+fn filled(text: StringView) -> String {
+    var vars = testVariables();
+    let out = vars.fill(text);
+    return if (vars.problem.length > 0) vars.problem else out;
+}
+
+@test
+fn variablesAreFilledIn() -> Result<void, TestFailure> {
+    Check.equalText("9090:80", filled("$CDT_PORT:80").view())?;
+    Check.equalText("my app.", filled("${CDT_NAME}.").view())?;
+    Check.equalText("$CDT_PORT # kept", filled("$CDT_RAW").view())?;
+    Check.equalText("8080-my app", filled("$CDT_BOTH").view())?;
+    Check.equalText("[]", filled("[$CDT_NOT_SET]").view())?;
+    Check.equalText("$CDT_PORT", filled("$$CDT_PORT").view())?;
+    return Check.equalText("é $(date) $1 5$", filled("é $(date) $1 5$").view());
+}
+
+@test
+fn variablesMayHaveDefaults() -> Result<void, TestFailure> {
+    Check.equalText("9090", filled("${CDT_PORT:-1}").view())?;
+    Check.equalText("1", filled("${CDT_NOT_SET-1}").view())?;
+    Check.equalText("", filled("${CDT_EMPTY-1}").view())?;
+    Check.equalText("1", filled("${CDT_EMPTY:-1}").view())?;
+    Check.equalText("x9090y", filled("x${CDT_NOT_SET:-${CDT_PORT}}y").view())?;
+    Check.equalText("yes", filled("${CDT_PORT:+yes}").view())?;
+    Check.equalText("", filled("${CDT_EMPTY:+yes}").view())?;
+    Check.equalText("9090", filled("${CDT_PORT:?needed}").view())?;
+    Check.equalText("CDT_EMPTY: needed", filled("${CDT_EMPTY:?needed}").view())?;
+    Check.equalText("CDT_NOT_SET: is not set", filled("${CDT_NOT_SET?}").view())?;
+    Check.equalText("a ${CDT_PORT: has a '${' without its '}'", filled("a ${CDT_PORT").view())?;
+    return Check.equalText("CDT_PORT!x: is not a variable", filled("${CDT_PORT!x}").view());
+}
+
+@test
+fn aVariableCannotChangeTheFilesStructure() -> Result<void, TestFailure> {
+    var vars = testVariables();
+    let cf = parseComposeYaml(
+        "p",
+        ".",
+        """
+        services:
+          web:
+            image: "app:${CDT_PORT}"   # not $CDT_NOT_SET
+            mem_limit: ${CDT_NOT_SET:-2}m
+            ports: ["${CDT_PORT}:80"]
+            command: serve $CDT_NAME '$CDT_CODE'
+            environment:
+              CODE: ${CDT_CODE}
+              PRICE: '$$5'
+            healthcheck: { test: ["CMD", "echo", "$CDT_CODE"] }
+          db:
+            environment: { CODE: "${CDT_CODE}" }
+            volumes:
+              - ./$CDT_PORT:/data
+        """,
+        mut vars,
+    );
+    Check.equalText("", vars.problem.view())?;
+    let web = borrow cf.services[0];
+    Check.equalText("app:9090", web.image.view())?;
+    Check.equalU64(2 * 1024 * 1024, web.memoryBytes)?;
+    Check.equalText("9090:80|", joinedList(web.ports).view())?;
+    Check.equalText("serve|my|app|a: b|", joinedList(web.command).view())?;
+    Check.equalText("CODE=a: b|PRICE=$5|", joinedList(web.env).view())?;
+    Check.equalText("'echo' 'a: b'", web.healthcheckCmd.view())?;
+    Check.equalText("CODE=a: b|", joinedList(cf.services[1].env).view())?;
+    return Check.equalText("./9090:/data|", joinedList(cf.services[1].volumes).view());
+}
+
+@test
+fn networksHaveTheProjectsName() -> Result<void, TestFailure> {
+    var vars = testVariables();
+    let cf = parseComposeYaml(
+        "shop",
+        ".",
+        """
+        services:
+          web:
+            networks: [front, back]
+          api:
+            networks:
+              back:
+                aliases:
+                  - backend
+              front:
+          db:
+            image: postgres
+        networks:
+          front:
+            driver: bridge
+            ipam:
+              name: no
+          back: { name: "net-${CDT_PORT}" }
+          theirs:
+            external: true
+          other:
+            external: false
+        """,
+        mut vars,
+    );
+    Check.isTrue(networkProblem(cf).isNull(), "all networks are known")?;
+    Check.equalU64(4, cf.networks.length as u64)?;
+    Check.equalText("shop_front", networkName(cf, serviceNetwork(cf.services[0])).view())?;
+    Check.equalText("back|front|", joinedList(cf.services[1].networks).view())?;
+    Check.equalText("net-9090", networkName(cf, serviceNetwork(cf.services[1])).view())?;
+    Check.equalText("shop_default", networkName(cf, serviceNetwork(cf.services[2])).view())?;
+    Check.equalText("theirs", networkName(cf, "theirs").view())?;
+    return Check.equalText("shop_front|shop_other|shop_default|", joinedList(ownNetworks(cf)).view());
+}
+
+@test
+fn anUnknownNetworkIsAProblem() -> Result<void, TestFailure> {
+    var vars = ComposeVariables.create();
+    let cf = parseComposeYaml("p", ".", "services:\n  web:\n    networks: [default, typo]\n", mut vars);
+    return Check.equalText(
+        "web: network 'typo' is not in the file's top-level networks",
+        (networkProblem(cf) ?? String.create()).view(),
+    );
+}
+
+@test
+fn networksDoNotShareABridge() -> Result<void, TestFailure> {
+    let front = safeBridgeName("myproject1_front");
+    let back = safeBridgeName("myproject1_back");
+    Check.isTrue(front.length <= 15 && front.view().startsWith("cd-mypr-"), front.view())?;
+    Check.isFalse(front.view() == back.view(), "front and back")?;
+    Check.isFalse(safeBridgeName("a_b").view() == safeBridgeName("a-b").view(), "a_b and a-b")?;
+    Check.equalText("cd-web", safeBridgeName("web").view())?;
+    return Check.equalText("ceedocker0", safeBridgeName("default").view());
 }
