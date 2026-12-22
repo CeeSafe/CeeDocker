@@ -41,8 +41,8 @@ source and with small test programs, and corrected where the check disagreed. No
 
 ### 1.2 GCC 15.2 at `-O2`: a wait for a database lock gives up at once (fixed in 0.95.117)
 
-- **Status:** fixed in `ceesafec 0.95.117` (CeeSafe issue #39, PR #40), which turns the faulty GCC pass off. CeeDocker requires
-  `=0.95.117` since, and builds without a workaround.
+- **Status:** fixed in `ceesafec 0.95.117` (CeeSafe issue #39, PR #40), which turns the faulty GCC pass off. CeeDocker has pinned
+  a version with the fix since, and builds without a workaround.
 - **Observed on:** `ceesafec 0.95.115`, Ubuntu 26.04 `x86_64` (GitHub's `ubuntu-latest`), `gcc 15.2.0-16ubuntu1`.
 - **Symptom:** `Connection.openWaiting(path, 30000)` returns "database is locked" after its first try. A system call trace
   shows no sleep and no second try. `writersAtTheSameTimeLoseNothing` fails on every run.

@@ -8,7 +8,7 @@ on:
 
 env:
   # The version ceesafe.toml requires; change both together, with the sums below from that release's SHA256SUMS.
-  CEESAFEC_VERSION: "0.95.117"
+  CEESAFEC_VERSION: "0.95.118"
 
 jobs:
   build-and-check:
@@ -18,10 +18,10 @@ jobs:
         include:
           - os: ubuntu-latest
             asset: ceesafec-linux-x64.tar.gz
-            sha256: 7943d0f3d6ac72cb76778e475cf361053301cc391b969fe1f5c8f40951c5debb
+            sha256: ffec02433cd67f9f8f1e289ab2e31281dd68a34b153739501aaed815d1018944
           - os: macos-15
             asset: ceesafec-osx-arm64.tar.gz
-            sha256: 1c96463dd153329422dea6689aba234d7a52f491c31bba34a061d92c2aaba953
+            sha256: 4ad4ff41da4c6d4424aee9f9cbe150653c8b1180788a8cb525c765e429803e5c
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out CeeDocker
