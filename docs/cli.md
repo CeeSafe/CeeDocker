@@ -1,0 +1,172 @@
+# Commands
+
+`ceedocker` without a command opens the [desktop app](desktop.md). `ceedocker help` lists the commands.
+
+- [Engine and setup](#engine-and-setup)
+- [Containers](#containers)
+- [Images](#images)
+- [Networks and volumes](#networks-and-volumes)
+- [Share a port](#share-a-port)
+- [Import images](#import-images)
+- [Kubernetes](#kubernetes)
+- [Virtual machines](#virtual-machines)
+- [OCI configuration](#oci-configuration)
+
+`compose` and `domains` have pages of their own: [Compose](compose.md), [local domains](domains.md).
+
+## Engine and setup
+
+| Command | What it does |
+|---|---|
+| `engine start` | Starts the engine and the Docker API |
+| `engine stop` | Stops both. What else stops depends on the [engine](engines.md). |
+| `engine restart` | Stops and starts both |
+| `engine status [--json]` | Shows the engine in use, and whether it runs |
+| `engine use apple-container\|shared-vm` | Chooses the engine on macOS |
+| `daemon [--socket PATH]` | Serves the Docker API in the foreground |
+| `doctor [--json]` | Checks what is installed and running |
+| `setup [--use]` | Makes the Docker context `ceedocker`; `--use` also switches to it |
+| `diag report [--out PATH]` | Writes a report for a bug report, without keys, tokens or container variables |
+
+## Containers
+
+| Command | What it does |
+|---|---|
+| `run [OPTIONS] IMAGE [CMD...]` | Makes and starts a container |
+| `create [OPTIONS] IMAGE [CMD...]` | Makes a container. `linux-native` and `shared-vm` only. |
+| `ps [-a]` | Lists running containers; `-a` lists all |
+| `start\|stop\|kill NAME...` | Starts, stops or kills containers |
+| `rm [-f] NAME...` | Removes containers; `-f` also running ones |
+| `logs [-n LINES] NAME` | Shows the last lines a container wrote: 200, unless you say |
+| `exec [OPTIONS] NAME CMD...` | Runs a command in a running container |
+| `inspect NAME` | Shows a container's details as JSON |
+| `rename OLD NEW` | Renames a stopped container. `linux-native` and `shared-vm` only. |
+
+### Options of `run` and `create`
+
+| Option | Meaning |
+|---|---|
+| `-d`, `--detach` | Run in the background |
+| `--rm` | Remove the container when it ends |
+| `--name NAME` | Its name |
+| `-p [IP:]HOST:CONTAINER[/PROTO]` | Publish a port |
+| `-v SOURCE:TARGET[:ro]` | Mount a volume or a folder. Give a folder as an absolute path. |
+| `-e KEY=VALUE` | Set a variable |
+| `-l KEY=VALUE` | Set a label |
+| `-w FOLDER` | Working directory |
+| `-u USER[:GROUP]` | User to run as |
+| `--entrypoint PROGRAM` | Program to run instead of the image's |
+| `--network NAME` | Network to join |
+| `--cpus N`, `-m MEMORY` | Limits, such as `--cpus 2 -m 512m`. CPUs are whole numbers. |
+| `--platform OS/ARCH` | Platform of the image, such as `linux/amd64` |
+| `-i`, `-t` | Keep input open; give it a terminal |
+
+Any other option is taken for the image's name, so check the spelling if you see "image not found".
+
+### Interactive containers
+
+**For a shell in a new container, or its exit code, use the Docker client.** `ceedocker run` without `-d` is not
+`docker run`:
+
+- On `apple-container` it shows the output only when the container has ended, and exits with 1 for any failure.
+- On `linux-native` and `shared-vm` it always runs the container in the background, and prints its name.
+
+```sh
+docker --context ceedocker run -it --rm alpine sh
+```
+
+In a running container, `ceedocker exec -it NAME sh` works. `exec` also takes `-u`, `-w` and `-e`.
+
+## Images
+
+| Command | What it does |
+|---|---|
+| `images` | Lists images |
+| `pull IMAGE` | Pulls an image. On `linux-native`, also takes the path of a `.tar` file system. |
+| `push IMAGE` | Pushes an image to its registry |
+| `build [-t TAG] [-f FILE] [FOLDER]` | Builds an image from a Dockerfile |
+| `tag IMAGE NEW` | Gives an image another name |
+| `rmi IMAGE...` | Removes images |
+| `save -o FILE.tar IMAGE` | Saves an image to a file |
+| `load -i FILE.tar [-t TAG]` | Loads an image from a file |
+
+- On `apple-container`, `build` passes all options on to `container build`. On the other engines it takes only those shown; see [what the builder supports](engines.md#building-images).
+- On `linux-native` and `shared-vm`, a saved file holds the image's files but not its name or settings. Give `load` the name with `-t`.
+
+## Networks and volumes
+
+| Command | What it does |
+|---|---|
+| `networks`, `volumes` | Lists them |
+| `network create\|rm NAME` | Makes or removes a network |
+| `volume create\|rm NAME` | Makes or removes a volume |
+
+## Share a port
+
+Makes a port or a container reachable for others, until you press Ctrl-C.
+
+```sh
+ceedocker share 3000                              # public address; needs cloudflared
+ceedocker share web --via bore                    # public address, with bore
+ceedocker share 3000 --to me@example.com          # port 8080 of a server, over SSH
+ceedocker share 3000 --via lan --listen-port 9000 # your local network
+```
+
+| Option | Meaning |
+|---|---|
+| `--via cloudflared\|ssh\|bore\|lan` | How to share |
+| `--to USER@HOST`, `--remote-port PORT` | The SSH server and its port (8080) |
+| `--listen-port PORT` | The port on this machine, for `lan` |
+
+- **Everyone who has the address can reach the port.** `lan` listens on all addresses of your machine.
+- `lan` needs no other program, but handles one request for each connection. It suits simple HTTP, not databases or WebSockets.
+- With `shared-vm`, a container must have a published port to be shared by name.
+
+`ceedocker share status [--json]` shows which tools you have.
+
+## Import images
+
+```sh
+ceedocker import                    # which other runtimes are installed
+ceedocker import orbstack --list    # their images
+ceedocker import orbstack           # pull those images here
+```
+
+The source is the name of a Docker context: `kiri`, `orbstack` or `desktop-linux`. Images are **pulled again from their registry**.
+Images you built and never pushed are skipped, and containers and volumes are not copied.
+
+## Kubernetes
+
+Starts a local cluster with a tool you have, or in a container.
+
+| Command | What it does |
+|---|---|
+| `k8s status [--json]` | Shows the tools and clusters |
+| `k8s start [--provider NAME] [--name NAME] [--port 6443]` | Starts a cluster |
+| `k8s stop`, `k8s delete` | Stops or deletes it |
+| `k8s kubeconfig [--raw]` | Prints the `export KUBECONFIG` line, or the file |
+| `k8s apply ...`, `k8s get ...` | Runs `kubectl` on it |
+
+Providers are `auto`, `kind`, `k3s`, `minikube` and `container`. `auto` takes the first of these that you have. `container`
+runs `rancher/k3s`, and **has not been tested**.
+
+## Virtual machines
+
+Manages [CeeVM](https://github.com/CeeSafe/CeeVM) machines, whichever engine you use. CeeVM has to be installed.
+
+| Command | What it does |
+|---|---|
+| `machine list`, `machine status` | Lists machines; checks CeeVM |
+| `machine show\|logs NAME` | Shows a machine's details or its console |
+| `machine start\|stop\|kill\|pause\|resume\|suspend NAME` | Changes its state |
+| `machine clone NAME NEW` | Copies it |
+| `machine snapshot NAME [LABEL]`, `machine snapshots NAME` | Takes a snapshot; lists them |
+| `machine revert NAME ID`, `machine snapshot-delete NAME ID` | Goes back to a snapshot; deletes one |
+| `machine resize NAME GIB`, `machine compact NAME` | Changes the disk's size; gives back unused space |
+| `machine rm [-f] NAME` | Deletes it |
+
+## OCI configuration
+
+`ceedocker oci-spec [OPTIONS] IMAGE [CMD...]` prints the `config.json` that `linux-native` would give to `crun` or
+`runc`, and runs nothing. It works on macOS too. Options are `--rootless`, `--no-net`, `--name`, `--cpus`,
+`--memory`, `-e`, `-v`, `-w`, `-l` and `-t`.

@@ -81,8 +81,8 @@ run code in a sandbox. The specification is embedded in `ceesafec`, so its answe
 # CeeDocker project rules
 
 CeeDocker is a container manager: a CLI, a Docker Engine API socket daemon, a Compose runner, domain proxies and a CeeUI
-desktop app over three runtime backends. README.md has the architecture, the source layout and the known limitations:
-read it first, and keep it current with what you change.
+desktop app over three runtime backends. docs/development.md has the architecture and the source layout, and docs/limitations.md the known
+limitations: read them first. Keep README.md and docs/ current with what you change.
 
 - **Compiler.** The version is pinned: `ceesafec` in `ceesafe.toml` and `CEESAFEC_VERSION` (with its SHA-256 sums) in
   `.github/workflows/ci.yml`. Change them together.

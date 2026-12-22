@@ -1,0 +1,131 @@
+# Install
+
+CeeDocker is built from source. It is one program, `ceedocker`, for macOS and Linux.
+
+## What you need
+
+### To build
+
+- [CeeSafe](https://github.com/CeeSafe/CeeSafe)'s compiler, `ceesafec`, in exactly version **0.95.118**. `ceesafe.toml` pins it.
+- These repositories, checked out next to each other. `ceesafe.toml` finds them by path:
+
+```text
+<folder>/
+├── CeeSafeLibs/          github.com/CeeSafe/CeeSafeLibs
+└── CeeSafeApps/
+    ├── CeeDocker/        this repository
+    ├── CeeUI/            github.com/CeeSafe/CeeUI
+    ├── ceetls/           github.com/CeeSafe/ceetls
+    └── sqlite/           github.com/CeeSafe/sqlite
+```
+
+### To run on macOS
+
+- A Mac with Apple silicon.
+- Apple's [`container`](https://github.com/apple/container) at `/usr/local/bin/container`. Use 1.8.0 or later: 0.5.0 works too, with [known problems](limitations.md#apple-container-050).
+
+### To run on Linux
+
+Works on `x86_64` and `arm64`, and in WSL2 on Windows 11.
+
+| Package | Needed for |
+|---|---|
+| `crun`, or `runc` | Running containers. Required; `crun` is used if you have both. |
+| `skopeo` and `umoci` | Pulling images from a registry |
+| `containernetworking-plugins` and `iptables` | Networks and published ports, as root |
+| `passt` (for `pasta`), or `slirp4netns` | Networks and published ports, without root |
+| `uidmap` | Users other than root in containers, without root |
+| `util-linux` (for `script`) | Terminals: `-t` |
+
+### Optional, on both
+
+| Tool | Needed for |
+|---|---|
+| `docker` | Using CeeDocker through the Docker client |
+| `openssl` | HTTPS for [local domains](domains.md) |
+| `cloudflared`, `ssh` or `bore` | [`ceedocker share`](cli.md#share-a-port) |
+| `kind`, `k3s` or `minikube`, and `kubectl` | [`ceedocker k8s`](cli.md#kubernetes) |
+
+## Build
+
+```sh
+cd CeeSafeApps/CeeDocker
+ceesafec fetch
+ceesafec build        # makes out/ceedocker
+```
+
+If the build stops with an error in `ceeui_desktop`, check that `../CeeUI` is on its `main` branch.
+
+## Install on macOS
+
+Put the program on your `PATH`. With a link, it stays current when you build again:
+
+```sh
+mkdir -p ~/.local/bin
+ln -sf "$(pwd)/out/ceedocker" ~/.local/bin/ceedocker
+```
+
+To make the desktop app as well:
+
+```sh
+./tools/make-app.sh          # builds, then makes out/CeeDocker.app
+```
+
+To use the faster [`shared-vm` engine](engines.md#shared-vm), build its Linux program too. Do this before
+`make-app.sh` if you want it inside the app:
+
+```sh
+brew install zig
+./tools/build-linux.sh       # makes out/ceedocker-linux-arm64
+```
+
+## Install on Linux
+
+```sh
+./packaging/linux/install.sh              # copies the program to ~/.local/bin
+./packaging/linux/install.sh --systemd    # also runs the daemon as a user service
+```
+
+## Start it
+
+```sh
+ceedocker doctor          # what is installed, and what is missing
+ceedocker engine start    # starts the engine and the Docker API
+```
+
+`doctor` marks each item:
+
+| Mark | Meaning |
+|---|---|
+| `[OK]` | Working |
+| `[!]` | Optional, or not started |
+| `[X]` | Missing, and required |
+
+## Use it from the Docker client
+
+```sh
+ceedocker setup                      # makes a Docker context named "ceedocker"
+docker --context ceedocker ps
+```
+
+`ceedocker setup --use` also makes it the context that `docker` uses by default. Other tools can use the socket
+directly:
+
+```sh
+export DOCKER_HOST="unix://$HOME/.ceedocker/run/docker.sock"
+```
+
+## Remove it
+
+```sh
+ceedocker engine stop
+docker context rm ceedocker      # if you ran setup
+rm ~/.local/bin/ceedocker
+```
+
+With `apple-container`, `engine stop` stops Apple's `container` as a whole, and with it any containers you started without
+CeeDocker.
+
+What is left is your data: `~/.ceedocker`, which on Linux holds all images, containers and volumes, and on macOS what
+Apple's `container` stores itself. On Linux, the files of some containers belong to other users, so remove the
+containers and images with `ceedocker` first.
