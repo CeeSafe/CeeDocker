@@ -1124,9 +1124,12 @@ fn imageOf(cf: borrow ComposeFile, svc: borrow ComposeService) -> String {
     return name;
 }
 
-/// Builds the images of the services in `profile`, or of all if it is null.
+/// Builds the images of the services in `profile`, or of all if it is null. In the order of `depends_on`, as an image may
+/// be made from that of another service.
 fn composeBuild(backend: borrow ActiveBackend, cf: borrow ComposeFile, profile: StringView?) -> i32 {
-    for (svc in cf.services.view()) {
+    let order = composeStartOrder(cf);
+    for (i in order.view()) {
+        let svc = borrow cf.services[i];
         if (svc.buildContext.length == 0 || profile is Some(active) && !serviceMatchesProfile(svc, active)) {
             continue;
         }
