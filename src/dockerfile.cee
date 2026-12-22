@@ -1,0 +1,382 @@
+// The options of an image build, and the variables of a Dockerfile:
+// https://docs.docker.com/reference/dockerfile/#environment-replacement
+
+/// The `PATH` of a container whose image does not set one.
+public const DEFAULT_CONTAINER_PATH: StringView = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+public struct BuildOptions {
+    public tag: String;
+    /// The Dockerfile, or "" for the one in `context`.
+    public dockerfile: String;
+    public context: String;
+    /// The stage to stop after, by name or number, or "" for the last.
+    public target: String;
+    public args: Vector<LabelEntry>;
+
+    public fn create() -> BuildOptions => BuildOptions {
+        tag: String.create(),
+        dockerfile: String.create(),
+        context: String.from(".")!,
+        target: String.create(),
+        args: Vector<LabelEntry>.create(),
+    };
+
+    /// Reads the words after `ceedocker build`. It skips options it does not know.
+    public fn of(words: borrow Vector<StringView>) -> BuildOptions {
+        var options = BuildOptions.create();
+        var i: usize = 0;
+        while (i < words.length) {
+            let word = words[i];
+            i += 1;
+            if (!word.startsWith("-")) {
+                options.context = String.from(word)!;
+                continue;
+            }
+            let eq = if (word.startsWith("--")) word.indexOf("=") ?? word.length else word.length;
+            let name = word[..eq];
+            if (name != "-t" && name != "--tag" && name != "-f" && name != "--file" && name != "--target" &&
+                name != "--build-arg") {
+                continue;
+            }
+            var value: StringView = "";
+            if (eq < word.length) {
+                value = word[eq + 1..];
+            } else if (i < words.length) {
+                value = words[i];
+                i += 1;
+            }
+            if (name == "-t" || name == "--tag") {
+                options.tag = String.from(value)!;
+            } else if (name == "-f" || name == "--file") {
+                options.dockerfile = String.from(value)!;
+            } else if (name == "--target") {
+                options.target = String.from(value)!;
+            } else {
+                options.addArg(value);
+            }
+        }
+        return options;
+    }
+
+    /// Takes `NAME=VALUE`, or `NAME` for the caller's variable. If the caller has none, the build argument is not given.
+    fn addArg(borrow mut this, text: StringView) {
+        let eq = text.indexOf("=") ?? {
+            if (callerVariable(text) is Some(value)) {
+                this.args.push(LabelEntry { key: String.from(text)!, value: value })!;
+            }
+            return;
+        };
+        this.args.push(LabelEntry { key: String.from(text[..eq])!, value: String.from(text[eq + 1..])! })!;
+    }
+}
+
+/// Whether the words after `ceedocker build` have `--build-arg NAME`, which takes the caller's value.
+public fn namesBuildArg(words: borrow Vector<StringView>, name: StringView) -> bool {
+    for (i in 0..words.length) {
+        if (words[i] == "--build-arg" && i + 1 < words.length && words[i + 1] == name) {
+            return true;
+        }
+        if (words[i].startsWith("--build-arg=") && words[i][12..] == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The variables at one place in a Dockerfile.
+public struct BuildVariables {
+    given: Vector<LabelEntry>;
+    /// The names of those of `given` that an `ARG` has asked for.
+    used: Vector<String>;
+    /// Those before the first `FROM`: only `FROM` sees them, and each `ARG` that repeats a name.
+    shared: Vector<LabelEntry>;
+    /// The `ARG`s of the stage.
+    stage: Vector<LabelEntry>;
+    isInStage: bool;
+    /// The first thing that was wrong, or "".
+    public problem: String;
+
+    public fn create(given: borrow Vector<LabelEntry>) -> BuildVariables => BuildVariables {
+        given: copyEntries(given),
+        used: Vector<String>.create(),
+        shared: Vector<LabelEntry>.create(),
+        stage: Vector<LabelEntry>.create(),
+        isInStage: false,
+        problem: String.create(),
+    };
+
+    /// Begins a stage. One made from an earlier stage starts with the `ARG`s of that one, else `inherited` is empty.
+    public fn beginStage(borrow mut this, inherited: borrow Vector<LabelEntry>) {
+        this.isInStage = true;
+        this.stage = copyEntries(inherited);
+    }
+
+    public fn stageArgs(borrow this) -> Vector<LabelEntry> => copyEntries(this.stage);
+
+    /// Carries out `ARG text`. `env` is the environment so far, as `KEY=value`.
+    public fn declare(borrow mut this, text: StringView, env: borrow Vector<String>) {
+        let words = splitWords(text);
+        for (word in words.view()) {
+            let eq = word.view().indexOf("=") ?? word.length;
+            let name = word.view()[..eq];
+            var value: String? = null;
+            if (findEntry(this.given, name) is Some(own)) {
+                value = Some(own);
+                this.used.push(String.from(name)!)!;
+            } else if (eq < word.length) {
+                let filled = this.fill(word.view()[eq + 1..], env);
+                value = Some(String.from(stripOuterQuotes(filled.view()))!);
+            } else if (this.isInStage) {
+                value = findEntry(this.shared, name);
+            }
+            let known = value ?? { continue; };
+            let entry = LabelEntry { key: String.from(name)!, value: known };
+            if (this.isInStage) {
+                this.stage.push(entry)!;
+            } else {
+                this.shared.push(entry)!;
+            }
+        }
+    }
+
+    /// The environment of a `RUN`: `env`, and the build arguments with other names.
+    public fn runEnvironment(borrow this, env: borrow Vector<String>) -> Vector<String> {
+        var out = Vector<String>.create();
+        for (entry in this.given.view()) {
+            if (isProxyVariable(entry.key.view())) {
+                setEnv(mut out, pairText(entry).view());
+            }
+        }
+        for (entry in this.stage.view()) {
+            setEnv(mut out, pairText(entry).view());
+        }
+        for (entry in env.view()) {
+            setEnv(mut out, entry.view());
+        }
+        return out;
+    }
+
+    /// The given build arguments that no `ARG` asked for, with commas between them.
+    public fn unusedArgs(borrow this) -> String {
+        var out = String.create();
+        for (entry in this.given.view()) {
+            var isUsed = isProxyVariable(entry.key.view());
+            for (name in this.used.view()) {
+                isUsed = isUsed || name.view() == entry.key.view();
+            }
+            if (!isUsed) {
+                out.append(if (out.length > 0) ", " else "")!;
+                out.append(entry.key.view())!;
+            }
+        }
+        return out;
+    }
+
+    /// `text` with its variables filled in, but not in single quotes. `\$` is a dollar sign, and quotes stay.
+    public fn fill(borrow mut this, text: StringView, env: borrow Vector<String>) -> String {
+        var out = String.create();
+        var from: usize = 0;
+        var i: usize = 0;
+        var quote: u8 = 0;
+        while (i < text.length) {
+            let b = text[i];
+            if (b == '\\' && quote != '\'' && i + 1 < text.length) {
+                if (text[i + 1] == '$') {
+                    out.append(text[from..i])!;
+                    from = i + 1;
+                }
+                i += 2;
+                continue;
+            }
+            if (b == '"' || b == '\'') {
+                if (quote == 0) {
+                    quote = b;
+                } else if (quote == b) {
+                    quote = 0;
+                }
+            }
+            if (b != '$' || quote == '\'') {
+                i += 1;
+                continue;
+            }
+            if (text[i + 1..].startsWith("{")) {
+                let end = closingBrace(text, i + 2);
+                if (end == text.length) {
+                    this.fail(text, "has a '${' without its '}'");
+                    return out;
+                }
+                out.append(text[from..i])!;
+                out.append(this.expression(text[i + 2..end], env).view())!;
+                i = end + 1;
+                from = i;
+                continue;
+            }
+            let length = nameLength(text[i + 1..]);
+            if (length > 0) {
+                out.append(text[from..i])!;
+                out.append((this.lookUp(text[i + 1..i + 1 + length], env) ?? String.create()).view())!;
+                from = i + 1 + length;
+            }
+            i += 1 + length;
+        }
+        out.append(text[from..])!;
+        return out;
+    }
+
+    /// The value of what stands between `${` and `}`.
+    fn expression(borrow mut this, text: StringView, env: borrow Vector<String>) -> String {
+        let length = nameLength(text);
+        let rest = text[length..];
+        let value = if (length > 0) this.lookUp(text[..length], env) else null;
+        if (length > 0 && rest.length == 0) {
+            return value ?? String.create();
+        }
+        // With a colon, a variable that is set but empty counts as not set.
+        let emptyCounts = !rest.startsWith(":");
+        let operation = if (emptyCounts) rest else rest[1..];
+        let isSet = match (borrow value) {
+            Some(v) => emptyCounts || v.length > 0,
+            null => false,
+        };
+        if (length > 0 && operation.startsWith("-")) {
+            return if (isSet) value ?? String.create() else this.fill(operation[1..], env);
+        }
+        if (length > 0 && operation.startsWith("+")) {
+            return if (isSet) this.fill(operation[1..], env) else String.create();
+        }
+        if (length > 0 && operation.startsWith("?")) {
+            if (!isSet) {
+                this.fail(text[..length], if (operation.length > 1) operation[1..] else "is not set");
+            }
+            return value ?? String.create();
+        }
+        this.fail(text, "is not supported in '${…}'");
+        return String.create();
+    }
+
+    fn lookUp(borrow this, name: StringView, env: borrow Vector<String>) -> String? {
+        if (!this.isInStage) {
+            return findEntry(this.shared, name);
+        }
+        for (entry in env.view()) {
+            let eq = entry.view().indexOf("=") ?? { continue; };
+            if (entry.view()[..eq] == name) {
+                return Some(String.from(entry.view()[eq + 1..])!);
+            }
+        }
+        if (findEntry(this.stage, name) is Some(value)) {
+            return Some(value);
+        }
+        return if (name == "PATH") Some(String.from(DEFAULT_CONTAINER_PATH)!) else null;
+    }
+
+    fn fail(borrow mut this, what: StringView, reason: StringView) {
+        if (this.problem.length == 0) {
+            this.problem.add().text(what).text(": ").text(reason).done()!;
+        }
+    }
+}
+
+/// The value of the last entry with this key.
+fn findEntry(entries: borrow Vector<LabelEntry>, key: StringView) -> String? {
+    var found: String? = null;
+    for (entry in entries.view()) {
+        if (entry.key.view() == key) {
+            found = Some(String.from(entry.value.view())!);
+        }
+    }
+    return found;
+}
+
+fn copyEntries(entries: borrow Vector<LabelEntry>) -> Vector<LabelEntry> {
+    var out = Vector<LabelEntry>.create();
+    for (entry in entries.view()) {
+        out.push(LabelEntry { key: String.from(entry.key.view())!, value: String.from(entry.value.view())! })!;
+    }
+    return out;
+}
+
+fn pairText(entry: borrow LabelEntry) -> String {
+    var out = String.from(entry.key.view())!;
+    out.add().text("=").text(entry.value.view()).done()!;
+    return out;
+}
+
+/// Build arguments that a `RUN` gets without an `ARG`.
+fn isProxyVariable(name: StringView) -> bool {
+    for (known in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "FTP_PROXY",
+        "ftp_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]) {
+        if (name == known) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The words of `text`. Spaces in quotes do not end a word, and the quotes stay.
+fn splitWords(text: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
+    var from: usize = 0;
+    var quote: u8 = 0;
+    for (i in 0..text.length) {
+        let b = text[i];
+        if (quote != 0) {
+            if (b == quote) {
+                quote = 0;
+            }
+        } else if (b == '"' || b == '\'') {
+            quote = b;
+        } else if (b == ' ' || b == '\t') {
+            if (i > from) {
+                out.push(String.from(text[from..i])!)!;
+            }
+            from = i + 1;
+        }
+    }
+    if (text.length > from) {
+        out.push(String.from(text[from..])!)!;
+    }
+    return out;
+}
+
+/// The number of the last stage called `name`, whose case does not matter; else `name` as a number. `names` has "" for
+/// stages without one.
+public fn findStage(names: borrow Vector<String>, name: StringView) -> usize? {
+    var found: usize? = null;
+    for (i in 0..names.length) {
+        if (name.length > 0 && isSameWord(names[i].view(), name)) {
+            found = Some(i);
+        }
+    }
+    if (found.isSome()) {
+        return found;
+    }
+    let number = name.parseInt<u32>() ?? { return null; };
+    let index = number as usize;
+    return if (index < names.length) Some(index) else null;
+}
+
+/// Whether `a` and `b` are the same but for the case of ASCII letters.
+fn isSameWord(a: StringView, b: StringView) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    for (i in 0..a.length) {
+        if (lowerLetter(a[i]) != lowerLetter(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn lowerLetter(b: u8) -> u8 => if (b >= 'A' && b <= 'Z') b + 32 else b;

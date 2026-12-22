@@ -41,7 +41,7 @@ So `--privileged`, `--cap-add`, `--add-host`, `--dns`, `--tmpfs` and `--health-c
 
 ## Notes
 
-- **`docker build`:** CeeDocker does not serve BuildKit. If `docker build` uses it, set `DOCKER_BUILDKIT=0`. Build arguments are ignored.
+- **`docker build`:** CeeDocker does not serve BuildKit. If `docker build` uses it, set `DOCKER_BUILDKIT=0`.
 - **`docker compose`:** not tested. Use [`ceedocker compose`](compose.md).
 - **`docker stats`:** real figures on `linux-native` and `shared-vm`; zeros on `apple-container`.
 - **`docker wait`:** gives the exit code of a container that a client was attached to, else 0.

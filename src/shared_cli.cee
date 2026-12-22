@@ -81,9 +81,13 @@ fn runInSharedVm(backend: borrow SharedVmBackend, command: StringView) -> i32 {
     args.push("-w")!;
     args.push(if (isShared) cwd else "/")!;
     var renamed = Vector<String>.create();
-    if (command == "compose" && Environment.variables() is Ok(variables)) {
-        // Compose files read the caller's variables. Given by name alone, their values stay out of the process list.
+    if ((command == "compose" || command == "build") && Environment.variables() is Ok(variables)) {
+        // Compose files and `--build-arg NAME` read the caller's variables. Given by name alone, their values stay out of
+        // the process list.
         for (v in variables) {
+            if (command == "build" && !namesBuildArg(words, v.name)) {
+                continue;
+            }
             if (isForCompose(v.name)) {
                 args.push("-e")!;
                 args.push(v.name)!;

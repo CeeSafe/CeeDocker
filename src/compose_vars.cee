@@ -127,13 +127,8 @@ public struct ComposeVariables {
     }
 
     public fn lookUp(borrow this, name: StringView) -> String? {
-        var callers = String.from(CALLER_VARIABLE_PREFIX)!;
-        callers.append(name)!;
-        if (Environment.variable(callers.view()) is Some(value)) {
-            return Some(String.from(value)!);
-        }
-        if (Environment.variable(name) is Some(value)) {
-            return Some(String.from(value)!);
+        if (callerVariable(name) is Some(value)) {
+            return Some(value);
         }
         var found: String? = null;
         for (entry in this.dotEnv.view()) {
@@ -149,6 +144,14 @@ public struct ComposeVariables {
             this.problem.add().text(what).text(": ").text(reason).done()!;
         }
     }
+}
+
+/// The value of an environment variable of the caller, who may be outside the shared VM.
+public fn callerVariable(name: StringView) -> String? {
+    var callers = String.from(CALLER_VARIABLE_PREFIX)!;
+    callers.append(name)!;
+    let value = Environment.variable(callers.view()) ?? Environment.variable(name) ?? { return null; };
+    return Some(String.from(value)!);
 }
 
 /// How many bytes at the start of `text` are a variable's name.

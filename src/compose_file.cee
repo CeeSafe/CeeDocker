@@ -34,6 +34,9 @@ struct ComposeService {
     image: String;
     buildContext: String;
     buildDockerfile: String;
+    buildTarget: String;
+    /// As `KEY=value`.
+    buildArgs: Vector<String>;
     containerName: String;
     platform: String;
     memoryBytes: u64;
@@ -57,7 +60,7 @@ struct ComposeService {
     networks: Vector<String>;
     secrets: Vector<ComposeMountRef>;
     configs: Vector<ComposeMountRef>;
-    /// Its settings that have no effect, such as `build.args`.
+    /// Its settings that have no effect, such as `build.secrets`.
     ignored: Vector<String>;
 }
 
@@ -78,6 +81,8 @@ fn emptyService(name: StringView) -> ComposeService => ComposeService {
     image: String.create(),
     buildContext: String.create(),
     buildDockerfile: String.create(),
+    buildTarget: String.create(),
+    buildArgs: Vector<String>.create(),
     containerName: String.create(),
     platform: String.create(),
     memoryBytes: 0,
@@ -211,7 +216,7 @@ fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut Compose
         } else if (key == "profiles") {
             svc.profiles = readTexts(key, value, mut ignored, mut vars);
         } else if (key == "environment") {
-            svc.env = readEnvironment(value, mut ignored, mut vars);
+            svc.env = readEnvironment(key, value, mut ignored, mut vars);
         } else if (key == "labels") {
             svc.labels = readPairs(key, value, mut ignored, mut vars);
         } else if (key == "extra_hosts") {
@@ -252,9 +257,16 @@ fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut Compose
                     svc.buildContext = readText("build.context", value.items[k], mut ignored, mut vars);
                 } else if (part == "dockerfile") {
                     svc.buildDockerfile = readText("build.dockerfile", value.items[k], mut ignored, mut vars);
+                } else if (part == "target") {
+                    svc.buildTarget = readText("build.target", value.items[k], mut ignored, mut vars);
+                } else if (part == "args") {
+                    svc.buildArgs = readEnvironment("build.args", value.items[k], mut ignored, mut vars);
                 } else {
                     ignore(mut ignored, key, part, "");
                 }
+            }
+            if (svc.buildContext.length == 0) {
+                svc.buildContext = String.from(".")!;
             }
         } else if (key == "healthcheck") {
             svc.healthcheck = readHealthcheck(name, value, mut ignored, mut vars);
@@ -429,7 +441,9 @@ fn readCommand(
     };
 
 /// `KEY=VALUE` for each variable. One without a value has the caller's, and is left out if that is not set.
+/// Variables as `KEY=value`, from a map or a list. One without a value gets the caller's, or is left out.
 fn readEnvironment(
+    key: StringView,
     node: borrow YamlNode,
     ignored: borrow mut Vector<String>,
     vars: borrow mut ComposeVariables,
@@ -439,7 +453,7 @@ fn readEnvironment(
     for (i in 0..node.items.length) {
         let item = borrow node.items[i];
         if (item.kind == YamlKind.List || item.kind == YamlKind.Map) {
-            ignore(mut ignored, "environment", if (isMap) node.keys[i].view() else "", "");
+            ignore(mut ignored, key, if (isMap) node.keys[i].view() else "", "");
             continue;
         }
         var entry = if (isMap) String.from(node.keys[i].view())! else vars.fill(item.text.view());

@@ -233,7 +233,9 @@ public fn generateOciConfigJson(spec: borrow CreateSpec, opts: borrow OciOptions
         env.push(String.from(e.view())!)!;
     }
     if (!hasPath) {
-        env.push(String.from("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")!)!;
+        var path = String.from("PATH=")!;
+        path.append(DEFAULT_CONTAINER_PATH)!;
+        env.push(path)!;
     }
     if (!hasTerm && spec.tty) {
         env.push(String.from("TERM=xterm")!)!;

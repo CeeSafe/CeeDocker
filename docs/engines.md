@@ -119,13 +119,17 @@ CeeDocker reads the Dockerfile itself, without BuildKit.
 
 | Works | Does not work |
 |---|---|
-| `FROM`, with `AS` and `scratch` | `--platform`, `--target` |
+| `FROM`, with `AS`, `scratch` and an earlier stage; `--target` | `--platform` |
 | `RUN`, `WORKDIR`, `USER`, `ENV`, `LABEL`, `CMD`, `ENTRYPOINT` | `EXPOSE`, `VOLUME`, `HEALTHCHECK`, `SHELL`: skipped without a message |
-| `ARG`, with its default value | `--build-arg` |
-| `COPY` and `ADD` of one source, and `COPY --from=STAGE` | More than one source, `--chown`, URLs, unpacking archives, `--from=IMAGE` |
+| `ARG` and `--build-arg` | Arguments that BuildKit sets, such as `TARGETARCH` |
+| `COPY` and `ADD` of one source, and `COPY --from=STAGE`, by name or number | More than one source, `--chown`, URLs, unpacking archives, `--from=IMAGE` |
 | `.dockerignore`: names and `*.ext` | Other patterns, and leaving files out of a folder you copy |
 
-There is no layer cache, so each build runs every step.
+`$NAME`, `${NAME}` and `${NAME:-default}` work as in Docker, also with `-`, `+` and `?`. Other forms stop the build. An `ARG`
+counts only in its stage and those made from it. One before the first `FROM` is for `FROM` lines, and a stage that needs it
+repeats `ARG NAME`.
+
+There is no layer cache, so each build runs every step. It also builds stages that the target does not use, if they stand before it.
 
 ### Security
 

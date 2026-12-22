@@ -1786,27 +1786,7 @@ public struct LinuxNativeBackend {
     }
 
     public fn buildImageStreaming(borrow this, buildArgs: borrow Vector<StringView>) -> Result<i32, BackendError> {
-        var tag = String.create();
-        var dockerfile = String.create();
-        var ctx = String.from(".")!;
-        var i: usize = 0;
-        while (i < buildArgs.length) {
-            let a = buildArgs[i];
-            if ((a == "-t" || a == "--tag") && i + 1 < buildArgs.length) {
-                tag = String.from(buildArgs[i + 1])!;
-                i += 2;
-            } else if ((a == "-f" || a == "--file") && i + 1 < buildArgs.length) {
-                dockerfile = String.from(buildArgs[i + 1])!;
-                i += 2;
-            } else if (a.startsWith("-")) {
-                i += 1;
-            } else {
-                ctx = String.from(a)!;
-                i += 1;
-            }
-        }
-        let dfPath = if (dockerfile.length > 0) dockerfile else joinPath(ctx.view(), "Dockerfile");
-        let _ = buildLinuxImageFromDockerfile(this, tag.view(), dfPath.view(), ctx.view(), true)?;
+        let _ = buildLinuxImageFromDockerfile(this, BuildOptions.of(buildArgs), true)?;
         return Ok(0);
     }
 
