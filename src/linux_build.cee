@@ -1,5 +1,5 @@
 // Pure CeeSafe Dockerfile builder for LinuxNativeBackend (zero extra daemons).
-// Supports: FROM, WORKDIR, ENV, LABEL, COPY, ADD, RUN, EXPOSE, ENTRYPOINT, CMD.
+// Supports: FROM, ARG, WORKDIR, USER, ENV, LABEL, COPY, ADD, RUN, ENTRYPOINT, CMD.
 // Reuses LinuxNativeBackend's image store, OverlayFS/cp rootfs, and crun/runc execution.
 
 import json;
@@ -406,43 +406,6 @@ fn parseTwoTokens(rest: StringView) -> (StringView, StringView) {
     return (first, second);
 }
 
-/// Parse a `uid` or `uid:gid` string (non-numeric usernames fall back to 0:0).
-fn expandBuildArgs(input: StringView, args: borrow Vector<LabelEntry>) -> String {
-    var out = String.from(input)!;
-    for (entry in args.view()) {
-        var k1 = String.from("${")!;
-        k1.append(entry.key.view())!;
-        k1.append("}")!;
-        var k2 = String.from("$")!;
-        k2.append(entry.key.view())!;
-        out = replaceAllStr(out.view(), k1.view(), entry.value.view());
-        out = replaceAllStr(out.view(), k2.view(), entry.value.view());
-    }
-    return out;
-}
-
-fn replaceAllStr(src: StringView, needle: StringView, repl: StringView) -> String {
-    if (needle.length == 0) {
-        return String.from(src)!;
-    }
-    var out = String.create();
-    var rest = src;
-    loop {
-        match (rest.indexOf(needle)) {
-            Some(idx) => {
-                out.append(rest[..idx])!;
-                out.append(repl)!;
-                rest = rest[idx + needle.length..];
-            }
-            null => {
-                out.append(rest)!;
-                break;
-            }
-        }
-    }
-    return out;
-}
-
 fn loadDockerIgnore(contextDir: StringView) -> Vector<String> {
     var patterns = Vector<String>.create();
     let p = joinPath(contextDir, ".dockerignore");
@@ -494,16 +457,38 @@ fn parseFromStage(rest: StringView) -> (StringView, StringView) {
     return (baseImg, "");
 }
 
-/// Build an image from a Dockerfile inside `contextDir` using `crun`/`runc`.
+/// A stage of a build that is done.
+struct BuiltStage {
+    rootfs: String;
+    /// The file with its image settings.
+    config: String;
+    args: Vector<LabelEntry>;
+}
+
+/// The names of the Dockerfile's stages, with "" for one without a name.
+fn stageNamesOf(lines: borrow Vector<String>) -> Vector<String> {
+    var names = Vector<String>.create();
+    for (line in lines.view()) {
+        let (kw, rest) = splitInstruction(line.view());
+        if (kw == "FROM") {
+            let (_, name) = parseFromStage(rest);
+            names.push(String.from(name)!)!;
+        }
+    }
+    return names;
+}
+
+/// Build an image from a Dockerfile using `crun`/`runc`.
 /// Supports multi-stage builds (`FROM ... AS stage` + `COPY --from=stage`), `ARG`, `USER`, and `.dockerignore`.
 public fn buildLinuxImageFromDockerfile(
     backend: borrow LinuxNativeBackend,
-    tag: StringView,
-    dockerfilePath: StringView,
-    contextDir: StringView,
+    options: borrow BuildOptions,
     streamOutput: bool,
 ) -> Result<String, BackendError> {
-    let dfText = match (readFileText(dockerfilePath)) {
+    let contextDir = options.context.view();
+    let dockerfilePath = if (options.dockerfile.length > 0) String.from(options.dockerfile.view())!
+        else joinPath(contextDir, "Dockerfile");
+    let dfText = match (readFileText(dockerfilePath.view())) {
         Ok(s) => s,
         Err(e) => { return Err(BackendError.of(BackendErrorKind.NotFound, e.message())); }
     };
@@ -512,7 +497,17 @@ public fn buildLinuxImageFromDockerfile(
         return Err(BackendError.of(BackendErrorKind.InvalidInput, "Dockerfile is empty"));
     }
 
-    var finalTag = String.from(tag)!;
+    let stageNames = stageNamesOf(lines);
+    var lastStage = stageNames.length;
+    if (options.target.length > 0) {
+        lastStage = findStage(stageNames, options.target.view()) ?? {
+            var msg = String.create();
+            msg.add().text("the Dockerfile has no stage ").text(options.target.view()).done()!;
+            return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+        };
+    }
+
+    var finalTag = String.from(options.tag.view())!;
     if (finalTag.length == 0) {
         finalTag.add().text("ceedocker-local:").number(Clock.monotonicNanos()).done()!;
     }
@@ -528,10 +523,8 @@ public fn buildLinuxImageFromDockerfile(
     ensureDir(buildRootfs.view());
 
     let ignorePatterns = loadDockerIgnore(contextDir);
-    var buildArgs = Vector<LabelEntry>.create();
-    var stageNames = Vector<String>.create();
-    var stageRoots = Vector<String>.create();
-    var currentStage = String.create();
+    var variables = BuildVariables.create(options.args);
+    var stages = Vector<BuiltStage>.create();
 
     var logOut = String.create();
     var cfg = LinuxImageConfig {
@@ -549,8 +542,17 @@ public fn buildLinuxImageFromDockerfile(
     for (line in lines.view()) {
         step += 1;
         let (kw, rawRest) = splitInstruction(line.view());
-        let expandedRest = expandBuildArgs(rawRest, buildArgs);
-        let rest = expandedRest.view();
+        if (kw == "FROM" && hasBase && stages.length == lastStage) {
+            break;
+        }
+        // In the others, such as RUN and CMD, variables are for the shell of the container.
+        let hasVariables = kw == "FROM" || kw == "WORKDIR" || kw == "USER" || kw == "ENV" || kw == "LABEL" ||
+            kw == "COPY" || kw == "ADD";
+        if (kw == "FROM") {
+            variables.isInStage = false;
+        }
+        let filled = if (hasVariables) variables.fill(rawRest, cfg.env) else String.from(rawRest)!;
+        let rest = filled.view();
         var hdr = String.create();
         hdr.add().text("Step ").number(step).text(" : ").text(line.view()).text("\n").done()!;
         logOut.append(hdr.view())!;
@@ -559,34 +561,32 @@ public fn buildLinuxImageFromDockerfile(
         }
 
         if (kw == "ARG") {
-            match (parseKeyValue(rawRest)) {
-                Some(kv) => { buildArgs.push(kv)!; }
-                null => {}
-            }
+            variables.declare(rawRest, cfg.env);
+        }
+        if (variables.problem.length > 0) {
+            let _ = cleanupDir(workRoot.view());
+            return Err(BackendError.of(BackendErrorKind.InvalidInput, variables.problem.view()));
+        }
+        if (kw == "ARG") {
             continue;
         }
 
         if (kw == "FROM") {
-            // Save previous named stage rootfs for multi-stage COPY --from=<stage>.
-            if (hasBase && currentStage.length > 0) {
-                var stDirName = String.from("stage-")!;
-                stDirName.append(safeImageDirName(currentStage.view()).view())!;
-                let stRoot = joinPath(workRoot.view(), stDirName.view());
-                ensureDir(stRoot.view());
-                match (copyDirContents(buildRootfs.view(), stRoot.view())) {
-                    Ok(_) => {
-                        stageNames.push(String.from(currentStage.view())!)!;
-                        stageRoots.push(stRoot)!;
-                    }
-                    Err(e) => {
-                        let _ = cleanupDir(workRoot.view());
-                        return Err(e);
-                    }
+            // Keep the stage before, for `COPY --from` and `FROM` of it.
+            if (hasBase) {
+                var stagePath = String.from(workRoot.view())!;
+                stagePath.add().text("/stage-").number(stages.length as u64).done()!;
+                var configPath = String.from(stagePath.view())!;
+                configPath.append(".json")!;
+                writeLinuxImageConfig(configPath.view(), cfg);
+                if (moveDir(buildRootfs.view(), stagePath.view()) is Err(e)) {
+                    let _ = cleanupDir(workRoot.view());
+                    return Err(e);
                 }
+                stages.push(BuiltStage { rootfs: stagePath, config: configPath, args: variables.stageArgs() })!;
             }
             // Start a fresh build rootfs for this stage.
             if (hasBase) {
-                let _ = cleanupDir(buildRootfs.view());
                 ensureDir(buildRootfs.view());
                 cfg = LinuxImageConfig {
                     entrypoint: Vector<String>.create(),
@@ -597,13 +597,29 @@ public fn buildLinuxImageFromDockerfile(
                     labels: Vector<LabelEntry>.create(),
                 };
             }
-            let (baseImg, stageAlias) = parseFromStage(rest);
-            currentStage = String.from(stageAlias)!;
+            let (baseImg, _) = parseFromStage(rest);
             if (baseImg.length == 0) {
                 let _ = cleanupDir(workRoot.view());
                 return Err(BackendError.of(BackendErrorKind.InvalidInput, "FROM missing image reference"));
             }
-            if (baseImg != "scratch") {
+            // A number is only for `COPY --from`: here it would be an image.
+            var baseStage: usize? = null;
+            for (i in 0..stages.length) {
+                if (isSameWord(stageNames[i].view(), baseImg)) {
+                    baseStage = Some(i);
+                }
+            }
+            variables.beginStage(Vector<LabelEntry>.create());
+            if (baseStage is Some(index)) {
+                if (copyDirContents(stages[index].rootfs.view(), buildRootfs.view()) is Err(e)) {
+                    let _ = cleanupDir(workRoot.view());
+                    return Err(e);
+                }
+                if (readLinuxImageConfig(stages[index].config.view()) is Some(baseCfg)) {
+                    cfg = baseCfg;
+                }
+                variables.beginStage(stages[index].args);
+            } else if (baseImg != "scratch") {
                 var imgRootfsOpt = backend.lookupImageRootfs(baseImg);
                 if (imgRootfsOpt.isNull()) {
                     var msg = String.create();
@@ -684,18 +700,12 @@ public fn buildLinuxImageFromDockerfile(
             var srcBase = String.from(contextDir)!;
             var srcSub = srcRel;
             if (fromStage.length > 0) {
-                var foundStage = false;
-                for (si in 0..stageNames.length) {
-                    if (stageNames[si].view() == fromStage.view()) {
-                        srcBase = String.from(stageRoots[si].view())!;
-                        foundStage = true;
-                        break;
-                    }
-                }
-                if (!foundStage) {
+                let index = findStage(stageNames, fromStage.view()) ?? stages.length;
+                if (index >= stages.length) {
                     let _ = cleanupDir(workRoot.view());
                     return Err(BackendError.of(BackendErrorKind.NotFound, "COPY --from stage not found"));
                 }
+                srcBase = String.from(stages[index].rootfs.view())!;
                 if (srcSub.startsWith("/")) {
                     srcSub = srcSub[1..];
                 }
@@ -742,9 +752,7 @@ public fn buildLinuxImageFromDockerfile(
             ensureContainerResolvConf(buildRootfs.view());
             var runSpec = CreateSpec.empty(finalTag.view());
             runSpec.workdir = String.from(cfg.workdir.view())!;
-            for (e in cfg.env.view()) {
-                runSpec.env.push(String.from(e.view())!)!;
-            }
+            runSpec.env = variables.runEnvironment(cfg.env);
             runSpec.args.push(String.from("/bin/sh")!)!;
             runSpec.args.push(String.from("-c")!)!;
             runSpec.args.push(String.from(rest)!)!;
@@ -818,7 +826,18 @@ public fn buildLinuxImageFromDockerfile(
                 cfg.cmd = Vector<String>.create();
             }
         }
-        // EXPOSE / ARG / USER / VOLUME are accepted as no-ops in this minimal builder.
+        // EXPOSE / VOLUME are accepted as no-ops in this minimal builder.
+    }
+
+    let unusedArgs = variables.unusedArgs();
+    if (unusedArgs.length > 0) {
+        var warning = String.create();
+        warning.add().text("[Warning] The Dockerfile has no ARG for these build arguments: ").text(unusedArgs.view())
+            .text("\n").done()!;
+        logOut.append(warning.view())!;
+        if (streamOutput) {
+            Console.write(warning.view());
+        }
     }
 
     // Install resulting rootfs into ~/.ceedocker/linux/images/<safeTag>/<version>/rootfs
@@ -849,6 +868,18 @@ public fn buildLinuxImageFromDockerfile(
         Console.write(doneLine.view());
     }
     return Ok(logOut);
+}
+
+fn moveDir(from: StringView, to: StringView) -> Result<void, BackendError> {
+    var args = Vector<StringView>.create();
+    args.push(from)!;
+    args.push(to)!;
+    return match (captureMapped("mv", args)) {
+        Ok(o) => if (o.status == 0) Ok() else Err(
+            BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
+        ),
+        Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+    };
 }
 
 fn copyDirContents(srcDir: StringView, dstDir: StringView) -> Result<void, BackendError> {

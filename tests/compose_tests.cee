@@ -367,7 +367,7 @@ fn nestedKeysAreNotTheServices() -> Result<void, TestFailure> {
     Check.equalText("./b:/b|", joinedList(web.volumes).view())?;
     Check.equalText("sh|-c|echo image: b||", joinedList(web.command).view())?;
     return Check.equalText(
-        "build.args|deploy.resources.reservations|volumes (long form)|",
+        "deploy.resources.reservations|volumes (long form)|",
         joinedList(web.ignored).view(),
     );
 }
@@ -516,4 +516,30 @@ fn builtImagesHaveTheServicesName() -> Result<void, TestFailure> {
         names.push(imageOf(cf, svc))!;
     }
     return Check.equalText("p-a:latest|x|y||", joinedList(names).view());
+}
+
+@test
+fn buildSettingsAreRead() -> Result<void, TestFailure> {
+    let cf = read(
+        """
+        services:
+          web:
+            build:
+              target: dev
+              args: { VERSION: 1.20, EMPTY: "", CEEDOCKER_TEST_NOT_SET: }
+              secrets: [s]
+          api:
+            build:
+              context: ./api
+              args:
+                - MODE=a b
+                - CEEDOCKER_TEST_NOT_SET
+        """,
+    );
+    let web = borrow cf.services[0];
+    Check.equalText(".", web.buildContext.view())?;
+    Check.equalText("dev", web.buildTarget.view())?;
+    Check.equalText("VERSION=1.20|EMPTY=|", joinedList(web.buildArgs).view())?;
+    Check.equalText("build.secrets|", joinedList(web.ignored).view())?;
+    return Check.equalText("MODE=a b|", joinedList(cf.services[1].buildArgs).view());
 }

@@ -1,0 +1,105 @@
+// The options of `ceedocker build`, and the variables and stages of a Dockerfile.
+
+fn entries(pairs: Slice<StringView>) -> Vector<LabelEntry> {
+    var out = Vector<LabelEntry>.create();
+    for (pair in pairs) {
+        let eq = pair.indexOf("=") ?? pair.length;
+        out.push(LabelEntry { key: String.from(pair[..eq])!, value: String.from(pair[eq + 1..])! })!;
+    }
+    return out;
+}
+
+fn texts(items: Slice<StringView>) -> Vector<String> {
+    var out = Vector<String>.create();
+    for (item in items) {
+        out.push(String.from(item)!)!;
+    }
+    return out;
+}
+
+@test
+fn buildOptionsAreRead() -> Result<void, TestFailure> {
+    var words = Vector<StringView>.create();
+    for (word in [
+        "--no-cache", "-t", "a:1", "--build-arg", "V=1=2", "--build-arg=W=", "--target", "dev", "--file=x/Dockerfile",
+        "--build-arg", "CEEDOCKER_TEST_NOT_SET", "ctx",
+    ]) {
+        words.push(word)!;
+    }
+    let options = BuildOptions.of(words);
+    Check.equalText("a:1", options.tag.view())?;
+    Check.equalText("x/Dockerfile", options.dockerfile.view())?;
+    Check.equalText("dev", options.target.view())?;
+    Check.equalText("ctx", options.context.view())?;
+    Check.equalU64(2, options.args.length as u64)?;
+    Check.equalText("1=2", options.args[0].value.view())?;
+    Check.equalText("", options.args[1].value.view())?;
+    Check.isTrue(namesBuildArg(words, "CEEDOCKER_TEST_NOT_SET"), "an argument without a value")?;
+    return Check.isTrue(!namesBuildArg(words, "V"), "an argument with a value");
+}
+
+@test
+fn dockerfileVariablesAreFilledIn() -> Result<void, TestFailure> {
+    var variables = BuildVariables.create(entries(["APP=shop"][..]));
+    variables.beginStage(Vector<LabelEntry>.create());
+    let env = texts(["PATH=/bin", "HOME=/root"][..]);
+    variables.declare("APP APP_ENV=prod EMPTY= NOTE=\"a $APP\"", env);
+    let filled = variables.fill("$APP_ENV ${APP}x $HOME [$NONE] '$APP' \"it's $APP\" \\$APP $1", env);
+    Check.equalText("prod shopx /root [] '$APP' \"it's shop\" $APP $1", filled.view())?;
+    let words = variables.fill("${NONE:-d} ${NONE:-$APP} ${EMPTY-d} ${EMPTY:-d} ${APP:+y} ${NONE:+y} $NOTE", env);
+    Check.equalText("d shop  d y  a shop", words.view())?;
+    Check.equalText("/bin:/x", variables.fill("$PATH:/x", env).view())?;
+    Check.equalText("", variables.problem.view())?;
+    let _ = variables.fill("${APP%p}", env);
+    return Check.isTrue(variables.problem.length > 0, "an unknown form");
+}
+
+@test
+fn argumentsBelongToTheirStage() -> Result<void, TestFailure> {
+    var variables = BuildVariables.create(entries(["TAG=9", "LOST=x", "HTTP_PROXY=p"][..]));
+    let none = Vector<String>.create();
+    variables.declare("TAG=1", none);
+    variables.declare("BASE=alpine", none);
+    Check.equalText("alpine:9", variables.fill("$BASE:$TAG", none).view())?;
+
+    variables.beginStage(Vector<LabelEntry>.create());
+    Check.equalText("-", variables.fill("$BASE-", none).view())?;
+    variables.declare("BASE", none);
+    variables.declare("MODE=dev", none);
+    Check.equalText("alpine-dev", variables.fill("$BASE-$MODE", none).view())?;
+
+    // `ENV` wins over `ARG`, for `RUN` too.
+    let env = texts(["MODE=env"][..]);
+    Check.equalText("env", variables.fill("$MODE", env).view())?;
+    Check.equalText("HTTP_PROXY=p|BASE=alpine|MODE=env|", joinedList(variables.runEnvironment(env)).view())?;
+
+    let ofFirst = variables.stageArgs();
+    variables.beginStage(ofFirst);
+    Check.equalText("dev", variables.fill("$MODE", none).view())?;
+    variables.beginStage(Vector<LabelEntry>.create());
+    Check.equalText("", variables.fill("$MODE", none).view())?;
+    return Check.equalText("LOST", variables.unusedArgs().view());
+}
+
+@test
+fn stagesAreFoundByNameOrNumber() -> Result<void, TestFailure> {
+    var lines = Vector<String>.create();
+    for (line in ["ARG V=1", "FROM alpine:$V AS base", "RUN x", "from scratch", "FROM base as Dev"]) {
+        lines.push(String.from(line)!)!;
+    }
+    let names = stageNamesOf(lines);
+    Check.equalText("base||Dev|", joinedList(names).view())?;
+    Check.isTrue(findStage(names, "dev") == Some(2), "by name")?;
+    Check.isTrue(findStage(names, "1") == Some(1), "by number")?;
+    Check.isTrue(findStage(names, "3").isNull(), "a number too high")?;
+    return Check.isTrue(findStage(names, "prod").isNull(), "an unknown name");
+}
+
+@test
+fn buildArgumentsOfARequestAreRead() -> Result<void, TestFailure> {
+    let args = buildArgsOfQuery("t=x&buildargs=%7B%22A%22%3A%22b%20c%22%2C%22N%22%3Anull%7D");
+    Check.equalU64(1, args.length as u64)?;
+    Check.equalText("A", args[0].key.view())?;
+    Check.equalText("b c", args[0].value.view())?;
+    return Check.equalU64(0, buildArgsOfQuery("t=x").length as u64);
+}

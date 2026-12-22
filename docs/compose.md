@@ -66,7 +66,7 @@ In a folder named `shop`, this makes the containers `shop-web` and `shop-cache`,
 | Key | Notes |
 |---|---|
 | `image` | |
-| `build` | A folder, or `context` and `dockerfile`. Not `args` or `target`. |
+| `build` | A folder, or `context`, `dockerfile`, `target` and `args`. An argument without a value gets the one from your shell. |
 | `command`, `entrypoint` | Text or a list |
 | `container_name` | |
 | `depends_on` | Sets the order. With `condition: service_healthy`, `up` waits for the [health check](#health-checks). `service_completed_successfully` is not supported. |
@@ -91,7 +91,7 @@ anchors with `&`, `*` and `<<`. If it is not valid, `up` names the line.
 `up` warns about settings that it does not support, in one line for each service that it starts and one for the rest of the file:
 
 ```text
-ceedocker compose: warning: web: not supported, so without effect: build.args, tmpfs
+ceedocker compose: warning: web: not supported, so without effect: build.secrets, tmpfs
 ```
 
 The services start all the same, so check whether yours can do without them. There is no warning for `version`, `expose` and names that begin

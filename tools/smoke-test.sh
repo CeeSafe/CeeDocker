@@ -140,13 +140,21 @@ docker -H "unix://$SOCK" cp "$C_NEW:/tmp/smoke.txt" "$TMP/out.txt" >/dev/null
 grep -q "CP_SMOKE_OK" "$TMP/out.txt" || fail "docker cp roundtrip"
 
 cat > "$TMP/ctx/Dockerfile" <<'DF'
-FROM docker.io/library/ubuntu:latest
-CMD ["/bin/sh", "-c", "echo BUILT_API_OK"]
+ARG RELEASE=none
+FROM docker.io/library/ubuntu:$RELEASE AS base
+ARG WORD
+ENV SAID=$WORD
+FROM base AS wanted
+CMD ["/bin/sh", "-c", "echo BUILT_API_$SAID"]
+FROM wanted
+RUN exit 3
 DF
 tar -cf "$TMP/ctx.tar" -C "$TMP/ctx" Dockerfile
 curl -sf --max-time 90 --unix-socket "$SOCK" -X POST -H "Content-Type: application/x-tar" \
     --data-binary "@$TMP/ctx.tar" \
-    "http://localhost/build?t=$IMG_BUILD&dockerfile=Dockerfile" | grep -q "Successfully built" || fail "POST /build"
+    "http://localhost/build?t=$IMG_BUILD&dockerfile=Dockerfile&target=wanted&buildargs=%7B%22RELEASE%22%3A%22latest%22%2C%22WORD%22%3A%22OK%22%7D" |
+    grep -q "Successfully built" || fail "POST /build"
+docker -H "unix://$SOCK" run --rm "$IMG_BUILD" | grep -q "BUILT_API_OK" || fail "POST /build with target and buildargs"
 docker -H "unix://$SOCK" rmi "$IMG_BUILD" >/dev/null 2>&1 || true
 
 curl -sf --max-time 30 --unix-socket "$SOCK" -X POST \

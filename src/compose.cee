@@ -501,6 +501,14 @@ fn buildComposeService(
     }
     bArgs.push("-f")!;
     bArgs.push(dfPath.view())!;
+    if (svc.buildTarget.length > 0) {
+        bArgs.push("--target")!;
+        bArgs.push(svc.buildTarget.view())!;
+    }
+    for (arg in svc.buildArgs.view()) {
+        bArgs.push("--build-arg")!;
+        bArgs.push(arg.view())!;
+    }
     bArgs.push(ctx.view())!;
     Console.writeLine($"[+] Building {imageTag} from {ctx}");
     let rc = backend.buildImageStreaming(bArgs)?;

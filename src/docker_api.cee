@@ -863,6 +863,18 @@ fn handleArchivePut(
     return HttpResponse.empty(200, "OK");
 }
 
+/// The `buildargs` of a build request, a JSON object. One that is null has no value at the client, so it is not given.
+fn buildArgsOfQuery(query: StringView) -> Vector<LabelEntry> {
+    var out = Vector<LabelEntry>.create();
+    let parsed = Json.parse(queryParam(query, "buildargs").view().bytes()).ok() ?? { return out; };
+    let members = parsed.asObject() ?? { return out; };
+    for (member in members.members()) {
+        let value = member.value.asStr() ?? { continue; };
+        out.push(LabelEntry { key: String.from(member.key.view())!, value: String.from(value)! })!;
+    }
+    return out;
+}
+
 fn handleDockerBuild(backend: borrow ActiveBackend, query: StringView, tarPath: StringView) -> HttpResponse {
     if (tarFileIsEmpty(tarPath)) {
         return HttpResponse.badRequest("Empty build context archive");
@@ -896,6 +908,12 @@ fn handleDockerBuild(backend: borrow ActiveBackend, query: StringView, tarPath: 
     let dfRel = queryParam(query, "dockerfile");
     let dfName = if (dfRel.length > 0) dfRel.view() else "Dockerfile";
     let dfPath = joinPath(workDir.view(), dfName);
+    var options = BuildOptions.create();
+    options.tag = String.from(tag.view())!;
+    options.dockerfile = String.from(dfPath.view())!;
+    options.context = String.from(workDir.view())!;
+    options.target = queryParam(query, "target");
+    options.args = buildArgsOfQuery(query);
 
     var bArgs = Vector<StringView>.create();
     bArgs.push("build")!;
@@ -905,9 +923,21 @@ fn handleDockerBuild(backend: borrow ActiveBackend, query: StringView, tarPath: 
     }
     bArgs.push("-f")!;
     bArgs.push(dfPath.view())!;
+    if (options.target.length > 0) {
+        bArgs.push("--target")!;
+        bArgs.push(options.target.view())!;
+    }
+    var settings = Vector<String>.create();
+    for (arg in options.args.view()) {
+        settings.push(pairText(arg))!;
+    }
+    for (setting in settings.view()) {
+        bArgs.push("--build-arg")!;
+        bArgs.push(setting.view())!;
+    }
     bArgs.push(workDir.view())!;
     if (backend.isLinuxNative()) {
-        let res = buildLinuxImageFromDockerfile(backend.linux, tag.view(), dfPath.view(), workDir.view(), false);
+        let res = buildLinuxImageFromDockerfile(backend.linux, options, false);
         var rmArgs = Vector<StringView>.create();
         rmArgs.push("-rf")!;
         rmArgs.push(workDir.view())!;
