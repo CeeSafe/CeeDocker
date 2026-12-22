@@ -704,21 +704,7 @@ public struct LinuxNativeBackend {
         let netns = this.readMetaNetns(id);
         if (!this.rootless && netns.length > 0) {
             let held = this.paths.netnsPath(id);
-            let _ = writeFileText(held.view(), "");
-            var mArgs = Vector<StringView>.create();
-            mArgs.push("--bind")!;
-            mArgs.push(netns.view())!;
-            mArgs.push(held.view())!;
-            match (Process.capture("mount", mArgs, null)) {
-                Ok(o) => {
-                    if (o.status != 0) {
-                        return Err(
-                            BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
-                        );
-                    }
-                }
-                Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
-            }
+            this.holdNetns(id, netns.view())?;
             var joined = String.from("{\"type\":\"network\",\"path\":")!;
             appendJsonString(mut joined, held.view());
             joined.append("}")!;
@@ -739,7 +725,6 @@ public struct LinuxNativeBackend {
     /// Record the end of container `id`'s attached run. The runtime forgets such a container, so its exit code file
     /// is what keeps it in lists, as a stopped one; one created with `--rm` is removed instead.
     public fn finishAttachedRun(borrow this, id: StringView, exitCode: i64) {
-        this.releaseNetns(id);
         if (!fileExists(this.paths.metaJsonPath(id).view())) {
             return; // Removed while it ran.
         }
@@ -887,7 +872,35 @@ public struct LinuxNativeBackend {
         let _ = Process.capture("stty", args, null);
     }
 
-    /// Let go of the network namespace `prepareAttachedRun` held for container `id`.
+    /// Keep the network namespace at `netns` open for container `id`, by a mount in its directory, until
+    /// `releaseNetns`. A namespace ends with its last process, and the network plugins can only take back the
+    /// firewall rules of one that is still there, so it is held from the container's making to its removal.
+    fn holdNetns(borrow this, id: StringView, netns: StringView) -> Result<void, BackendError> {
+        let held = this.paths.netnsPath(id);
+        if (fileExists(held.view())) {
+            return Ok();
+        }
+        let _ = writeFileText(held.view(), "");
+        var args = Vector<StringView>.create();
+        args.push("--bind")!;
+        args.push(netns)!;
+        args.push(held.view())!;
+        match (Process.capture("mount", args, null)) {
+            Ok(o) => {
+                if (o.status == 0) {
+                    return Ok();
+                }
+                let _ = File.remove(held.view());
+                return Err(BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()));
+            }
+            Err(e) => {
+                let _ = File.remove(held.view());
+                return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+            }
+        }
+    }
+
+    /// Let go of the network namespace `holdNetns` held for container `id`.
     fn releaseNetns(borrow this, id: StringView) {
         let held = this.paths.netnsPath(id);
         if (fileExists(held.view())) {
@@ -1882,7 +1895,10 @@ impl RuntimeBackend for LinuxNativeBackend {
             if (pid > 0) {
                 netns.add().text("/proc/").number(pid).text("/ns/net").done()!;
                 match (cniSetupContainer(this.paths, cid.view(), netName, netns.view(), spec.ports)) {
-                    Ok(ip) => { ipAddr = ip; }
+                    Ok(ip) => {
+                        ipAddr = ip;
+                        let _ = this.holdNetns(cid.view(), netns.view());
+                    }
                     Err(e) => {
                         Console.writeErrorLine($"ceedocker: CNI setup warning: {e.message}");
                     }
@@ -1969,7 +1985,10 @@ impl RuntimeBackend for LinuxNativeBackend {
             teardownRootlessNet(this.paths.containerDir(id).view(), 0);
         } else if (netns.length > 0) {
             removeBridgeHostsPeer(this.paths, id, netName.view());
-            cniTeardownContainer(this.paths, id, netName.view(), netns.view(), ports);
+            // The held namespace is there after the container's processes have gone; the one in /proc is not.
+            let held = this.paths.netnsPath(id);
+            let live = if (fileExists(held.view())) held.view() else netns.view();
+            cniTeardownContainer(this.paths, id, netName.view(), live, ports);
         }
         var args = Vector<StringView>.create();
         args.push("delete")!;
@@ -2226,6 +2245,16 @@ impl RuntimeBackend for LinuxNativeBackend {
     }
 
     fn removeNetwork(borrow this, name: StringView) -> Result<void, BackendError> {
+        if (!this.rootless && isResourceName(name)) {
+            let spec = loadLinuxNetworkSpec(this.paths, name);
+            if (spec.bridge.view() != "ceedocker0" && linuxNetworkInUse(spec)) {
+                // Its containers could not give back their addresses and firewall rules without it.
+                var message = String.create();
+                message.add().text("network ").text(name).text(" has active endpoints").done()!;
+                return Err(BackendError.of(BackendErrorKind.CommandFailed, message.view()));
+            }
+            removeLinuxNetworkDevices(spec);
+        }
         removeLinuxNetworkSpec(this.paths, name);
         return Ok();
     }

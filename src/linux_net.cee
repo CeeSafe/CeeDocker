@@ -161,6 +161,39 @@ public fn removeLinuxNetworkSpec(paths: borrow LinuxNativePaths, name: StringVie
     let _ = File.remove(legacy.view());
 }
 
+/// Whether an interface is on the bridge of `spec`'s network: a container's, running or stopped.
+public fn linuxNetworkInUse(spec: borrow LinuxNetworkSpec) -> bool {
+    var show = Vector<StringView>.create();
+    show.push("-o")!;
+    show.push("link")!;
+    show.push("show")!;
+    show.push("master")!;
+    show.push(spec.bridge.view())!;
+    return match (Process.capture("ip", show, null)) {
+        Ok(o) => o.status == 0 && bytesToString(o.stdout.view()).view().trim().length > 0,
+        Err(_) => false,
+    };
+}
+
+/// Take away what the network plugins made for the network of `spec`: its bridge and its record of addresses. A
+/// bridge left behind keeps its address, and takes the traffic of the next network that is given the same subnet.
+/// The default network keeps its own.
+public fn removeLinuxNetworkDevices(spec: borrow LinuxNetworkSpec) {
+    if (spec.bridge.view() == "ceedocker0" || !isResourceName(spec.name.view())) {
+        return;
+    }
+    var del = Vector<StringView>.create();
+    del.push("link")!;
+    del.push("del")!;
+    del.push(spec.bridge.view())!;
+    let _ = Process.capture("ip", del, null);
+    let leases = joinPath("/var/lib/cni/networks", spec.name.view());
+    var rm = Vector<StringView>.create();
+    rm.push("-rf")!;
+    rm.push(leases.view())!;
+    let _ = Process.capture("rm", rm, null);
+}
+
 fn cniBridgeConfigJson(spec: borrow LinuxNetworkSpec) -> String {
     var out = String.create();
     out.append("{\"cniVersion\":\"0.4.0\",")!;
