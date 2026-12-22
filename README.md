@@ -76,7 +76,7 @@ flowchart TD
 - **OS:**
   - **macOS** on Apple Silicon (macOS 15+ recommended for Apple `container` CLI at `/usr/local/bin/container`, tested with `0.5.0` and `1.8.0`; override via `CEEDOCKER_CONTAINER_BIN`)
   - **Linux** `x86_64` / `arm64` (bare-metal or **WSL2** on Windows 11): `crun` (preferred) or `runc`, plus optional `skopeo` + `umoci` (registry pulls), `containernetworking-plugins` (bridge/`portmap`), `pasta` or `slirp4netns` (rootless networking), and `newuidmap` + `newgidmap` (package `uidmap`: users other than root in rootless containers)
-- **[CeeSafe](https://github.com/CeeSafe/CeeSafe)** compiler, exactly `ceesafec 0.95.117` (pinned in `ceesafe.toml` and CI)
+- **[CeeSafe](https://github.com/CeeSafe/CeeSafe)** compiler, exactly `ceesafec 0.95.118` (pinned in `ceesafe.toml` and CI)
 - **Sibling CeeSafe packages** matching the relative paths in `ceesafe.toml`:
   ```text
   <root>/
