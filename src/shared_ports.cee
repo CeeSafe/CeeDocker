@@ -1,0 +1,260 @@
+// Published ports of the shared VM's containers, on this Mac. Inside the VM a published port is open on the VM's own
+// address, which only this Mac reaches; the daemon listens on the same port here and carries each connection there.
+// It asks the engine which ports are published after every request that may change them, and every two seconds for the
+// changes nobody asked it for: a container that ended, or one the restart policy started.
+
+const PORTS_POLL_MS: u64 = 2000;
+
+/// The daemon's own request to bring the ports up to date, for the CLI and the desktop app.
+public const SYNC_PORTS_TARGET: StringView = "/_ceedocker/sync-ports";
+
+/// A port of a running container that should be open on this Mac.
+public struct PublishedPort {
+    public hostIp: String;
+    public port: u16;
+    public containerId: String;
+}
+
+/// A port that is published and not open on this Mac.
+public struct PortProblem {
+    public containerId: String;
+    public message: String;
+}
+
+/// A listener on this Mac. Its thread ends once `stop` is closed.
+struct PortForward {
+    hostIp: String;
+    port: u16;
+    stop: Channel<bool>;
+}
+
+static FORWARDS: Mutex<Vector<PortForward>> = Mutex<Vector<PortForward>>.constant(Vector<PortForward>.empty());
+
+/// The VM's address, "" until a port needs it. It lasts as long as the VM.
+static VM_ADDRESS: Mutex<String> = Mutex<String>.constant(String.empty());
+
+fn vmAddress() -> String {
+    var guard = VM_ADDRESS.lock();
+    return String.from(guard.data().view())!;
+}
+
+/// The TCP ports `containers` publish, each once.
+public fn publishedPorts(containers: borrow Vector<ContainerInfo>) -> Vector<PublishedPort> {
+    var ports = Vector<PublishedPort>.create();
+    for (c in containers.view()) {
+        if (!c.isRunning()) {
+            continue;
+        }
+        for (p in c.ports.view()) {
+            if (p.hostPort == 0 || p.protocol.length > 0 && p.protocol.view() != "tcp") {
+                continue;
+            }
+            let ip = if (p.hostIp.length > 0) p.hostIp.view() else "0.0.0.0";
+            if (!hasPort(ports, ip, p.hostPort)) {
+                ports.push(PublishedPort {
+                    hostIp: String.from(ip)!,
+                    port: p.hostPort,
+                    containerId: String.from(c.id.view())!,
+                })!;
+            }
+        }
+    }
+    return ports;
+}
+
+fn hasPort(ports: borrow Vector<PublishedPort>, ip: StringView, port: u16) -> bool {
+    for (p in ports.view()) {
+        if (p.port == port && p.hostIp.view() == ip) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Open the ports that running containers publish, close the others, and say which could not be opened.
+public fn syncPorts(backend: borrow SharedVmBackend) -> Vector<PortProblem> {
+    var problems = Vector<PortProblem>.create();
+    // Held throughout, so that two requests do not both open a port.
+    var guard = FORWARDS.lock();
+    let forwards = guard.data();
+    let containers = backend.listContainers(false).ok() ?? {
+        // No engine: the next VM may have another address.
+        for (f in forwards.view()) {
+            f.stop.close();
+        }
+        forwards.clear();
+        var held = VM_ADDRESS.lock();
+        let known = held.data();
+        *known = String.create();
+        return problems;
+    };
+    let wanted = publishedPorts(containers);
+    var i: usize = 0;
+    while (i < forwards.length) {
+        if (hasPort(wanted, forwards[i].hostIp.view(), forwards[i].port)) {
+            i += 1;
+        } else {
+            forwards[i].stop.close();
+            let _ = forwards.remove(i);
+        }
+    }
+    if (wanted.length > 0 && vmAddress().length == 0) {
+        let address = backend.address();
+        var held = VM_ADDRESS.lock();
+        let known = held.data();
+        *known = address;
+    }
+    let address = vmAddress();
+    for (p in wanted.view()) {
+        var isOpen = false;
+        for (f in forwards.view()) {
+            if (f.port == p.port && f.hostIp.view() == p.hostIp.view()) {
+                isOpen = true;
+            }
+        }
+        if (isOpen) {
+            continue;
+        }
+        let stop = Channel<bool>.create(1)!;
+        let why = openForward(p.hostIp.view(), p.port, address.view(), stop.clone());
+        if (why.length == 0) {
+            forwards.push(PortForward { hostIp: String.from(p.hostIp.view())!, port: p.port, stop: stop })!;
+        } else {
+            var msg = String.create();
+            msg.add().text("port ").text(p.hostIp.view()).text(":").number(p.port as u64).text(
+                " cannot be opened on this Mac: ",
+            ).text(why.view()).done()!;
+            problems.push(PortProblem { containerId: String.from(p.containerId.view())!, message: msg })!;
+        }
+    }
+    return problems;
+}
+
+/// Listen on a port in a thread of its own. Returns why it cannot, or "" once it listens.
+fn openForward(hostIp: StringView, port: u16, address: StringView, stop: Channel<bool>) -> String {
+    let ready = Channel<String>.create(1)!;
+    let told = ready.clone();
+    let ip = String.from(hostIp)!;
+    let vm = String.from(address)!;
+    let started = Thread.service("ceedocker-port", move () => {
+        let _ = Async.run(serveForward(ip.view(), port, vm.view(), told, borrow stop));
+    });
+    if (started.isErr()) {
+        return String.from("no thread for its listener")!;
+    }
+    return ready.recv() ?? String.from("its listener did not start")!;
+}
+
+async fn serveForward(
+    hostIp: StringView,
+    port: u16,
+    address: StringView,
+    ready: Channel<String>,
+    stop: borrow Channel<bool>,
+) -> Result<void, AsyncError> {
+    let listener = match (AsyncTcpListener.bind(hostIp, port)) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = await ready.sendAsync(String.from(e.message())!);
+            return Ok();
+        }
+    };
+    let _ = await ready.sendAsync(String.create());
+    let _ = await Async.race(
+        async () => await acceptForwards(borrow listener, address, port),
+        async () => await signalled(stop),
+    );
+    return Ok();
+}
+
+async fn acceptForwards(listener: borrow AsyncTcpListener, address: StringView, port: u16) -> Result<bool, AsyncError> {
+    await Async.tasks(
+        1024,
+        AsyncError.Io(IoError.OutOfMemory),
+        async (set) => {
+            loop {
+                let client = match (await listener.accept()) {
+                    Ok(c) => c,
+                    Err(AsyncError.Io(_)) => {
+                        // A client that left first, or a shortage of descriptors: the port stays open.
+                        await Timer.sleep(20)?;
+                        continue;
+                    }
+                    Err(e) => { return Err(e); }
+                };
+                let vm = String.from(address)!;
+                let _ = await set.spawn(async move () => {
+                    let _ = await carryConnection(client, vm.view(), port);
+                    return Ok();
+                });
+            }
+            return Ok();
+        },
+    )?;
+    return Ok(true);
+}
+
+async fn carryConnection(client: AsyncTcpStream, address: StringView, port: u16) -> Result<void, AsyncError> {
+    let server = await AsyncTcpStream.connect(address, port)?;
+    let _ = client.setNoDelay(true);
+    let _ = server.setNoDelay(true);
+    return await Async.all(
+        async () => await copyTcp(borrow client, borrow server),
+        async () => await copyTcp(borrow server, borrow client),
+    );
+}
+
+/// Carry one direction to its end, and pass the end on. An error ends the other direction too.
+async fn copyTcp(from: borrow AsyncTcpStream, to: borrow AsyncTcpStream) -> Result<void, AsyncError> {
+    var buf = Vector<u8>.create();
+    buf.resize(65536, 0)!;
+    loop {
+        let n = await from.read(mut buf.viewMut()[..])?;
+        if (n == 0) {
+            let _ = to.shutdownWrite();
+            return Ok();
+        }
+        await to.write(buf.view()[..n])?;
+    }
+}
+
+/// Keep the ports up to date for as long as the daemon runs.
+public fn keepPorts() {
+    let backend = SharedVmBackend.default();
+    var said = String.create();
+    loop {
+        let problems = syncPorts(backend);
+        let text = describeProblems(problems);
+        // The same trouble is said once.
+        if (text.view() != said.view()) {
+            Console.writeError(text.view());
+            said = text;
+        }
+        Thread.sleep(PORTS_POLL_MS);
+    }
+}
+
+public fn describeProblems(problems: borrow Vector<PortProblem>) -> String {
+    var out = String.create();
+    for (p in problems.view()) {
+        out.add().text("ceedocker: ").text(p.containerId.view()).text(": ").text(p.message.view()).text("\n").done()!;
+    }
+    return out;
+}
+
+/// Have the daemon open the ports of containers started past it, and say what it could not open. The daemon is started
+/// if it is not running: without it no published port is open on this Mac.
+public fn askDaemonForPorts() {
+    let paths = CeeDockerPaths.default();
+    let _ = startDaemonBackground();
+    var request = String.create();
+    request.add().text("POST ").text(SYNC_PORTS_TARGET).text(
+        " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+    ).done()!;
+    let raw = Async.run(exchangeShared(paths.socketPath.view(), request.view())).ok() ?? { return; };
+    if (parseApiReply(raw.view()) is Some(reply)) {
+        if (reply.status == 200) {
+            Console.writeError(reply.body.view());
+        }
+    }
+}

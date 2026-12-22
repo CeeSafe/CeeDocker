@@ -1,0 +1,85 @@
+// The shared VM's Mac side: what it reads from the engine's API, which ports it opens, and what it passes on.
+
+const CONTAINERS: StringView = """
+    [{"Id":"web","Names":["/web"],"Image":"nginx","State":"running","Ports":[
+       {"IP":"0.0.0.0","PrivatePort":80,"PublicPort":8080,"Type":"tcp"},
+       {"IP":"0.0.0.0","PrivatePort":53,"PublicPort":5353,"Type":"udp"}],
+      "Labels":{"a":"b"},"NetworkSettings":{"Networks":{"n1":{"IPAddress":"10.88.1.2"}}},
+      "Mounts":[{"Type":"bind","Source":"/tmp/x","Destination":"/x","RW":false}]},
+     {"Id":"db","Names":["/db"],"Image":"pg","State":"exited","Ports":[
+       {"IP":"127.0.0.1","PrivatePort":5432,"PublicPort":5432,"Type":"tcp"}]}]
+    """;
+
+@test
+fn containersAreReadFromTheApi() -> Result<void, TestFailure> {
+    let list = parseApiContainers(CONTAINERS).ok()!;
+    Check.isTrue(list.length == 2, "two containers")?;
+    Check.equalText("web", list[0].name.view())?;
+    Check.isTrue(list[0].isRunning(), "web runs")?;
+    Check.equalText("10.88.1.2", list[0].ipAddress.view())?;
+    Check.equalText("n1", list[0].networkNames[0].view())?;
+    Check.equalText("b", list[0].primaryLabel("a"))?;
+    Check.isTrue(list[0].mounts[0].readOnly, "the mount is read-only")?;
+    // The Docker API says exited; the rest of CeeDocker says stopped.
+    return Check.equalText("stopped", list[1].status.view());
+}
+
+@test
+fn onlyRunningContainersTcpPortsAreOpened() -> Result<void, TestFailure> {
+    let list = parseApiContainers(CONTAINERS).ok()!;
+    let ports = publishedPorts(list);
+    Check.isTrue(ports.length == 1, "one port")?;
+    Check.equalU64(8080, ports[0].port as u64)?;
+    return Check.equalText("web", ports[0].containerId.view());
+}
+
+@test
+fn requestsThatChangePortsAreKnown() -> Result<void, TestFailure> {
+    Check.equalText("web", (startedContainer("POST", "/containers/web/start") ?? String.create()).view())?;
+    Check.equalText("web", (startedContainer("POST", "/containers/web/restart") ?? String.create()).view())?;
+    Check.isTrue(startedContainer("POST", "/exec/web/start").isNull(), "an exec's start opens no port")?;
+    Check.isTrue(startedContainer("GET", "/containers/web/json").isNull(), "a look opens no port")?;
+    Check.isTrue(endsContainer("DELETE", "/containers/web"), "rm")?;
+    Check.isTrue(endsContainer("POST", "/containers/web/kill"), "kill")?;
+    Check.isFalse(endsContainer("DELETE", "/images/web"), "rmi")?;
+    return Check.isFalse(endsContainer("GET", "/containers/web/logs"), "logs");
+}
+
+@test
+fn terminalFlagsStopAtTheContainer() -> Result<void, TestFailure> {
+    var words = Vector<StringView>.create();
+    for (word in ["-e", "it", "--name", "-t", "-it", "web", "grep", "-i"]) {
+        words.push(word)!;
+    }
+    var flags = TerminalFlags.of(words);
+    Check.isTrue(flags.interactive && flags.tty, "-it before the container")?;
+    words.clear();
+    for (word in ["--rm", "-eMY=it", "-u", "root", "web", "grep", "-i", "-t"]) {
+        words.push(word)!;
+    }
+    flags = TerminalFlags.of(words);
+    return Check.isFalse(flags.interactive || flags.tty, "options of the command are not ours");
+}
+
+@test
+fn onlySharedFoldersAreSeen() -> Result<void, TestFailure> {
+    Check.isTrue(isSharedPath("/tmp/x"), "/tmp/x")?;
+    Check.isTrue(isSharedPath("/private/tmp"), "/private/tmp")?;
+    Check.isFalse(isSharedPath("/private/tmpfile"), "/private/tmpfile")?;
+    return Check.isFalse(isSharedPath("/Applications"), "/Applications");
+}
+
+@test
+fn composeGetsTheCallersVariablesButNotTheMacsOwn() -> Result<void, TestFailure> {
+    Check.isTrue(isForCompose("GREETING"), "GREETING")?;
+    Check.isFalse(isForCompose("HOME"), "HOME")?;
+    Check.isFalse(isForCompose("PATH"), "PATH")?;
+    return Check.isFalse(isForCompose("CEEDOCKER_BACKEND"), "CEEDOCKER_BACKEND");
+}
+
+@test
+fn answersAreReadByTheirStatus() -> Result<void, TestFailure> {
+    Check.equalU64(204, replyStatus("HTTP/1.1 204 No Content\r\n\r\n".bytes()) as u64)?;
+    Check.equalU64(0, replyStatus("SSH-2.0-OpenSSH_9.9".bytes()) as u64)?;
+    return Check.equalU64(0, replyStatus("".bytes()) as u64);
+}

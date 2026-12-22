@@ -22,6 +22,10 @@ rm -rf "$APP.new"
 mkdir -p "$APP.new/Contents/MacOS" "$APP.new/Contents/Resources"
 cp "$HERE/out/ceedocker" "$APP.new/Contents/MacOS/ceedocker"
 chmod +x "$APP.new/Contents/MacOS/ceedocker"
+if [ -f "$HERE/out/ceedocker-linux-arm64" ]; then
+    # The engine of the shared-vm backend (tools/build-linux.sh).
+    cp "$HERE/out/ceedocker-linux-arm64" "$APP.new/Contents/Resources/ceedocker-linux-arm64"
+fi
 if [ -f "$HERE/assets/CeeDocker.icns" ]; then
     cp "$HERE/assets/CeeDocker.icns" "$APP.new/Contents/Resources/CeeDocker.icns"
 fi

@@ -861,7 +861,7 @@ fn handleDockerBuild(backend: borrow ActiveBackend, query: StringView, tarPath: 
     }
     let nanos = Clock.monotonicNanos();
     var workDir = String.create();
-    workDir.add().text("/tmp/ceedocker-api-build-").number(nanos).done()!;
+    workDir.add().text(tempRoot()).text("/ceedocker-api-build-").number(nanos).done()!;
     ensureDir(workDir.view());
 
     var xArgs = Vector<StringView>.create();
@@ -1008,7 +1008,7 @@ public fn routeDockerApiBytes(
         let imgRef = urlDecode(cleanPath[8..cleanPath.length - 4]);
         let nanos = Clock.monotonicNanos();
         var tmpTar = String.create();
-        tmpTar.add().text("/tmp/ceedocker-save-").number(nanos).text(".tar").done()!;
+        tmpTar.add().text(tempRoot()).text("/ceedocker-save-").number(nanos).text(".tar").done()!;
         match (backend.saveImage(imgRef.view(), tmpTar.view())) {
             Ok(_) => {}
             Err(e) => { return HttpResponse.error(e); }

@@ -291,6 +291,61 @@ fn isRootlessProcess() -> bool {
     return answer;
 }
 
+/// What to make container `info` from again.
+public fn specOfContainer(info: borrow ContainerInfo) -> CreateSpec {
+    var spec = CreateSpec.empty(info.image.view());
+    spec.name = String.from(info.id.view())!;
+    spec.detach = true;
+    spec.workdir = String.from(info.workingDir.view())!;
+    spec.user = String.from(info.user.view())!;
+    spec.tty = info.tty;
+    spec.openStdin = info.openStdin;
+    spec.cpus = info.cpus;
+    spec.memoryBytes = info.memoryBytes;
+    if (info.platformOs.length > 0 && info.platformArch.length > 0) {
+        var plat = String.create();
+        plat.append(info.platformOs.view())!;
+        plat.append("/")!;
+        plat.append(info.platformArch.view())!;
+        spec.platform = plat;
+    }
+    if (info.networkNames.length > 0) {
+        spec.network = String.from(info.networkNames[0].view())!;
+    }
+    if (info.initExecutable.length > 0) {
+        spec.entrypoint = String.from(info.initExecutable.view())!;
+    }
+    for (a in info.initArgs.view()) {
+        spec.args.push(String.from(a.view())!)!;
+    }
+    for (e in info.env.view()) {
+        spec.env.push(String.from(e.view())!)!;
+    }
+    for (p in info.ports.view()) {
+        spec.ports.push(PortMapping {
+            hostIp: String.from(p.hostIp.view())!,
+            hostPort: p.hostPort,
+            containerPort: p.containerPort,
+            protocol: String.from(p.protocol.view())!,
+        })!;
+    }
+    for (m in info.mounts.view()) {
+        spec.mounts.push(MountInfo {
+            source: String.from(m.source.view())!,
+            destination: String.from(m.destination.view())!,
+            mountType: String.from(m.mountType.view())!,
+            readOnly: m.readOnly,
+        })!;
+    }
+    for (l in info.labels.view()) {
+        spec.labels.push(LabelEntry {
+            key: String.from(l.key.view())!,
+            value: String.from(l.value.view())!,
+        })!;
+    }
+    return spec;
+}
+
 /// A line of `images/index.tsv`.
 struct StoredImage {
     name: String;
@@ -408,6 +463,15 @@ public struct LinuxNativeBackend {
         let mounts = readFileText("/proc/self/mountinfo").ok() ?? { return; };
         if (mounts.view().indexOf(old).isSome()) {
             return;
+        }
+        // Nor of a container that is not mounted since the machine started, and may be started again.
+        let containers = Directory.entries(this.paths.containersDir.view()).ok() ?? { return; };
+        for (ent in containers.view()) {
+            let bundle = this.paths.bundleDir(bytesToString(ent.name.bytes()).view());
+            let lower = readFileText(joinPath(bundle.view(), "overlay.flag").view()).ok() ?? String.create();
+            if (lower.view().startsWith(old)) {
+                return;
+            }
         }
         // A pulled image's root is `<image>/<bundle>/rootfs`, and the bundle goes with it; others are `<image>/rootfs`.
         var slashes: usize = 0;
@@ -689,6 +753,195 @@ public struct LinuxNativeBackend {
     public fn recordedExitCode(borrow this, id: StringView) -> i64? {
         let text = readFileText(this.paths.exitCodePath(id).view()).ok() ?? { return null; };
         return Some(truncate<i64>(parseU64Simple(text.view().trim())));
+    }
+
+    /// Whether container `id` has run and ended.
+    fn hasEnded(borrow this, id: StringView) -> bool {
+        if (fileExists(this.paths.exitCodePath(id).view())) {
+            return true;
+        }
+        // A container that waits for its start has a process already, so most starts need no more than this look.
+        let text = readFileText(this.paths.pidFilePath(id).view()).ok() ?? String.create();
+        let pid = parseU64Simple(text.view().trim());
+        var proc = String.create();
+        proc.add().text("/proc/").number(pid).done()!;
+        if (pid > 0 && fileExists(proc.view())) {
+            return false;
+        }
+        return match (this.inspectContainer(id)) {
+            Ok(info) => info.status.view() == "stopped",
+            Err(_) => false,
+        };
+    }
+
+    /// Make container `id`, which has ended, anew for another run, on the files its last run left: a runtime starts
+    /// a container once only. It gets a new network namespace and address.
+    public fn remakeEnded(borrow this, id: StringView) -> Result<void, BackendError> {
+        if (!isResourceName(id) || !this.hasEnded(id)) {
+            return Ok();
+        }
+        let info = this.inspectContainer(id)?;
+        let created = lookupContainerCreated(id);
+        var spec = specOfContainer(info);
+        spec.removeAfter = this.isAutoRemove(id);
+        let flag = joinPath(this.paths.bundleDir(id).view(), "overlay.flag");
+        let layered = readFileText(flag.view()).ok() ?? String.create();
+
+        var args = Vector<StringView>.create();
+        args.push("delete")!;
+        args.push("--force")!;
+        args.push(id)!;
+        let _ = this.execRuntime(args);
+        let netns = this.readMetaNetns(id);
+        if (this.rootless) {
+            teardownRootlessNet(this.paths.containerDir(id).view(), 0);
+        } else if (netns.length > 0) {
+            let netName = if (info.networkNames.length > 0) info.networkNames[0].view() else "";
+            let held = this.paths.netnsPath(id);
+            let live = if (fileExists(held.view())) held.view() else netns.view();
+            let cniId = this.readMetaCniId(id);
+            removeBridgeHostsPeer(this.paths, id, netName);
+            cniTeardownPorts(this.paths, cniId.view(), netName, live, info.ports);
+            cniTeardownInterface(this.paths, cniId.view(), netName, live, !this.hasNetworkMasquerade(id));
+        }
+        this.releaseNetns(id);
+        this.unmountOverlayIfActive(id);
+        for (path in [this.paths.pidFilePath(id), this.inputPath(id), this.terminalNotePath(id)][..]) {
+            let _ = File.remove(path.view());
+        }
+        // An older version's flag does not name the image's files.
+        let lower = if (layered.view().startsWith("/")) layered.view().trim() else "";
+        let made = this.makeContainer(id, spec, true, lower);
+        recordContainerCreatedAt(id, created);
+        if (made.isErr()) {
+            // It stays in lists, as a stopped container, and can be tried again.
+            this.recordLost(id);
+            return made;
+        }
+        let _ = File.remove(this.paths.exitCodePath(id).view());
+        return Ok();
+    }
+
+    /// Note that container `id` ended with nobody to say how. 255 is Docker's code for that.
+    fn recordLost(borrow this, id: StringView) {
+        let _ = writeFileText(this.paths.exitCodePath(id).view(), "255\n");
+    }
+
+    /// Keep the containers the runtime forgot when the machine stopped, as stopped ones. For the daemon's start.
+    public fn keepLostContainers(borrow this) {
+        let listed = this.listContainers(true).ok() ?? { return; };
+        let entries = Directory.entries(this.paths.containersDir.view()).ok() ?? { return; };
+        for (ent in entries.view()) {
+            let id = bytesToString(ent.name.bytes());
+            var isListed = false;
+            for (c in listed.view()) {
+                if (c.id.view() == id.view()) {
+                    isListed = true;
+                }
+            }
+            // One that another process is making at this moment has no state yet either.
+            let isNew = !isSharedVmGuest() && metaNowUnixSeconds() < lookupContainerCreated(id.view()) + 30;
+            if (!isListed && !isNew && fileExists(this.paths.metaJsonPath(id.view()).view())) {
+                this.recordLost(id.view());
+            }
+        }
+    }
+
+    /// Prepare the files of container `cid` and have the runtime create it. One that is `isRemade` keeps the files and
+    /// the log it has, on the image's files at `lower`.
+    fn makeContainer(
+        borrow this,
+        cid: StringView,
+        spec: borrow CreateSpec,
+        isRemade: bool,
+        lower: StringView,
+    ) -> Result<void, BackendError> {
+        let bdir = this.prepareBundle(cid, spec, isRemade, lower)?;
+        let logFile = this.paths.logPath(cid);
+        if (!isRemade) {
+            let _ = writeFileText(logFile.view(), "");
+        }
+
+        // Redirect container stdout/stderr directly to stdio.log (a regular file avoids pipe EOF hangs).
+        var shArgs = Vector<StringView>.create();
+        shArgs.push("-c")!;
+        // `crun` gives the log to the container's user; this one must still read it.
+        shArgs.push(
+            "chmod 644 \"$4\"; exec \"$1\" create --bundle \"$2\" --pid-file \"$5\" \"$3\" </dev/null >>\"$4\" 2>&1",
+        )!;
+        shArgs.push("_")!;
+        shArgs.push(this.runtimePath.view())!;
+        shArgs.push(bdir.view())!;
+        shArgs.push(cid)!;
+        shArgs.push(logFile.view())!;
+        let pidFile = this.paths.pidFilePath(cid);
+        shArgs.push(pidFile.view())!;
+        match (Process.capture("sh", shArgs, null)) {
+            Ok(o) => {
+                if (o.status != 0) {
+                    let logErr = readFileText(logFile.view()).ok() ?? String.create();
+                    let detail = if (logErr.view().trim().length > 0) logErr.view().trim()
+                        else "OCI runtime create failed";
+                    this.unmountOverlayIfActive(cid);
+                    if (this.rootless) {
+                        teardownRootlessNet(this.paths.containerDir(cid).view(), 0);
+                    }
+                    return Err(BackendError.of(BackendErrorKind.CommandFailed, detail));
+                }
+            }
+            Err(e) => {
+                this.unmountOverlayIfActive(cid);
+                if (this.rootless) {
+                    teardownRootlessNet(this.paths.containerDir(cid).view(), 0);
+                }
+                return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+            }
+        }
+
+        // Attach CNI networking when rootful and not host/none (rootless pasta/slirp4netns was set up in prepareBundle).
+        let netName = if (spec.network.length > 0) spec.network.view()
+            else if (this.rootless) {
+                if (rootlessNetTool().isSome()) "slirp" else "none"
+            } else "ceedocker0";
+        var ipAddr = String.create();
+        var netns = String.create();
+        var cniId = String.create();
+        if (this.rootless) {
+            let meta = readFileText(this.paths.metaJsonPath(cid).view()).ok() ?? String.create();
+            match (Json.parse(meta.view().bytes())) {
+                Ok(parsed) => { ipAddr = jsonStr(parsed, "ipAddress"); }
+                Err(_) => {}
+            }
+        } else if (netName != "host" && netName != "none") {
+            let pidText = readFileText(pidFile.view()).ok() ?? String.create();
+            let written = parseU64Simple(pidText.view().trim());
+            let pid = if (written > 0) written else this.containerPid(cid);
+            if (pid > 0) {
+                netns.add().text("/proc/").number(pid).text("/ns/net").done()!;
+                cniId.add().text(cid).text("-").number(Clock.monotonicNanos()).done()!;
+                match (cniSetupContainer(this.paths, cniId.view(), netName, netns.view(), spec.ports)) {
+                    Ok(ip) => {
+                        ipAddr = ip;
+                        let _ = this.holdNetns(cid, netns.view());
+                    }
+                    Err(e) => {
+                        Console.writeErrorLine($"ceedocker: CNI setup warning: {e.message}");
+                    }
+                }
+            }
+        }
+        this.writeMetaJson(cid, spec, netName, ipAddr.view(), netns.view(), cniId.view());
+        if (!this.rootless && netName != "host" && netName != "none" && ipAddr.length > 0) {
+            var svcAlias = String.create();
+            for (l in spec.labels.view()) {
+                if (l.key.view() == "com.docker.compose.service") {
+                    svcAlias = String.from(l.value.view())!;
+                    break;
+                }
+            }
+            syncBridgeHosts(this.paths, cid, netName, ipAddr.view(), svcAlias.view());
+        }
+        return Ok();
     }
 
     /// Ready the created container `id` for `<runtime> run`, which starts a container with its stdio on ours, waits
@@ -973,7 +1226,7 @@ public struct LinuxNativeBackend {
             Ok(o) => {
                 if (o.status == 0) {
                     let flag = joinPath(bdir, "overlay.flag");
-                    let _ = writeFileText(flag.view(), "overlay");
+                    let _ = writeFileText(flag.view(), lowerdir);
                     return true;
                 }
                 return false;
@@ -1274,50 +1527,9 @@ public struct LinuxNativeBackend {
             );
         }
         let created = lookupContainerCreated(oldId);
-        var spec = CreateSpec.empty(info.image.view());
+        var spec = specOfContainer(info);
         spec.name = String.from(newName)!;
-        spec.detach = true;
-        spec.workdir = String.from(info.workingDir.view())!;
-        spec.user = String.from(info.user.view())!;
-        spec.tty = info.tty;
-        spec.openStdin = info.openStdin;
         spec.removeAfter = this.isAutoRemove(oldId);
-        for (m in info.mounts.view()) {
-            spec.mounts.push(MountInfo {
-                source: String.from(m.source.view())!,
-                destination: String.from(m.destination.view())!,
-                mountType: String.from(m.mountType.view())!,
-                readOnly: m.readOnly,
-            })!;
-        }
-        spec.cpus = info.cpus;
-        spec.memoryBytes = info.memoryBytes;
-        if (info.networkNames.length > 0) {
-            spec.network = String.from(info.networkNames[0].view())!;
-        }
-        if (info.initExecutable.length > 0) {
-            spec.entrypoint = String.from(info.initExecutable.view())!;
-        }
-        for (a in info.initArgs.view()) {
-            spec.args.push(String.from(a.view())!)!;
-        }
-        for (e in info.env.view()) {
-            spec.env.push(String.from(e.view())!)!;
-        }
-        for (p in info.ports.view()) {
-            spec.ports.push(PortMapping {
-                hostIp: String.from(p.hostIp.view())!,
-                hostPort: p.hostPort,
-                containerPort: p.containerPort,
-                protocol: String.from(p.protocol.view())!,
-            })!;
-        }
-        for (l in info.labels.view()) {
-            spec.labels.push(LabelEntry {
-                key: String.from(l.key.view())!,
-                value: String.from(l.value.view())!,
-            })!;
-        }
         let _ = this.createContainer(spec)?;
         if (created > 0) {
             recordContainerCreatedAt(newName, created);
@@ -1382,7 +1594,7 @@ public struct LinuxNativeBackend {
                 );
             };
             let nanos = Clock.monotonicNanos();
-            tempOciRoot.add().text("/tmp/ceedocker-push-").number(nanos).done()!;
+            tempOciRoot.add().text(tempRoot()).text("/ceedocker-push-").number(nanos).done()!;
             ensureDir(tempOciRoot.view());
             let tmpOci = joinPath(tempOciRoot.view(), "oci");
             let tmpLayer = joinPath(tempOciRoot.view(), "layer.tar");
@@ -1549,7 +1761,13 @@ public struct LinuxNativeBackend {
         return Ok(0);
     }
 
-    public fn prepareBundle(borrow this, id: StringView, spec: borrow CreateSpec) -> Result<String, BackendError> {
+    fn prepareBundle(
+        borrow this,
+        id: StringView,
+        spec: borrow CreateSpec,
+        isRemade: bool,
+        lower: StringView,
+    ) -> Result<String, BackendError> {
         this.paths.ensureDirs();
         let cdir = this.paths.containerDir(id);
         let bdir = this.paths.bundleDir(id);
@@ -1558,7 +1776,9 @@ public struct LinuxNativeBackend {
         ensureDir(bdir.view());
         ensureDir(rootfsDst.view());
 
-        let imgRootfs = this.lookupImageRootfs(spec.image.view()) ?? {
+        // The name may stand for another image by now.
+        let kept: String? = if (lower.length > 0 && fileExists(lower)) Some(String.from(lower)!) else null;
+        let imgRootfs = kept ?? this.lookupImageRootfs(spec.image.view()) ?? {
             return Err(
                 BackendError.of(
                     BackendErrorKind.NotFound,
@@ -1585,7 +1805,12 @@ public struct LinuxNativeBackend {
 
         // Prefer OverlayFS copy-on-write when rootful; fall back to `cp -a` for rootless or unsupported kernels.
         let usedOverlay = this.tryMountOverlay(cdir.view(), bdir.view(), imgRootfs.view(), rootfsDst.view());
-        if (!usedOverlay) {
+        if (!usedOverlay && isRemade && fileExists(joinPath(cdir.view(), "upper").view())) {
+            return Err(
+                BackendError.of(BackendErrorKind.CommandFailed, "the container's files cannot be mounted again"),
+            );
+        }
+        if (!usedOverlay && !isRemade) {
             var cpArgs = Vector<StringView>.create();
             cpArgs.push("-a")!;
             var srcGlob = String.from(imgRootfs.view())!;
@@ -1968,89 +2193,7 @@ impl RuntimeBackend for LinuxNativeBackend {
             msg.append("' is already in use")!;
             return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
         }
-        let bdir = this.prepareBundle(cid.view(), spec)?;
-        let logFile = this.paths.logPath(cid.view());
-        let _ = writeFileText(logFile.view(), "");
-
-        // Redirect container stdout/stderr directly to stdio.log (a regular file avoids pipe EOF hangs).
-        var shArgs = Vector<StringView>.create();
-        shArgs.push("-c")!;
-        // `crun` gives the log to the container's user; this one must still read it.
-        shArgs.push(
-            "chmod 644 \"$4\"; exec \"$1\" create --bundle \"$2\" --pid-file \"$5\" \"$3\" </dev/null >>\"$4\" 2>&1",
-        )!;
-        shArgs.push("_")!;
-        shArgs.push(this.runtimePath.view())!;
-        shArgs.push(bdir.view())!;
-        shArgs.push(cid.view())!;
-        shArgs.push(logFile.view())!;
-        let pidFile = this.paths.pidFilePath(cid.view());
-        shArgs.push(pidFile.view())!;
-        match (Process.capture("sh", shArgs, null)) {
-            Ok(o) => {
-                if (o.status != 0) {
-                    let logErr = readFileText(logFile.view()).ok() ?? String.create();
-                    let detail = if (logErr.view().trim().length > 0) logErr.view().trim()
-                        else "OCI runtime create failed";
-                    this.unmountOverlayIfActive(cid.view());
-                    if (this.rootless) {
-                        teardownRootlessNet(this.paths.containerDir(cid.view()).view(), 0);
-                    }
-                    return Err(BackendError.of(BackendErrorKind.CommandFailed, detail));
-                }
-            }
-            Err(e) => {
-                this.unmountOverlayIfActive(cid.view());
-                if (this.rootless) {
-                    teardownRootlessNet(this.paths.containerDir(cid.view()).view(), 0);
-                }
-                return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
-            }
-        }
-
-        // Attach CNI networking when rootful and not host/none (rootless pasta/slirp4netns was set up in prepareBundle).
-        let netName = if (spec.network.length > 0) spec.network.view()
-            else if (this.rootless) {
-                if (rootlessNetTool().isSome()) "slirp" else "none"
-            } else "ceedocker0";
-        var ipAddr = String.create();
-        var netns = String.create();
-        var cniId = String.create();
-        if (this.rootless) {
-            let meta = readFileText(this.paths.metaJsonPath(cid.view()).view()).ok() ?? String.create();
-            match (Json.parse(meta.view().bytes())) {
-                Ok(parsed) => { ipAddr = jsonStr(parsed, "ipAddress"); }
-                Err(_) => {}
-            }
-        } else if (netName != "host" && netName != "none") {
-            let pidText = readFileText(pidFile.view()).ok() ?? String.create();
-            let written = parseU64Simple(pidText.view().trim());
-            let pid = if (written > 0) written else this.containerPid(cid.view());
-            if (pid > 0) {
-                netns.add().text("/proc/").number(pid).text("/ns/net").done()!;
-                cniId.add().text(cid.view()).text("-").number(Clock.monotonicNanos()).done()!;
-                match (cniSetupContainer(this.paths, cniId.view(), netName, netns.view(), spec.ports)) {
-                    Ok(ip) => {
-                        ipAddr = ip;
-                        let _ = this.holdNetns(cid.view(), netns.view());
-                    }
-                    Err(e) => {
-                        Console.writeErrorLine($"ceedocker: CNI setup warning: {e.message}");
-                    }
-                }
-            }
-        }
-        this.writeMetaJson(cid.view(), spec, netName, ipAddr.view(), netns.view(), cniId.view());
-        if (!this.rootless && netName != "host" && netName != "none" && ipAddr.length > 0) {
-            var svcAlias = String.create();
-            for (l in spec.labels.view()) {
-                if (l.key.view() == "com.docker.compose.service") {
-                    svcAlias = String.from(l.value.view())!;
-                    break;
-                }
-            }
-            syncBridgeHosts(this.paths, cid.view(), netName, ipAddr.view(), svcAlias.view());
-        }
+        this.makeContainer(cid.view(), spec, false, "")?;
         return Ok(cid);
     }
 
@@ -2061,6 +2204,7 @@ impl RuntimeBackend for LinuxNativeBackend {
     }
 
     fn startContainer(borrow this, id: StringView) -> Result<void, BackendError> {
+        this.remakeEnded(id)?;
         if (this.hasTerminal(id)) {
             return this.startWithTerminal(id);
         }

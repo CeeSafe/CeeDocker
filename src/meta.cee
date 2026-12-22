@@ -29,6 +29,12 @@ const META_UPGRADE_2: StringView = """
     PRAGMA user_version = 2;
     """;
 
+/// Version 3 keeps the user's choices: `backend` is the one `ceedocker engine use` names.
+const META_UPGRADE_3: StringView = """
+    CREATE TABLE setting(name TEXT PRIMARY KEY, value TEXT NOT NULL);
+    PRAGMA user_version = 3;
+    """;
+
 public fn metaNowUnixSeconds() -> u64 {
     let t = Clock.now().seconds;
     return if (t > 0) truncate<u64>(t) else 0;
@@ -58,7 +64,10 @@ public struct MetaStore {
             store.initialize(root)?;
         }
         if (store.schemaVersion()? == 1) {
-            store.upgrade()?;
+            store.upgrade(1, META_UPGRADE_2)?;
+        }
+        if (store.schemaVersion()? == 2) {
+            store.upgrade(2, META_UPGRADE_3)?;
         }
         return Ok(store);
     }
@@ -71,10 +80,10 @@ public struct MetaStore {
         };
     }
 
-    fn upgrade(borrow mut this) -> Result<void, SqliteError> {
+    fn upgrade(borrow mut this, from: i64, script: StringView) -> Result<void, SqliteError> {
         this.connection.executeScript("BEGIN IMMEDIATE")?;
-        if (this.schemaVersion()? == 1) {
-            this.connection.executeScript(META_UPGRADE_2)?;
+        if (this.schemaVersion()? == from) {
+            this.connection.executeScript(script)?;
         }
         return this.connection.commit();
     }
@@ -110,6 +119,22 @@ public struct MetaStore {
         retireLegacyFile(stoppedTsv.view());
         retireLegacyFile(execTsv.view());
         return Ok();
+    }
+
+    public fn setSetting(borrow mut this, name: StringView, value: StringView) -> Result<void, SqliteError> {
+        var params = idParams(name)?;
+        params.add(SqliteValue.text(value)?)?;
+        let _ = this.connection.execute("INSERT OR REPLACE INTO setting VALUES (?, ?)", borrow params)?;
+        return Ok();
+    }
+
+    /// The setting `name`, or "" if it was never set.
+    public fn setting(borrow mut this, name: StringView) -> Result<String, SqliteError> {
+        let params = idParams(name)?;
+        return match (this.connection.scalar("SELECT value FROM setting WHERE name = ?", borrow params)?) {
+            Some(SqliteValue.Text(t)) => Ok(bytesToString(t.view().bytes())),
+            _ => Ok(String.create()),
+        };
     }
 
     public fn setCreated(borrow mut this, id: StringView, timestamp: u64) -> Result<void, SqliteError> {
@@ -195,6 +220,34 @@ fn warnMeta(what: StringView, error: borrow SqliteError) {
     let msg = error.messageText()!;
     Console.writeErrorLine($"ceedocker: metadata: {what}: {msg}");
 }
+
+fn tryLoadBackend() -> Result<String, SqliteError> {
+    var store = openMetaStore()?;
+    return store.setting("backend");
+}
+
+/// The backend `ceedocker engine use` saved, or "".
+public fn loadBackendChoice() -> String => match (tryLoadBackend()) {
+    Ok(name) => name,
+    Err(e) => {
+        warnMeta("reading the engine to use", borrow e);
+        String.create()
+    }
+};
+
+fn trySaveBackend(name: StringView) -> Result<void, SqliteError> {
+    var store = openMetaStore()?;
+    return store.setSetting("backend", name);
+}
+
+/// Save the backend to use. Returns false, once it has said why, if that failed.
+public fn saveBackendChoice(name: StringView) -> bool => match (trySaveBackend(name)) {
+    Ok(_) => true,
+    Err(e) => {
+        warnMeta("saving the engine to use", borrow e);
+        false
+    }
+};
 
 fn tryRecordCreated(id: StringView, timestamp: u64) -> Result<void, SqliteError> {
     var store = openMetaStore()?;
