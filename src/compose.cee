@@ -1212,19 +1212,7 @@ fn appendExtraHosts(backend: borrow ActiveBackend, cname: StringView, extraHosts
     }
     var content = readFileText(hostsPath.view()).ok() ?? String.create();
     for (entry in extraHosts.view()) {
-        match (entry.view().indexOf(":")) {
-            Some(c) => {
-                let host = entry.view()[..c].trim();
-                let ip = entry.view()[c + 1..].trim();
-                if (host.length > 0 && ip.length > 0) {
-                    content.append(ip)!;
-                    content.append("\t")!;
-                    content.append(host)!;
-                    content.append("\n")!;
-                }
-            }
-            null => {}
-        }
+        let _ = appendExtraHost(mut content, entry.view());
     }
     let _ = writeFileText(hostsPath.view(), content.view());
 }
@@ -1473,6 +1461,8 @@ fn composeUp(
         return 1;
     }
 
+    let needsNames = backend.needsNamesMount();
+
     // Start services in topological `depends_on` order
     let startOrder = composeStartOrder(cf);
     for (idx in startOrder.view()) {
@@ -1594,6 +1584,31 @@ fn composeUp(
             var pStr = String.create();
             pStr.add().number(spec.ports[0].containerPort as u64).done()!;
             spec.labels.push(LabelEntry { key: String.from("ceedocker.port")!, value: pStr })!;
+        }
+
+        var extraHosts = String.create();
+        for (entry in svc.extraHosts.view()) {
+            var line = String.create();
+            if (!appendExtraHost(mut line, entry.view())) {
+                Console.writeErrorLine(
+                    $"ceedocker compose: warning: {svc.name}: extra_hosts '{entry}' is not HOST:IP, so it is left out",
+                );
+                continue;
+            }
+            if (extraHosts.length > 0) {
+                extraHosts.append(",")!;
+            }
+            extraHosts.append(entry.view())!;
+        }
+        var hasHosts = false;
+        for (m in spec.mounts.view()) {
+            hasHosts = hasHosts || m.destination.view() == "/etc/hosts";
+        }
+        if (needsNames && !hasHosts) {
+            spec.mounts.push(namesMount(cname.view()))!;
+            if (extraHosts.length > 0) {
+                spec.labels.push(LabelEntry { key: String.from(EXTRA_HOSTS_LABEL)!, value: extraHosts })!;
+            }
         }
 
         // Replace stopped/existing container with same name cleanly

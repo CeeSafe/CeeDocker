@@ -57,6 +57,7 @@ Everything is under `~/.ceedocker`:
 | `run/` | `docker.sock`, and the process IDs of the daemon and proxies |
 | `logs/` | Logs of background programs |
 | `certs/` | Certificates and keys for local domains. Keep `ca.key` to yourself. |
+| `hosts/` | `apple-container`: the `/etc/hosts` of each Compose container |
 | `compose/` | Copies of secrets and configs, while a project is up |
 | `k8s/` | The local cluster's `kubeconfig.yaml` |
 | `linux/` | `linux-native`: images, containers, volumes and networks |

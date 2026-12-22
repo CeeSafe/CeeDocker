@@ -1,0 +1,78 @@
+// The hosts files with which containers on Apple's `container` find each other.
+
+import json;
+
+fn container(id: StringView, ip: StringView, network: StringView, project: StringView, service: StringView) -> ContainerInfo {
+    var c = parseContainerObject(Json.parse("{}".bytes())!);
+    c.id = String.from(id)!;
+    c.status = String.from(if (ip.length > 0) "running" else "stopped")!;
+    c.ipAddress = String.from(ip)!;
+    c.networkNames.push(String.from(network)!)!;
+    c.labels.push(LabelEntry { key: String.from("com.docker.compose.project")!, value: String.from(project)! })!;
+    c.labels.push(LabelEntry { key: String.from("com.docker.compose.service")!, value: String.from(service)! })!;
+    return c;
+}
+
+/// The lines for others in the file of the first of `all`.
+fn others(all: borrow Vector<ContainerInfo>) -> String {
+    let text = namesText(ownerOf(all[0]), all);
+    var out = String.create();
+    var i: usize = 0;
+    for (line in text.view().split("\n")) {
+        if (i >= 3 && line.length > 0) {
+            out.append(line)!;
+            out.append("|")!;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+@test
+fn aHostsFileHasTheContainersOnTheSameNetwork() -> Result<void, TestFailure> {
+    var all = Vector<ContainerInfo>.create();
+    all.push(container("shop-web", "10.0.0.2/24", "back", "shop", "web"))!;
+    all.push(container("blog-db", "10.0.0.3/24", "back", "blog", "db"))!;
+    all.push(container("plain", "10.0.0.4", "back", "", ""))!;
+    all.push(container("shop-db", "10.0.0.5/24", "back", "shop", "db"))!;
+    all.push(container("shop-gone", "", "back", "shop", "gone"))!;
+    all.push(container("shop-far", "10.0.1.2/24", "front", "shop", "far"))!;
+    // The project's own `db` comes first, so that it is the one found.
+    return Check.equalText("10.0.0.5\tshop-db db|10.0.0.3\tblog-db db|10.0.0.4\tplain|", others(all).view());
+}
+
+@test
+fn aHostsFileHasTheOwnNameAndExtraHosts() -> Result<void, TestFailure> {
+    var c = container("shop-web", "10.0.0.2/24", "back", "shop", "web");
+    c.labels.push(LabelEntry { key: String.from(EXTRA_HOSTS_LABEL)!, value: String.from("a:1.2.3.4,b=::1,c:nowhere")! })!;
+    var all = Vector<ContainerInfo>.create();
+    let up = namesText(ownerOf(c), all);
+    Check.equalText(
+        "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n10.0.0.2\tshop-web web\n1.2.3.4\ta\n::1\tb\n",
+        up.view(),
+    )?;
+    c.status = String.from("stopped")!;
+    let down = namesText(ownerOf(c), all);
+    return Check.isTrue(down.view().indexOf("127.0.1.1\tshop-web web\n").isSome(), down.view());
+}
+
+@test
+fn onlyOurHostsFilesAreOurs() -> Result<void, TestFailure> {
+    Check.isTrue(isNamesMount(namesMount("web")), "ours")?;
+    var other = namesMount("web");
+    other.source = String.from("/etc/hosts")!;
+    Check.isFalse(isNamesMount(other), "the user's")?;
+    Check.isTrue(canMountNames("container CLI version 1.8.0 (build: release)"), "1.8.0")?;
+    Check.isFalse(canMountNames("container CLI version 0.12.3 (build: release)"), "0.12.3")?;
+    return Check.isFalse(canMountNames(""), "not installed");
+}
+
+@test
+fn aHostsFileKeepsItsSize() -> Result<void, TestFailure> {
+    let short = padNames("127.0.1.1\tweb\n");
+    let long = padNames("192.168.65.10\tweb\n192.168.65.11\tdb\n");
+    Check.equalU64(2048, short.length as u64)?;
+    Check.equalU64(2048, long.length as u64)?;
+    Check.isTrue(long.view().startsWith("192.168.65.10\tweb\n192.168.65.11\tdb\n "), "text first")?;
+    return Check.isTrue(long.view().endsWith("\n"), "whole lines");
+}

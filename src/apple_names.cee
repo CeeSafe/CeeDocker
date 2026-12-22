@@ -1,0 +1,204 @@
+// How containers on Apple's `container` find each other by name. Its own DNS needs an entry in /etc/resolver, which only an
+// administrator can make. So a container that asks for it gets a file of ~/.ceedocker/hosts as its /etc/hosts, with the
+// containers on its network. The files are written again whenever a container starts, stops or goes.
+
+/// A container's `extra_hosts`, as they are in the Compose file, with commas between them.
+public const EXTRA_HOSTS_LABEL: StringView = "com.ceedocker.extra-hosts";
+
+const HOSTS_PATH: StringView = "/etc/hosts";
+const NAMES_BLOCK: usize = 2048;
+
+fn namesDir() -> String => joinPath(CeeDockerPaths.default().root.view(), "hosts");
+
+public fn namesFile(container: StringView) -> String => joinPath(namesDir().view(), container);
+
+/// Whether `version`, what `container --version` says, can mount a single file. 0.x could not, or not reliably.
+public fn canMountNames(version: StringView) -> bool {
+    let start = version.indexOf("version ") ?? { return false; };
+    return !version[start + 8..].startsWith("0.");
+}
+
+/// The mount that gives `container` its file.
+public fn namesMount(container: StringView) -> MountInfo => MountInfo {
+    source: namesFile(container),
+    destination: String.from(HOSTS_PATH)!,
+    mountType: String.from("bind")!,
+    readOnly: false,
+};
+
+public fn isNamesMount(mount: borrow MountInfo) -> bool {
+    var prefix = namesDir();
+    prefix.append("/")!;
+    return mount.destination.view() == HOSTS_PATH && mount.source.view().startsWith(prefix.view());
+}
+
+public fn hasNamesMount(mounts: borrow Vector<MountInfo>) -> bool {
+    for (m in mounts.view()) {
+        if (isNamesMount(m)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Adds the line for `HOST:IP` or `HOST=IP`. False if `entry` is neither.
+public fn appendExtraHost(out: borrow mut String, entry: StringView) -> bool {
+    let at = entry.indexOf("=") ?? entry.indexOf(":") ?? { return false; };
+    let host = entry[..at].trim();
+    let ip = entry[at + 1..].trim();
+    if (host.length == 0 || !isIpv4Like(ip) && ip.indexOf(":").isNull()) {
+        return false;
+    }
+    appendHostsLine(mut out, ip, host, "");
+    return true;
+}
+
+/// Who a hosts file is for.
+public struct NamesOwner {
+    public id: String;
+    public ip: String;
+    public service: String;
+    public project: String;
+    public extraHosts: String;
+    public networks: Vector<String>;
+}
+
+fn labelValue(labels: borrow Vector<LabelEntry>, key: StringView) -> String {
+    for (l in labels.view()) {
+        if (l.key.view() == key) {
+            return String.from(l.value.view())!;
+        }
+    }
+    return String.create();
+}
+
+fn ownerOf(c: borrow ContainerInfo) -> NamesOwner {
+    var networks = Vector<String>.create();
+    for (n in c.networkNames.view()) {
+        networks.push(String.from(n.view())!)!;
+    }
+    return NamesOwner {
+        id: String.from(c.id.view())!,
+        ip: if (c.isRunning()) addressOf(c) else String.create(),
+        service: labelValue(c.labels, "com.docker.compose.service"),
+        project: labelValue(c.labels, "com.docker.compose.project"),
+        extraHosts: labelValue(c.labels, EXTRA_HOSTS_LABEL),
+        networks: networks,
+    };
+}
+
+/// The container's IP address, without the length of its network's prefix.
+fn addressOf(c: borrow ContainerInfo) -> String {
+    let ip = c.ipAddress.view();
+    return String.from(ip[..ip.indexOf("/") ?? ip.length])!;
+}
+
+fn sharesNetwork(owner: borrow NamesOwner, c: borrow ContainerInfo) -> bool {
+    for (a in owner.networks.view()) {
+        for (b in c.networkNames.view()) {
+            if (a.view() == b.view()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// The hosts file of `owner` when the containers are `all`.
+public fn namesText(owner: borrow NamesOwner, all: borrow Vector<ContainerInfo>) -> String {
+    var out = String.from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n")!;
+    // Some servers look their own name up when they start, before the container has an address that we can know.
+    let ownIp = if (owner.ip.length > 0) owner.ip.view() else "127.0.1.1";
+    appendHostsLine(mut out, ownIp, owner.id.view(), owner.service.view());
+    for (entry in owner.extraHosts.view().split(",")) {
+        let _ = appendExtraHost(mut out, entry);
+    }
+    // The first line with a name counts: a project's own services go before those of others on a shared network.
+    for (wantsOwn in [true, false]) {
+        for (c in all.view()) {
+            let project = c.primaryLabel("com.docker.compose.project");
+            let isOwn = project.length > 0 && project == owner.project.view();
+            let ip = addressOf(c);
+            if (isOwn != wantsOwn || c.id.view() == owner.id.view() || !c.isRunning() || ip.length == 0 ||
+                !sharesNetwork(owner, c)) {
+                continue;
+            }
+            appendHostsLine(mut out, ip.view(), c.id.view(), c.primaryLabel("com.docker.compose.service"));
+        }
+    }
+    return out;
+}
+
+/// `text` filled up with blank lines to a size that seldom changes. For a second after a change, a container may still go
+/// by the file's old size, and would miss the end of a longer one.
+public fn padNames(text: StringView) -> String {
+    var out = String.from(text)!;
+    var column: usize = 0;
+    while (out.length % NAMES_BLOCK != 0) {
+        // In lines, as some programs read them into a small buffer.
+        column += 1;
+        let endsLine = column % 64 == 0 || out.length % NAMES_BLOCK == NAMES_BLOCK - 1;
+        out.append(if (endsLine) "\n" else " ")!;
+    }
+    return out;
+}
+
+/// Writes over the file, which is mounted: a new file in its place would not be seen, nor should an empty one be.
+fn writeInPlace(path: StringView, text: StringView) -> Result<void, IoError> {
+    let file = File.openOrCreate(path)?;
+    file.writeAt(text.bytes(), 0)?;
+    file.setLength(text.length as u64)?;
+    return Ok();
+}
+
+/// Writes the file of a container that is about to be made, if its mounts ask for one.
+public fn prepareNames(backend: borrow AppleContainerBackend, spec: borrow CreateSpec) -> Result<void, BackendError> {
+    if (!hasNamesMount(spec.mounts)) {
+        return Ok();
+    }
+    var networks = Vector<String>.create();
+    networks.push(String.from(if (spec.network.length > 0) spec.network.view() else "default")!)!;
+    let owner = NamesOwner {
+        id: String.from(spec.name.view())!,
+        ip: String.create(),
+        service: labelValue(spec.labels, "com.docker.compose.service"),
+        project: labelValue(spec.labels, "com.docker.compose.project"),
+        extraHosts: labelValue(spec.labels, EXTRA_HOSTS_LABEL),
+        networks: networks,
+    };
+    let all = backend.listContainers(false)?;
+    ensureDir(namesDir().view());
+    return match (writeInPlace(namesFile(spec.name.view()).view(), padNames(namesText(owner, all).view()).view())) {
+        Ok(_) => Ok(),
+        Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+    };
+}
+
+/// Brings the files up to date with `all`, every container there is.
+public fn writeNames(all: borrow Vector<ContainerInfo>) {
+    for (c in all.view()) {
+        if (!hasNamesMount(c.mounts)) {
+            continue;
+        }
+        let path = namesFile(c.id.view());
+        let text = padNames(namesText(ownerOf(c), all).view());
+        let current = readFileText(path.view()).ok() ?? String.create();
+        if (current.view() != text.view()) {
+            let _ = writeInPlace(path.view(), text.view());
+        }
+    }
+}
+
+/// The same after a change, by a list of its own. Costs next to nothing while no container has such a file.
+public fn refreshNames(backend: borrow AppleContainerBackend) {
+    let files = Directory.entries(namesDir().view()).ok() ?? { return; };
+    if (files.length > 0 && backend.listContainers(true) is Ok(all)) {
+        writeNames(all);
+    }
+}
+
+public fn removeNames(container: StringView) {
+    if (isResourceName(container)) {
+        let _ = File.remove(namesFile(container).view());
+    }
+}

@@ -1746,6 +1746,10 @@ fn superviseRestartPoliciesLoop() {
         };
         looksSkipped = 0;
         anySupervised = false;
+        if (!backend.isLinuxNative()) {
+            // For what was started or stopped without CeeDocker.
+            writeNames(all);
+        }
         var stoppedNow = Vector<String>.create();
         for (c in all.view()) {
             // Apple's runtime removes `--rm` containers itself. An attached run removes its own.

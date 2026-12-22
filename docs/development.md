@@ -48,7 +48,7 @@ flowchart TD
 |---|---|
 | `main.cee`, `cli.cee` | Start, and the commands |
 | `model.cee`, `backends.cee` | The types all engines share, the `RuntimeBackend` interface, and the choice of engine |
-| `apple_container.cee` | `apple-container` |
+| `apple_container.cee`, `apple_names.cee` | `apple-container`, and how its containers find each other |
 | `shared_vm.cee` | `shared-vm`: its image, start and stop, and calls to the engine in it |
 | `shared_relay.cee`, `shared_ports.cee`, `shared_cli.cee` | Its Docker API connections, published ports and commands |
 | `linux_backend.cee` | `linux-native`: containers, images and volumes |

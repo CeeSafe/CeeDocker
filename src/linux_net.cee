@@ -740,7 +740,7 @@ public fn teardownRootlessNet(cdir: StringView, netPid: u64) {
     let _ = File.remove(sockPath.view());
 }
 
-fn isIpv4Like(s: StringView) -> bool {
+public fn isIpv4Like(s: StringView) -> bool {
     if (s.length == 0 || s.indexOf(".").isNull()) {
         return false;
     }
@@ -752,7 +752,7 @@ fn isIpv4Like(s: StringView) -> bool {
     return true;
 }
 
-fn appendHostsLine(out: borrow mut String, ip: StringView, name: StringView, alias: StringView) {
+public fn appendHostsLine(out: borrow mut String, ip: StringView, name: StringView, alias: StringView) {
     out.append(ip)!;
     out.append("\t")!;
     out.append(name)!;
