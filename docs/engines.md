@@ -1,0 +1,138 @@
+# Engines
+
+An engine is what runs your containers. CeeDocker has four, and the same commands work on top of each.
+
+| Engine | Runs on | Each container is | Choose it for |
+|---|---|---|---|
+| [`apple-container`](#apple-container) | macOS (default) | A virtual machine of its own | Strong isolation |
+| [`shared-vm`](#shared-vm) | macOS | A process in one shared Linux VM | Fast starts, less memory |
+| [`linux-native`](#linux-native) | Linux (default) | A process on your machine | Linux and WSL2 |
+| [`ceevm`](#ceevm) | macOS | A CeeVM virtual machine | Managing [CeeVM](https://github.com/CeeSafe/CeeVM) machines |
+
+**Each engine has its own images, containers, networks and volumes.** After you switch, those of the other engine are still
+there, but you do not see them.
+
+## Choose an engine
+
+On macOS, this choice is remembered:
+
+```sh
+ceedocker engine use shared-vm      # or apple-container
+ceedocker engine restart
+```
+
+For one command or one shell, set `CEEDOCKER_BACKEND`. It goes before the remembered choice:
+
+```sh
+CEEDOCKER_BACKEND=ceevm ceedocker ps
+```
+
+`ceedocker engine status` shows the engine in use.
+
+## `apple-container`
+
+CeeDocker runs Apple's [`container`](https://github.com/apple/container) program, which boots a small Linux virtual machine
+for each container. Containers do not share a kernel with each other, but starting one takes most of a second.
+
+Containers can reach each other by IP address, but not by name.
+
+`ceedocker engine stop` stops Apple's `container` as a whole, including containers you started without CeeDocker.
+
+## `shared-vm`
+
+One Apple container is the Linux machine, and the `linux-native` engine runs all your containers inside it. Only the first
+start boots a virtual machine.
+
+Medians on an Apple silicon Mac, measured with `tools/bench-kiri.py`:
+
+| | `shared-vm` | Apple's `container` program |
+|---|---|---|
+| Start a container and run a first command | 88 ms | 764 ms |
+| Run a command in a container | 23 ms | 61 ms |
+| Remove a running container | 38 ms | 117 ms |
+
+### Set it up
+
+```sh
+brew install zig
+./tools/build-linux.sh               # again after each CeeDocker update
+ceedocker engine use shared-vm
+ceedocker engine restart             # the first start also builds the VM's image
+```
+
+### What is different
+
+- **Containers on the same network find each other by name.**
+- **Isolation is weaker.** Containers share the VM's kernel, as in Docker on Linux.
+- **Only some of your folders can be mounted:** your home folder, `/tmp` and `/private/var/folders`. Name others in `CEEDOCKER_SHARED_VM_FOLDERS`, separated by `:`, and restart the engine. A container gets only what you mount into it, but the VM itself can write to all of these folders.
+- **Files in Mac folders belong to root**, and `chown` on them has no effect. A database that checks the owner of its data folder needs a volume.
+- **Published TCP ports** are opened on your Mac before the start returns. If a port is taken, the start fails. UDP ports are not opened.
+- **Commands run inside the VM**, in the same folder as on your Mac.
+- **`engine stop` stops the VM and every container in it**, but not Apple's `container`. After the next `engine start`, containers with a restart policy run again; start the others yourself.
+
+### Size and data
+
+The VM has 4 CPUs and up to 4 GB of memory. To change that, set `CEEDOCKER_SHARED_VM_CPUS` and
+`CEEDOCKER_SHARED_VM_MEMORY`, and restart the engine.
+
+Images, containers and volumes are kept on the Apple volume `ceedocker-shared-vm-data`. They outlive the VM. To delete all
+of them:
+
+```sh
+ceedocker engine stop
+container rm ceedocker-shared-vm
+container volume rm ceedocker-shared-vm-data
+```
+
+## `linux-native`
+
+CeeDocker runs `crun` or `runc` itself. Containers do not depend on a daemon: they go on when `ceedocker daemon` stops, apart
+from [attached runs](limitations.md#linux-native-and-shared-vm).
+
+### With and without root
+
+It works both ways, and root and your own user have separate images and containers.
+
+| | As root | Without root |
+|---|---|---|
+| Container files | OverlayFS: starts at once, stores only changes | A full copy of the image for each container |
+| Network | A bridge for each network, with CNI plugins | `pasta`, or `slirp4netns` |
+| Containers find each other by name | Yes, on the same network | No |
+| Root in the container is | Root | Your own user |
+
+Without root, other users in a container get IDs from your ranges in `/etc/subuid` and `/etc/subgid`. Most
+distributions set these up, and `ceedocker doctor` tells you if they are missing. Without them, a container has only
+root: `USER` in an image is ignored, and images that switch users when they start, such as nginx and redis, fail.
+
+### Networks
+
+As root, containers without `--network` are on `ceedocker0` (`10.88.0.0/16`). Each network you make gets a range of its own.
+`--network host` uses the machine's own network, and `--network none` gives no network.
+
+### Building images
+
+CeeDocker reads the Dockerfile itself, without BuildKit.
+
+| Works | Does not work |
+|---|---|
+| `FROM`, with `AS` and `scratch` | `--platform`, `--target` |
+| `RUN`, `WORKDIR`, `USER`, `ENV`, `LABEL`, `CMD`, `ENTRYPOINT` | `EXPOSE`, `VOLUME`, `HEALTHCHECK`, `SHELL`: skipped without a message |
+| `ARG`, with its default value | `--build-arg` |
+| `COPY` and `ADD` of one source, and `COPY --from=STAGE` | More than one source, `--chown`, URLs, unpacking archives, `--from=IMAGE` |
+| `.dockerignore`: names and `*.ext` | Other patterns, and leaving files out of a folder you copy |
+
+There is no layer cache, so each build runs every step.
+
+### Security
+
+Containers get a reduced set of capabilities, and a seccomp filter blocks calls such as `mount`, `ptrace` and `bpf`. `ping`
+does not work, because `NET_RAW` is not among the capabilities.
+
+## `ceevm`
+
+Shows [CeeVM](https://github.com/CeeSafe/CeeVM) virtual machines as if they were containers. For most uses,
+[`ceedocker machine`](cli.md#virtual-machines) is simpler, as it needs no switch of engine.
+
+- `exec` goes over SSH, and needs guest port 22 forwarded. `CEEDOCKER_CEEVM_SSH_USER` sets the user.
+- Volumes are folders shared with the machine.
+- Pulling and removing images, and making networks, are not supported.

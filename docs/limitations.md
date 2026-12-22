@@ -1,0 +1,62 @@
+# Limitations
+
+What does not work, or not as you may expect. Limits that belong to one feature are on its page: [Compose](compose.md),
+[Docker API](docker-api.md), [building images on Linux](engines.md#building-images), [shared VM](engines.md#what-is-different).
+
+## All engines
+
+- **Restart policies need the daemon**, and `on-failure` ignores the exit code. See [restart policies](configuration.md#restart-policies).
+- **Only stopped containers can be renamed.**
+- **`docker start -ai`** connects your keyboard only if the container was made with `-i`.
+- **`docker attach`** without a terminal: press Ctrl-C three times to leave.
+- **`docker attach --no-stdin` with a terminal:** if the client leaves, that is noticed only when the container next writes something.
+- **`docker exec -dt`:** the command loses its terminal when the daemon stops. Without `-t` it goes on.
+
+## `apple-container`
+
+- **Containers cannot find each other by name**, so neither can [Compose](compose.md) services. Use IP addresses, or `shared-vm`.
+- **`docker attach` cannot send input** to a container that is already running. Use `docker exec -it`.
+- **`docker stats` shows zeros.** Apple's `container` is not asked for its figures.
+- **`docker exec -d`** waits half a second for the command to fail. A later failure shows only in the exit code.
+- **Terminal size:** a command that asks for it at once may see none, as it is set just after the start.
+- **Containers not made by CeeDocker** may show no creation time.
+
+### Apple `container` 0.5.0
+
+Version 1.8.0 has none of these problems:
+
+- A published port sends nothing until the client has sent something. Servers that speak first, such as MySQL and SMTP, seem dead. The container's own IP address works.
+- `run -i` and `exec -i` hang when a lot is sent in while the container writes, for example 1 MB through `cat`.
+- A container started again just after it ended can fail with "shuttingDown", and is then deleted.
+
+## `linux-native` and `shared-vm`
+
+- **`ping` does not work** in containers: they do not get `NET_RAW`.
+- **`docker run` without `-d` needs the daemon to stay up**, as the container belongs to it. Containers with `-d` do not.
+- **`docker attach` can send input** only to a container started with `-dt`.
+- **`--rm` with `-d`** is carried out by the daemon a few seconds after the container ends. Without a daemon, the container stays.
+- **A container started again gets a new IP address.** It keeps its files.
+- **After the machine restarts**, containers show as stopped once the daemon runs. Without it, `ceedocker start` does not find them.
+- **Exit codes:** that of a container without a client attached is not kept, and shows as 0.
+- **`push`** to a registry has not been tested with images you build.
+
+## `linux-native` without root
+
+- **Files made by other users** of a container belong to IDs from your ranges. In a mounted folder, you need `sudo` or a container to delete them.
+- **Containers cannot reach each other by name**, and not the host's `127.0.0.1`.
+- **Images pulled by an old version** have all files owned by root. Pull them again.
+
+## Windows
+
+Use WSL2, where CeeDocker works as on Linux. A native build has been made, but only `ceedocker.exe --help` has been tried.
+
+## Tested on
+
+| System | With |
+|---|---|
+| macOS 27 on Apple silicon | Apple `container` 1.8.0, `apple-container` and `shared-vm` |
+| Debian 13, `x86_64` | `crun` 1.21, `runc` 1.3.6 |
+| Ubuntu 26.04 in WSL2 on Windows 11, `x86_64` | `crun` 1.21, `runc` 1.4.0 |
+
+The Linux systems were tested with an earlier version. Starting ended containers again, and restarts of the machine, have since been
+tested on Ubuntu 24.04 in a VM on a Mac only, and there without networks for containers without root.

@@ -1,0 +1,111 @@
+# Development
+
+[Install](install.md) says what you need to build. Rules for changes are in [AGENTS.md](../AGENTS.md), and problems we found
+in CeeSafe itself in [CEESAFE_FINDINGS.md](../CEESAFE_FINDINGS.md).
+
+## Architecture
+
+```mermaid
+flowchart TD
+    CLI["Command line"] --> BE
+    UI["Desktop app"] --> BE
+    CMP["Compose"] --> BE
+    DKR["Docker client"] --> D["Daemon<br/>docker.sock"]
+    D --> API["Docker API"] --> BE
+    PX["Domain proxies"] --> BE
+    BE{"ActiveBackend"}
+    BE --> AC["apple-container<br/>runs container"]
+    BE --> LX["linux-native<br/>runs crun or runc"]
+    BE --> SV["shared-vm"]
+    SV -->|"in one Apple container"| LX
+    CLI --> CV["ceevm<br/>runs ceevm"]
+```
+
+- **One program.** The command line, the desktop app, the daemon and the proxies are all `ceedocker`.
+- **`ActiveBackend`** (`src/backends.cee`) sends each call to the engine in use. Compose, the Docker API, the proxies and the app use only it.
+- **The command line calls engines directly**, with a dispatcher for each: `dispatchLinuxNative`, `dispatchSharedVm` and `dispatchCeeVm`. `ceevm` is not in `ActiveBackend`.
+- **Shared state is in `~/.ceedocker/meta.db`**, because the command line, the daemon and the app write it at the same time.
+
+### How `shared-vm` works
+
+- The VM is an Apple container that runs `ceedocker daemon` for Linux. Its image is built from a Dockerfile in `src/shared_vm.cee`.
+- Commands run in the VM through `container exec`.
+- The daemon on the Mac passes each Docker API connection on to the socket of the daemon in the VM.
+- Published TCP ports are opened by the daemon on the Mac, and carried to the VM's IP address.
+- The domain proxies reach containers through the VM's daemon, as the Mac has no route to their addresses.
+
+### How `linux-native` works
+
+- A container is a folder in `~/.ceedocker/linux/containers`: its OCI configuration, `meta.json`, file system and log.
+- `crun` or `runc` runs it. A runtime starts a container only once, so starting one again makes it anew on the files it left.
+- As root, a container's network namespace is held by a mount until it is removed, so that its address and firewall rules can be taken back after it has ended.
+- `rm` returns once the container and its ports are gone. `ceedocker linux-finish-remove` cleans up the rest in the background, and the daemon finishes what a crash left over.
+- A detached container with a terminal has a `ceedocker linux-tty-run` process that holds the terminal.
+
+## Source
+
+| File in `src/` | What is in it |
+|---|---|
+| `main.cee`, `cli.cee` | Start, and the commands |
+| `model.cee`, `backends.cee` | The types all engines share, the `RuntimeBackend` interface, and the choice of engine |
+| `apple_container.cee` | `apple-container` |
+| `shared_vm.cee` | `shared-vm`: its image, start and stop, and calls to the engine in it |
+| `shared_relay.cee`, `shared_ports.cee`, `shared_cli.cee` | Its Docker API connections, published ports and commands |
+| `linux_backend.cee` | `linux-native`: containers, images and volumes |
+| `linux_net.cee`, `linux_build.cee`, `oci_spec.cee`, `rootless.cee` | Its networks, image builder, OCI configuration and user IDs |
+| `ceevm_backend.cee` | `ceevm` |
+| `daemon.cee`, `docker_api.cee`, `http_body.cee` | The daemon, the Docker API, and request bodies |
+| `attach.cee`, `execs.cee`, `terminals.cee` | Attached runs, `exec` commands and terminals |
+| `compose.cee` | Compose |
+| `proxy.cee` | Local domains and certificates |
+| `extras.cee` | `diag`, `import`, `share` and `k8s` |
+| `desktop.cee` | The desktop app |
+| `meta.cee`, `paths.cee`, `json_helpers.cee` | `meta.db`, file paths and JSON |
+
+## Check a change
+
+```sh
+ceesafec check
+ceesafec fmt --check
+ceesafec test                 # unit tests, in tests/
+./tools/smoke-test.sh         # the whole program, on macOS
+```
+
+CI runs the first three and a build on macOS and Linux, and checks the output of `oci-spec`. It starts no containers.
+
+### Smoke test
+
+It runs the commands, the Docker API, Compose, the domain proxies and the app's pictures against a real engine. It needs `docker` on
+your `PATH`, and the image `ubuntu:latest`. What it makes is named `smoke-*` or `ceedocker-smoke-*`, and is removed at the end.
+
+Run it for both macOS engines:
+
+```sh
+CEEDOCKER_BACKEND=apple-container ./tools/smoke-test.sh
+CEEDOCKER_BACKEND=shared-vm ./tools/smoke-test.sh
+```
+
+`linux-native` has no such script yet. Test changes to it by hand with `crun` and `runc`, as root and not, and over a
+restart of the machine.
+
+### Benchmark
+
+`tools/bench-kiri.py` compares CeeDocker with [Kiri](https://github.com/libracoder/kiri), which must be running. `--backend shared-vm`
+measures the shared VM.
+
+## Tools
+
+| Script | What it does |
+|---|---|
+| `tools/build-linux.sh` | Makes `out/ceedocker-linux-arm64` on a Mac, with `zig` |
+| `tools/make-app.sh [--no-build]` | Makes and signs `out/CeeDocker.app`, with the Linux program if it has been built |
+| `tools/notarize.sh [--build]` | Signs the app for others, and has Apple notarize it |
+| `packaging/linux/install.sh [--systemd]` | Installs on Linux |
+
+`make-app.sh` signs for your own Mac only, unless `CEEDOCKER_SIGN_IDENTITY` names a Developer ID certificate. `notarize.sh` needs
+one, and an App Store Connect key in `~/.appstoreconnect`; the comments at its top say more.
+
+## Change the compiler version
+
+It is in two places, which must agree: `ceesafec` in `ceesafe.toml`, and `CEESAFEC_VERSION` with its checksums in
+`.github/workflows/ci.yml`. CI uses the default branch of CeeUI and the other repositories, so a newer CeeUI can require a newer compiler.
