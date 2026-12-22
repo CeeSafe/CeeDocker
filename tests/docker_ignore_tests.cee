@@ -20,8 +20,8 @@ fn ignorePatternsAreFromTheContext() -> Result<void, TestFailure> {
     )?;
     check(
         "**/node_modules\n**/*.pem\n**.key\nlogs/**\na/**/z\n",
-        ["node_modules", "x/y/node_modules/m.js", "k.pem", "x/k.pem", ".key", "x/.key", "logs/a", "logs/a/b", "a/z", "a/b/c/z"][..],
-        ["logs", "a/b", "b/z", "k.pem.txt", "k.key"][..],
+        ["node_modules", "x/y/node_modules/m.js", "k.pem", "x/k.pem", "k.key", "x/k.key", "x/.key", "logs/a", "logs/a/b", "a/z", "a/b/c/z"][..],
+        ["logs", "a/b", "b/z", "k.pem.txt", "k.key.txt"][..],
     )?;
     return check("**", ["a", "a/b"][..], [""][..]);
 }
@@ -43,6 +43,43 @@ fn unreadableRulesStopTheBuild() -> Result<void, TestFailure> {
     };
     let _ = file.write([0x61, 0xff, 0x0a][..]);
     return Check.isTrue(IgnoreRules.ofBuild(root.view(), dockerfile.view()).ok().isNull(), "not UTF-8");
+}
+
+// From the tests of https://github.com/moby/patternmatcher.
+@test
+fn patternsMatchAsInDocker() -> Result<void, TestFailure> {
+    check("**/", ["file", "dir/file"][..], [""][..])?;
+    check("**/**", ["dir/file"][..], [""][..])?;
+    check("**file", ["file", "dir/file", "dir/dir/file", "dir/myfile"][..], ["file.txt"][..])?;
+    check("**/file*.txt*", ["dir/dir/file.txt", "file1.txt.gz"][..], ["dir/myfile.txt"][..])?;
+    check("**/**/*.txt", ["dir/dir/file.txt", "file.txt"][..], ["dir/file.txt2"][..])?;
+    check("a**/*.txt", ["a/file.txt", "a/dir/file.txt", "a/dir/dir/file.txt"][..], ["b/file.txt"][..])?;
+    check("a/*.txt**", ["a/file.txt", "a/file.txt.gz"][..], ["a/dir/file.txt"][..])?;
+    check("a[b-d]e", ["ace"][..], ["ae", "aae"][..])?;
+    check("a[^b-d]e", ["aze"][..], ["ace"][..])?;
+    check(".*", [".foo"][..], ["foo"][..])?;
+    check("abc.def", ["abc.def"][..], ["abcdef", "abcZdef"][..])?;
+    check("abc?def", ["abcZdef"][..], ["abcdef", "abc/def"][..])?;
+    check("**/.foo", [".foo", "x/.foo"][..], ["bar.foo"][..])?;
+    check("a*b*c*d*e*/f", ["axbxcxdxe/f", "axbxcxdxexxx/f"][..], ["axbxcxdxe/xxx/f", "axbxcxdxexxx/fff"][..])?;
+    check("a\\*b", ["a*b"][..], ["ab", "axb"][..])?;
+    check("a?b", ["a☺b"][..], ["a/b"][..])?;
+    check("a???b", [][..], ["a☺b"][..])?;
+    check("[a-ζ]*", ["α"][..], ["ω"][..])?;
+    check("[\\]a]", ["]", "a"][..], ["\\"][..])?;
+    check("[\\-x]", ["-", "x"][..], ["a"][..])?;
+    return check("a(b)c/def", ["a(b)c/def"][..], ["a(b)c/xyz"][..]);
+}
+
+@test
+fn wrongPatternsAreFound() -> Result<void, TestFailure> {
+    for (pattern in ["[]a]", "[-]", "[x-]", "[-x]", "[a-b-c]", "[", "[^", "[^bc", "a[", "x/\\", "a\n!b["]) {
+        Check.isTrue(IgnoreRules.of(pattern).wrongPattern().isSome(), pattern)?;
+    }
+    for (pattern in ["[a]", "[^a-c]x", "[\\]a]", "[\\-]", "a]", "\\[", "**/*.k?y", "é[é-☺]"]) {
+        Check.isTrue(IgnoreRules.of(pattern).wrongPattern().isNull(), pattern)?;
+    }
+    return Ok();
 }
 
 fn isTaken(root: StringView, path: StringView, rules: StringView) -> bool =>

@@ -2,8 +2,8 @@
 // https://docs.docker.com/build/concepts/context/#dockerignore-files
 
 struct IgnoreRule {
-    /// The pattern's parts between slashes. `**` stands for any number of folders.
-    parts: Vector<String>;
+    /// Without a slash at the start or the end.
+    pattern: String;
     /// Begins with `!`: it brings back what rules before it leave out.
     isException: bool;
 }
@@ -18,27 +18,17 @@ public struct IgnoreRules {
         var out = IgnoreRules.none();
         let mark = "\u{feff}";
         for (rawLine in (if (text.startsWith(mark)) text[mark.length..] else text).split("\n")) {
-            var line = rawLine.trim();
-            if (line.startsWith("#")) {
+            if (rawLine.startsWith("#")) {
                 continue;
             }
+            var line = rawLine.trim();
             let isException = line.startsWith("!");
             if (isException) {
                 line = line[1..].trim();
             }
-            var parts = Vector<String>.create();
             let path = containerPath("", line);
-            for (part in path.view().split("/")) {
-                if (part.startsWith("**") && part.length > 2) {
-                    // `**x` is `**/x`.
-                    parts.push(String.from("**")!)!;
-                    parts.push(String.from(part[2..])!)!;
-                } else if (part.length > 0) {
-                    parts.push(String.from(part)!)!;
-                }
-            }
-            if (parts.length > 0) {
-                out.rules.push(IgnoreRule { parts: parts, isException: isException })!;
+            if (path.length > 1) {
+                out.rules.push(IgnoreRule { pattern: String.from(path[1..])!, isException: isException })!;
             }
         }
         return out;
@@ -59,7 +49,13 @@ public struct IgnoreRules {
                     if (text.length == 0 && !isEmptyFile(path.view())) {
                         Err(BackendError.of(BackendErrorKind.InvalidInput, "The .dockerignore file is not UTF-8"))
                     } else {
-                        Ok(IgnoreRules.of(text.view()))
+                        let rules = IgnoreRules.of(text.view());
+                        if (rules.wrongPattern() is Some(pattern)) {
+                            var msg = String.from("The .dockerignore file has a wrong pattern: ")!;
+                            msg.append(pattern.view())!;
+                            return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+                        }
+                        Ok(rules)
                     }
                 }
                 Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
@@ -68,21 +64,27 @@ public struct IgnoreRules {
         return Ok(IgnoreRules.none());
     }
 
-    /// Whether the file or folder `path` of the context is left out. The last rule for it or a folder it is in decides.
-    public fn leavesOut(borrow this, path: StringView) -> bool {
-        var parts = Vector<String>.create();
-        for (part in path.split("/")) {
-            if (part.length > 0 && part != ".") {
-                parts.push(String.from(part)!)!;
+    /// The first rule that is not a pattern.
+    public fn wrongPattern(borrow this) -> String? {
+        for (rule in this.rules.view()) {
+            if (!isPattern(rule.pattern.view())) {
+                return Some(String.from(rule.pattern.view())!);
             }
         }
+        return null;
+    }
+
+    /// Whether the file or folder `path` of the context is left out. The last rule for it or a folder it is in decides.
+    public fn leavesOut(borrow this, path: StringView) -> bool {
+        let full = containerPath("", path);
+        let name = full[1..];
         var isOut = false;
         for (rule in this.rules.view()) {
             if (rule.isException != isOut) {
                 continue;
             }
-            for (length in 1..parts.length + 1) {
-                if (matchesParts(rule.parts, 0, parts, 0, length)) {
+            for (end in 1..name.length + 1) {
+                if ((end == name.length || name[end] == '/') && matchesPath(rule.pattern.view(), name[..end])) {
                     isOut = !rule.isException;
                     break;
                 }
@@ -169,22 +171,86 @@ public fn listFolder(
     return Ok(listing);
 }
 
-/// Whether the parts of `pattern` from `p` on describe those of `path` from `n` to `end`.
-fn matchesParts(pattern: borrow Vector<String>, p: usize, path: borrow Vector<String>, n: usize, end: usize) -> bool {
-    if (p == pattern.length) {
-        return n == end;
+/// Whether `pattern` describes `path`, as in https://github.com/moby/patternmatcher.
+fn matchesPath(pattern: StringView, path: StringView) -> bool {
+    // A plain text after `**` is the end of the path: `**.key` is for `a/b.key`.
+    let isPlain = pattern.startsWith("**") && !hasWildcard(
+        pattern[2..],
+    ) && !pattern.contains("]") && !pattern.contains("\\");
+    if (isPlain) {
+        let end = pattern[2..];
+        return path.endsWith(end) || end.startsWith("/") && path == end[1..];
     }
-    if (pattern[p].view() == "**") {
-        // At the end it is for what is in a folder, not for the folder.
-        if (p + 1 == pattern.length) {
-            return n < end;
+    return matchesRest(pattern, path);
+}
+
+fn matchesRest(pattern: StringView, path: StringView) -> bool {
+    if (pattern.length == 0) {
+        return path.length == 0;
+    }
+    if (pattern.startsWith("**")) {
+        // Nothing or whole folders, and at the end of the pattern anything.
+        let rest = if (pattern[2..].startsWith("/")) pattern[3..] else pattern[2..];
+        if (rest.length == 0 || matchesRest(rest, path)) {
+            return true;
         }
-        for (next in n..end + 1) {
-            if (matchesParts(pattern, p + 1, path, next, end)) {
+        for (i in 0..path.length) {
+            if (path[i] == '/' && matchesRest(rest, path[i + 1..])) {
                 return true;
             }
         }
         return false;
     }
-    return n < end && matchesName(pattern[p].view(), path[n].view()) && matchesParts(pattern, p + 1, path, n + 1, end);
+    if (pattern[0] == '*') {
+        var i: usize = 0;
+        while (!matchesRest(pattern[1..], path[i..])) {
+            if (i == path.length || path[i] == '/') {
+                return false;
+            }
+            i += charLength(path[i..]);
+        }
+        return true;
+    }
+    if (path.length == 0 || pattern[0] == '?' && path[0] == '/') {
+        return false;
+    }
+    let (used, taken) = matchOne(pattern, path);
+    return used > 0 && matchesRest(pattern[used..], path[taken..]);
+}
+
+/// Whether each `[` in `pattern` has its `]`, and each `\` a character.
+fn isPattern(pattern: StringView) -> bool {
+    var i: usize = 0;
+    while (i < pattern.length) {
+        if (pattern[i] == '\\') {
+            i += 1;
+            if (i == pattern.length) {
+                return false;
+            }
+        } else if (pattern[i] == '[') {
+            i += if (pattern[i + 1..].startsWith("^")) 2 else 1;
+            var isFirst = true;
+            while (isFirst || i < pattern.length && pattern[i] != ']') {
+                isFirst = false;
+                i = afterClassChar(pattern, i) ?? { return false; };
+                if (i < pattern.length && pattern[i] == '-') {
+                    i = afterClassChar(pattern, i + 1) ?? { return false; };
+                }
+            }
+            if (i >= pattern.length) {
+                return false;
+            }
+        }
+        i += charLength(pattern[i..]);
+    }
+    return true;
+}
+
+/// Where the character at `i` between `[` and `]` ends. Null if there is none.
+fn afterClassChar(pattern: StringView, i: usize) -> usize? {
+    if (i >= pattern.length || pattern[i] == '-' || pattern[i] == ']') {
+        return null;
+    }
+    let at = if (pattern[i] == '\\') i + 1 else i;
+    return if (at < pattern.length) Some(at + charLength(pattern[at..])) else null;
 }
