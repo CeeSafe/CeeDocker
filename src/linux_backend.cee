@@ -533,6 +533,7 @@ public struct LinuxNativeBackend {
         appendJsonKvString(mut b, "netns", netns, true);
         // Set by this version and later, whose network has one masquerade rule for all its containers.
         appendJsonKvString(mut b, "cniId", cniId, true);
+        appendJsonKvString(mut b, "bootId", currentBootId().view(), true);
         appendJsonKvString(mut b, "workdir", spec.workdir.view(), true);
         appendJsonKvString(mut b, "user", spec.user.view(), true);
         appendJsonKvBool(mut b, "tty", spec.tty, true);
@@ -582,7 +583,12 @@ public struct LinuxNativeBackend {
             appendJsonKvString(mut b, spec.labels[i].key.view(), spec.labels[i].value.view(), i > 0);
         }
         b.append("}}")!;
-        let _ = writeFileText(this.paths.metaJsonPath(id).view(), b.view());
+        // Replaced in one step: a container started again has only this file to say what it is.
+        let path = this.paths.metaJsonPath(id);
+        let written = joinPath(this.paths.containerDir(id).view(), "meta.json.new");
+        if (writeFileText(written.view(), b.view()).isOk()) {
+            let _ = File.rename(written.view(), path.view());
+        }
     }
 
     fn enrichFromMeta(borrow this, info: borrow mut ContainerInfo) {
@@ -798,11 +804,11 @@ public struct LinuxNativeBackend {
         } else if (netns.length > 0) {
             let netName = if (info.networkNames.length > 0) info.networkNames[0].view() else "";
             let held = this.paths.netnsPath(id);
-            let live = if (fileExists(held.view())) held.view() else netns.view();
+            let live = netnsForPlugins(held.view(), netns.view());
             let cniId = this.readMetaCniId(id);
             removeBridgeHostsPeer(this.paths, id, netName);
-            cniTeardownPorts(this.paths, cniId.view(), netName, live, info.ports);
-            cniTeardownInterface(this.paths, cniId.view(), netName, live, !this.hasNetworkMasquerade(id));
+            cniTeardownPorts(this.paths, cniId.view(), netName, live.view(), info.ports);
+            cniTeardownInterface(this.paths, cniId.view(), netName, live.view(), !this.hasNetworkMasquerade(id));
         }
         this.releaseNetns(id);
         this.unmountOverlayIfActive(id);
@@ -820,6 +826,14 @@ public struct LinuxNativeBackend {
         }
         let _ = File.remove(this.paths.exitCodePath(id).view());
         return Ok();
+    }
+
+    /// Whether container `id` was made since the machine started. One made by an older version may have been.
+    fn isOfThisBoot(borrow this, id: StringView) -> bool {
+        let meta = readFileText(this.paths.metaJsonPath(id).view()).ok() ?? { return true; };
+        let parsed = Json.parse(meta.view().bytes()).ok() ?? { return true; };
+        let boot = jsonStr(parsed, "bootId");
+        return boot.length == 0 || boot.view() == currentBootId().view();
     }
 
     /// Note that container `id` ended with nobody to say how. 255 is Docker's code for that.
@@ -840,7 +854,8 @@ public struct LinuxNativeBackend {
                 }
             }
             // One that another process is making at this moment has no state yet either.
-            let isNew = !isSharedVmGuest() && metaNowUnixSeconds() < lookupContainerCreated(id.view()) + 30;
+            let isNew = this.isOfThisBoot(id.view()) &&
+                metaNowUnixSeconds() < lookupContainerCreated(id.view()) + 30;
             if (!isListed && !isNew && fileExists(this.paths.metaJsonPath(id.view()).view())) {
                 this.recordLost(id.view());
             }
@@ -1320,10 +1335,10 @@ public struct LinuxNativeBackend {
                 let cniId = jsonStr(parsed, "cniId");
                 let held = joinPath(dir, "netns");
                 if (!this.rootless && netns.length > 0) {
-                    let live = if (fileExists(held.view())) held.view() else netns.view();
+                    let live = netnsForPlugins(held.view(), netns.view());
                     let perContainerMasq = cniId.length == 0;
                     let netId = if (perContainerMasq) jsonStr(parsed, "id") else cniId;
-                    cniTeardownInterface(this.paths, netId.view(), netName.view(), live, perContainerMasq);
+                    cniTeardownInterface(this.paths, netId.view(), netName.view(), live.view(), perContainerMasq);
                 }
             }
             Err(_) => {}
@@ -2115,7 +2130,16 @@ impl RuntimeBackend for LinuxNativeBackend {
         args.push("list")!;
         args.push("--format")!;
         args.push("json")!;
-        let raw = this.execRuntimeChecked(args)?;
+        let raw = match (this.execRuntimeChecked(args)) {
+            Ok(out) => out,
+            Err(e) => {
+                // `runc` run by root has no directory from the machine's start to its first container.
+                if (e.message.view().indexOf("/runc: no such file or directory").isNull()) {
+                    return Err(e);
+                }
+                String.create()
+            }
+        };
         var list = parseOciRuntimeListJson(raw.view(), true)?;
         if (all) {
             this.appendFinishedRuns(mut list)?;
@@ -2298,9 +2322,9 @@ impl RuntimeBackend for LinuxNativeBackend {
         } else if (netns.length > 0) {
             removeBridgeHostsPeer(this.paths, id, netName.view());
             let held = this.paths.netnsPath(id);
-            let live = if (fileExists(held.view())) held.view() else netns.view();
+            let live = netnsForPlugins(held.view(), netns.view());
             let cniId = this.readMetaCniId(id);
-            cniTeardownPorts(this.paths, cniId.view(), netName.view(), live, ports);
+            cniTeardownPorts(this.paths, cniId.view(), netName.view(), live.view(), ports);
         }
         // The rest takes a while, mostly the network's: a process of its own does it after this returns, on the
         // directory moved out of the way of a new container of the same name.
@@ -2310,9 +2334,9 @@ impl RuntimeBackend for LinuxNativeBackend {
         }
         if (!this.rootless && netns.length > 0) {
             let held = this.paths.netnsPath(id);
-            let live = if (fileExists(held.view())) held.view() else netns.view();
+            let live = netnsForPlugins(held.view(), netns.view());
             let cniId = this.readMetaCniId(id);
-            cniTeardownInterface(this.paths, cniId.view(), netName.view(), live, !this.hasNetworkMasquerade(id));
+            cniTeardownInterface(this.paths, cniId.view(), netName.view(), live.view(), !this.hasNetworkMasquerade(id));
         }
         this.unmountOverlayIfActive(id);
         this.releaseNetns(id);
@@ -2620,6 +2644,27 @@ impl RuntimeBackend for LinuxNativeBackend {
         let _ = captureMapped("rm", rmArgs);
         return Ok();
     }
+}
+
+/// What the kernel names this start of the machine; empty where it does not say.
+fn currentBootId() -> String {
+    let text = readFileText("/proc/sys/kernel/random/boot_id").ok() ?? String.create();
+    return String.from(text.view().trim())!;
+}
+
+/// The network namespace to name to the network plugins when they take a container's network back: the one held at
+/// `held`, or `netns` where none was. After a restart of the machine `held` is a plain file, which the plugins refuse,
+/// keeping the address; and `netns` may by then be another process's. A path to nothing has them give the address back.
+fn netnsForPlugins(held: StringView, netns: StringView) -> String {
+    if (!fileExists(held)) {
+        return String.from(netns)!;
+    }
+    var path = String.from(held)!;
+    let mounts = readFileText("/proc/self/mountinfo").ok() ?? String.create();
+    if (mounts.view().indexOf(held).isNull()) {
+        path.append(".gone")!;
+    }
+    return path;
 }
 
 /// Let go of a network namespace held by a mount at `held`.
