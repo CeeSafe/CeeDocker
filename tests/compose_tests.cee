@@ -72,7 +72,7 @@ fn mapsInBracesAreRead() -> Result<void, TestFailure> {
     Check.equalText("URL=http://x:80/a,b|EMPTY=|N=1|", joinedList(web.env).view())?;
     Check.equalText("front", web.labels[0].value.view())?;
     Check.equalText("db|cache|", joinedList(web.dependsOn).view())?;
-    return Check.equalText("'curl' '-f' 'http://localhost/a b'", web.healthcheckCmd.view());
+    return Check.equalText("'curl' '-f' 'http://localhost/a b'", web.healthcheck.command.view());
 }
 
 @test
@@ -101,7 +101,7 @@ fn bracketsMayGoOverSeveralLines() -> Result<void, TestFailure> {
     Check.equalText("8080:80|8443:443|", joinedList(web.ports).view())?;
     Check.equalText("nginx", web.image.view())?;
     Check.equalText("/start|--fast|", joinedList(web.entrypoint).view())?;
-    return Check.equalText("a || exit 1", web.healthcheckCmd.view());
+    return Check.equalText("a || exit 1", web.healthcheck.command.view());
 }
 
 fn port(raw: StringView) -> String {
@@ -208,7 +208,7 @@ fn aVariableCannotChangeTheFilesStructure() -> Result<void, TestFailure> {
     Check.equalText("9090:80|", joinedList(web.ports).view())?;
     Check.equalText("serve|my|app|a: b|", joinedList(web.command).view())?;
     Check.equalText("CODE=a: b|PRICE=$5|", joinedList(web.env).view())?;
-    Check.equalText("'echo' 'a: b'", web.healthcheckCmd.view())?;
+    Check.equalText("'echo' 'a: b'", web.healthcheck.command.view())?;
     Check.equalText("CODE=a: b|", joinedList(cf.services[1].env).view())?;
     return Check.equalText("./9090:/data|", joinedList(cf.services[1].volumes).view());
 }
@@ -391,7 +391,7 @@ fn settingsWithoutEffectAreListed() -> Result<void, TestFailure> {
             depends_on:
               db: { condition: service_healthy, restart: true }
               job: { condition: service_completed_successfully }
-            healthcheck: { test: "true", interval: 5s }
+            healthcheck: { test: "true", start_interval: 5s }
           db:
             image: postgres
           tool:
@@ -410,12 +410,12 @@ fn settingsWithoutEffectAreListed() -> Result<void, TestFailure> {
     Check.equalText("always", cf.services[0].restartPolicy.view())?;
     Check.equalText("db|job|", joinedList(cf.services[0].dependsOn).view())?;
     let file = "not supported, so without effect: name, volumes.data.driver, volumes.data.driver_opts, configs.c.content|";
-    let web = "web: not supported, so without effect: ports (long form), networks.front.aliases, depends_on.db.restart, depends_on.job.condition, healthcheck.interval, privileged|";
+    let web = "web: not supported, so without effect: ports (long form), networks.front.aliases, depends_on.db.restart, depends_on.job.condition, healthcheck.start_interval, privileged|";
     var expected = String.from(file)!;
     expected.append(web)!;
-    Check.equalText(expected.view(), joinedList(ignoredSettings(cf, "")).view())?;
+    Check.equalText(expected.view(), joinedList(ignoredSettings(cf, "", true)).view())?;
     expected.append("tool: not supported, so without effect: tty|")!;
-    return Check.equalText(expected.view(), joinedList(ignoredSettings(cf, "tools")).view());
+    return Check.equalText(expected.view(), joinedList(ignoredSettings(cf, "tools", true)).view());
 }
 
 @test
@@ -423,4 +423,70 @@ fn dotEnvCommentsAreNotValues() -> Result<void, TestFailure> {
     var vars = ComposeVariables.create();
     vars.addDotEnv("CDT_A= # only this\nCDT_B=\nCDT_C=#fff\nCDT_D=x # y\nCDT_E=\"q\" # z\n");
     return Check.equalText("[][][#fff][x][q]", vars.fill("[$CDT_A][$CDT_B][$CDT_C][$CDT_D][$CDT_E]").view());
+}
+
+@test
+fn healthTimesSayHowLongToWait() -> Result<void, TestFailure> {
+    let cf = read(
+        """
+        services:
+          db:
+            image: postgres
+            healthcheck: { test: pg_isready, interval: 1m30s, timeout: 2.5s, retries: 5, start_period: 500ms }
+          cache:
+            image: redis
+            healthcheck: { test: redis-cli ping, interval: 1s }
+          web:
+            image: nginx
+            depends_on: { db: { condition: "${CDT_NOT_SET:-service_healthy}" }, cache: { condition: service_started } }
+          tool:
+            image: tool
+            profiles: [tools]
+            depends_on: { cache: { condition: service_healthy } }
+        """,
+    );
+    let db = borrow cf.services[0].healthcheck;
+    let cache = borrow cf.services[1].healthcheck;
+    Check.equalU64(90000, db.intervalMs)?;
+    Check.equalU64(2500, db.timeoutMs)?;
+    Check.equalU64(450500, healthWaitMs(db, true))?;
+    Check.equalU64(7500, healthWaitMs(db, false))?;
+    // Not shorter than for a service that no other needs.
+    Check.equalU64(7500, healthWaitMs(cache, true))?;
+    Check.equalU64(90000, healthWaitMs(emptyService("x").healthcheck, true))?;
+    Check.isTrue(isNeededHealthy(cf, "", "db"), "web needs db")?;
+    Check.isTrue(!isNeededHealthy(cf, "", "cache"), "tool does not start")?;
+    Check.isTrue(isNeededHealthy(cf, "tools", "cache"), "tool needs cache")?;
+    Check.equalU64(0, joinedList(ignoredSettings(cf, "", true)).length as u64)?;
+    var vars = testVariables();
+    let _ = parseComposeYaml("p", ".", "services: { a: { healthcheck: { interval: 30 } } }", mut vars);
+    return Check.equalText("a: healthcheck.interval is '30', not a time such as 1m30s", vars.problem.view());
+}
+
+@test
+fn timesHaveUnits() -> Result<void, TestFailure> {
+    Check.equalU64(5405000, parseDurationMs("1h30m5s") ?? 1)?;
+    Check.equalU64(0, parseDurationMs("0") ?? 1)?;
+    Check.equalU64(32000000000, parseDurationMs("99999999999h") ?? 1)?;
+    for (wrong in ["", "5", "s", "-1s", "1d", "1.2.3s", "1 s"]) {
+        Check.isTrue(parseDurationMs(wrong).isNull(), wrong)?;
+    }
+    return Ok();
+}
+
+@test
+fn hostnamesNeedAnEngineThatHasThem() -> Result<void, TestFailure> {
+    let cf = read(
+        """
+        services:
+          a: { image: x, hostname: other, tty: true }
+          b: { image: x, hostname: p-b }
+          c: { image: x, hostname: c, container_name: c }
+        """,
+    );
+    Check.equalText("a: not supported, so without effect: tty|", joinedList(ignoredSettings(cf, "", true)).view())?;
+    return Check.equalText(
+        "a: not supported, so without effect: hostname (on apple-container), tty|",
+        joinedList(ignoredSettings(cf, "", false)).view(),
+    );
 }

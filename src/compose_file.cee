@@ -19,6 +19,16 @@ struct ComposeMountRef {
     target: String;
 }
 
+/// When a service is healthy. A time or number that is not in the file is 0.
+struct ComposeHealthcheck {
+    /// A shell command, or "" for none.
+    command: String;
+    intervalMs: u64;
+    timeoutMs: u64;
+    startPeriodMs: u64;
+    retries: u64;
+}
+
 struct ComposeService {
     name: String;
     image: String;
@@ -30,7 +40,8 @@ struct ComposeService {
     entrypoint: Vector<String>;
     user: String;
     restartPolicy: String;
-    healthcheckCmd: String;
+    hostname: String;
+    healthcheck: ComposeHealthcheck;
     command: Vector<String>;
     workdir: String;
     ports: Vector<String>;
@@ -40,6 +51,8 @@ struct ComposeService {
     extraHosts: Vector<String>;
     profiles: Vector<String>;
     dependsOn: Vector<String>;
+    /// Those of `dependsOn` that must be healthy first.
+    needsHealthy: Vector<String>;
     labels: Vector<LabelEntry>;
     networks: Vector<String>;
     secrets: Vector<ComposeMountRef>;
@@ -71,7 +84,14 @@ fn emptyService(name: StringView) -> ComposeService => ComposeService {
     entrypoint: Vector<String>.create(),
     user: String.create(),
     restartPolicy: String.create(),
-    healthcheckCmd: String.create(),
+    hostname: String.create(),
+    healthcheck: ComposeHealthcheck {
+        command: String.create(),
+        intervalMs: 0,
+        timeoutMs: 0,
+        startPeriodMs: 0,
+        retries: 0,
+    },
     command: Vector<String>.create(),
     workdir: String.create(),
     ports: Vector<String>.create(),
@@ -81,6 +101,7 @@ fn emptyService(name: StringView) -> ComposeService => ComposeService {
     extraHosts: Vector<String>.create(),
     profiles: Vector<String>.create(),
     dependsOn: Vector<String>.create(),
+    needsHealthy: Vector<String>.create(),
     labels: Vector<LabelEntry>.create(),
     networks: Vector<String>.create(),
     secrets: Vector<ComposeMountRef>.create(),
@@ -169,6 +190,8 @@ fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut Compose
             svc.containerName = readText(key, value, mut ignored, mut vars);
         } else if (key == "working_dir") {
             svc.workdir = readText(key, value, mut ignored, mut vars);
+        } else if (key == "hostname") {
+            svc.hostname = readText(key, value, mut ignored, mut vars);
         } else if (key == "user") {
             svc.user = readText(key, value, mut ignored, mut vars);
         } else if (key == "restart") {
@@ -208,6 +231,12 @@ fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut Compose
                 svc.networks = names;
             } else {
                 svc.dependsOn = names;
+                for (k in 0..value.keys.length) {
+                    let condition = value.items[k].find("condition") ?? { continue; };
+                    if (vars.fill(value.items[k].items[condition].text.view()).view() == "service_healthy") {
+                        svc.needsHealthy.push(String.from(value.keys[k].view())!)!;
+                    }
+                }
             }
         } else if (key == "secrets") {
             svc.secrets = readMountRefs(key, value, mut ignored, mut vars);
@@ -228,20 +257,7 @@ fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut Compose
                 }
             }
         } else if (key == "healthcheck") {
-            var isDisabled = false;
-            for (k in 0..value.keys.length) {
-                let part = value.keys[k].view();
-                if (part == "test") {
-                    svc.healthcheckCmd = healthcheckCommand(value.items[k], mut vars);
-                } else if (part == "disable") {
-                    isDisabled = vars.fill(value.items[k].text.view()).view() == "true";
-                } else {
-                    ignore(mut ignored, key, part, "");
-                }
-            }
-            if (isDisabled) {
-                svc.healthcheckCmd.clear();
-            }
+            svc.healthcheck = readHealthcheck(name, value, mut ignored, mut vars);
         } else if (key == "deploy") {
             readDeploy(mut svc, value, mut ignored, mut vars);
         } else if (key != "expose" && !key.startsWith("x-")) {
@@ -251,6 +267,84 @@ fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut Compose
     }
     svc.ignored = ignored;
     return svc;
+}
+
+fn readHealthcheck(
+    service: StringView,
+    node: borrow YamlNode,
+    ignored: borrow mut Vector<String>,
+    vars: borrow mut ComposeVariables,
+) -> ComposeHealthcheck {
+    var check = emptyService(service).healthcheck;
+    var isDisabled = false;
+    for (i in 0..node.keys.length) {
+        let part = node.keys[i].view();
+        if (part == "test") {
+            check.command = healthcheckCommand(node.items[i], mut vars);
+            continue;
+        }
+        let text = vars.fill(node.items[i].text.view());
+        var isGood = true;
+        if (part == "disable") {
+            isDisabled = text.view() == "true";
+        } else if (part == "retries") {
+            let count = text.view().parseInt<u32>();
+            isGood = count.isSome();
+            check.retries = (count ?? 0) as u64;
+        } else if (part == "interval" || part == "timeout" || part == "start_period") {
+            let time = parseDurationMs(text.view());
+            isGood = time.isSome();
+            if (part == "interval") {
+                check.intervalMs = time ?? 0;
+            } else if (part == "timeout") {
+                check.timeoutMs = time ?? 0;
+            } else {
+                check.startPeriodMs = time ?? 0;
+            }
+        } else {
+            ignore(mut ignored, "healthcheck", part, "");
+        }
+        if (!isGood && vars.problem.length == 0) {
+            let wanted: StringView = if (part == "retries") "a number" else "a time such as 1m30s";
+            vars.problem.add().text(service).text(": healthcheck.").text(part).text(" is '").text(text.view()).text(
+                "', not ",
+            ).text(wanted).done()!;
+        }
+    }
+    if (isDisabled) {
+        check.command.clear();
+    }
+    return check;
+}
+
+/// The milliseconds of a time such as `1m30s`, `500ms` or `1.5h`; null if `text` is not one.
+fn parseDurationMs(text: StringView) -> u64? {
+    if (text == "0") {
+        return Some(0);
+    }
+    var total: f64 = 0.0;
+    var rest = text;
+    while (rest.length > 0) {
+        var digits: usize = 0;
+        while (digits < rest.length && (rest[digits] >= '0' && rest[digits] <= '9' || rest[digits] == '.')) {
+            digits += 1;
+        }
+        var end = digits;
+        while (end < rest.length && rest[end] >= 'a' && rest[end] <= 'z') {
+            end += 1;
+        }
+        let number = rest[..digits].parseFloat<f64>() ?? { return null; };
+        let unit = rest[digits..end];
+        let ms: f64 = if (unit == "h") 3600000.0 else if (unit == "m") 60000.0 else if (unit == "s") 1000.0
+            else if (unit == "ms") 1.0 else if (unit == "us") 0.001 else if (unit == "ns") 0.000001 else 0.0;
+        if (ms == 0.0) {
+            return null;
+        }
+        total += number * ms;
+        rest = rest[end..];
+    }
+    // No more than a year, so that sums of it fit.
+    return if (text.length == 0) null else Some(saturatingTruncate<u64>(if (total > 3.2e10) 3.2e10 else total));
 }
 
 /// Takes `resources.limits.memory`, and notes the rest.
@@ -406,7 +500,7 @@ fn readNames(
         for (k in 0..settings.keys.length) {
             // `up` starts services in order and waits for their health checks, which is what the other conditions ask.
             let isMet = key == "depends_on" && settings.keys[k].view() == "condition" &&
-                settings.items[k].text.view() != "service_completed_successfully";
+                vars.fill(settings.items[k].text.view()).view() != "service_completed_successfully";
             if (!isMet) {
                 ignore(mut ignored, key, name, settings.keys[k].view());
             }
@@ -527,14 +621,27 @@ fn healthcheckCommand(test: borrow YamlNode, vars: borrow mut ComposeVariables) 
 }
 
 /// What to tell about settings without effect: a line for the file, and one for each service that is to start.
-fn ignoredSettings(cf: borrow ComposeFile, activeProfile: StringView) -> Vector<String> {
+/// `hasHostnames` is whether the engine can set them.
+fn ignoredSettings(cf: borrow ComposeFile, activeProfile: StringView, hasHostnames: bool) -> Vector<String> {
     var out = Vector<String>.create();
     if (cf.ignored.length > 0) {
         out.push(ignoredLine("", cf.ignored))!;
     }
     for (svc in cf.services.view()) {
-        if (svc.ignored.length > 0 && serviceMatchesProfile(svc, activeProfile)) {
-            out.push(ignoredLine(svc.name.view(), svc.ignored))!;
+        if (!serviceMatchesProfile(svc, activeProfile)) {
+            continue;
+        }
+        var ignored = Vector<String>.create();
+        // A container has its name as its hostname anyway.
+        if (!hasHostnames && svc.hostname.length > 0 &&
+            svc.hostname.view() != serviceContainerName(cf.project.view(), svc).view()) {
+            ignored.push(String.from("hostname (on apple-container)")!)!;
+        }
+        for (setting in svc.ignored.view()) {
+            ignored.push(String.from(setting.view())!)!;
+        }
+        if (ignored.length > 0) {
+            out.push(ignoredLine(svc.name.view(), ignored))!;
         }
     }
     return out;

@@ -69,8 +69,9 @@ In a folder named `shop`, this makes the containers `shop-web` and `shop-cache`,
 | `build` | A folder, or `context` and `dockerfile`. Not `args` or `target`. |
 | `command`, `entrypoint` | Text or a list |
 | `container_name` | |
-| `depends_on` | Sets the order. `up` waits for every [health check](#what-differs-from-docker-compose), whatever the `condition`, but not for a service to complete. |
-| `healthcheck` | Only `test`; see below |
+| `depends_on` | Sets the order. With `condition: service_healthy`, `up` waits for the [health check](#health-checks). `service_completed_successfully` is not supported. |
+| `healthcheck` | `test`, `interval`, `timeout`, `retries`, `start_period` and `disable`; see [health checks](#health-checks) |
+| `hostname` | Not on `apple-container`, where it is always the container's name |
 | `environment`, `env_file` | A variable without a value gets the one from your shell |
 | `ports` | `"[IP:]HOST:CONTAINER[/PROTO]"`. Other forms, such as ranges, are not published, and `up` says so. |
 | `volumes` | `SOURCE:TARGET[:ro]`, where the source is a folder or a [volume](#volumes). Relative folders start with `./` or `../`. The long form is not supported. |
@@ -90,7 +91,7 @@ anchors with `&`, `*` and `<<`. If it is not valid, `up` names the line.
 `up` warns about settings that it does not support, in one line for each service that it starts and one for the rest of the file:
 
 ```text
-ceedocker compose: warning: web: not supported, so without effect: hostname, build.args, healthcheck.interval
+ceedocker compose: warning: web: not supported, so without effect: build.args, tmpfs
 ```
 
 The services start all the same, so check whether yours can do without them. There is no warning for `version`, `expose` and names that begin
@@ -99,8 +100,20 @@ with `x-`, which change nothing.
 ## What differs from Docker Compose
 
 - **A service joins one network**, the first it lists.
-- **A health check is run only by `up`.** After it starts a service, `up` tries `test` up to 15 times, half a second apart, and goes on with a warning if it never succeeds. `interval`, `timeout` and `retries` are ignored.
+- **A health check is run only by `up`**, not while the service runs; see [health checks](#health-checks).
 - **`restart` leaves out services with a profile.**
+
+## Health checks
+
+After `up` starts a service, it tries the service's `test` until that succeeds:
+
+- **If another service needs it**, with `condition: service_healthy`, for `start_period` plus `retries` times `interval`. As in Docker, these are 0, 3 and 30 seconds if the file does not say.
+- **Otherwise** for 7.5 seconds, only to tell you whether it is healthy.
+
+A try that takes longer than `timeout`, by default 30 seconds, has failed. `up` does not wait for `interval` between tries: it tries every half
+second at first, and later at least every 3 seconds, so that the next service can start soon.
+
+If the service does not become healthy, `up` warns and **starts the others all the same**, where Docker would stop.
 
 ## Variables
 

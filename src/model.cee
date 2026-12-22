@@ -155,6 +155,8 @@ public struct CreateSpec {
     public workdir: String;
     /// A name or number, with `:group` or not; "" for the image's own.
     public user: String;
+    /// "" for the container's name. Apple's `container` has no other.
+    public hostname: String;
     public ports: Vector<PortMapping>;
     public mounts: Vector<MountInfo>;
     public labels: Vector<LabelEntry>;
@@ -177,6 +179,7 @@ public struct CreateSpec {
         env: Vector<String>.create(),
         workdir: String.create(),
         user: String.create(),
+        hostname: String.create(),
         ports: Vector<PortMapping>.create(),
         mounts: Vector<MountInfo>.create(),
         labels: Vector<LabelEntry>.create(),

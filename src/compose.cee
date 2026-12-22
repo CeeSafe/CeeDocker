@@ -541,29 +541,101 @@ fn appendExtraHosts(backend: borrow ActiveBackend, cname: StringView, extraHosts
     let _ = writeFileText(hostsPath.view(), content.view());
 }
 
-fn waitForHealthcheck(backend: borrow ActiveBackend, cname: StringView, cmdStr: StringView) {
-    if (cmdStr.length == 0) {
+/// How long `up` tries the health check of a service that no other needs to be healthy: only to tell how it went.
+const SHORT_HEALTH_WAIT_MS: u64 = 7500;
+
+/// How long to wait for a service to be healthy. If others need it, that is the time after which Docker calls it unhealthy.
+fn healthWaitMs(check: borrow ComposeHealthcheck, isNeeded: bool) -> u64 {
+    if (!isNeeded) {
+        return SHORT_HEALTH_WAIT_MS;
+    }
+    let interval = if (check.intervalMs > 0) check.intervalMs else 30000;
+    let wait = check.startPeriodMs + interval * (if (check.retries > 0) check.retries else 3);
+    return if (wait > SHORT_HEALTH_WAIT_MS) wait else SHORT_HEALTH_WAIT_MS;
+}
+
+/// Whether a service that is to start needs `name` to be healthy first.
+fn isNeededHealthy(cf: borrow ComposeFile, activeProfile: StringView, name: StringView) -> bool {
+    for (svc in cf.services.view()) {
+        for (needed in svc.needsHealthy.view()) {
+            if (needed.view() == name && serviceMatchesProfile(svc, activeProfile)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Runs a health check once. It counts as failed when it takes longer than `timeoutMs`.
+fn isHealthy(backend: borrow ActiveBackend, cname: StringView, command: StringView, timeoutMs: u64) -> bool {
+    let flags = backend.execFlags(cname, ExecOptions.none()).ok() ?? { return false; };
+    var args = Vector<StringView>.create();
+    args.push("exec")!;
+    for (flag in flags.view()) {
+        args.push(flag.view())!;
+    }
+    args.push(cname)!;
+    args.push("/bin/sh")!;
+    args.push("-c")!;
+    args.push(command)!;
+    var child = Process.spawn(backend.binaryPath(), args, ChildOptions.quiet()).ok() ?? { return false; };
+    let started = Clock.monotonicNanos();
+    loop {
+        match (child.poll()) {
+            Ok(Some(ChildExit.Status(code))) => { return code == 0; }
+            Ok(Some(_)) => { return false; }
+            Ok(null) => {}
+            Err(_) => { return false; }
+        }
+        if ((Clock.monotonicNanos() - started) / 1000000 >= timeoutMs) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        Thread.sleep(20);
+    }
+}
+
+fn waitForHealthcheck(backend: borrow ActiveBackend, cname: StringView, svc: borrow ComposeService, isNeeded: bool) {
+    let check = borrow svc.healthcheck;
+    if (check.command.length == 0) {
         return;
     }
-    var cmd = Vector<String>.create();
-    cmd.push(String.from("/bin/sh")!)!;
-    cmd.push(String.from("-c")!)!;
-    cmd.push(String.from(cmdStr)!)!;
-    var tries: usize = 0;
-    while (tries < 15) {
-        match (backend.execContainerRaw(cname, ExecOptions.none(), false, cmd, null)) {
-            Ok(o) => {
-                if (o.status == 0) {
-                    Console.writeLine($"[+] Service {cname} healthy");
-                    return;
-                }
-            }
-            Err(_) => {}
+    let waitMs = healthWaitMs(check, isNeeded);
+    let timeoutMs = if (check.timeoutMs > 0) check.timeoutMs else 30000;
+    let restarts = svc.restartPolicy.length > 0 && svc.restartPolicy.view() != "no";
+    let started = Clock.monotonicNanos();
+    var isLong = false;
+    var waited: u64 = 0;
+    loop {
+        // The last try has only the time that is left: one that hangs must not hold up the others.
+        let left = waitMs - waited;
+        if (isHealthy(backend, cname, check.command.view(), if (timeoutMs < left) timeoutMs else left)) {
+            Console.writeLine($"[+] Service {cname} healthy");
+            return;
         }
-        Thread.sleep(500);
-        tries += 1;
+        waited = (Clock.monotonicNanos() - started) / 1000000;
+        if (waited >= waitMs) {
+            let seconds = waited / 1000;
+            Console.writeErrorLine($"ceedocker compose: warning: {cname} is not healthy after {seconds} s");
+            return;
+        }
+        if (waited < SHORT_HEALTH_WAIT_MS) {
+            Thread.sleep(500);
+            continue;
+        }
+        if (!isLong) {
+            isLong = true;
+            let seconds = waitMs / 1000;
+            Console.writeLine($"[+] Waiting up to {seconds} s for {cname} to be healthy");
+        }
+        if (!restarts && backend.inspectContainer(cname) is Ok(info) && !info.isRunning()) {
+            Console.writeErrorLine($"ceedocker compose: warning: {cname} has ended before it was healthy");
+            return;
+        }
+        // Not as often as before: some checks are a lot of work.
+        Thread.sleep(if (check.intervalMs > 0 && check.intervalMs < 3000) check.intervalMs else 3000);
     }
-    Console.writeErrorLine($"ceedocker compose: warning: healthcheck timed out for {cname}");
 }
 
 fn composeStageRoot(project: StringView) -> String {
@@ -771,7 +843,7 @@ fn composeUp(
     rebuild: bool,
     activeProfile: StringView,
 ) -> i32 {
-    let ignored = ignoredSettings(cf, activeProfile);
+    let ignored = ignoredSettings(cf, activeProfile, backend.canSetHostname());
     for (line in ignored.view()) {
         Console.writeErrorLine($"ceedocker compose: warning: {line}");
     }
@@ -826,6 +898,7 @@ fn composeUp(
         spec.detach = true;
         spec.workdir = String.from(svc.workdir.view())!;
         spec.user = String.from(svc.user.view())!;
+        spec.hostname = String.from(svc.hostname.view())!;
         for (i in 0..svc.entrypoint.length) {
             if (i == 0) {
                 spec.entrypoint = String.from(svc.entrypoint[0].view())!;
@@ -950,7 +1023,12 @@ fn composeUp(
                     applyPendingFileCopies(backend, cname.view(), pendingCopies);
                 }
                 appendExtraHosts(backend, cname.view(), svc.extraHosts);
-                waitForHealthcheck(backend, cname.view(), svc.healthcheckCmd.view());
+                waitForHealthcheck(
+                    backend,
+                    cname.view(),
+                    svc,
+                    isNeededHealthy(cf, activeProfile, svc.name.view()),
+                );
                 Console.writeLine($"[+] Container {cname} started ({cname}.ceedocker.local)");
             }
             Err(e) => {

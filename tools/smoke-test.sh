@@ -189,13 +189,12 @@ services:
     image: docker.io/library/ubuntu:${SMOKE_TAG}
     networks: [inner]
     depends_on:
-      - db
+      db:
+        condition: service_healthy
     env_file: app.env
     mem_limit: 2g
     hostname: smoke-app
-    healthcheck:
-      test: ["CMD", "true"]
-      interval: 5s
+    stop_signal: SIGTERM
     volumes:
       - ./data:/mntdata
       - kept:/kept
@@ -212,6 +211,10 @@ services:
           /bin/sh -c 'echo ${SMOKE_WORD:-DB_OK};
           sleep 30'
       image: docker.io/library/ubuntu:latest
+      healthcheck:
+          test: "test -e /tmp/tried || { touch /tmp/tried; sleep 20; }"
+          interval: 1s
+          timeout: 1s
 networks:
   inner:
 volumes:
@@ -224,8 +227,13 @@ configs:
     file: ./app.conf
 YAML
 CUP=$("$BIN" compose -f "$TMP/comp/compose.yml" up -d 2>"$TMP/comp/up.err") || fail "compose up: $(cat "$TMP/comp/up.err")"
-grep -q "warning: app: not supported, so without effect: hostname, healthcheck.interval$" "$TMP/comp/up.err" ||
+grep -q "warning: app: not supported, so without effect: .*stop_signal$" "$TMP/comp/up.err" ||
     fail "compose names settings without effect: $(cat "$TMP/comp/up.err")"
+echo "$CUP" | grep -q "Service comp-db healthy" || fail "compose ends a health check at its timeout, and tries again"
+if ! grep -q "hostname (on apple-container)" "$TMP/comp/up.err"; then
+    "$BIN" exec comp-app cat /proc/sys/kernel/hostname | grep -q "^smoke-app$" || fail "compose hostname"
+    "$BIN" exec comp-app getent hosts smoke-app >/dev/null || fail "a container finds its own hostname"
+fi
 echo "$CUP" | grep -q "comp-app.ceedocker.local" || fail "compose up prints the address"
 "$BIN" networks | grep -q "comp_inner" || fail "compose makes the file's networks"
 "$BIN" volumes | grep -q "comp_kept" || fail "compose makes the project's volumes"
