@@ -606,12 +606,15 @@ fn waitForHealthcheck(backend: borrow ActiveBackend, cname: StringView, svc: bor
     let restarts = svc.restartPolicy.length > 0 && svc.restartPolicy.view() != "no";
     let started = Clock.monotonicNanos();
     var isLong = false;
+    var waited: u64 = 0;
     loop {
-        if (isHealthy(backend, cname, check.command.view(), timeoutMs)) {
+        // The last try has only the time that is left: one that hangs must not hold up the others.
+        let left = waitMs - waited;
+        if (isHealthy(backend, cname, check.command.view(), if (timeoutMs < left) timeoutMs else left)) {
             Console.writeLine($"[+] Service {cname} healthy");
             return;
         }
-        let waited = (Clock.monotonicNanos() - started) / 1000000;
+        waited = (Clock.monotonicNanos() - started) / 1000000;
         if (waited >= waitMs) {
             let seconds = waited / 1000;
             Console.writeErrorLine($"ceedocker compose: warning: {cname} is not healthy after {seconds} s");

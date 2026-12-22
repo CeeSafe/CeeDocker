@@ -233,7 +233,7 @@ fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut Compose
                 svc.dependsOn = names;
                 for (k in 0..value.keys.length) {
                     let condition = value.items[k].find("condition") ?? { continue; };
-                    if (value.items[k].items[condition].text.view() == "service_healthy") {
+                    if (vars.fill(value.items[k].items[condition].text.view()).view() == "service_healthy") {
                         svc.needsHealthy.push(String.from(value.keys[k].view())!)!;
                     }
                 }
@@ -500,7 +500,7 @@ fn readNames(
         for (k in 0..settings.keys.length) {
             // `up` starts services in order and waits for their health checks, which is what the other conditions ask.
             let isMet = key == "depends_on" && settings.keys[k].view() == "condition" &&
-                settings.items[k].text.view() != "service_completed_successfully";
+                vars.fill(settings.items[k].text.view()).view() != "service_completed_successfully";
             if (!isMet) {
                 ignore(mut ignored, key, name, settings.keys[k].view());
             }

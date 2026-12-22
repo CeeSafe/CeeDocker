@@ -438,7 +438,7 @@ fn healthTimesSayHowLongToWait() -> Result<void, TestFailure> {
             healthcheck: { test: redis-cli ping, interval: 1s }
           web:
             image: nginx
-            depends_on: { db: { condition: service_healthy }, cache: { condition: service_started } }
+            depends_on: { db: { condition: "${CDT_NOT_SET:-service_healthy}" }, cache: { condition: service_started } }
           tool:
             image: tool
             profiles: [tools]
