@@ -4,7 +4,7 @@ CeeDocker serves version 1.45 of the Docker Engine API on a socket, so the Docke
 your CeeDocker containers.
 
 ```sh
-ceedocker engine start      # also starts the API
+ceedocker engine start      # on macOS; on Linux, run `ceedocker daemon`
 ceedocker setup             # makes the Docker context "ceedocker"
 docker --context ceedocker run --rm -it alpine sh
 ```

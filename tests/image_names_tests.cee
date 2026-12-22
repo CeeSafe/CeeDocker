@@ -43,3 +43,12 @@ fn layoutDigestIsTheOneTaggedLatest() -> Result<void, TestFailure> {
     Check.equalText("", ociLayoutDigest("{\"manifests\":[]}").view())?;
     return Check.equalText("", ociLayoutDigest("not json").view());
 }
+
+@test
+fn pathsWithoutANameHaveNone() -> Result<void, TestFailure> {
+    Check.equalText("a%2Fb", nameBetween("/images/a%2Fb/tag", "/images/", "/tag") ?? "none")?;
+    for (path in ["/images/tag", "/images//tag", "/images/a/push", "/exec/tag", ""]) {
+        Check.isTrue(nameBetween(path, "/images/", "/tag").isNull(), path)?;
+    }
+    return Ok();
+}

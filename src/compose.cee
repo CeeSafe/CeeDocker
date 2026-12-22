@@ -847,6 +847,10 @@ fn composeUp(
     for (line in ignored.view()) {
         Console.writeErrorLine($"ceedocker compose: warning: {line}");
     }
+    // Before the others are pulled: a service may use the image that another one builds.
+    if (rebuild && composeBuild(backend, cf, Some(activeProfile)) != 0) {
+        return 1;
+    }
     if (pullImages(backend, cf, activeProfile) is Err(e)) {
         Console.writeErrorLine($"ceedocker compose: image error: {e.message}");
         return 1;
@@ -870,24 +874,7 @@ fn composeUp(
         if (!serviceMatchesProfile(svc, activeProfile)) {
             continue;
         }
-        var imageName = String.from(svc.image.view())!;
-        if (svc.buildContext.length > 0) {
-            if (imageName.length == 0) {
-                imageName.append(cf.project.view())!;
-                imageName.append("-")!;
-                imageName.append(svc.name.view())!;
-                imageName.append(":latest")!;
-            }
-            if (rebuild) {
-                match (buildComposeService(backend, cf.project.view(), cf.baseDir.view(), svc, imageName.view())) {
-                    Ok(_) => {}
-                    Err(e) => {
-                        Console.writeErrorLine($"ceedocker compose: build failed for {svc.name}: {e.message}");
-                        return 1;
-                    }
-                }
-            }
-        }
+        let imageName = imageOf(cf, svc);
         if (imageName.length == 0) {
             Console.writeErrorLine($"ceedocker compose: service '{svc.name}' has no image or build context");
             return 1;
@@ -1128,24 +1115,25 @@ fn composeLogs(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
     return 0;
 }
 
-fn composeBuild(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
+/// The image of a service, or "". One that is built and has no name is named after the service.
+fn imageOf(cf: borrow ComposeFile, svc: borrow ComposeService) -> String {
+    var name = String.from(svc.image.view())!;
+    if (name.length == 0 && svc.buildContext.length > 0) {
+        name.add().text(cf.project.view()).text("-").text(svc.name.view()).text(":latest").done()!;
+    }
+    return name;
+}
+
+/// Builds the images of the services in `profile`, or of all if it is null.
+fn composeBuild(backend: borrow ActiveBackend, cf: borrow ComposeFile, profile: StringView?) -> i32 {
     for (svc in cf.services.view()) {
-        if (svc.buildContext.length == 0) {
+        if (svc.buildContext.length == 0 || profile is Some(active) && !serviceMatchesProfile(svc, active)) {
             continue;
         }
-        var imageName = String.from(svc.image.view())!;
-        if (imageName.length == 0) {
-            imageName.append(cf.project.view())!;
-            imageName.append("-")!;
-            imageName.append(svc.name.view())!;
-            imageName.append(":latest")!;
-        }
-        match (buildComposeService(backend, cf.project.view(), cf.baseDir.view(), svc, imageName.view())) {
-            Ok(_) => {}
-            Err(e) => {
-                Console.writeErrorLine($"ceedocker compose: build failed for {svc.name}: {e.message}");
-                return 1;
-            }
+        let image = imageOf(cf, svc);
+        if (buildComposeService(backend, cf.project.view(), cf.baseDir.view(), svc, image.view()) is Err(e)) {
+            Console.writeErrorLine($"ceedocker compose: build failed for {svc.name}: {e.message}");
+            return 1;
         }
     }
     return 0;
@@ -1272,7 +1260,7 @@ public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
         return composeUp(backend, cf, true, activeProfile.view());
     }
     if (sub.view() == "build") {
-        return composeBuild(backend, cf);
+        return composeBuild(backend, cf, null);
     }
     if (sub.view() == "exec") {
         return composeExec(backend, cf, subEndIdx);

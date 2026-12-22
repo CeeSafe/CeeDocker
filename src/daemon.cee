@@ -843,10 +843,8 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
         null => {}
     }
     let cleanPath = stripApiVersion(path);
-    if (!(cleanPath.startsWith("/exec/") && cleanPath.endsWith("/start"))) {
-        return Ok();
-    }
-    let execId = String.from(cleanPath[6..cleanPath.length - 6])!;
+    let execName = nameBetween(cleanPath, "/exec/", "/start") ?? { return Ok(); };
+    let execId = String.from(execName)!;
     let recOpt = await Async.blocking(move () => findExec(execId.view()));
     let rec = match (recOpt) {
         Some(r) => r,

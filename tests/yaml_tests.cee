@@ -81,6 +81,8 @@ fn blockTextKeepsOrFoldsLines() -> Result<void, TestFailure> {
         yaml("a: |\n  x: 1\n    y # z\n\n  w\n\nb: 1\n").view(),
     )?;
     Check.equalText("{a: \"x y\nz\", b: \"1\"}", yaml("a: >-\n    x\n    y\n\n    z\nb: 1\n").view())?;
+    // Spaces at the end count, and in blank lines those beyond the indentation.
+    Check.equalText("{a: \"x  \n  \ny\", b: \"p q\"}", yaml("a: |-  \n  x  \n    \n  y\nb: p  \n  q  \r\n").view())?;
     return Check.equalText("[\"x\n\n\", \"y\n\"]", yaml("- |+\n  x\n\n- |\n  y").view());
 }
 
@@ -108,4 +110,10 @@ fn wrongLinesAreNamed() -> Result<void, TestFailure> {
     Check.equalText("line 2: expected `key: value`", yaml("a: 1\nb\n").view())?;
     Check.equalText("line 2: `a` is there twice", yaml("a: 1\na: 2\n").view())?;
     return Check.equalText("line 2: the indentation has a tab", yaml("a:\n\tb: 1\n").view());
+}
+
+@test
+fn documentMarkersMayHaveComments() -> Result<void, TestFailure> {
+    Check.equalText("{a: \"1\"}", yaml("--- # generated\na: 1\n... # the end\nb\n").view())?;
+    return Check.equalText("{a: \"---x\"}", yaml("---\na:\n  ---x\n").view());
 }

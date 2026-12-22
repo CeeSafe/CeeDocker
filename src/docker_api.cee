@@ -146,6 +146,14 @@ public fn stripApiVersion(path: StringView) -> StringView {
     return path;
 }
 
+/// The name in a path such as `/images/NAME/tag`; null for another path, or one without a name.
+public fn nameBetween<region r>(path: StringView<r>, before: StringView, after: StringView) -> StringView<r>? =>
+    if (path.length > before.length + after.length && path.startsWith(before) && path.endsWith(after)) {
+        Some(path[before.length..path.length - after.length])
+    } else {
+        null
+    };
+
 /// Extract a query parameter value from `a=1&b=2` (minimal percent-decoding for `%3A`, `%2F`, `%20`).
 public fn queryParam(query: StringView, name: StringView) -> String {
     if (query.length == 0) {
@@ -1004,8 +1012,20 @@ public fn routeDockerApiBytes(
             Err(e) => HttpResponse.error(e),
         };
     }
-    if (cleanPath.startsWith("/images/") && cleanPath.endsWith("/get") && method == "GET") {
-        let imgRef = urlDecode(cleanPath[8..cleanPath.length - 4]);
+    // `docker save` asks for `/images/get?names=NAME`, once for each image.
+    let isSaveByName = cleanPath == "/images/get";
+    let imageToSave = nameBetween(cleanPath, "/images/", "/get");
+    if (method == "GET" && (isSaveByName || imageToSave.isSome())) {
+        let imgRef = if (isSaveByName) queryParam(query, "names") else urlDecode(imageToSave ?? "");
+        var names: usize = 0;
+        for (pair in query.split("&")) {
+            if (pair.startsWith("names=")) {
+                names += 1;
+            }
+        }
+        if (isSaveByName && names != 1) {
+            return HttpResponse.error(BackendError.of(BackendErrorKind.InvalidInput, "name one image to save"));
+        }
         let nanos = Clock.monotonicNanos();
         var tmpTar = String.create();
         tmpTar.add().text(tempRoot()).text("/ceedocker-save-").number(nanos).text(".tar").done()!;
@@ -1060,8 +1080,7 @@ public fn routeDockerApiBytes(
             }
         }
     }
-    if (cleanPath.startsWith("/exec/") && cleanPath.endsWith("/start") && method == "POST") {
-        let execId = cleanPath[6..cleanPath.length - 6];
+    if (method == "POST" && nameBetween(cleanPath, "/exec/", "/start") is Some(execId)) {
         let rec = findExec(execId) ?? {
             return HttpResponse.notFound("Exec instance not found");
         };
@@ -1691,8 +1710,8 @@ public fn routeDockerApi(
     }
 
     // POST /images/{name}/tag?repo=...&tag=...
-    if (cleanPath.startsWith("/images/") && cleanPath.endsWith("/tag") && method == "POST") {
-        let srcRef = urlDecode(cleanPath[8..cleanPath.length - 4]);
+    if (method == "POST" && nameBetween(cleanPath, "/images/", "/tag") is Some(name)) {
+        let srcRef = urlDecode(name);
         let repo = queryParam(query, "repo");
         let tag = queryParam(query, "tag");
         if (repo.length == 0) {
@@ -1708,8 +1727,8 @@ public fn routeDockerApi(
     }
 
     // POST /images/{name}/push
-    if (cleanPath.startsWith("/images/") && cleanPath.endsWith("/push") && method == "POST") {
-        let imgRef = urlDecode(cleanPath[8..cleanPath.length - 5]);
+    if (method == "POST" && nameBetween(cleanPath, "/images/", "/push") is Some(name)) {
+        let imgRef = urlDecode(name);
         return match (backend.pushImage(imgRef.view())) {
             Ok(_) => HttpResponse.json(200, "OK", String.from("{\"status\":\"Pushed\"}\n")!),
             Err(e) => HttpResponse.error(e),
@@ -1717,8 +1736,8 @@ public fn routeDockerApi(
     }
 
     // GET /images/{name}/json
-    if (cleanPath.startsWith("/images/") && cleanPath.endsWith("/json") && method == "GET") {
-        let imgRef = urlDecode(cleanPath[8..cleanPath.length - 5]);
+    if (method == "GET" && nameBetween(cleanPath, "/images/", "/json") is Some(name)) {
+        let imgRef = urlDecode(name);
         let imgs = match (backend.listImages()) {
             Ok(v) => v,
             Err(e) => { return HttpResponse.error(e); }

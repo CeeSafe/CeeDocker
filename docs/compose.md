@@ -16,7 +16,7 @@ ceedocker compose up
 
 | Command | What it does |
 |---|---|
-| `up` | Pulls the images you do not have, builds the others, and starts all services in the background |
+| `up` | Builds the images that have a `build`, pulls the others if you do not have them, and starts all services in the background |
 | `ps` | Lists the project's containers |
 | `logs` | Shows the last 100 lines of each service |
 | `exec SERVICE CMD...` | Runs a command in a service |

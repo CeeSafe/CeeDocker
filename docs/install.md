@@ -90,8 +90,11 @@ brew install zig
 
 ```sh
 ceedocker doctor          # what is installed, and what is missing
-ceedocker engine start    # starts the engine and the Docker API
+ceedocker engine start    # on macOS: starts the engine and the Docker API
 ```
+
+On Linux there is no engine to start, and `engine start` does not start the Docker API. For that, install with `--systemd`, or run
+`ceedocker daemon` and leave it running.
 
 `doctor` marks each item:
 
@@ -116,6 +119,16 @@ export DOCKER_HOST="unix://$HOME/.ceedocker/run/docker.sock"
 ```
 
 ## Remove it
+
+On Linux, if you installed with `--systemd`, first remove the service:
+
+```sh
+systemctl --user disable --now ceedocker-daemon.service
+rm ~/.config/systemd/user/ceedocker-daemon.service
+systemctl --user daemon-reload
+```
+
+Then, on both systems:
 
 ```sh
 ceedocker engine stop
