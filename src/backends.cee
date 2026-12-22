@@ -218,6 +218,10 @@ public struct ActiveBackend {
             reference,
         ) else if (this.isLinux) this.linux.pullImage(reference) else this.apple.pullImage(reference);
 
+    /// Whether a container has to ask, with `namesMount`, to find others by name. Elsewhere it does without asking.
+    public fn needsNamesMount(borrow this) -> bool =>
+        !this.isShared && !this.isLinux && canMountNames(this.apple.version().view());
+
     /// Pulls an image that a container needs and that is not here. Apple's `container` does that by itself, and what
     /// makes containers in the shared VM runs there, as `linux-native`.
     public fn pullIfMissing(borrow this, reference: StringView) -> Result<void, BackendError> {

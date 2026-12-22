@@ -200,7 +200,7 @@ services:
     configs:
       - source: app_cfg
         target: /etc/smoke-app/app.conf
-    command: "/bin/sh -c 'echo $$SMOKE_ENV; cat /mntdata/m.txt; cat /run/secrets/db_pass; echo; cat /run/configs/app.conf; echo; cat /etc/smoke-app/app.conf; echo; sleep 30'"
+    command: "/bin/sh -c 'getent hosts db; echo $$SMOKE_ENV; cat /mntdata/m.txt; cat /run/secrets/db_pass; echo; cat /run/configs/app.conf; echo; cat /etc/smoke-app/app.conf; echo; sleep 30'"
   db:
     image: docker.io/library/ubuntu:latest
     networks: [inner]
@@ -220,14 +220,19 @@ CUP=$("$BIN" compose -f "$TMP/comp/compose.yml" up -d)
 echo "$CUP" | grep -q "comp-app.ceedocker.local" || fail "compose up prints the address"
 "$BIN" networks | grep -q "comp_inner" || fail "compose makes the file's networks"
 "$BIN" volumes | grep -q "comp_kept" || fail "compose makes the project's volumes"
-sleep 1
-CLOGS=$("$BIN" compose -f "$TMP/comp/compose.yml" logs)
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 1
+    CLOGS=$("$BIN" compose -f "$TMP/comp/compose.yml" logs)
+    # The last line that app writes.
+    [ "$(echo "$CLOGS" | grep -c CONFIG_SMOKE_OK)" -ge 2 ] && break
+done
 echo "$CLOGS" | grep -q "from-env-file" || fail "compose env_file"
 echo "$CLOGS" | grep -q "MOUNT_SMOKE_OK" || fail "compose relative bind mount"
 echo "$CLOGS" | grep -q "SECRET_SMOKE_OK" || fail "compose secret mount"
 echo "$CLOGS" | grep -q "CONFIG_SMOKE_OK" || fail "compose config mount"
 "$BIN" exec "$( "$BIN" compose -f "$TMP/comp/compose.yml" ps | awk '/app/{print $1; exit}' )" cat /etc/smoke-app/app.conf | grep -q "CONFIG_SMOKE_OK" || fail "compose config absolute target path"
 echo "$CLOGS" | grep -q "DB_OK" || fail "compose depends_on db"
+echo "$CLOGS" | grep -q "comp-db" || fail "compose services find each other by name"
 "$BIN" compose -f "$TMP/comp/compose.yml" restart >/dev/null
 "$BIN" compose -f "$TMP/comp/compose.yml" down >/dev/null
 "$BIN" networks | grep -q "comp_inner" && fail "compose down removes the file's networks"

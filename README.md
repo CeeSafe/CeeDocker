@@ -50,7 +50,7 @@ ceedocker                        # the app
 |---|---|---|
 | Start a container and run a first command | 764 ms | 88 ms |
 | Isolation | Each container has its own virtual machine | Containers share one |
-| Containers find each other by name | No | Yes |
+| Containers find each other by name | Only Compose services | Yes |
 | Folders you can mount | Any | Your home folder, `/tmp`, and others you name |
 
 Times are Apple's own program for the first and CeeDocker for the second, on one Apple silicon Mac. For development with Compose, `shared-vm`

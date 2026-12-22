@@ -172,7 +172,8 @@ public struct AppleContainerBackend {
         for (m in spec.mounts.view()) {
             if (m.source.length > 0 && m.destination.length > 0) {
                 var ms = String.create();
-                ms.append(m.source.view())!;
+                // A container made again under another name has a file of its own.
+                ms.append(if (isNamesMount(m)) namesFile(spec.name.view()) else String.from(m.source.view())!)!;
                 ms.append(":")!;
                 ms.append(m.destination.view())!;
                 if (m.readOnly) {
@@ -668,6 +669,7 @@ impl RuntimeBackend for AppleContainerBackend {
     }
 
     fn createContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> {
+        prepareNames(this, spec)?;
         let args = this.buildContainerArgs("create", spec);
         let raw = this.execOwned(args)?;
         let outId = String.from(raw.view().trim())!;
@@ -677,20 +679,27 @@ impl RuntimeBackend for AppleContainerBackend {
     }
 
     fn runContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> {
+        prepareNames(this, spec)?;
         let args = this.buildContainerArgs("run", spec);
         let raw = this.execOwned(args)?;
         let outId = String.from(raw.view().trim())!;
         let metaId = if (spec.name.length > 0) spec.name.view() else outId.view();
         recordContainerCreated(metaId);
+        refreshNames(this);
         return Ok(outId);
     }
 
     fn startContainer(borrow this, id: StringView) -> Result<void, BackendError> {
+        // It gets a new address: without this, its own name would stand for the last one while it starts.
+        refreshNames(this);
         var args = Vector<StringView>.create();
         args.push("start")!;
         args.push(id)!;
         match (this.execChecked(args)) {
-            Ok(_) => { return Ok(); }
+            Ok(_) => {
+                refreshNames(this);
+                return Ok();
+            }
             Err(e) => {
                 this.removeUnstarted(id);
                 return Err(e);
@@ -703,6 +712,7 @@ impl RuntimeBackend for AppleContainerBackend {
         args.push("stop")!;
         args.push(id)!;
         let _ = this.endChecked(args)?;
+        refreshNames(this);
         return Ok();
     }
 
@@ -715,6 +725,7 @@ impl RuntimeBackend for AppleContainerBackend {
         }
         args.push(id)!;
         let _ = this.execChecked(args)?;
+        refreshNames(this);
         return Ok();
     }
 
@@ -727,6 +738,8 @@ impl RuntimeBackend for AppleContainerBackend {
         args.push(id)!;
         let _ = this.endChecked(args)?;
         removeContainerCreated(id);
+        removeNames(id);
+        refreshNames(this);
         return Ok();
     }
 

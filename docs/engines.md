@@ -34,7 +34,11 @@ CEEDOCKER_BACKEND=ceevm ceedocker ps
 CeeDocker runs Apple's [`container`](https://github.com/apple/container) program, which boots a small Linux virtual machine
 for each container. Containers do not share a kernel with each other, but starting one takes most of a second.
 
-Containers can reach each other by IP address, but not by name.
+[Compose](compose.md) services on the same network find each other by name. Other containers only have IP addresses.
+
+CeeDocker does this with files in `~/.ceedocker/hosts`, mounted as `/etc/hosts`. It updates them when a container starts or stops, and a
+running container sees that after a second or two. If you use Apple's `container` program to start or stop one, it takes up to
+a minute, and needs CeeDocker's daemon to run.
 
 `ceedocker engine stop` stops Apple's `container` as a whole, including containers you started without CeeDocker.
 
