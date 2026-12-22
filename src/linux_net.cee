@@ -242,6 +242,12 @@ fn cniBridgeConfigJson(spec: borrow LinuxNetworkSpec, perContainerMasq: bool) ->
     appendJsonKvBool(mut out, "ipMasq", perContainerMasq, true);
     out.append(",\"ipam\":{\"type\":\"host-local\",")!;
     appendJsonKvString(mut out, "subnet", spec.subnet.view(), false);
+    if (spec.bridge.view() == "ceedocker0") {
+        // The default network's 10.88.0.0/16 holds the other networks' 10.88.N.0/24: its addresses, given out in
+        // turn, would reach theirs after its first 254.
+        appendJsonKvString(mut out, "rangeStart", "10.88.0.2", true);
+        appendJsonKvString(mut out, "rangeEnd", "10.88.0.254", true);
+    }
     out.append(",\"routes\":[{\"dst\":\"0.0.0.0/0\"}]}}")!;
     return out;
 }
