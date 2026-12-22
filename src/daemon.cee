@@ -172,7 +172,7 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
     var file: File? = null;
     if (isUpload(request.method.view(), request.target.view())) {
         var path = String.create();
-        path.add().text("/tmp/ceedocker-upload-").number(Clock.monotonicNanos()).text("-").number(
+        path.add().text(tempRoot()).text("/ceedocker-upload-").number(Clock.monotonicNanos()).text("-").number(
             NEXT_UPLOAD.fetchAdd(1),
         ).text(".tar").done()!;
         file = (await Async.blocking(() => File.createNew(path.view()))).ok();
@@ -958,6 +958,10 @@ enum AttachTarget {
 fn attachTarget(id: StringView) -> AttachTarget {
     let backend = ActiveBackend.configured();
     let onlyCreated = backend.isLinuxNative();
+    if (onlyCreated) {
+        // `docker start -a` of a container that has ended attaches before it starts it.
+        let _ = backend.linux.remakeEnded(id);
+    }
     return match (backend.inspectContainer(id)) {
         Ok(info) =>
             if (info.isRunning()) AttachTarget.Running(info.tty)
@@ -1678,66 +1682,12 @@ fn parseRestartMaxRetries(policy: StringView) -> u64? {
     return null;
 }
 
-fn buildSpecFromContainerInfo(info: borrow ContainerInfo) -> CreateSpec {
-    var spec = CreateSpec.empty(info.image.view());
-    spec.name = String.from(info.id.view())!;
-    spec.detach = true;
-    spec.workdir = String.from(info.workingDir.view())!;
-    spec.user = String.from(info.user.view())!;
-    spec.tty = info.tty;
-    spec.openStdin = info.openStdin;
-    spec.cpus = info.cpus;
-    spec.memoryBytes = info.memoryBytes;
-    if (info.platformOs.length > 0 && info.platformArch.length > 0) {
-        var plat = String.create();
-        plat.append(info.platformOs.view())!;
-        plat.append("/")!;
-        plat.append(info.platformArch.view())!;
-        spec.platform = plat;
-    }
-    if (info.networkNames.length > 0) {
-        spec.network = String.from(info.networkNames[0].view())!;
-    }
-    if (info.initExecutable.length > 0) {
-        spec.entrypoint = String.from(info.initExecutable.view())!;
-    }
-    for (a in info.initArgs.view()) {
-        spec.args.push(String.from(a.view())!)!;
-    }
-    for (e in info.env.view()) {
-        spec.env.push(String.from(e.view())!)!;
-    }
-    for (p in info.ports.view()) {
-        spec.ports.push(PortMapping {
-            hostIp: String.from(p.hostIp.view())!,
-            hostPort: p.hostPort,
-            containerPort: p.containerPort,
-            protocol: String.from(p.protocol.view())!,
-        })!;
-    }
-    for (m in info.mounts.view()) {
-        spec.mounts.push(MountInfo {
-            source: String.from(m.source.view())!,
-            destination: String.from(m.destination.view())!,
-            mountType: String.from(m.mountType.view())!,
-            readOnly: m.readOnly,
-        })!;
-    }
-    for (l in info.labels.view()) {
-        spec.labels.push(LabelEntry {
-            key: String.from(l.key.view())!,
-            value: String.from(l.value.view())!,
-        })!;
-    }
-    return spec;
-}
-
 fn restartContainerWithRecreateFallback(
     backend: borrow ActiveBackend,
     info: borrow ContainerInfo,
 ) -> Result<void, BackendError> {
     let id = info.id.view();
-    let spec = buildSpecFromContainerInfo(info);
+    let spec = specOfContainer(info);
     match (backend.startContainer(id)) {
         Ok(_) => { return Ok(); }
         Err(firstErr) => {
@@ -1888,6 +1838,9 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
     if (req.method.length == 0 || req.target.length == 0) {
         return Ok();
     }
+    if (isDial(req.target.view())) {
+        return await serveDial(stream, req.target.view());
+    }
     if (req.upgrade && req.target.view().indexOf("/exec/").isSome() && req.target.view().indexOf("/start").isSome() &&
         !isDetachedStart(req.body.view())) {
         return await handleExecUpgrade(stream, req.target.view());
@@ -1954,8 +1907,9 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
     return Ok();
 }
 
-/// Serve `socketPath`, naming this process in `pidPath` once the socket is bound; an empty `pidPath` writes none.
-async fn serveSocket(socketPath: StringView, pidPath: StringView) -> Result<void, AsyncError> {
+/// Serve `socketPath`, naming this process in `pidPath` once the socket is bound; an empty `pidPath` writes none. With
+/// `isRelay` the engine in the shared VM answers.
+async fn serveSocket(socketPath: StringView, pidPath: StringView, isRelay: bool) -> Result<void, AsyncError> {
     // Remove stale socket file if present and nobody is listening
     let exists = await Async.blocking(() => fileExists(socketPath));
     if (exists) {
@@ -1992,12 +1946,16 @@ async fn serveSocket(socketPath: StringView, pidPath: StringView) -> Result<void
         Console.writeLine($"ceedocker daemon listening on unix://{socketPath}");
     });
     return await Async.tasks(
-        64,
+        if (isRelay) 512 else 64,
         AsyncError.Io(IoError.OutOfMemory),
         async (set) => {
             loop {
                 let client = await listener.accept()?;
                 let _ = await set.spawn(async move () => {
+                    if (isRelay) {
+                        let _ = await relayToSharedVm(client);
+                        return Ok();
+                    }
                     let _ = await handleConnection(client);
                     return Ok();
                 });
@@ -2022,12 +1980,25 @@ public fn runDaemon(socketOverride: StringView) -> i32 {
     let backend = ActiveBackend.configured();
     if (backend.isLinuxNative()) {
         backend.linux.finishPendingRemovals();
+        backend.linux.keepLostContainers();
     }
+    if (backend.isShared) {
+        if (backend.shared.startEngine() is Err(e)) {
+            Console.writeErrorLine($"ceedocker daemon: {e.message}");
+            return 1;
+        }
+    }
+    let isShared = backend.isShared;
     let _supervisor = Thread.spawn(move () => {
-        superviseRestartPoliciesLoop();
+        // The engine in the VM has a restart supervisor of its own.
+        if (isShared) {
+            keepPorts();
+        } else {
+            superviseRestartPoliciesLoop();
+        }
     });
 
-    let res = Async.run(serveSocket(sock, pidPath));
+    let res = Async.run(serveSocket(sock, pidPath, isShared));
     if (pidPath.length > 0) {
         removeOwnPidFile(pidPath);
     }
@@ -2045,16 +2016,24 @@ async fn pingSocket(path: StringView) -> Result<bool, AsyncError> {
     return Ok(n > 0);
 }
 
+/// `pingSocket` with a limit. macOS may leave a connection open that a daemon had not yet accepted when it ended.
+public async fn pingSocketBriefly(path: StringView) -> Result<bool, AsyncError> =>
+    await Async.timeout(2000, AsyncError.TimedOut, async () => await pingSocket(path));
+
 /// Check if the CeeDocker daemon socket is accepting connections.
 public fn daemonIsListening(socketPath: StringView) -> bool {
     if (!fileExists(socketPath)) {
         return false;
     }
-    let res = Async.run(pingSocket(socketPath));
-    return match (res) {
-        Ok(ok) => ok,
-        Err(_) => false,
-    };
+    // Where the daemon has ended, the next connection is refused; one that only is slow still counts as listening.
+    for (_ in 0..5) {
+        match (Async.run(pingSocketBriefly(socketPath))) {
+            Ok(ok) => { return ok; }
+            Err(AsyncError.TimedOut) => {}
+            Err(_) => { return false; }
+        }
+    }
+    return true;
 }
 
 /// Spawn `ceedocker daemon` in the background (detached) so closing the UI leaves it running.

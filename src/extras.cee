@@ -346,7 +346,7 @@ fn resolveShareTarget(backend: borrow ActiveBackend, target: StringView) -> Resu
     if (info.ports.length > 0 && info.ports[0].hostPort > 0) {
         return Ok((String.from("127.0.0.1")!, info.ports[0].hostPort));
     }
-    let ip = stripCidr(info.ipAddress.view());
+    let ip = if (backend.isShared) "" else stripCidr(info.ipAddress.view());
     if (ip.length == 0) {
         return Err(
             BackendError.of(

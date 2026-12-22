@@ -43,6 +43,12 @@ public struct CeeDockerPaths {
     }
 }
 
+/// Where this program's own temporary files go. The shared VM's engine has a place of its own: /tmp there is the Mac's.
+public fn tempRoot() -> StringView<static> {
+    let named = Environment.variable("CEEDOCKER_TMPDIR") ?? "";
+    return if (named.length > 0) named else "/tmp";
+}
+
 public fn joinPath(base: StringView, leaf: StringView) -> String {
     var out = String.create();
     out.append(base)!;

@@ -176,7 +176,7 @@ async fn handleProxyClient(client: AsyncTcpStream) -> Result<void, AsyncError> {
         }
     }
 
-    let upstream = match (await AsyncTcpStream.connect(targetIp.view(), targetPort)) {
+    let upstream = match (await connectToContainer(targetIp.view(), targetPort)) {
         Ok(u) => u,
         Err(_) => {
             var msg = String.create();
@@ -193,12 +193,12 @@ async fn handleProxyClient(client: AsyncTcpStream) -> Result<void, AsyncError> {
     };
 
     // Rewrite Connection header to close for clean single-request relay; preserve everything else.
-    await upstream.write(req.view())?;
-    let _ = upstream.shutdownWrite();
+    await writeToContainer(borrow upstream, req.view())?;
+    endWriting(borrow upstream);
 
     var respBuf = [0u8; 8192];
     loop {
-        let n = match (await upstream.read(mut respBuf[..])) {
+        let n = match (await readFromContainer(borrow upstream, mut respBuf[..])) {
             Ok(c) => c,
             Err(_) => 0,
         };
@@ -369,7 +369,7 @@ async fn handleHttpsClient(client: AsyncTcpStream, tlsCfg: borrow TlsConfig) -> 
         }
     }
 
-    let upstream = match (await AsyncTcpStream.connect(targetIp.view(), targetPort)) {
+    let upstream = match (await connectToContainer(targetIp.view(), targetPort)) {
         Ok(u) => u,
         Err(_) => {
             var msg = String.create();
@@ -388,12 +388,12 @@ async fn handleHttpsClient(client: AsyncTcpStream, tlsCfg: borrow TlsConfig) -> 
         }
     };
 
-    await upstream.write(req.view())?;
-    let _ = upstream.shutdownWrite();
+    await writeToContainer(borrow upstream, req.view())?;
+    endWriting(borrow upstream);
 
     var respBuf = [0u8; 8192];
     loop {
-        let n = match (await upstream.read(mut respBuf[..])) {
+        let n = match (await readFromContainer(borrow upstream, mut respBuf[..])) {
             Ok(c) => c,
             Err(_) => 0,
         };

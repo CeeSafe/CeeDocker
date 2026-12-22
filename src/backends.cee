@@ -1,10 +1,25 @@
-// Backend selection and extension points for future non-macOS backends implementing RuntimeBackend.
-// Today macOS ships AppleContainerBackend; CeeVM and Linux native backends plug into this enum.
+// Backend selection: CEEDOCKER_BACKEND, else what `ceedocker engine use` saved, else the system's default.
 
 public enum BackendKind {
     AppleContainer,
     CeeVm,
     LinuxNative,
+    /// `linux-native` inside one Linux VM on macOS (shared_vm.cee).
+    SharedVm,
+}
+
+/// The saved choice, once this process has read it: `ceedocker engine restart` starts a new daemon.
+static SAVED_CHOICE: Mutex<BackendKind?> = Mutex<BackendKind?>.constant(null);
+
+fn savedBackendKind() -> BackendKind {
+    var guard = SAVED_CHOICE.lock();
+    let known = guard.data();
+    if (*known is Some(kind)) {
+        return kind;
+    }
+    let kind = if (loadBackendChoice().view() == "shared-vm") BackendKind.SharedVm else BackendKind.AppleContainer;
+    *known = Some(kind);
+    return kind;
 }
 
 public fn configuredBackendKind() -> BackendKind {
@@ -16,13 +31,16 @@ public fn configuredBackendKind() -> BackendKind {
             if (raw == "linux" || raw == "linux-native") {
                 return BackendKind.LinuxNative;
             }
+            if (raw == "shared-vm") {
+                return BackendKind.SharedVm;
+            }
             return BackendKind.AppleContainer;
         }
         null => {
             if (fileExists("/proc/version")) {
                 return BackendKind.LinuxNative;
             }
-            return BackendKind.AppleContainer;
+            return savedBackendKind();
         }
     }
 }
@@ -31,6 +49,7 @@ public fn backendKindName(kind: BackendKind) -> StringView => match (kind) {
     BackendKind.AppleContainer => "apple-container",
     BackendKind.CeeVm => "ceevm",
     BackendKind.LinuxNative => "linux-native",
+    BackendKind.SharedVm => "shared-vm",
 };
 
 /// Error helper for backends unavailable on the current host.
@@ -41,11 +60,14 @@ public fn unsupportedBackendError(kind: BackendKind) -> BackendError => match (k
         "Linux native backend requires crun or runc (or set CEEDOCKER_OCI_RUNTIME)",
     ),
     BackendKind.AppleContainer => BackendError.of(BackendErrorKind.Unsupported, "Apple container backend unavailable"),
+    BackendKind.SharedVm => BackendError.of(BackendErrorKind.Unsupported, "Shared VM backend unavailable"),
 };
 
 /// Active runtime backend for shared CLI, Compose, Daemon, Docker API, and Proxy paths.
 public struct ActiveBackend {
     public isLinux: bool;
+    public isShared: bool;
+    public shared: SharedVmBackend;
     public apple: AppleContainerBackend;
     public linux: LinuxNativeBackend;
 
@@ -54,8 +76,14 @@ public struct ActiveBackend {
             BackendKind.LinuxNative => true,
             _ => false,
         };
+        let isShared = match (configuredBackendKind()) {
+            BackendKind.SharedVm => true,
+            _ => false,
+        };
         return ActiveBackend {
             isLinux: isLinux,
+            isShared: isShared,
+            shared: SharedVmBackend.default(),
             apple: AppleContainerBackend.default(),
             // Finding the Linux runtime starts processes, and this runs for every API request.
             linux: if (isLinux) LinuxNativeBackend.default() else LinuxNativeBackend.unprobed(),
@@ -65,49 +93,79 @@ public struct ActiveBackend {
     public fn isLinuxNative(borrow this) -> bool => this.isLinux;
 
     public fn binaryPath(borrow this) -> StringView =>
-        if (this.isLinux) this.linux.runtimePath.view() else this.apple.binaryPath.view();
+        if (this.isShared) this.shared.containerProgram()
+            else if (this.isLinux) this.linux.runtimePath.view()
+            else this.apple.binaryPath.view();
 
     public fn backendName(borrow this) -> StringView =>
-        if (this.isLinux) this.linux.backendName() else this.apple.backendName();
+        if (this.isShared) "shared-vm" else if (this.isLinux) this.linux.backendName() else this.apple.backendName();
 
     public fn status(borrow this) -> EngineStatus =>
-        if (this.isLinux) this.linux.status() else this.apple.status();
+        if (this.isShared) this.shared.status() else if (this.isLinux) this.linux.status() else this.apple.status();
 
     public fn startEngine(borrow this) -> Result<void, BackendError> =>
-        if (this.isLinux) this.linux.startEngine() else this.apple.startEngine();
+        if (this.isShared) this.shared.startEngine()
+            else if (this.isLinux) this.linux.startEngine()
+            else this.apple.startEngine();
 
     public fn stopEngine(borrow this) -> Result<void, BackendError> =>
-        if (this.isLinux) this.linux.stopEngine() else this.apple.stopEngine();
+        if (this.isShared) this.shared.stopEngine()
+            else if (this.isLinux) this.linux.stopEngine()
+            else this.apple.stopEngine();
 
     public fn listContainers(borrow this, all: bool) -> Result<Vector<ContainerInfo>, BackendError> =>
-        if (this.isLinux) this.linux.listContainers(all) else this.apple.listContainers(all);
+        if (this.isShared) this.shared.listContainers(
+            all,
+        ) else if (this.isLinux) this.linux.listContainers(all) else this.apple.listContainers(all);
 
     public fn inspectContainer(borrow this, id: StringView) -> Result<ContainerInfo, BackendError> =>
-        if (this.isLinux) this.linux.inspectContainer(id) else this.apple.inspectContainer(id);
+        if (this.isShared) this.shared.inspectContainer(
+            id,
+        ) else if (this.isLinux) this.linux.inspectContainer(id) else this.apple.inspectContainer(id);
 
     public fn createContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> =>
-        if (this.isLinux) this.linux.createContainer(spec) else this.apple.createContainer(spec);
+        if (this.isShared) this.shared.createContainer(
+            spec,
+        ) else if (this.isLinux) this.linux.createContainer(spec) else this.apple.createContainer(spec);
 
     public fn runContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> =>
-        if (this.isLinux) this.linux.runContainer(spec) else this.apple.runContainer(spec);
+        if (this.isShared) this.shared.runContainer(
+            spec,
+        ) else if (this.isLinux) this.linux.runContainer(spec) else this.apple.runContainer(spec);
 
     public fn startContainer(borrow this, id: StringView) -> Result<void, BackendError> =>
-        if (this.isLinux) this.linux.startContainer(id) else this.apple.startContainer(id);
+        if (this.isShared) this.shared.startContainer(
+            id,
+        ) else if (this.isLinux) this.linux.startContainer(id) else this.apple.startContainer(id);
 
     public fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> =>
-        if (this.isLinux) this.linux.stopContainer(id) else this.apple.stopContainer(id);
+        if (this.isShared) this.shared.stopContainer(
+            id,
+        ) else if (this.isLinux) this.linux.stopContainer(id) else this.apple.stopContainer(id);
 
     public fn killContainer(borrow this, id: StringView, signal: StringView) -> Result<void, BackendError> =>
-        if (this.isLinux) this.linux.killContainer(id, signal) else this.apple.killContainer(id, signal);
+        if (this.isShared) this.shared.killContainer(
+            id,
+            signal,
+        ) else if (this.isLinux) this.linux.killContainer(id, signal) else this.apple.killContainer(id, signal);
 
     public fn removeContainer(borrow this, id: StringView, force: bool) -> Result<void, BackendError> =>
-        if (this.isLinux) this.linux.removeContainer(id, force) else this.apple.removeContainer(id, force);
+        if (this.isShared) this.shared.removeContainer(
+            id,
+            force,
+        ) else if (this.isLinux) this.linux.removeContainer(id, force) else this.apple.removeContainer(id, force);
 
     public fn containerLogs(borrow this, id: StringView, tail: u32) -> Result<String, BackendError> =>
-        if (this.isLinux) this.linux.containerLogs(id, tail) else this.apple.containerLogs(id, tail);
+        if (this.isShared) this.shared.containerLogs(
+            id,
+            tail,
+        ) else if (this.isLinux) this.linux.containerLogs(id, tail) else this.apple.containerLogs(id, tail);
 
     public fn execContainer(borrow this, id: StringView, cmd: borrow Vector<String>) -> Result<String, BackendError> =>
-        if (this.isLinux) this.linux.execContainer(id, cmd) else this.apple.execContainer(id, cmd);
+        if (this.isShared) this.shared.execContainer(
+            id,
+            cmd,
+        ) else if (this.isLinux) this.linux.execContainer(id, cmd) else this.apple.execContainer(id, cmd);
 
     /// The options that give a command `options` in the runtime's own `exec`.
     public fn execFlags(
@@ -115,7 +173,7 @@ public struct ActiveBackend {
         id: StringView,
         options: borrow ExecOptions,
     ) -> Result<Vector<String>, BackendError> =>
-        if (this.isLinux) this.linux.execFlags(id, options) else Ok(this.apple.execFlags(options));
+        if (this.isLinux && !this.isShared) this.linux.execFlags(id, options) else Ok(this.apple.execFlags(options));
 
     public fn execContainerRaw(
         borrow this,
@@ -125,56 +183,104 @@ public struct ActiveBackend {
         cmd: borrow Vector<String>,
         input: Slice<u8>?,
     ) -> Result<ProcessOutput, BackendError> =>
-        if (this.isLinux) this.linux.execContainerRaw(id, options, interactive, cmd, input)
+        if (this.isShared) this.shared.execContainerRaw(
+            id,
+            options,
+            interactive,
+            cmd,
+            input,
+        ) else if (this.isLinux) this.linux.execContainerRaw(id, options, interactive, cmd, input)
             else this.apple.execContainerRaw(id, options, interactive, cmd, input);
 
     public fn renameContainer(borrow this, oldId: StringView, newName: StringView) -> Result<void, BackendError> =>
-        if (this.isLinux) this.linux.renameContainer(oldId, newName) else this.apple.renameContainer(oldId, newName);
+        if (this.isShared) this.shared.renameContainer(
+            oldId,
+            newName,
+        ) else if (this.isLinux) this.linux.renameContainer(
+            oldId,
+            newName,
+        ) else this.apple.renameContainer(oldId, newName);
 
     public fn buildImageStreaming(borrow this, buildArgs: borrow Vector<StringView>) -> Result<i32, BackendError> =>
-        if (this.isLinux) this.linux.buildImageStreaming(buildArgs) else this.apple.buildImageStreaming(buildArgs);
+        if (this.isShared) this.shared.buildImageStreaming(
+            buildArgs,
+        ) else if (this.isLinux) this.linux.buildImageStreaming(
+            buildArgs,
+        ) else this.apple.buildImageStreaming(buildArgs);
 
     public fn listImages(borrow this) -> Result<Vector<ImageInfo>, BackendError> =>
-        if (this.isLinux) this.linux.listImages() else this.apple.listImages();
+        if (this.isShared) this.shared.listImages()
+            else if (this.isLinux) this.linux.listImages()
+            else this.apple.listImages();
 
     public fn pullImage(borrow this, reference: StringView) -> Result<String, BackendError> =>
-        if (this.isLinux) this.linux.pullImage(reference) else this.apple.pullImage(reference);
+        if (this.isShared) this.shared.pullImage(
+            reference,
+        ) else if (this.isLinux) this.linux.pullImage(reference) else this.apple.pullImage(reference);
 
     public fn removeImage(borrow this, reference: StringView) -> Result<void, BackendError> =>
-        if (this.isLinux) this.linux.removeImage(reference) else this.apple.removeImage(reference);
+        if (this.isShared) this.shared.removeImage(
+            reference,
+        ) else if (this.isLinux) this.linux.removeImage(reference) else this.apple.removeImage(reference);
 
     public fn tagImage(borrow this, srcRef: StringView, dstRef: StringView) -> Result<void, BackendError> =>
-        if (this.isLinux) this.linux.tagImage(srcRef, dstRef) else this.apple.tagImage(srcRef, dstRef);
+        if (this.isShared) this.shared.tagImage(
+            srcRef,
+            dstRef,
+        ) else if (this.isLinux) this.linux.tagImage(srcRef, dstRef) else this.apple.tagImage(srcRef, dstRef);
 
     public fn pushImage(borrow this, reference: StringView) -> Result<String, BackendError> =>
-        if (this.isLinux) this.linux.pushImage(reference) else this.apple.pushImage(reference);
+        if (this.isShared) this.shared.pushImage(
+            reference,
+        ) else if (this.isLinux) this.linux.pushImage(reference) else this.apple.pushImage(reference);
 
     public fn saveImage(borrow this, reference: StringView, outPath: StringView) -> Result<void, BackendError> =>
-        if (this.isLinux) this.linux.saveImage(reference, outPath) else this.apple.saveImage(reference, outPath);
+        if (this.isShared) this.shared.saveImage(
+            reference,
+            outPath,
+        ) else if (this.isLinux) this.linux.saveImage(reference, outPath) else this.apple.saveImage(reference, outPath);
 
     public fn loadImage(borrow this, tarPath: StringView, reference: StringView) -> Result<String, BackendError> =>
-        if (this.isLinux) this.linux.loadImage(tarPath, reference) else this.apple.loadImage(tarPath, reference);
+        if (this.isShared) this.shared.loadImage(
+            tarPath,
+            reference,
+        ) else if (this.isLinux) this.linux.loadImage(tarPath, reference) else this.apple.loadImage(tarPath, reference);
 
     public fn pruneImages(borrow this) -> Result<String, BackendError> =>
-        if (this.isLinux) this.linux.pruneImages() else this.apple.pruneImages();
+        if (this.isShared) this.shared.pruneImages()
+            else if (this.isLinux) this.linux.pruneImages()
+            else this.apple.pruneImages();
 
     public fn listNetworks(borrow this) -> Result<Vector<NetworkInfo>, BackendError> =>
-        if (this.isLinux) this.linux.listNetworks() else this.apple.listNetworks();
+        if (this.isShared) this.shared.listNetworks()
+            else if (this.isLinux) this.linux.listNetworks()
+            else this.apple.listNetworks();
 
     public fn createNetwork(borrow this, name: StringView) -> Result<void, BackendError> =>
-        if (this.isLinux) this.linux.createNetwork(name) else this.apple.createNetwork(name);
+        if (this.isShared) this.shared.createNetwork(
+            name,
+        ) else if (this.isLinux) this.linux.createNetwork(name) else this.apple.createNetwork(name);
 
     public fn removeNetwork(borrow this, name: StringView) -> Result<void, BackendError> =>
-        if (this.isLinux) this.linux.removeNetwork(name) else this.apple.removeNetwork(name);
+        if (this.isShared) this.shared.removeNetwork(
+            name,
+        ) else if (this.isLinux) this.linux.removeNetwork(name) else this.apple.removeNetwork(name);
 
     public fn listVolumes(borrow this) -> Result<Vector<VolumeInfo>, BackendError> =>
-        if (this.isLinux) this.linux.listVolumes() else this.apple.listVolumes();
+        if (this.isShared) this.shared.listVolumes()
+            else if (this.isLinux) this.linux.listVolumes()
+            else this.apple.listVolumes();
 
     public fn createVolume(borrow this, name: StringView, sizeBytes: u64) -> Result<void, BackendError> =>
-        if (this.isLinux) this.linux.createVolume(name, sizeBytes) else this.apple.createVolume(name, sizeBytes);
+        if (this.isShared) this.shared.createVolume(
+            name,
+            sizeBytes,
+        ) else if (this.isLinux) this.linux.createVolume(name, sizeBytes) else this.apple.createVolume(name, sizeBytes);
 
     public fn removeVolume(borrow this, name: StringView) -> Result<void, BackendError> =>
-        if (this.isLinux) this.linux.removeVolume(name) else this.apple.removeVolume(name);
+        if (this.isShared) this.shared.removeVolume(
+            name,
+        ) else if (this.isLinux) this.linux.removeVolume(name) else this.apple.removeVolume(name);
 
     public fn snapshot(borrow this) -> RuntimeSnapshot {
         var snap = RuntimeSnapshot.empty();

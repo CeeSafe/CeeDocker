@@ -513,7 +513,7 @@ public fn buildLinuxImageFromDockerfile(
     backend.paths.ensureDirs();
     let nanos = Clock.monotonicNanos();
     var workRoot = String.create();
-    workRoot.add().text("/tmp/ceedocker-build-").number(nanos).done()!;
+    workRoot.add().text(tempRoot()).text("/ceedocker-build-").number(nanos).done()!;
     var bundleDir = joinPath(workRoot.view(), "bundle");
     var buildRootfs = joinPath(bundleDir.view(), "rootfs");
     ensureDir(workRoot.view());

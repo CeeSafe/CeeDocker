@@ -29,6 +29,7 @@ flowchart TD
     HTTP["HTTP / HTTPS Reverse Proxy<br/>:8080 / :8443 via ceetls_tls<br/>(src/proxy.cee)"] --> BE
     BE{"ActiveBackend / RuntimeBackend<br/>(src/model.cee, src/backends.cee)"}
     BE --> AC["AppleContainerBackend<br/>/usr/local/bin/container<br/>(src/apple_container.cee)"]
+    BE --> SV["SharedVmBackend<br/>linux-native in one Apple container<br/>(src/shared_*.cee)"]
     BE --> CV["CeeVmBackend<br/>ceevm ctl + SSH + serial.log<br/>(src/ceevm_backend.cee)"]
     BE --> LX["LinuxNativeBackend<br/>crun / runc + OCI v1.0.2<br/>(src/linux_*.cee, src/oci_spec.cee)"]
 ```
@@ -39,8 +40,12 @@ flowchart TD
 |---|---|
 | `src/main.cee` | Entry point: launches desktop UI (no args), headless screenshot mode, or CLI dispatcher |
 | `src/model.cee` | Runtime-agnostic domain types (`ContainerInfo`, `ImageInfo`, `NetworkInfo`, `VolumeInfo`, `EngineStatus`, `CreateSpec`, `RuntimeSnapshot`) and the `RuntimeBackend` interface |
-| `src/backends.cee` | `CEEDOCKER_BACKEND` selection (auto-defaults to `linux-native` on Linux, `apple-container` on macOS) and shared `ActiveBackend` router |
+| `src/backends.cee` | Backend selection (`CEEDOCKER_BACKEND`, else `ceedocker engine use`, else `linux-native` on Linux, `apple-container` on macOS) and shared `ActiveBackend` router |
 | `src/apple_container.cee` | macOS backend wrapping Apple's `container` CLI (`--format json`) |
+| `src/shared_vm.cee` | macOS `shared-vm` backend: the VM's image, start and stop, and the client of the engine inside it |
+| `src/shared_relay.cee` | Hands Docker API connections to the engine in the shared VM, and carries the domain proxies' connections to its containers |
+| `src/shared_ports.cee` | Opens the shared VM's published TCP ports on this Mac |
+| `src/shared_cli.cee` | The command line with `shared-vm`, and `ceedocker engine use` |
 | `src/ceevm_backend.cee` | CeeVM backend wrapping `ceevm ctl`, `serial.log`/`engine.log`, SSH `exec`, and `virtiofs` shared-folder volumes |
 | `src/oci_spec.cee` | Pure CeeSafe OCI Runtime Specification v1.0.2 (`config.json`) generator with capability drop & baseline `seccomp` policy |
 | `src/linux_net.cee` | CNI networking (`loopback`, `bridge` + `host-local`, `portmap`), bridge `/etc/hosts` peer discovery, and rootless `pasta` / native-Unix-socket `slirp4netns` networking |
@@ -55,7 +60,7 @@ flowchart TD
 | `src/execs.cee` | `docker exec` commands and their exit codes, in the daemon's memory |
 | `src/compose.cee` | Zero-dependency Compose YAML subset parser & runner (`up`, `build`, `exec`, `stop`, `restart`, `down`, `ps`, `logs`, `--profile`) |
 | `src/proxy.cee` | Dynamic `Host`-routed `*.ceedocker.local` HTTP (`:8080`) and native `ceetls_tls` HTTPS (`:8443`) proxies, lifecycle management, and local Root CA / wildcard cert generator |
-| `src/meta.cee` | Local persistence in `~/.ceedocker/meta.db` (the CeeSafe `sqlite` engine) for container creation timestamps and explicitly stopped containers |
+| `src/meta.cee` | Local persistence in `~/.ceedocker/meta.db` (the CeeSafe `sqlite` engine) for container creation timestamps, explicitly stopped containers and the chosen engine |
 | `src/extras.cee` | Cross-platform `diag report`, `import`, `share` (`cloudflared`/`ssh`/`bore`/built-in LAN TCP relay), and `k8s` (`kind`/`k3s`/`minikube`/container-backed `rancher/k3s` + `kubectl` wrappers) |
 | `src/cli.cee` | CLI command dispatcher, `engine`, `doctor`, `setup`, `machine`, and CRUD commands |
 | `src/desktop.cee` | Native `CeeUI` dark-mode Control Center and `--screenshot` headless renderer |
@@ -63,6 +68,7 @@ flowchart TD
 | `src/json_helpers.cee` | Safe JSON read/encode helpers built on `CeeSafeLibs/json` |
 | `assets/CeeDocker.icns` | macOS application icon |
 | `tools/make-app.sh` | Assembles and signs `out/CeeDocker.app` (Hardened Runtime + timestamp for non-ad-hoc identities) |
+| `tools/build-linux.sh` | Cross-compiles `out/ceedocker-linux-arm64`, the engine of the `shared-vm` backend, on macOS (needs `zig`) |
 | `tools/notarize.sh` | Signs, notarizes, staples, and Gatekeeper-verifies `out/CeeDocker.app` using `~/.appstoreconnect` |
 | `tools/smoke-test.sh` | Repeatable end-to-end verification suite with automatic cleanup |
 | `packaging/systemd/ceedocker-daemon.service` | systemd user unit for `ceedocker daemon` on Linux |
@@ -103,6 +109,12 @@ cd ~/dev/CeeSafeApps/CeeDocker
 ceesafec fetch
 ceesafec check
 ceesafec build            # produces out/ceedocker
+```
+
+Optional — the Linux program for the [`shared-vm` backend](#shared-vm-backend-macos) (`brew install zig` first):
+
+```sh
+./tools/build-linux.sh    # produces out/ceedocker-linux-arm64
 ```
 
 Optional — bundle & sign the macOS `.app` (defaults to ad-hoc signing; set `CEEDOCKER_SIGN_IDENTITY` for a Developer ID certificate):
@@ -187,6 +199,7 @@ Convert to PNG on macOS with `sips -s format png containers.ppm --out containers
 | Command | Description |
 |---|---|
 | `ceedocker engine start\|stop\|restart\|status [--json]` | Manage Apple `container` and the Docker API socket daemon |
+| `ceedocker engine use apple-container\|shared-vm` | Choose the engine on macOS; `ceedocker engine restart` then switches to it |
 | `ceedocker daemon [--socket PATH]` | Run the Docker Engine API Unix socket daemon in the foreground |
 | `ceedocker doctor [--json]` | Check Apple `container`, apiserver, socket, HTTP/HTTPS proxies, Local CA, and `docker` CLI |
 | `ceedocker diag report [--out PATH]` | Generate a token-redacted diagnostic report (no private keys, tokens, or container env secrets) |
@@ -292,6 +305,30 @@ ceedocker domains ca trust-hint
 | `ceedocker machine [list\|status\|show\|start\|stop\|kill\|pause\|resume\|suspend\|compact\|logs\|clone\|snapshot\|snapshots\|revert\|snapshot-delete\|resize\|rm NAME]` | Manage **CeeVM** virtual machines right alongside Apple `container` |
 | `ceedocker oci-spec [--rootless] [--no-net] [--name N] [--cpus N] [--memory MEM] [-e K=V] [-v S:D[:ro]] [-w DIR] [-l K=V] [-t] IMAGE [CMD...]` | Generate an OCI Runtime Spec v1.0.2 `config.json` (works on both macOS and Linux) |
 
+### Shared VM Backend (macOS)
+
+Apple `container` boots a virtual machine for each container, which takes most of a second. The opt-in `shared-vm`
+backend boots one, itself an Apple `container`, and runs the `linux-native` engine in it, so a container starts in tens
+of milliseconds.
+
+```sh
+./tools/build-linux.sh             # once, and after each update
+ceedocker engine use shared-vm     # or set CEEDOCKER_BACKEND=shared-vm
+ceedocker engine restart           # the first start builds the VM's image
+```
+
+| | `apple-container` (default) | `shared-vm` |
+|---|---|---|
+| Isolation | A virtual machine and kernel for each container | One virtual machine; containers share its kernel |
+| Memory | A virtual machine for each container | One, of `CEEDOCKER_SHARED_VM_MEMORY` at most |
+| Mac folders | Any | Your home folder, `/tmp`, and `CEEDOCKER_SHARED_VM_FOLDERS` |
+
+- **Each engine has its own images, containers, networks and volumes.** Those of `shared-vm` are on the Apple volume `ceedocker-shared-vm-data`, which outlives the VM: `container volume rm ceedocker-shared-vm-data` deletes all of them.
+- **The VM can write to the folders it sees.** The engine in it is root there, but a container gets only what is mounted into it.
+- **Commands** other than `engine`, `daemon`, `doctor`, `domains`, `share`, `import`, `k8s`, `diag` and `machine` run inside the VM, where the Mac's folders have the same paths. `compose` gets your environment variables.
+- **Published TCP ports** are opened on this Mac by `ceedocker daemon`, before `docker start` returns. A port that is taken fails the start, as in Docker. `-p 127.0.0.1:H:C` is reachable from this Mac only.
+- **`engine stop`** stops the VM, with every container in it, and leaves Apple `container` itself running.
+
 ### Linux Native Backend (`crun` / `runc`)
 
 Auto-defaults on Linux when `CEEDOCKER_BACKEND` is unset (override with `CEEDOCKER_BACKEND=linux-native` or runtime binary with `CEEDOCKER_OCI_RUNTIME`):
@@ -357,7 +394,11 @@ Auto-defaults on Linux when `CEEDOCKER_BACKEND` is unset (override with `CEEDOCK
 
 | Variable | Purpose | Default |
 |---|---|---|
-| `CEEDOCKER_BACKEND` | Select runtime backend (`apple-container`, `ceevm`, `linux-native`) | `linux-native` on Linux, `apple-container` on macOS |
+| `CEEDOCKER_BACKEND` | Select runtime backend (`apple-container`, `shared-vm`, `ceevm`, `linux-native`); goes before `ceedocker engine use` | `linux-native` on Linux, `apple-container` on macOS |
+| `CEEDOCKER_SHARED_VM_CPUS`, `CEEDOCKER_SHARED_VM_MEMORY` | Size of the shared VM, from its next start | `4`, `4g` |
+| `CEEDOCKER_SHARED_VM_FOLDERS` | More folders the shared VM sees, separated by `:` | none |
+| `CEEDOCKER_SHARED_VM_LINUX_BIN` | Path to `ceedocker-linux-arm64` | beside `ceedocker`, or in the app's Resources |
+| `CEEDOCKER_SHARED_VM_NAME` | Name of the VM's Apple container, for a second one | `ceedocker-shared-vm` |
 | `CEEDOCKER_OCI_RUNTIME` | Path to `crun` or `runc` for `linux-native` | auto-detected (`crun`, then `runc`) |
 | `CEEDOCKER_CONTAINER_BIN` | Path to Apple `container` CLI | `/usr/local/bin/container` |
 | `CEEDOCKER_CEEVM_BIN` | Path to `ceevm` binary | `~/dev/CeeSafeApps/CeeVM/out/ceevm` |
@@ -374,8 +415,9 @@ Local runtime state is stored under `~/.ceedocker/`:
 ├── k8s/            # kubeconfig.yaml for local k3s/container clusters
 ├── linux/          # images/, containers/, volumes/, networks/ for LinuxNativeBackend
 ├── logs/           # daemon & k3s logs
+├── shared-vm/      # the shared VM's socket, engine program and image files
 ├── run/            # docker.sock, daemon.pid, proxy.pid, https-proxy.pid, k3s.pid, share.{pid,meta}
-└── meta.db         # SQLite: container Created timestamps, explicitly stopped containers
+└── meta.db         # SQLite: container Created timestamps, explicitly stopped containers, the chosen engine
 ```
 
 Older versions kept the `meta.db` data in `created.tsv`, `stopped.tsv` and `exec.tsv`. The first run imports the first
@@ -385,7 +427,7 @@ two and renames all three to `*.tsv.bak`.
 
 ## Testing
 
-`tools/bench-kiri.py` compares CeeDocker with [Kiri](https://github.com/libracoder/kiri) on the same Mac: container lifecycle, API latency, CPU, disk, network and memory. Kiri must be running.
+`tools/bench-kiri.py` compares CeeDocker with [Kiri](https://github.com/libracoder/kiri) on the same Mac: container lifecycle, API latency, CPU, disk, network and memory. Kiri must be running. `--backend shared-vm` measures the shared VM.
 
 Run the unit tests (`tests/`):
 
@@ -411,7 +453,8 @@ It verifies:
 
 ## Known Limitations & Roadmap
 
-- **Attached runs on `linux-native`:** `docker run` without `-d` needs the daemon to stay up: it runs `crun`/`runc run` as its child. `-t`, for `docker exec` too, needs `script` (util-linux). A container that has run cannot be started again.
+- **`shared-vm`:** published UDP ports are not opened on this Mac. Files in Mac folders belong to root for the containers, and `chown` on them has no effect, so a database that checks its data directory's owner needs a volume. When the VM stops, its containers stop: after `engine start`, those with a restart policy run again and the others wait for `docker start`. Everything under Attached runs and `linux-native` below applies too.
+- **Attached runs on `linux-native`:** `docker run` without `-d` needs the daemon to stay up: it runs `crun`/`runc run` as its child. `-t`, for `docker exec` too, needs `script` (util-linux). A container that has ended is started again by making it anew on its files, with a new address.
 - **Users in rootless `linux-native` containers** need `newuidmap`, `newgidmap` and ranges for your user in `/etc/subuid` and `/etc/subgid`, which most distributions set up; `ceedocker doctor` tells. Without them a container has only root, your own user: `USER` is ignored, `-u` fails, and so do images that switch to another user when they start (nginx, redis).
 - **Files made by a rootless container's other users** in a bind-mounted directory belong to IDs from those ranges, so deleting them outside a container needs `sudo` or a container. `ceedocker` deletes its own volumes, containers and images itself.
 - **Images pulled without root by an older version** have all files owned by root. Pull them again to get their owners.

@@ -7,6 +7,7 @@ fn printUsage() {
                ceedocker ui                    launch the native CeeUI desktop app
                ceedocker daemon [--socket PATH]  serve Docker Engine API on unix socket
                ceedocker engine start|stop|restart|status [--json]
+               ceedocker engine use apple-container|shared-vm  choose the engine on macOS
                ceedocker doctor [--json]       check Apple container runtime & socket health
         ceedocker diag report [--out PATH]  write token-redacted diagnostic report
         ceedocker import [kiri|orbstack|desktop-linux] [--list]  import images
@@ -1596,6 +1597,19 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
     return 1;
 }
 
+/// `ceedocker daemon [--socket PATH]`.
+fn cmdDaemon() -> i32 {
+    var sock = String.create();
+    let n = Process.argumentCount();
+    for (i in 2..n) {
+        let a = Process.argument(i) ?? "";
+        if (a == "--socket" && i + 1 < n) {
+            sock = String.from(Process.argument(i + 1) ?? "")!;
+        }
+    }
+    return runDaemon(sock.view());
+}
+
 public fn dispatchCli(command: StringView) -> i32 {
     if (command == "machine") {
         return cmdMachine();
@@ -1603,11 +1617,15 @@ public fn dispatchCli(command: StringView) -> i32 {
     if (command == "oci-spec") {
         return cmdOciSpec();
     }
+    if (command == "engine" && (Process.argument(2) ?? "") == "use") {
+        return cmdEngineUse();
+    }
     let bkind = configuredBackendKind();
     match (bkind) {
         BackendKind.AppleContainer => {}
         BackendKind.CeeVm => { return dispatchCeeVm(command); }
         BackendKind.LinuxNative => { return dispatchLinuxNative(command); }
+        BackendKind.SharedVm => { return dispatchSharedVm(command); }
     }
     let backend = AppleContainerBackend.default();
 
@@ -1616,15 +1634,7 @@ public fn dispatchCli(command: StringView) -> i32 {
         return 0;
     }
     if (command == "daemon") {
-        var sock = String.create();
-        let n = Process.argumentCount();
-        for (i in 2..n) {
-            let a = Process.argument(i) ?? "";
-            if (a == "--socket" && i + 1 < n) {
-                sock = String.from(Process.argument(i + 1) ?? "")!;
-            }
-        }
-        return runDaemon(sock.view());
+        return cmdDaemon();
     }
     if (command == "engine") {
         return cmdEngine(backend);

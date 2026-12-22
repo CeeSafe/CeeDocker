@@ -21,8 +21,8 @@ IMG_BUILD="ceedocker-smoke-build:$TAG"
 IMG_TAG_CLI="ceedocker-smoke-tag:$TAG"
 IMG_TAG_API="ceedocker-smoke-api:$TAG"
 IMG_LOADED_API="ceedocker-smoke-loaded:$TAG"
-HTTP_PORT=18088
-HTTPS_PORT=18448
+HTTP_PORT=${SMOKE_HTTP_PORT:-18088}
+HTTPS_PORT=${SMOKE_HTTPS_PORT:-18448}
 
 DPID=""
 PPID_HTTP=""
@@ -89,7 +89,9 @@ sleep 1
 "$BIN" save -o "$TMP/cli-img.tar" "$IMG_TAG_CLI" || fail "cli save"
 [ -s "$TMP/cli-img.tar" ] || fail "cli save produced empty tar"
 "$BIN" rmi "$IMG_TAG_CLI" >/dev/null || fail "cli rmi tagged image"
-"$BIN" load -i "$TMP/cli-img.tar" >/dev/null || fail "cli load"
+# The Linux engine's archives do not carry the image's name.
+if [ "${CEEDOCKER_BACKEND:-}" = "shared-vm" ]; then set -- -t "$IMG_TAG_CLI"; else set --; fi
+"$BIN" load -i "$TMP/cli-img.tar" "$@" >/dev/null || fail "cli load"
 "$BIN" images | grep -q "$IMG_TAG_CLI" || fail "cli images missing loaded image"
 "$BIN" rmi "$IMG_TAG_CLI" >/dev/null || fail "cli rmi loaded image"
 pass "CLI CRUD lifecycle (including tag/save/load)"

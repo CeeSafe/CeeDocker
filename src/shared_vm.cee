@@ -1,0 +1,852 @@
+// The `shared-vm` backend for macOS: one long-lived Apple `container` is a Linux virtual machine, and CeeDocker's own
+// `linux-native` engine (a Linux build of this program, with crun) runs every container inside it. A container then
+// starts in tens of milliseconds, as no virtual machine is booted for it; the containers share one kernel.
+//
+// This side reads and changes state over the engine's Docker API socket, which Apple `container` publishes on this Mac,
+// and runs what streams (`build`, `pull`, `exec`, Compose, …) as a command inside the VM. shared_relay.cee has the
+// daemon's side, shared_ports.cee the published ports, shared_cli.cee the command line.
+
+import json;
+
+/// The VM's image. It has the tools only: the engine's program comes from the Mac at every start. Its number goes up
+/// with each change of SHARED_VM_DOCKERFILE.
+const SHARED_VM_IMAGE: StringView = "ceedocker/shared-vm:1";
+
+/// Where images, containers and volumes are, inside the VM: on a volume, which outlives the VM.
+const SHARED_VM_DATA: StringView = "/var/lib/ceedocker";
+const SHARED_VM_PROGRAM: StringView = "/opt/ceedocker/ceedocker";
+/// On the VM's own disk, not a tmpfs: Apple's socket forwarding looks at that disk.
+const SHARED_VM_SOCKET: StringView = "/ceedocker/docker.sock";
+const SHARED_VM_START_TIMEOUT_MS: u64 = 30000;
+const LINUX_PROGRAM_NAME: StringView = "ceedocker-linux-arm64";
+
+const SHARED_VM_DOCKERFILE: StringView = """
+    FROM docker.io/library/ubuntu:24.04
+    RUN apt-get update \
+     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates \
+        containernetworking-plugins crun golang-github-containers-common iproute2 iptables skopeo umoci util-linux \
+     && update-alternatives --set iptables /usr/sbin/iptables-legacy \
+     && update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy \
+     && rm -rf /var/lib/apt/lists/* \
+     && mkdir -p /ceedocker /private/tmp /private/var/folders \
+     && ln -s /private/var/folders /var/folders
+    """;
+
+/// The VM's first program. A cgroup's processes must leave it before its controllers can be given to its children.
+const SHARED_VM_INIT: StringView = """
+    #!/bin/sh
+    # Written by ceedocker at each start of the shared VM.
+    cg=/sys/fs/cgroup
+    mkdir -p $cg/engine
+    for pid in $(cat $cg/cgroup.procs); do echo "$pid" > $cg/engine/cgroup.procs; done 2>/dev/null
+    for controller in cpuset cpu io memory pids; do echo "+$controller" > $cg/cgroup.subtree_control; done
+    echo 1 > /proc/sys/net/ipv4/ip_forward
+    # /tmp is the Mac's, as in its own paths; the engine's temporary files stay on the VM's disk.
+    rm -rf /tmp && ln -s /private/tmp /tmp
+    mkdir -p "$CEEDOCKER_TMPDIR" && rm -rf "$CEEDOCKER_TMPDIR"/ceedocker-*
+    ln -sf /ceedocker/docker.sock /run/docker.sock
+    ln -sf /opt/ceedocker/ceedocker /usr/local/bin/ceedocker
+    rm -f /ceedocker/docker.sock
+    exec /opt/ceedocker/ceedocker daemon --socket /ceedocker/docker.sock
+    """;
+
+/// Whether this process is the engine inside a shared VM.
+public fn isSharedVmGuest() -> bool => (Environment.variable("CEEDOCKER_SHARED_VM_GUEST") ?? "") == "1";
+
+/// An answer of the engine's API.
+struct ApiReply {
+    status: u16;
+    body: String;
+}
+
+public struct SharedVmBackend {
+    public name: String;
+    /// This Mac's end of the VM: its socket, and the directory with the engine's program.
+    dir: String;
+    public socketPath: String;
+    apple: AppleContainerBackend;
+
+    public fn default() -> SharedVmBackend {
+        let paths = CeeDockerPaths.default();
+        let dir = joinPath(paths.root.view(), "shared-vm");
+        let named = Environment.variable("CEEDOCKER_SHARED_VM_NAME") ?? "";
+        return SharedVmBackend {
+            name: String.from(if (isResourceName(named)) named else "ceedocker-shared-vm")!,
+            socketPath: joinPath(dir.view(), "docker.sock"),
+            dir: dir,
+            apple: AppleContainerBackend.default(),
+        };
+    }
+
+    /// The program that runs Apple's `container`.
+    public fn containerProgram(borrow this) -> StringView => this.apple.binaryPath.view();
+
+    // --- The virtual machine ---
+
+    /// Whether the engine in the VM answers.
+    public fn isAnswering(borrow this) -> bool => fileExists(this.socketPath.view()) &&
+        (Async.run(pingSocketBriefly(this.socketPath.view())).ok() ?? false);
+
+    /// The VM's address, which this Mac reaches; "" if the VM is not running.
+    public fn address(borrow this) -> String {
+        let info = this.apple.inspectContainer(this.name.view()).ok() ?? { return String.create(); };
+        return if (info.isRunning()) String.from(stripCidr(info.ipAddress.view()))! else String.create();
+    }
+
+    /// Start Apple `container` and the VM, if they are not running, and wait for the engine.
+    public fn startEngine(borrow this) -> Result<void, BackendError> {
+        if (this.isAnswering()) {
+            return Ok();
+        }
+        let paths = CeeDockerPaths.default();
+        paths.ensureDirs();
+        ensureDir(this.dir.view());
+        // The CLI, the daemon and the desktop app may start it at once. The lock goes when `lock` does.
+        let lockPath = joinPath(this.dir.view(), "start.lock");
+        let lock = ioResult(File.openOrCreate(lockPath.view()), lockPath.view())?;
+        ioResult(lock.lock(FileLock.Exclusive, 0, 1), lockPath.view())?;
+        if (this.isAnswering()) {
+            return Ok();
+        }
+        if (!this.apple.status().running) {
+            this.apple.startEngine()?;
+        }
+        let program = linuxProgramPath() ?? {
+            return Err(
+                BackendError.of(
+                    BackendErrorKind.NotInstalled,
+                    "The shared-vm backend needs CeeDocker's Linux program, ceedocker-linux-arm64, beside ceedocker. Build it with tools/build-linux.sh, or name it in CEEDOCKER_SHARED_VM_LINUX_BIN",
+                ),
+            );
+        };
+        this.ensureImage()?;
+        this.writeGuestFiles(program.view())?;
+        // The VM itself holds nothing: a fresh one also takes up changed settings.
+        var remove = commandWords(["delete", "--force"][..]);
+        remove.push(this.name.view())!;
+        let _ = this.apple.exec(remove);
+        let _ = File.remove(this.socketPath.view());
+        this.ensureDataVolume()?;
+        let args = this.vmArguments();
+        let _ = this.apple.execOwned(args)?;
+        return this.awaitEngine();
+    }
+
+    /// Stop the VM and with it every container in it. Apple's own engine is left running: it may have others.
+    public fn stopEngine(borrow this) -> Result<void, BackendError> {
+        let info = this.apple.inspectContainer(this.name.view()).ok() ?? { return Ok(); };
+        if (info.isRunning()) {
+            this.apple.stopContainer(this.name.view())?;
+        }
+        return Ok();
+    }
+
+    fn awaitEngine(borrow this) -> Result<void, BackendError> {
+        let started = Clock.monotonicNanos();
+        while ((Clock.monotonicNanos() - started) / 1000000 < SHARED_VM_START_TIMEOUT_MS) {
+            if (this.isAnswering()) {
+                return Ok();
+            }
+            Thread.sleep(50);
+        }
+        var msg = String.from("the engine in the shared VM did not start. It said:\n")!;
+        let said = this.apple.containerLogs(this.name.view(), 20).ok() ?? String.create();
+        msg.append(said.view().trim())!;
+        return Err(BackendError.of(BackendErrorKind.NotRunning, msg.view()));
+    }
+
+    fn ensureImage(borrow this) -> Result<void, BackendError> {
+        let known = this.apple.exec(commandWords(["image", "inspect", SHARED_VM_IMAGE][..]))?;
+        if (known.status == 0) {
+            return Ok();
+        }
+        Console.writeErrorLine("ceedocker: building the shared VM's image, once; this takes a minute or two");
+        let context = joinPath(this.dir.view(), "image");
+        ensureDir(context.view());
+        let file = joinPath(context.view(), "Dockerfile");
+        ioResult(writeFileText(file.view(), SHARED_VM_DOCKERFILE), file.view())?;
+        let hadBuilder = match (this.apple.inspectContainer("buildkit")) {
+            Ok(builder) => builder.isRunning(),
+            Err(_) => false,
+        };
+        var args = commandWords(["build", "--progress", "plain", "--tag", SHARED_VM_IMAGE, "--file"][..]);
+        args.push(file.view())!;
+        args.push(context.view())!;
+        let built = this.apple.execChecked(args);
+        if (!hadBuilder) {
+            // Apple's builder is a VM of its own, which would keep its memory.
+            let _ = this.apple.exec(commandWords(["builder", "stop"][..]));
+        }
+        let _ = built?;
+        return Ok();
+    }
+
+    /// Put the engine's program and the VM's first script where the VM mounts them from.
+    fn writeGuestFiles(borrow this, program: StringView) -> Result<void, BackendError> {
+        let guest = joinPath(this.dir.view(), "guest");
+        ensureDir(guest.view());
+        let target = joinPath(guest.view(), "ceedocker");
+        ioResult(copyProgram(program, target.view()), program)?;
+        let init = joinPath(guest.view(), "init.sh");
+        ioResult(writeFileText(init.view(), SHARED_VM_INIT), init.view())?;
+        return ioResult(File.setPermissions(init.view(), 0o755), init.view());
+    }
+
+    fn dataVolume(borrow this) -> String {
+        var volume = String.from(this.name.view())!;
+        volume.append("-data")!;
+        return volume;
+    }
+
+    fn ensureDataVolume(borrow this) -> Result<void, BackendError> {
+        let volume = this.dataVolume();
+        var inspect = commandWords(["volume", "inspect"][..]);
+        inspect.push(volume.view())!;
+        if (this.apple.exec(inspect)?.status == 0) {
+            return Ok();
+        }
+        var create = commandWords(["volume", "create"][..]);
+        create.push(volume.view())!;
+        let _ = this.apple.execChecked(create)?;
+        return Ok();
+    }
+
+    /// The arguments of `container` that start the VM.
+    fn vmArguments(borrow this) -> Vector<String> {
+        var args = Vector<String>.create();
+        for (word in [
+            "run",
+            "--detach",
+            "--init",
+            "--cap-add",
+            "ALL",
+            "--read-only-path",
+            "NONE",
+            "--ulimit",
+            "nofile=1048576:1048576",
+            "--tmpfs",
+            "/run",
+            "--label",
+            "com.ceedocker.system=shared-vm",
+            "--env",
+            "CEEDOCKER_BACKEND=linux-native",
+            "--env",
+            "CEEDOCKER_SHARED_VM_GUEST=1",
+        ]) {
+            args.push(String.from(word)!)!;
+        }
+        addOption(mut args, "--name", this.name.view(), "", "");
+        addOption(mut args, "--cpus", settingOr("CEEDOCKER_SHARED_VM_CPUS", "4"), "", "");
+        addOption(mut args, "--memory", settingOr("CEEDOCKER_SHARED_VM_MEMORY", "4g"), "", "");
+        addOption(mut args, "--env", "HOME=", SHARED_VM_DATA, "");
+        addOption(mut args, "--env", "CEEDOCKER_TMPDIR=", SHARED_VM_DATA, "/tmp");
+        let volume = this.dataVolume();
+        addOption(mut args, "--volume", volume.view(), ":", SHARED_VM_DATA);
+        let guest = joinPath(this.dir.view(), "guest");
+        addOption(mut args, "--volume", guest.view(), ":/opt/ceedocker", ":ro");
+        for (folder in sharedFolders().view()) {
+            addOption(mut args, "--volume", folder.view(), ":", folder.view());
+        }
+        addOption(mut args, "--publish-socket", this.socketPath.view(), ":", SHARED_VM_SOCKET);
+        args.push(String.from(SHARED_VM_IMAGE)!)!;
+        args.push(String.from("/opt/ceedocker/init.sh")!)!;
+        return args;
+    }
+
+    // --- The engine's API ---
+
+    /// Send one request to the engine and take its answer's body, or what it says went wrong.
+    public fn call(
+        borrow this,
+        method: StringView,
+        target: StringView,
+        body: StringView,
+    ) -> Result<String, BackendError> {
+        var request = String.create();
+        request.add().text(method).text(" ").text(target).text(
+            " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ",
+        ).number(body.length as u64).text("\r\n\r\n").text(body).done()!;
+        let raw = Async.run(exchangeShared(this.socketPath.view(), request.view())).ok() ?? Vector<u8>.create();
+        let reply = parseApiReply(raw.view()) ?? {
+            return Err(sharedVmNotRunning());
+        };
+        if (reply.status >= 200 && reply.status < 300) {
+            return Ok(reply.body);
+        }
+        let kind = match (reply.status) {
+            404 => BackendErrorKind.NotFound,
+            400 => BackendErrorKind.InvalidInput,
+            501 => BackendErrorKind.Unsupported,
+            503 => BackendErrorKind.NotRunning,
+            _ => BackendErrorKind.CommandFailed,
+        };
+        let said = match (Json.parse(reply.body.view().bytes())) {
+            Ok(parsed) => jsonStr(parsed, "message"),
+            Err(_) => String.create(),
+        };
+        return Err(BackendError.of(kind, if (said.length > 0) said.view() else "the engine refused the request"));
+    }
+
+    fn change(
+        borrow this,
+        method: StringView,
+        before: StringView,
+        id: StringView,
+        after: StringView,
+    ) -> Result<void, BackendError> {
+        var target = String.create();
+        target.add().text(before).text(id).text(after).done()!;
+        let _ = this.call(method, target.view(), "")?;
+        return Ok();
+    }
+
+    /// Run the engine's own `ceedocker` in the VM with `words`, and take what it writes.
+    fn capture(borrow this, words: borrow Vector<StringView>) -> Result<String, BackendError> {
+        var args = commandWords(["exec"][..]);
+        args.push(this.name.view())!;
+        args.push(SHARED_VM_PROGRAM)!;
+        for (word in words.view()) {
+            args.push(word)!;
+        }
+        if (!this.isAnswering()) {
+            return Err(sharedVmNotRunning());
+        }
+        return this.apple.execChecked(args);
+    }
+
+    // --- The backend's operations ---
+
+    public fn status(borrow this) -> EngineStatus {
+        var st = this.apple.status();
+        st.backendName = String.from("shared-vm")!;
+        st.installed = st.installed && linuxProgramPath().isSome();
+        st.running = st.running && this.isAnswering();
+        st.dataRoot = this.dataVolume();
+        return st;
+    }
+
+    public fn listContainers(borrow this, all: bool) -> Result<Vector<ContainerInfo>, BackendError> {
+        let raw = this.call("GET", if (all) "/containers/json?all=1" else "/containers/json", "")?;
+        return parseApiContainers(raw.view());
+    }
+
+    public fn inspectContainer(borrow this, id: StringView) -> Result<ContainerInfo, BackendError> {
+        var list = this.listContainers(true)?;
+        for (i in 0..list.length) {
+            if (list[i].id.view() == id || list[i].name.view() == id) {
+                return Ok(list.remove(i));
+            }
+        }
+        return Err(BackendError.of(BackendErrorKind.NotFound, "Container not found"));
+    }
+
+    fn runNew(borrow this, command: StringView, spec: borrow CreateSpec) -> Result<String, BackendError> {
+        let args = this.apple.buildContainerArgs(command, spec);
+        var words = Vector<StringView>.create();
+        for (arg in args.view()) {
+            words.push(arg.view())!;
+        }
+        let said = this.capture(words)?;
+        return Ok(String.from(said.view().trim())!);
+    }
+
+    public fn createContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> =>
+        this.runNew("create", spec);
+
+    public fn runContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> {
+        let id = this.runNew("run", spec)?;
+        askDaemonForPorts();
+        return Ok(id);
+    }
+
+    public fn startContainer(borrow this, id: StringView) -> Result<void, BackendError> {
+        this.change("POST", "/containers/", id, "/start")?;
+        askDaemonForPorts();
+        return Ok();
+    }
+
+    public fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> =>
+        this.change("POST", "/containers/", id, "/stop");
+
+    public fn killContainer(borrow this, id: StringView, signal: StringView) -> Result<void, BackendError> {
+        var after = String.from("/kill")!;
+        if (signal.length > 0) {
+            after.append("?signal=")!;
+            after.append(signal)!;
+        }
+        return this.change("POST", "/containers/", id, after.view());
+    }
+
+    public fn removeContainer(borrow this, id: StringView, force: bool) -> Result<void, BackendError> =>
+        this.change("DELETE", "/containers/", id, if (force) "?force=1" else "");
+
+    public fn containerLogs(borrow this, id: StringView, tail: u32) -> Result<String, BackendError> {
+        var count = String.create();
+        count.add().number(tail as u64).done()!;
+        var words = commandWords(["logs", "-n"][..]);
+        words.push(count.view())!;
+        words.push(id)!;
+        return this.capture(words);
+    }
+
+    public fn execContainer(
+        borrow this,
+        id: StringView,
+        cmd: borrow Vector<String>,
+    ) -> Result<String, BackendError> {
+        var words = commandWords(["exec"][..]);
+        words.push(id)!;
+        for (word in cmd.view()) {
+            words.push(word.view())!;
+        }
+        return this.capture(words);
+    }
+
+    public fn execContainerRaw(
+        borrow this,
+        id: StringView,
+        options: borrow ExecOptions,
+        interactive: bool,
+        cmd: borrow Vector<String>,
+        input: Slice<u8>?,
+    ) -> Result<ProcessOutput, BackendError> {
+        var args = commandWords(["exec"][..]);
+        if (interactive) {
+            args.push("-i")!;
+        }
+        args.push(this.name.view())!;
+        args.push(SHARED_VM_PROGRAM)!;
+        args.push("exec")!;
+        if (interactive) {
+            args.push("-i")!;
+        }
+        let flags = this.apple.execFlags(options);
+        for (flag in flags.view()) {
+            args.push(flag.view())!;
+        }
+        args.push(id)!;
+        for (word in cmd.view()) {
+            args.push(word.view())!;
+        }
+        return match (Process.capture(this.containerProgram(), args, input)) {
+            Ok(out) => Ok(out),
+            Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+        };
+    }
+
+    public fn renameContainer(borrow this, oldId: StringView, newName: StringView) -> Result<void, BackendError> {
+        var after = String.from("/rename?name=")!;
+        after.append(newName)!;
+        return this.change("POST", "/containers/", oldId, after.view());
+    }
+
+    public fn buildImageStreaming(
+        borrow this,
+        buildArgs: borrow Vector<StringView>,
+    ) -> Result<i32, BackendError> {
+        if (!this.isAnswering()) {
+            return Err(sharedVmNotRunning());
+        }
+        var args = commandWords(["exec"][..]);
+        args.push(this.name.view())!;
+        args.push(SHARED_VM_PROGRAM)!;
+        args.push("build")!;
+        for (arg in buildArgs.view()) {
+            args.push(arg)!;
+        }
+        return match (Process.run(this.containerProgram(), args)) {
+            Ok(code) => Ok(code),
+            Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+        };
+    }
+
+    public fn listImages(borrow this) -> Result<Vector<ImageInfo>, BackendError> {
+        let raw = this.call("GET", "/images/json", "")?;
+        var list = Vector<ImageInfo>.create();
+        let parsed = parseApi(raw.view())?;
+        if (parsed.asArray() is Some(items)) {
+            for (item in items.view()) {
+                list.push(ImageInfo {
+                    reference: firstText(item, "RepoTags"),
+                    digest: jsonStr(item, "Id"),
+                    mediaType: String.create(),
+                    sizeBytes: jsonU64(item, "Size"),
+                })!;
+            }
+        }
+        return Ok(list);
+    }
+
+    /// An operation on one image by the engine's command `command`.
+    fn imageCommand(
+        borrow this,
+        command: StringView,
+        first: StringView,
+        second: StringView,
+    ) -> Result<String, BackendError> {
+        var words = Vector<StringView>.create();
+        words.push(command)!;
+        words.push(first)!;
+        if (second.length > 0) {
+            words.push(second)!;
+        }
+        return this.capture(words);
+    }
+
+    public fn pullImage(borrow this, reference: StringView) -> Result<String, BackendError> =>
+        this.imageCommand("pull", reference, "");
+
+    public fn pushImage(borrow this, reference: StringView) -> Result<String, BackendError> =>
+        this.imageCommand("push", reference, "");
+
+    public fn removeImage(borrow this, reference: StringView) -> Result<void, BackendError> {
+        let _ = this.imageCommand("rmi", reference, "")?;
+        return Ok();
+    }
+
+    public fn tagImage(borrow this, srcRef: StringView, dstRef: StringView) -> Result<void, BackendError> {
+        let _ = this.imageCommand("tag", srcRef, dstRef)?;
+        return Ok();
+    }
+
+    public fn saveImage(borrow this, reference: StringView, outPath: StringView) -> Result<void, BackendError> {
+        requireShared(outPath)?;
+        var words = commandWords(["save", "-o"][..]);
+        words.push(outPath)!;
+        words.push(reference)!;
+        let _ = this.capture(words)?;
+        return Ok();
+    }
+
+    public fn loadImage(borrow this, tarPath: StringView, reference: StringView) -> Result<String, BackendError> {
+        requireShared(tarPath)?;
+        var words = commandWords(["load", "-i"][..]);
+        words.push(tarPath)!;
+        if (reference.length > 0) {
+            words.push("-t")!;
+            words.push(reference)!;
+        }
+        return this.capture(words);
+    }
+
+    public fn pruneImages(borrow this) -> Result<String, BackendError> => this.call("POST", "/images/prune", "");
+
+    public fn listNetworks(borrow this) -> Result<Vector<NetworkInfo>, BackendError> {
+        let raw = this.call("GET", "/networks", "")?;
+        var list = Vector<NetworkInfo>.create();
+        let parsed = parseApi(raw.view())?;
+        if (parsed.asArray() is Some(items)) {
+            for (item in items.view()) {
+                var info = NetworkInfo {
+                    id: jsonStr(item, "Id"),
+                    state: String.from("running")!,
+                    mode: jsonStr(item, "Driver"),
+                    subnet: String.create(),
+                    gateway: String.create(),
+                    labels: Vector<LabelEntry>.create(),
+                };
+                if (item.get("IPAM") is Some(ipam)) {
+                    if (ipam.get("Config") is Some(configs)) {
+                        if (configs.asArray() is Some(ranges)) {
+                            if (ranges.length > 0) {
+                                info.subnet = jsonStr(ranges[0], "Subnet");
+                                info.gateway = jsonStr(ranges[0], "Gateway");
+                            }
+                        }
+                    }
+                }
+                list.push(info)!;
+            }
+        }
+        return Ok(list);
+    }
+
+    fn createNamed(borrow this, target: StringView, name: StringView) -> Result<void, BackendError> {
+        var body = String.from("{")!;
+        appendJsonKvString(mut body, "Name", name, false);
+        body.append("}")!;
+        let _ = this.call("POST", target, body.view())?;
+        return Ok();
+    }
+
+    public fn createNetwork(borrow this, name: StringView) -> Result<void, BackendError> =>
+        this.createNamed("/networks/create", name);
+
+    public fn removeNetwork(borrow this, name: StringView) -> Result<void, BackendError> =>
+        this.change("DELETE", "/networks/", name, "");
+
+    public fn listVolumes(borrow this) -> Result<Vector<VolumeInfo>, BackendError> {
+        let raw = this.call("GET", "/volumes", "")?;
+        var list = Vector<VolumeInfo>.create();
+        let parsed = parseApi(raw.view())?;
+        if (parsed.get("Volumes") is Some(volumes)) {
+            if (volumes.asArray() is Some(items)) {
+                for (item in items.view()) {
+                    list.push(VolumeInfo {
+                        name: jsonStr(item, "Name"),
+                        driver: jsonStr(item, "Driver"),
+                        mountpoint: jsonStr(item, "Mountpoint"),
+                        sizeBytes: 0,
+                        labels: Vector<LabelEntry>.create(),
+                    })!;
+                }
+            }
+        }
+        return Ok(list);
+    }
+
+    public fn createVolume(borrow this, name: StringView, _sizeBytes: u64) -> Result<void, BackendError> =>
+        this.createNamed("/volumes/create", name);
+
+    public fn removeVolume(borrow this, name: StringView) -> Result<void, BackendError> =>
+        this.change("DELETE", "/volumes/", name, "");
+}
+
+public fn sharedVmNotRunning() -> BackendError => BackendError.of(
+    BackendErrorKind.NotRunning,
+    "the shared VM is not running; start it with 'ceedocker engine start'",
+);
+
+/// The Mac's folders the VM sees, each at its own path. A container can bind-mount only what is in them.
+public fn sharedFolders() -> Vector<String> {
+    var folders = Vector<String>.create();
+    folders.push(String.from("/private/tmp")!)!;
+    folders.push(String.from("/private/var/folders")!)!;
+    let home = Environment.variable("HOME") ?? "";
+    if (home.startsWith("/") && !isInFolders(folders, home)) {
+        folders.push(String.from(home)!)!;
+    }
+    for (raw in (Environment.variable("CEEDOCKER_SHARED_VM_FOLDERS") ?? "").split(":")) {
+        let folder = raw.trim();
+        if (folder.length > 1 && folder.startsWith("/") && !isInFolders(folders, folder)) {
+            folders.push(String.from(folder)!)!;
+        }
+    }
+    return folders;
+}
+
+fn isInFolders(folders: borrow Vector<String>, path: StringView) -> bool {
+    for (folder in folders.view()) {
+        let f = folder.view();
+        if (path == f || path.length > f.length && path.startsWith(f) && path[f.length] == '/') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether the VM sees `path`, an absolute path on this Mac.
+public fn isSharedPath(path: StringView) -> bool {
+    let folders = sharedFolders();
+    var real = String.create();
+    // macOS's own links to /private.
+    if (path == "/tmp" || path.startsWith("/tmp/") || path.startsWith("/var/folders/")) {
+        real.append("/private")!;
+    }
+    real.append(path)!;
+    return isInFolders(folders, real.view());
+}
+
+fn requireShared(path: StringView) -> Result<void, BackendError> {
+    if (!path.startsWith("/") || isSharedPath(path)) {
+        return Ok();
+    }
+    var msg = String.from("the shared VM does not see ")!;
+    msg.append(path)!;
+    msg.append("; it sees your home folder, /tmp and what CEEDOCKER_SHARED_VM_FOLDERS names")!;
+    return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+}
+
+/// CeeDocker's program for Linux: what CEEDOCKER_SHARED_VM_LINUX_BIN names, else the one beside this program, or in the
+/// app's Resources.
+fn linuxProgramPath() -> String? {
+    let named = Environment.variable("CEEDOCKER_SHARED_VM_LINUX_BIN") ?? "";
+    if (named.length > 0) {
+        return if (fileExists(named)) Some(String.from(named)!) else null;
+    }
+    let exe = Process.executable().ok() ?? { return null; };
+    let dir = dirNameOf(exe.view());
+    let beside = joinPath(dir, LINUX_PROGRAM_NAME);
+    if (fileExists(beside.view())) {
+        return Some(beside);
+    }
+    let resources = joinPath(dirNameOf(dir), "Resources");
+    let bundled = joinPath(resources.view(), LINUX_PROGRAM_NAME);
+    return if (fileExists(bundled.view())) Some(bundled) else null;
+}
+
+/// Copy the program at `from` to `to`, which is replaced only by a whole copy.
+fn copyProgram(from: StringView, to: StringView) -> Result<void, IoError> {
+    var partial = String.from(to)!;
+    partial.append(".new")!;
+    {
+        var source = File.open(from)?;
+        var target = File.create(partial.view())?;
+        var buf = Vector<u8>.create();
+        buf.resize(1048576, 0)!;
+        loop {
+            let n = source.read(mut buf.viewMut()[..])?;
+            if (n == 0) {
+                break;
+            }
+            target.write(buf.view()[..n])?;
+        }
+    }
+    File.setPermissions(partial.view(), 0o755)?;
+    return File.rename(partial.view(), to);
+}
+
+fn ioResult<T>(result: Result<T, IoError>, path: StringView) -> Result<T, BackendError> => match (result) {
+    Ok(value) => Ok(value),
+    Err(e) => {
+        var msg = String.from(path)!;
+        msg.append(": ")!;
+        msg.append(e.message())!;
+        Err(BackendError.of(BackendErrorKind.IoError, msg.view()))
+    }
+};
+
+fn settingOr<region r>(name: StringView, other: StringView<r>) -> StringView<r> {
+    let value = Environment.variable(name) ?? "";
+    return if (value.length > 0) value else other;
+}
+
+fn commandWords<region r>(words: Slice<StringView<r>>) -> Vector<StringView<r>> {
+    var out = Vector<StringView<r>>.create();
+    for (word in words) {
+        out.push(word)!;
+    }
+    return out;
+}
+
+/// Add `option` and its value, which is the three parts together.
+fn addOption(args: borrow mut Vector<String>, option: StringView, a: StringView, b: StringView, c: StringView) {
+    args.push(String.from(option)!)!;
+    var value = String.from(a)!;
+    value.append(b)!;
+    value.append(c)!;
+    args.push(value)!;
+}
+
+/// Send `request` and read to the end of the answer.
+async fn exchangeShared(path: StringView, request: StringView) -> Result<Vector<u8>, AsyncError> {
+    let stream = await AsyncUnixStream.connect(path)?;
+    await stream.write(request.bytes())?;
+    var answer = Vector<u8>.create();
+    var buf = [0u8; 8192];
+    loop {
+        let n = await stream.read(mut buf[..])?;
+        if (n == 0) {
+            return Ok(answer);
+        }
+        let _ = answer.extend(buf[..n]);
+    }
+}
+
+/// The status and body of a whole HTTP answer without a transfer encoding; null if it is none.
+fn parseApiReply(raw: Slice<u8>) -> ApiReply? {
+    let headEnd = findHeaderEnd(raw) ?? { return null; };
+    let status = replyStatus(raw);
+    if (status == 0) {
+        return null;
+    }
+    return Some(ApiReply { status: status, body: bytesToString(raw[headEnd + 4..]) });
+}
+
+/// The status in the first line of an HTTP answer, or 0.
+public fn replyStatus(raw: Slice<u8>) -> u16 {
+    if (raw.length < 12 || !bytesToString(raw[..12]).view().startsWith("HTTP/1.")) {
+        return 0;
+    }
+    return truncate<u16>(parseU64Simple(bytesToString(raw[9..12]).view()));
+}
+
+fn parseApi(raw: StringView) -> Result<JsonValue, BackendError> => match (Json.parse(raw.bytes())) {
+    Ok(parsed) => Ok(parsed),
+    Err(_) => Err(BackendError.of(BackendErrorKind.ParseError, "Failed to parse the shared VM's answer")),
+};
+
+/// The first text in the list `key` of `obj`, or "".
+fn firstText(obj: borrow JsonValue, key: StringView) -> String {
+    if (obj.get(key) is Some(value)) {
+        if (value.asArray() is Some(items)) {
+            if (items.length > 0) {
+                return String.from(items[0].asStr() ?? "")!;
+            }
+        }
+    }
+    return String.create();
+}
+
+/// The containers in the answer to `GET /containers/json`.
+public fn parseApiContainers(raw: StringView) -> Result<Vector<ContainerInfo>, BackendError> {
+    let parsed = parseApi(raw)?;
+    var list = Vector<ContainerInfo>.create();
+    if (parsed.asArray() is Some(items)) {
+        for (item in items.view()) {
+            list.push(parseApiContainer(item))!;
+        }
+    }
+    return Ok(list);
+}
+
+fn parseApiContainer(obj: borrow JsonValue) -> ContainerInfo {
+    // An empty object gives a record with nothing in it.
+    var info = parseContainerObject(Json.parse("{}".bytes())!);
+    info.id = jsonStr(obj, "Id");
+    let name = firstText(obj, "Names");
+    info.name = String.from(if (name.view().startsWith("/")) name.view()[1..] else name.view())!;
+    info.image = jsonStr(obj, "Image");
+    info.imageDigest = jsonStr(obj, "ImageID");
+    info.command = jsonStr(obj, "Command");
+    let state = jsonStr(obj, "State");
+    info.status = if (state.view() == "exited") String.from("stopped")! else state;
+    if (obj.get("Ports") is Some(ports)) {
+        if (ports.asArray() is Some(items)) {
+            for (p in items.view()) {
+                info.ports.push(PortMapping {
+                    hostIp: jsonStr(p, "IP"),
+                    hostPort: truncate<u16>(jsonU64(p, "PublicPort")),
+                    containerPort: truncate<u16>(jsonU64(p, "PrivatePort")),
+                    protocol: jsonStr(p, "Type"),
+                })!;
+            }
+        }
+    }
+    if (obj.get("Labels") is Some(labels)) {
+        if (labels.asObject() is Some(members)) {
+            for (m in members.members()) {
+                info.labels.push(LabelEntry {
+                    key: String.from(m.key.view())!,
+                    value: String.from(m.value.asStr() ?? "")!,
+                })!;
+            }
+        }
+    }
+    if (obj.get("NetworkSettings") is Some(settings)) {
+        if (settings.get("Networks") is Some(networks)) {
+            if (networks.asObject() is Some(members)) {
+                for (m in members.members()) {
+                    info.networkNames.push(String.from(m.key.view())!)!;
+                    let ip = jsonStr(m.value, "IPAddress");
+                    if (info.ipAddress.length == 0 && ip.length > 0) {
+                        info.ipAddress = ip;
+                    }
+                }
+            }
+        }
+    }
+    if (obj.get("Mounts") is Some(mounts)) {
+        if (mounts.asArray() is Some(items)) {
+            for (m in items.view()) {
+                info.mounts.push(MountInfo {
+                    source: jsonStr(m, "Source"),
+                    destination: jsonStr(m, "Destination"),
+                    mountType: jsonStr(m, "Type"),
+                    readOnly: !jsonBool(m, "RW"),
+                })!;
+            }
+        }
+    }
+    return info;
+}

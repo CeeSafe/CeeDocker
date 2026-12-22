@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Compare CeeDocker (Apple `container` backend) with Kiri on this Mac.
+"""Compare CeeDocker (Apple `container` or its shared VM) with Kiri on this Mac.
 
 Both engines are driven by the same docker client over their own sockets, with the same image and the same
 per-container limits. The engines take turns, and which goes first alternates, so background load falls on both.
 Everything made is named cdbench-<pid>-* and removed at the end. CeeDocker's daemon runs on a socket and a HOME of
 its own; Kiri must be running.
 
-usage: tools/bench-kiri.py [--rounds N] [--json PATH]
+usage: tools/bench-kiri.py [--rounds N] [--json PATH] [--backend apple-container|shared-vm]
 """
 import argparse
 import json
@@ -124,15 +124,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--json", help="also write every sample here")
+    parser.add_argument("--backend", choices=["apple-container", "shared-vm"], default="apple-container")
     opts = parser.parse_args()
+    shared = opts.backend == "shared-vm"
 
     work = tempfile.mkdtemp(prefix="cdbench-", dir="/private/tmp")
     config = os.path.join(work, "docker-config")
     os.mkdir(config)
     env = {**os.environ, "DOCKER_CONFIG": config}
-    cee_env = {**env, "HOME": work, "CEEDOCKER_BACKEND": "apple-container"}
+    cee_env = {**env, "HOME": work, "CEEDOCKER_BACKEND": opts.backend, "CEEDOCKER_SHARED_VM_NAME": f"{PREFIX}-vm"}
     cee_sock = os.path.join(work, "d.sock")
     log = open(os.path.join(work, "daemon.log"), "w")
+    vms_before = vm_footprints() if shared else {}
     daemon = subprocess.Popen([os.path.join(ROOT, "out/ceedocker"), "daemon", "--socket", cee_sock], env=cee_env,
                               stdout=log, stderr=log)
     engines = [Engine("CeeDocker", cee_sock, KIRI_DOCKER, env, 18771), Engine("Kiri", KIRI_SOCK, KIRI_DOCKER, env, 18772)]
@@ -149,8 +152,8 @@ def main():
 
     load = [os.getloadavg()[0]]
     try:
-        for _ in range(50):
-            if os.path.exists(cee_sock):
+        for _ in range(3000 if shared else 50):  # the first shared VM builds its image
+            if os.path.exists(cee_sock) or daemon.poll() is not None:
                 break
             time.sleep(0.1)
         for e in engines:
@@ -201,6 +204,8 @@ def main():
             after = vm_footprints()
             if e.name == "Kiri":
                 used = sum(mb for pid, mb in after.items() if is_kiri(pid))
+            elif shared:
+                used = sum(mb for pid, mb in after.items() if pid not in vms_before and not is_kiri(pid))
             else:
                 used = sum(mb for pid, mb in after.items() if pid not in before)
             record(f"VM memory holding {IDLE} idle containers", "MB", e, used)
@@ -214,6 +219,9 @@ def main():
             e.docker("rmi", IMAGE, check=False)
         daemon.terminate()
         daemon.wait()
+        if shared:
+            subprocess.run(["container", "rm", "-f", f"{PREFIX}-vm"], capture_output=True)
+            subprocess.run(["container", "volume", "rm", f"{PREFIX}-vm-data"], capture_output=True)
         shutil.rmtree(work, ignore_errors=True)
 
     print(f"{opts.rounds} rounds; load average {' -> '.join(f'{x:.1f}' for x in load)}; median (min-max)\n")

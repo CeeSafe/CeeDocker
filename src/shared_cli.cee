@@ -1,0 +1,273 @@
+// The command line with the `shared-vm` backend. What concerns this Mac (the engine, the daemon, domains, sharing) runs
+// here; every other command runs as the same command of the engine inside the VM, which sees the Mac's folders at the
+// same paths.
+
+/// Commands after which a published port may have to be opened or closed.
+fn changesPorts(command: StringView) -> bool {
+    for (one in ["run", "start", "stop", "kill", "rm", "delete", "compose"]) {
+        if (command == one) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The `-i` and `-t` of a `run` or `exec`, which `container exec` needs too: the options before the image or container.
+public struct TerminalFlags {
+    public interactive: bool;
+    public tty: bool;
+
+    public fn of(words: borrow Vector<StringView>) -> TerminalFlags {
+        var flags = TerminalFlags { interactive: false, tty: false };
+        var i: usize = 0;
+        while (i < words.length) {
+            let word = words[i];
+            if (!word.startsWith("-")) {
+                break;
+            }
+            if (word == "--interactive" || isFlagGroup(word) && word.indexOf("i").isSome()) {
+                flags.interactive = true;
+            }
+            if (word == "--tty" || isFlagGroup(word) && word.indexOf("t").isSome()) {
+                flags.tty = true;
+            }
+            i += if (takesValue(word)) 2 else 1;
+        }
+        return flags;
+    }
+}
+
+/// `-d`, `-i`, `-t` and their groups, such as `-dit`.
+fn isFlagGroup(option: StringView) -> bool {
+    for (letter in option[1..].bytes()) {
+        if (letter != 'd' && letter != 'i' && letter != 't') {
+            return false;
+        }
+    }
+    return option.length > 1;
+}
+
+fn takesValue(option: StringView) -> bool =>
+    !isFlagGroup(option) && option.indexOf("=").isNull() && option != "--detach" && option != "--rm" &&
+        option != "--interactive" && option != "--tty";
+
+/// Run this process's own command line in the VM and return its exit code.
+fn runInSharedVm(backend: borrow SharedVmBackend, command: StringView) -> i32 {
+    if (!backend.isAnswering()) {
+        return dieBackend(sharedVmNotRunning());
+    }
+    let cwd = Environment.variable("PWD") ?? "/";
+    let isShared = isSharedPath(cwd);
+    if (!isShared && (command == "compose" || command == "build")) {
+        Console.writeErrorLine($"ceedocker: the shared VM does not see {cwd}");
+        Console.writeErrorLine("  It sees your home folder, /tmp, and the folders CEEDOCKER_SHARED_VM_FOLDERS names.");
+        return 1;
+    }
+    var words = Vector<StringView>.create();
+    for (i in 2..Process.argumentCount()) {
+        words.push(Process.argument(i) ?? "")!;
+    }
+    var args = Vector<StringView>.create();
+    args.push("exec")!;
+    if (command == "exec" || command == "run") {
+        let flags = TerminalFlags.of(words);
+        if (flags.interactive) {
+            args.push("-i")!;
+        }
+        if (flags.tty) {
+            args.push("-t")!;
+        }
+    }
+    args.push("-w")!;
+    args.push(if (isShared) cwd else "/")!;
+    if (command == "compose" && Environment.variables() is Ok(variables)) {
+        // Compose files read the caller's variables. Given by name alone, their values stay out of the process list.
+        for (v in variables) {
+            if (isForCompose(v.name)) {
+                args.push("-e")!;
+                args.push(v.name)!;
+            }
+        }
+    }
+    args.push(backend.name.view())!;
+    args.push(SHARED_VM_PROGRAM)!;
+    args.push(command)!;
+    for (word in words.view()) {
+        args.push(word)!;
+    }
+    let code = match (Process.run(backend.containerProgram(), args)) {
+        Ok(status) => status,
+        Err(e) => {
+            Console.writeErrorLine(e.message());
+            return 127;
+        }
+    };
+    if (changesPorts(command)) {
+        askDaemonForPorts();
+    }
+    return code;
+}
+
+/// Whether a variable of this Mac means the same in the VM.
+public fn isForCompose(name: StringView) -> bool {
+    if (name.startsWith("CEEDOCKER_") || name.startsWith("XPC_") || name.startsWith("DYLD_")) {
+        return false;
+    }
+    for (own in [
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "SHELL",
+        "USER",
+        "LOGNAME",
+        "PWD",
+        "OLDPWD",
+        "SHLVL",
+        "_",
+        "SSH_AUTH_SOCK",
+    ]) {
+        if (name == own) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn cmdSharedEngine(backend: borrow SharedVmBackend) -> i32 {
+    let sub = Process.argument(2) ?? "status";
+    let paths = CeeDockerPaths.default();
+    if (sub == "status") {
+        let st = backend.status();
+        printEngineStatus(st, daemonIsListening(paths.socketPath.view()), paths.socketPath.view(), hasFlag("--json"));
+        return if (st.running) 0 else 1;
+    }
+    if (sub != "start" && sub != "stop" && sub != "restart") {
+        printUsage();
+        return 1;
+    }
+    if (sub != "start") {
+        if (stopDaemonBackground() is Err(msg)) {
+            Console.writeErrorLine($"ceedocker: {msg}");
+            return 1;
+        }
+        if (backend.stopEngine() is Err(e)) {
+            return dieBackend(e);
+        }
+        if (sub == "stop") {
+            Console.writeLine("CeeDocker's shared VM stopped. Apple container itself is still running.");
+            return 0;
+        }
+    }
+    if (backend.startEngine() is Err(e)) {
+        return dieBackend(e);
+    }
+    if (startDaemonBackground() is Err(msg)) {
+        Console.writeErrorLine($"ceedocker: daemon warning: {msg}");
+    }
+    Console.writeLine($"CeeDocker engine started in a shared VM (socket: unix://{paths.socketPath})");
+    return 0;
+}
+
+fn cmdSharedDoctor(backend: borrow SharedVmBackend) -> i32 {
+    let paths = CeeDockerPaths.default();
+    let apple = AppleContainerBackend.default().status();
+    let hasProgram = linuxProgramPath().isSome();
+    let answers = backend.isAnswering();
+    let daemonUp = daemonIsListening(paths.socketPath.view());
+    let isGood = apple.installed && hasProgram && answers;
+    if (hasFlag("--json")) {
+        var out = String.from("{")!;
+        appendJsonKvString(mut out, "backend", "shared-vm", false);
+        appendJsonKvBool(mut out, "containerCliInstalled", apple.installed, true);
+        appendJsonKvBool(mut out, "apiserverRunning", apple.running, true);
+        appendJsonKvBool(mut out, "linuxProgramFound", hasProgram, true);
+        appendJsonKvBool(mut out, "sharedVmRunning", answers, true);
+        appendJsonKvBool(mut out, "dockerSocketListening", daemonUp, true);
+        appendJsonKvString(mut out, "socketPath", paths.socketPath.view(), true);
+        out.append("}")!;
+        Console.writeLine(out.view());
+        return if (isGood) 0 else 1;
+    }
+    let cliMark = if (apple.installed) "OK" else "X";
+    let appleMark = if (apple.running) "OK" else "X";
+    let programMark = if (hasProgram) "OK" else "X";
+    let vmMark = if (answers) "OK" else "X";
+    let socketMark = if (daemonUp) "OK" else "!";
+    let program = backend.containerProgram();
+    Console.writeLine("CeeDocker Doctor (shared-vm)");
+    Console.writeLine($"  [{cliMark}] Apple container CLI ({program})");
+    Console.writeLine($"  [{appleMark}] Apple container apiserver");
+    Console.writeLine($"  [{programMark}] CeeDocker's Linux program ({LINUX_PROGRAM_NAME})");
+    if (!hasProgram) {
+        Console.writeLine("      Build: tools/build-linux.sh");
+    }
+    Console.writeLine($"  [{vmMark}] Shared VM ({backend.name})");
+    if (!answers) {
+        Console.writeLine("      Start: ceedocker engine start");
+    }
+    Console.writeLine($"  [{socketMark}] CeeDocker API socket ({paths.socketPath})");
+    Console.writeLine("  Folders the VM sees:");
+    for (folder in sharedFolders().view()) {
+        Console.writeLine($"      {folder}");
+    }
+    return if (isGood) 0 else 1;
+}
+
+fn dispatchSharedVm(command: StringView) -> i32 {
+    let backend = SharedVmBackend.default();
+    if (command == "help" || command == "--help" || command == "-h") {
+        printUsage();
+        return 0;
+    }
+    if (command == "daemon") {
+        return cmdDaemon();
+    }
+    if (command == "engine") {
+        return cmdSharedEngine(backend);
+    }
+    if (command == "doctor") {
+        return cmdSharedDoctor(backend);
+    }
+    if (command == "setup") {
+        return cmdSetup();
+    }
+    let active = ActiveBackend.configured();
+    if (command == "diag") {
+        return cmdDiag(active);
+    }
+    if (command == "import") {
+        return cmdImport(active);
+    }
+    if (command == "share") {
+        return cmdShare(active);
+    }
+    if (command == "k8s") {
+        return cmdK8s(active);
+    }
+    if (command == "domains") {
+        return cmdDomains(active);
+    }
+    return runInSharedVm(backend, command);
+}
+
+/// `ceedocker engine use BACKEND`: the backend to use when CEEDOCKER_BACKEND does not say.
+fn cmdEngineUse() -> i32 {
+    let name = Process.argument(3) ?? "";
+    if (fileExists("/proc/version")) {
+        Console.writeErrorLine("ceedocker engine use: only on macOS, which has more than one engine to choose from");
+        return 1;
+    }
+    if (name != "apple-container" && name != "shared-vm") {
+        Console.writeErrorLine("usage: ceedocker engine use apple-container|shared-vm");
+        return 1;
+    }
+    if (!saveBackendChoice(name)) {
+        return 1;
+    }
+    Console.writeLine($"CeeDocker will use {name}. Each engine has its own images, containers and volumes.");
+    Console.writeLine("Switch now with: ceedocker engine restart");
+    if ((Environment.variable("CEEDOCKER_BACKEND") ?? "").length > 0) {
+        Console.writeLine("Note: CEEDOCKER_BACKEND is set here, and goes before this choice.");
+    }
+    return 0;
+}

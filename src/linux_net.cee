@@ -279,7 +279,8 @@ fn cniPortmapConfigJson(
         out.add().number(p.hostPort as u64).text(",\"containerPort\":").number(p.containerPort as u64).done()!;
         let proto = if (p.protocol.length > 0) p.protocol.view() else "tcp";
         appendJsonKvString(mut out, "protocol", proto, true);
-        if (p.hostIp.length > 0) {
+        // The shared VM's Mac opens the port at the address asked for, and comes here by the VM's own.
+        if (p.hostIp.length > 0 && !isSharedVmGuest()) {
             appendJsonKvString(mut out, "hostIP", p.hostIp.view(), true);
         }
         out.append("}")!;

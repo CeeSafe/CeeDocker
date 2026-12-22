@@ -1,0 +1,253 @@
+// The shared VM's two ends of a connection. On this Mac the daemon hands each Docker API connection to the engine in the
+// VM as it is, and brings the published ports up to date around the requests that change them. In the VM the engine
+// carries a connection to a container's own address, which this Mac cannot reach, for the domain proxies.
+
+const DIAL_TARGET: StringView = "/_ceedocker/dial?";
+
+struct RequestLine {
+    method: String;
+    /// Without the API version and the query.
+    path: String;
+}
+
+fn parseRequestLine(raw: Slice<u8>) -> RequestLine {
+    var line = RequestLine { method: String.create(), path: String.create() };
+    let end = findHeaderEnd(raw) ?? raw.length;
+    let head = StringView.fromUtf8(raw[..end]) ?? "";
+    let first = head[..head.indexOf("\r\n") ?? head.length];
+    var i = 0;
+    for (word in first.split(" ")) {
+        if (i == 0) {
+            line.method = String.from(word)!;
+        } else if (i == 1) {
+            line.path = String.from(stripApiVersion(word[..word.indexOf("?") ?? word.length]))!;
+        }
+        i += 1;
+    }
+    return line;
+}
+
+/// The container a request starts, or null.
+public fn startedContainer(method: StringView, path: StringView) -> String? {
+    if (method != "POST" || !path.startsWith("/containers/")) {
+        return null;
+    }
+    let rest = path[12..];
+    let slash = rest.indexOf("/") ?? { return null; };
+    let action = rest[slash..];
+    return if (action == "/start" || action == "/restart") Some(String.from(rest[..slash])!) else null;
+}
+
+/// Whether a request may close ports.
+public fn endsContainer(method: StringView, path: StringView) -> bool {
+    if (!path.startsWith("/containers/")) {
+        return false;
+    }
+    return method == "DELETE" || method == "POST" && (path.endsWith("/stop") || path.endsWith("/kill"));
+}
+
+/// Serve one client of the daemon's socket from the engine in the VM.
+public async fn relayToSharedVm(client: AsyncUnixStream) -> Result<void, AsyncError> {
+    var head = Vector<u8>.create();
+    var buf = [0u8; 8192];
+    while (findHeaderEnd(head.view()).isNull() && head.length < 65536) {
+        let n = await client.read(mut buf[..])?;
+        if (n == 0) {
+            break;
+        }
+        let _ = head.extend(buf[..n]);
+    }
+    if (head.length == 0) {
+        return Ok();
+    }
+    let line = parseRequestLine(head.view());
+    if (line.path.view() == SYNC_PORTS_TARGET) {
+        let said = await Async.blocking(() => describeProblems(syncPorts(SharedVmBackend.default())));
+        return await answer(borrow client, HttpResponse.text(200, "OK", said.view()));
+    }
+    let socket = await Async.blocking(() => SharedVmBackend.default().socketPath);
+    let engine = match (await AsyncUnixStream.connect(socket.view())) {
+        Ok(e) => e,
+        Err(_) => { return await answer(borrow client, HttpResponse.error(sharedVmNotRunning())); }
+    };
+    await engine.write(head.view())?;
+
+    let started = startedContainer(line.method.view(), line.path.view());
+    if (started.isNull() && !endsContainer(line.method.view(), line.path.view())) {
+        let _ = await Async.race(
+            async () => await copyUnix(borrow engine, borrow client),
+            async () => await copyInput(borrow client, borrow engine),
+        );
+        let _ = client.shutdownWrite();
+        return Ok();
+    }
+
+    // The answer waits for the ports: a client connects to one as soon as its container has started.
+    var reply = Vector<u8>.create();
+    let _ = await Async.race(
+        async () => await collectUnix(borrow engine, mut reply),
+        async () => await copyInput(borrow client, borrow engine),
+    );
+    if (reply.length == 0) {
+        return await answer(borrow client, HttpResponse.error(sharedVmNotRunning()));
+    }
+    let status = replyStatus(reply.view());
+    let problems = await Async.blocking(() => syncPorts(SharedVmBackend.default()));
+    if (started is Some(id) && status >= 200 && status < 300) {
+        for (p in problems.view()) {
+            let pid = p.containerId.view();
+            if (pid == id.view() || pid.startsWith(id.view())) {
+                await Async.blocking(() => {
+                    let _ = SharedVmBackend.default().stopContainer(pid);
+                });
+                let refused = BackendError.of(BackendErrorKind.CommandFailed, p.message.view());
+                return await answer(borrow client, HttpResponse.error(refused));
+            }
+        }
+    }
+    await client.write(reply.view())?;
+    let _ = client.shutdownWrite();
+    return Ok();
+}
+
+async fn answer(client: borrow AsyncUnixStream, response: HttpResponse) -> Result<void, AsyncError> {
+    let payload = response.serialize(false);
+    await client.write(payload.view())?;
+    let _ = client.shutdownWrite();
+    return Ok();
+}
+
+async fn copyUnix(from: borrow AsyncUnixStream, to: borrow AsyncUnixStream) -> Result<bool, AsyncError> {
+    var buf = Vector<u8>.create();
+    buf.resize(65536, 0)!;
+    loop {
+        let n = await from.read(mut buf.viewMut()[..])?;
+        if (n == 0) {
+            return Ok(true);
+        }
+        await to.write(buf.view()[..n])?;
+    }
+}
+
+async fn collectUnix(from: borrow AsyncUnixStream, into: borrow mut Vector<u8>) -> Result<bool, AsyncError> {
+    var buf = [0u8; 8192];
+    loop {
+        let n = await from.read(mut buf[..])?;
+        if (n == 0) {
+            return Ok(true);
+        }
+        let _ = into.extend(buf[..n]);
+    }
+}
+
+/// Pass on what a client sends, and the end of it. Does not return then: the answer's end is the connection's.
+async fn copyInput(from: borrow AsyncUnixStream, to: borrow AsyncUnixStream) -> Result<bool, AsyncError> {
+    let _ = await copyUnix(from, to)?;
+    let _ = to.shutdownWrite();
+    loop {
+        await Timer.sleep(3600000)?;
+    }
+}
+
+// --- Inside the VM ---
+
+public fn isDial(target: StringView) -> bool => isSharedVmGuest() && target.startsWith(DIAL_TARGET);
+
+/// Connect a client of the engine's socket to `ip` and `port` in the VM, as `target` asks.
+public async fn serveDial(client: AsyncUnixStream, target: StringView) -> Result<void, AsyncError> {
+    let query = target[DIAL_TARGET.length..];
+    let ip = queryParam(query, "ip");
+    let port = parseU16(queryParam(query, "port").view());
+    let server = match (await AsyncTcpStream.connect(ip.view(), port)) {
+        Ok(s) => s,
+        Err(_) => {
+            let failed = BackendError.of(BackendErrorKind.CommandFailed, "the container does not answer on that port");
+            return await answer(borrow client, HttpResponse.error(failed));
+        }
+    };
+    await client.write("HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n".bytes())?;
+    return await Async.all(
+        async () => {
+            var buf = [0u8; 16384];
+            loop {
+                let n = await client.read(mut buf[..])?;
+                if (n == 0) {
+                    let _ = server.shutdownWrite();
+                    return Ok();
+                }
+                await server.write(buf[..n])?;
+            }
+        },
+        async () => {
+            var buf = [0u8; 16384];
+            loop {
+                let n = await server.read(mut buf[..])?;
+                if (n == 0) {
+                    let _ = client.shutdownWrite();
+                    return Ok();
+                }
+                await client.write(buf[..n])?;
+            }
+        },
+    );
+}
+
+// --- The domain proxies' way to a container ---
+
+/// A connection to a container: direct, or through the shared VM.
+public enum ContainerStream {
+    Direct(AsyncTcpStream),
+    Shared(AsyncUnixStream),
+}
+
+/// Connect to a container's own address.
+public async fn connectToContainer(ip: StringView, port: u16) -> Result<ContainerStream, AsyncError> {
+    let socket = await Async.blocking(() => match (configuredBackendKind()) {
+        BackendKind.SharedVm => SharedVmBackend.default().socketPath,
+        _ => String.create(),
+    });
+    if (socket.length == 0) {
+        return Ok(ContainerStream.Direct(await AsyncTcpStream.connect(ip, port)?));
+    }
+    let stream = await AsyncUnixStream.connect(socket.view())?;
+    var request = String.create();
+    request.add().text("POST ").text(DIAL_TARGET).text("ip=").text(ip).text("&port=").number(port as u64).text(
+        " HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    ).done()!;
+    await stream.write(request.view().bytes())?;
+    var head = Vector<u8>.create();
+    var buf = [0u8; 1];
+    // To the end of the head and no further: the container's own bytes follow it.
+    while (findHeaderEnd(head.view()).isNull()) {
+        let n = await stream.read(mut buf[..])?;
+        if (n == 0 || head.length > 4096) {
+            return Err(AsyncError.Io(IoError.ConnectionRefused));
+        }
+        let _ = head.extend(buf[..n]);
+    }
+    if (replyStatus(head.view()) != 101) {
+        return Err(AsyncError.Io(IoError.ConnectionRefused));
+    }
+    return Ok(ContainerStream.Shared(stream));
+}
+
+public async fn writeToContainer(to: borrow ContainerStream, bytes: Slice<u8>) -> Result<void, AsyncError> {
+    match (to) {
+        ContainerStream.Direct(s) => { return await s.write(bytes); }
+        ContainerStream.Shared(s) => { return await s.write(bytes); }
+    }
+}
+
+public async fn readFromContainer(from: borrow ContainerStream, into: SliceMut<u8>) -> Result<usize, AsyncError> {
+    match (from) {
+        ContainerStream.Direct(s) => { return await s.read(into); }
+        ContainerStream.Shared(s) => { return await s.read(into); }
+    }
+}
+
+public fn endWriting(to: borrow ContainerStream) {
+    match (to) {
+        ContainerStream.Direct(s) => { let _ = s.shutdownWrite(); }
+        ContainerStream.Shared(s) => { let _ = s.shutdownWrite(); }
+    }
+}

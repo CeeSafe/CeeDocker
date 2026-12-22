@@ -43,7 +43,9 @@ fn oldExecSessionsAreCleared() -> Result<void, TestFailure> {
     {
         // As version 1 left it.
         var old = Connection.open(path.view())!;
-        old.executeScript("INSERT INTO exec_session VALUES ('exec-1', 'web', 0, 0, x'00'); PRAGMA user_version = 1;")!;
+        old.executeScript(
+            "INSERT INTO exec_session VALUES ('exec-1', 'web', 0, 0, x'00'); DROP TABLE setting; PRAGMA user_version = 1;",
+        )!;
     }
     var store = MetaStore.open(root.view())!;
     Check.equalU64(100, store.created("web")!)?;
@@ -54,6 +56,30 @@ fn oldExecSessionsAreCleared() -> Result<void, TestFailure> {
         Some(SqliteValue.Integer(n)) => Check.isTrue(n == 0, "the old rows are gone"),
         _ => Check.isTrue(false, "the table can be read"),
     };
+}
+
+@test
+fn settingsLastAndAreAddedToAnOlderDatabase() -> Result<void, TestFailure> {
+    let root = freshRoot("setting");
+    let path = joinPath(root.view(), "meta.db");
+    {
+        var store = MetaStore.open(root.view())!;
+        store.setCreated("web", 100)!;
+    }
+    {
+        // As version 2 left it.
+        var old = Connection.open(path.view())!;
+        old.executeScript("DROP TABLE setting; PRAGMA user_version = 2;")!;
+    }
+    {
+        var store = MetaStore.open(root.view())!;
+        Check.equalText("", store.setting("backend")!.view())?;
+        store.setSetting("backend", "apple-container")!;
+        store.setSetting("backend", "shared-vm")!;
+    }
+    var store = MetaStore.open(root.view())!;
+    Check.equalText("shared-vm", store.setting("backend")!.view())?;
+    return Check.equalU64(100, store.created("web")!);
 }
 
 @test
