@@ -451,15 +451,15 @@ public fn cniTeardownInterface(
 }
 
 public fn ensureContainerResolvConf(rootfs: StringView) {
-    let etcDir = joinPath(rootfs, "etc");
-    match (File.kind(etcDir.view())) {
-        Ok(Some(PathKind.Directory)) => {
-            let rcPath = joinPath(etcDir.view(), "resolv.conf");
-            if (!fileExists(rcPath.view())) {
-                let _ = writeFileText(rcPath.view(), "nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
-            }
-        }
-        _ => {}
+    let etcDir = pathInRoot(rootfs, "/etc") ?? { return; };
+    if (File.kind(etcDir.view()).ok() != Some(Some(PathKind.Directory))) {
+        return;
+    }
+    // In some images it is a link into `/run`.
+    let path = pathInRoot(rootfs, "/etc/resolv.conf") ?? { return; };
+    if (!fileExists(path.view())) {
+        ensureDir(dirNameOf(path.view()));
+        let _ = writeFileText(path.view(), "nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
     }
 }
 

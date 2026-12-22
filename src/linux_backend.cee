@@ -1972,7 +1972,7 @@ public struct LinuxNativeBackend {
         let rootfs = this.newImageRootfs(reference);
 
         var xArgs = Vector<StringView>.create();
-        xArgs.push("-xf")!;
+        xArgs.push("-xpf")!;
         xArgs.push(tarPath)!;
         xArgs.push("-C")!;
         xArgs.push(rootfs.view())!;
