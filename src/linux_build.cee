@@ -25,7 +25,10 @@ public fn linuxImageConfigPath(paths: borrow LinuxNativePaths, reference: String
 }
 
 public fn saveLinuxImageConfig(paths: borrow LinuxNativePaths, reference: StringView, cfg: borrow LinuxImageConfig) {
-    let path = linuxImageConfigPath(paths, reference);
+    writeLinuxImageConfig(linuxImageConfigPath(paths, reference).view(), cfg);
+}
+
+public fn writeLinuxImageConfig(path: StringView, cfg: borrow LinuxImageConfig) {
     var out = String.create();
     out.append("{")!;
     appendJsonKvString(mut out, "workdir", cfg.workdir.view(), false);
@@ -41,24 +44,28 @@ public fn saveLinuxImageConfig(paths: borrow LinuxNativePaths, reference: String
         appendJsonKvString(mut out, cfg.labels[i].key.view(), cfg.labels[i].value.view(), i > 0);
     }
     out.append("}}")!;
-    let _ = writeFileText(path.view(), out.view());
+    let _ = writeFileText(path, out.view());
 }
 
 /// The settings of a stored image: those a local build saved, else those in the OCI layout of a pulled one.
+/// What `writeLinuxImageConfig` wrote to `path`.
+public fn readLinuxImageConfig(path: StringView) -> LinuxImageConfig? {
+    let raw = readFileText(path).ok() ?? { return null; };
+    let parsed = Json.parse(raw.view().bytes()).ok() ?? { return null; };
+    return Some(LinuxImageConfig {
+        entrypoint: jsonStrList(parsed, "entrypoint"),
+        cmd: jsonStrList(parsed, "cmd"),
+        env: jsonStrList(parsed, "env"),
+        workdir: jsonStr(parsed, "workdir"),
+        user: jsonStr(parsed, "user"),
+        labels: jsonLabels(parsed, "labels"),
+    });
+}
+
 public fn loadLinuxImageConfig(paths: borrow LinuxNativePaths, reference: StringView) -> LinuxImageConfig? {
-    match (readFileText(linuxImageConfigPath(paths, reference).view())) {
-        Ok(raw) => {
-            let parsed = Json.parse(raw.view().bytes()).ok() ?? { return null; };
-            return Some(LinuxImageConfig {
-                entrypoint: jsonStrList(parsed, "entrypoint"),
-                cmd: jsonStrList(parsed, "cmd"),
-                env: jsonStrList(parsed, "env"),
-                workdir: jsonStr(parsed, "workdir"),
-                user: jsonStr(parsed, "user"),
-                labels: jsonLabels(parsed, "labels"),
-            });
-        }
-        Err(_) => {}
+    let path = linuxImageConfigPath(paths, reference);
+    if (fileExists(path.view())) {
+        return readLinuxImageConfig(path.view());
     }
     let imgDir = joinPath(paths.imagesDir.view(), safeImageDirName(reference).view());
     let ociDir = joinPath(imgDir.view(), "oci");
@@ -814,18 +821,16 @@ public fn buildLinuxImageFromDockerfile(
         // EXPOSE / ARG / USER / VOLUME are accepted as no-ops in this minimal builder.
     }
 
-    // Install resulting rootfs into ~/.ceedocker/linux/images/<safeTag>/rootfs
+    // Install resulting rootfs into ~/.ceedocker/linux/images/<safeTag>/<version>/rootfs
     let oldRootfs = backend.lookupImageRootfs(finalTag.view()) ?? String.create();
     let finalName = backend.imageName(finalTag.view());
     let safeName = safeImageDirName(finalName.view());
     let imgDir = joinPath(backend.paths.imagesDir.view(), safeName.view());
-    let finalRootfs = joinPath(imgDir.view(), "rootfs");
-    let _ = cleanupDir(finalRootfs.view());
-    ensureDir(imgDir.view());
-    ensureDir(finalRootfs.view());
+    let finalRootfs = backend.newImageRootfs(finalName.view());
     match (copyDirContents(buildRootfs.view(), finalRootfs.view())) {
         Ok(_) => {}
         Err(e) => {
+            backend.retireRootfs(finalRootfs.view(), "");
             let _ = cleanupDir(workRoot.view());
             return Err(e);
         }

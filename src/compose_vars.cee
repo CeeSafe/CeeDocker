@@ -31,7 +31,7 @@ public struct ComposeVariables {
             let value = if (raw.startsWith("'")) {
                 String.from(quotedText(raw))!
             } else if (raw.startsWith("\"")) {
-                this.fill(quotedText(raw))
+                this.fill(unescaped(quotedText(raw)).view())
             } else {
                 // With the `=`, as a `#` right after it is not a comment.
                 this.fill(withoutYamlComment(line[eq..])[1..].trim())
@@ -184,9 +184,42 @@ fn closingBrace(text: StringView, from: usize) -> usize {
 /// What stands between the quote `text` starts with and the next one like it.
 fn quotedText(text: StringView) -> StringView {
     for (i in 1..text.length) {
-        if (text[i] == text[0]) {
+        if (text[i] == text[0] && !isEscaped(text, i)) {
             return text[1..i];
         }
     }
     return text[1..];
+}
+
+/// Whether the quote at `at` belongs to the text, as in `"a\"b"`. In single quotes a backslash is only that.
+fn isEscaped(text: StringView, at: usize) -> bool {
+    var start = at;
+    while (start > 0 && text[start - 1] == '\\') {
+        start -= 1;
+    }
+    return text[0] == '"' && (at - start) % 2 == 1;
+}
+
+/// Text from double quotes with its escapes read. `\$` becomes `$$`, which `fill` makes a dollar sign.
+fn unescaped(text: StringView) -> String {
+    var out = String.create();
+    var from: usize = 0;
+    var i: usize = 0;
+    while (i + 1 < text.length) {
+        if (text[i] != '\\') {
+            i += 1;
+            continue;
+        }
+        let next = text[i + 1];
+        let plain: StringView = if (next == 'n') "\n" else if (next == 'r') "\r" else if (next == 't') "\t"
+            else if (next == '"') "\"" else if (next == '\\') "\\" else if (next == '$') "$$" else "";
+        if (plain.length > 0) {
+            out.append(text[from..i])!;
+            out.append(plain)!;
+            from = i + 2;
+        }
+        i += 2;
+    }
+    out.append(text[from..])!;
+    return out;
 }

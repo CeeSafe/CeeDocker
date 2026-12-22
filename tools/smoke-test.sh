@@ -13,6 +13,8 @@ SOCK="/tmp/ceedocker-smoke-$TAG.sock"
 TMP="/tmp/ceedocker-smoke-$TAG"
 NET="smoke-net-$TAG"
 VOL="smoke-vol-$TAG"
+# The Compose project, by the name of its folder: its containers, network and volume are named after it.
+PROJECT="$TAG-comp"
 C_CLI="smoke-cli-$TAG"
 C_OLD="smoke-old-$TAG"
 C_NEW="smoke-new-$TAG"
@@ -37,7 +39,8 @@ cleanup() {
     "$BIN" stop "$C_CLI" "$C_NEW" "$C_OLD" >/dev/null 2>&1
     "$BIN" rm -f "$C_CLI" "$C_NEW" "$C_OLD" >/dev/null 2>&1
     "$BIN" rm -f "$C_FG" >/dev/null 2>&1
-    "$BIN" compose -f "$TMP/comp/compose.yml" down >/dev/null 2>&1
+    "$BIN" compose -f "$TMP/$PROJECT/compose.yml" down >/dev/null 2>&1
+    "$BIN" volume rm "${PROJECT}_kept" >/dev/null 2>&1
     "$BIN" volume rm "$VOL" >/dev/null 2>&1
     "$BIN" network rm "$NET" >/dev/null 2>&1
     "$BIN" rmi "$IMG_BUILD" >/dev/null 2>&1
@@ -58,7 +61,7 @@ pass() {
     echo "  [OK] $1"
 }
 
-mkdir -p "$TMP/ctx" "$TMP/comp/data" "$TMP/ui"
+mkdir -p "$TMP/ctx" "$TMP/$PROJECT/data" "$TMP/ui"
 
 echo "==> 1. Doctor, OCI spec, linux-native guard & CeeVM backend"
 "$BIN" doctor --json >/dev/null || fail "doctor --json"
@@ -105,7 +108,7 @@ sleep 0.2
 
 docker -H "unix://$SOCK" version >/dev/null || fail "docker version"
 docker -H "unix://$SOCK" info >/dev/null || fail "docker info"
-docker -H "unix://$SOCK" create --name "$C_OLD" --platform linux/arm64 --label "com.docker.compose.project=$TAG" docker.io/library/ubuntu:latest /bin/sh -c "echo DK_LOG_OK; sleep 60" >/dev/null
+docker -H "unix://$SOCK" create --name "$C_OLD" --platform linux/arm64 --label "com.docker.compose.project=$TAG" docker.io/library/ubuntu:latest /bin/sh -c "echo DK_LOG_OK; sleep 600" >/dev/null
 docker -H "unix://$SOCK" ps -a --filter "label=com.docker.compose.project=$TAG" | grep -q "$C_OLD" || fail "label filter positive"
 docker -H "unix://$SOCK" ps -a --filter "label=com.docker.compose.project=no-such-project" | grep -q "$C_OLD" && fail "label filter negative"
 docker -H "unix://$SOCK" rename "$C_OLD" "$C_NEW" >/dev/null
@@ -124,7 +127,7 @@ docker -H "unix://$SOCK" exec -d "$C_NEW" /bin/sh -c "echo DETACHED >/tmp/detach
 [ "$SECONDS" -lt 10 ] || fail "docker exec -d waited for its command"
 docker -H "unix://$SOCK" exec "$C_NEW" cat /tmp/detached | grep -q DETACHED || fail "docker exec -d did not run its command"
 docker -H "unix://$SOCK" exec -d "$C_NEW" /no/such/command >/dev/null 2>&1 && fail "docker exec -d of a missing command"
-docker -H "unix://$SOCK" top "$C_NEW" | grep -q "sleep 60" || fail "docker top"
+docker -H "unix://$SOCK" top "$C_NEW" | grep -q "sleep 600" || fail "docker top"
 docker -H "unix://$SOCK" stats --no-stream "$C_NEW" >/dev/null || fail "docker stats"
 curl -sf --max-time 3 --unix-socket "$SOCK" http://localhost/events | grep -q "$C_NEW" || fail "GET /events snapshot"
 NOW_TS=$(date +%s)
@@ -152,6 +155,11 @@ docker -H "unix://$SOCK" images | grep -q "$IMG_TAG_API" || fail "API tagged ima
 curl -sf --max-time 60 --unix-socket "$SOCK" \
     "http://localhost/images/ceedocker-smoke-api%3A$TAG/get" -o "$TMP/api-img.tar" || fail "GET /images/{name}/get"
 [ -s "$TMP/api-img.tar" ] || fail "GET /images/{name}/get produced empty tar"
+docker -H "unix://$SOCK" save -o "$TMP/api-saved.tar" "$IMG_TAG_API" || fail "docker save"
+[ -s "$TMP/api-saved.tar" ] || fail "docker save produced an empty file"
+for path in images/tag images/push exec/start; do
+    curl -s --max-time 10 --unix-socket "$SOCK" -X POST "http://localhost/$path" >/dev/null || fail "POST /$path without a name"
+done
 docker -H "unix://$SOCK" rmi "$IMG_TAG_API" >/dev/null || fail "API rmi tagged image"
 curl -sf --max-time 60 --unix-socket "$SOCK" -X POST -H "Content-Type: application/x-tar" \
     --data-binary "@$TMP/api-img.tar" \
@@ -176,14 +184,14 @@ docker -H "unix://$SOCK" rm -f "$C_NEW" >/dev/null
 pass "Docker Engine API socket (filters, platform, rename, logs, exec -i, stderr, top, stats, events, cp, POST /build, image tag/get/load)"
 
 echo "==> 4. Built-in compose (depends_on, variables, networks, env_file, mem_limit, bind mount, secrets, configs, restart)"
-echo "MOUNT_SMOKE_OK" > "$TMP/comp/data/m.txt"
-printf "SECRET_SMOKE_OK" > "$TMP/comp/db_pass.txt"
-printf "CONFIG_SMOKE_OK" > "$TMP/comp/app.conf"
-cat > "$TMP/comp/app.env" <<'ENV'
+echo "MOUNT_SMOKE_OK" > "$TMP/$PROJECT/data/m.txt"
+printf "SECRET_SMOKE_OK" > "$TMP/$PROJECT/db_pass.txt"
+printf "CONFIG_SMOKE_OK" > "$TMP/$PROJECT/app.conf"
+cat > "$TMP/$PROJECT/app.env" <<'ENV'
 SMOKE_ENV=from-env-file
 ENV
-echo 'SMOKE_TAG=latest' > "$TMP/comp/.env"
-cat > "$TMP/comp/compose.yml" <<'YAML'
+echo 'SMOKE_TAG=latest' > "$TMP/$PROJECT/.env"
+cat > "$TMP/$PROJECT/compose.yml" <<'YAML'
 services:
   app:
     image: docker.io/library/ubuntu:${SMOKE_TAG}
@@ -226,20 +234,20 @@ configs:
   app_cfg:
     file: ./app.conf
 YAML
-CUP=$("$BIN" compose -f "$TMP/comp/compose.yml" up -d 2>"$TMP/comp/up.err") || fail "compose up: $(cat "$TMP/comp/up.err")"
-grep -q "warning: app: not supported, so without effect: .*stop_signal$" "$TMP/comp/up.err" ||
-    fail "compose names settings without effect: $(cat "$TMP/comp/up.err")"
-echo "$CUP" | grep -q "Service comp-db healthy" || fail "compose ends a health check at its timeout, and tries again"
-if ! grep -q "hostname (on apple-container)" "$TMP/comp/up.err"; then
-    "$BIN" exec comp-app cat /proc/sys/kernel/hostname | grep -q "^smoke-app$" || fail "compose hostname"
-    "$BIN" exec comp-app getent hosts smoke-app >/dev/null || fail "a container finds its own hostname"
+CUP=$("$BIN" compose -f "$TMP/$PROJECT/compose.yml" up -d 2>"$TMP/$PROJECT/up.err") || fail "compose up: $(cat "$TMP/$PROJECT/up.err")"
+grep -q "warning: app: not supported, so without effect: .*stop_signal$" "$TMP/$PROJECT/up.err" ||
+    fail "compose names settings without effect: $(cat "$TMP/$PROJECT/up.err")"
+echo "$CUP" | grep -q "Service $PROJECT-db healthy" || fail "compose ends a health check at its timeout, and tries again"
+if ! grep -q "hostname (on apple-container)" "$TMP/$PROJECT/up.err"; then
+    "$BIN" exec $PROJECT-app cat /proc/sys/kernel/hostname | grep -q "^smoke-app$" || fail "compose hostname"
+    "$BIN" exec $PROJECT-app getent hosts smoke-app >/dev/null || fail "a container finds its own hostname"
 fi
-echo "$CUP" | grep -q "comp-app.ceedocker.local" || fail "compose up prints the address"
-"$BIN" networks | grep -q "comp_inner" || fail "compose makes the file's networks"
-"$BIN" volumes | grep -q "comp_kept" || fail "compose makes the project's volumes"
+echo "$CUP" | grep -q "$PROJECT-app.ceedocker.local" || fail "compose up prints the address"
+"$BIN" networks | grep -q "${PROJECT}_inner" || fail "compose makes the file's networks"
+"$BIN" volumes | grep -q "${PROJECT}_kept" || fail "compose makes the project's volumes"
 for _ in 1 2 3 4 5 6 7 8 9 10; do
     sleep 1
-    CLOGS=$("$BIN" compose -f "$TMP/comp/compose.yml" logs)
+    CLOGS=$("$BIN" compose -f "$TMP/$PROJECT/compose.yml" logs)
     # The last line that app writes.
     [ "$(echo "$CLOGS" | grep -c CONFIG_SMOKE_OK)" -ge 2 ] && break
 done
@@ -247,13 +255,13 @@ echo "$CLOGS" | grep -q "from-env-file" || fail "compose env_file"
 echo "$CLOGS" | grep -q "MOUNT_SMOKE_OK" || fail "compose relative bind mount"
 echo "$CLOGS" | grep -q "SECRET_SMOKE_OK" || fail "compose secret mount"
 echo "$CLOGS" | grep -q "CONFIG_SMOKE_OK" || fail "compose config mount"
-"$BIN" exec "$( "$BIN" compose -f "$TMP/comp/compose.yml" ps | awk '/app/{print $1; exit}' )" cat /etc/smoke-app/app.conf | grep -q "CONFIG_SMOKE_OK" || fail "compose config absolute target path"
+"$BIN" exec "$( "$BIN" compose -f "$TMP/$PROJECT/compose.yml" ps | awk '/app/{print $1; exit}' )" cat /etc/smoke-app/app.conf | grep -q "CONFIG_SMOKE_OK" || fail "compose config absolute target path"
 echo "$CLOGS" | grep -q "DB_OK" || fail "compose depends_on db"
-echo "$CLOGS" | grep -q "comp-db" || fail "compose services find each other by name"
-"$BIN" compose -f "$TMP/comp/compose.yml" restart >/dev/null
-"$BIN" compose -f "$TMP/comp/compose.yml" down >/dev/null
-"$BIN" networks | grep -q "comp_inner" && fail "compose down removes the file's networks"
-"$BIN" volume rm comp_kept >/dev/null || fail "compose down keeps volumes"
+echo "$CLOGS" | grep -q "^[0-9][0-9.]* .*$PROJECT-db" || fail "compose services find each other by name"
+"$BIN" compose -f "$TMP/$PROJECT/compose.yml" restart >/dev/null
+"$BIN" compose -f "$TMP/$PROJECT/compose.yml" down >/dev/null
+"$BIN" networks | grep -q "${PROJECT}_inner" && fail "compose down removes the file's networks"
+"$BIN" volume rm "${PROJECT}_kept" >/dev/null || fail "compose down keeps volumes"
 pass "built-in compose"
 
 echo "==> 5. HTTP & HTTPS local domain proxies"

@@ -18,7 +18,7 @@ There are no downloads yet, so you build it. You need the CeeSafe compiler and f
 
 ```sh
 ceedocker doctor                 # what is installed, and what is missing
-ceedocker engine start           # starts the engine and the Docker API
+ceedocker engine start           # on macOS: starts the engine and the Docker API
 ```
 
 Run a web server, and look at it:

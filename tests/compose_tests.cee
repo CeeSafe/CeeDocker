@@ -490,3 +490,30 @@ fn hostnamesNeedAnEngineThatHasThem() -> Result<void, TestFailure> {
         joinedList(ignoredSettings(cf, "", false)).view(),
     );
 }
+
+@test
+fn dotEnvQuotesHaveEscapes() -> Result<void, TestFailure> {
+    var vars = ComposeVariables.create();
+    vars.addDotEnv(
+        """
+        CDT_A="a\"b" # c
+        CDT_B="tab\tline\nend\\"
+        CDT_C="\$CDT_A costs $$5 \d"
+        CDT_D='a\' # c
+        """,
+    );
+    Check.equalText("a\"b", vars.fill("$CDT_A").view())?;
+    Check.equalText("tab\tline\nend\\", vars.fill("$CDT_B").view())?;
+    Check.equalText("$CDT_A costs $5 \\d", vars.fill("$CDT_C").view())?;
+    return Check.equalText("a\\", vars.fill("$CDT_D").view());
+}
+
+@test
+fn builtImagesHaveTheServicesName() -> Result<void, TestFailure> {
+    let cf = read("services: { a: { build: . }, b: { build: ., image: x }, c: { image: y }, d: { tty: true } }");
+    var names = Vector<String>.create();
+    for (svc in cf.services.view()) {
+        names.push(imageOf(cf, svc))!;
+    }
+    return Check.equalText("p-a:latest|x|y||", joinedList(names).view());
+}

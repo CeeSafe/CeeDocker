@@ -77,7 +77,8 @@ public fn parseYaml(text: StringView) -> Result<YamlNode, String> {
         problem: String.create(),
     };
     for (line in text.split("\n")) {
-        reader.lines.push(String.from(line.trimEnd())!)!;
+        // Spaces at the end are kept, as they count in block text.
+        reader.lines.push(String.from(if (line.endsWith("\r")) line[..line.length - 1] else line)!)!;
     }
     var root = YamlNode.of(YamlKind.Empty);
     if (reader.next() is Some(indent)) {
@@ -112,13 +113,13 @@ struct YamlReader {
     /// Goes to the next line that says something. Its indentation, or null at the end and after a problem.
     fn next(borrow mut this) -> usize? {
         while (this.problem.length == 0 && this.at < this.lines.length) {
-            let line = String.from(this.lines[this.at].view())!;
+            let line = String.from(this.lines[this.at].view().trimEnd())!;
             let text = line.view().trimStart();
-            if (text.length == 0 || text.startsWith("#") || line.view() == "---") {
+            if (text.length == 0 || text.startsWith("#") || isMarker(line.view(), "---")) {
                 this.at += 1;
                 continue;
             }
-            if (line.view() == "...") {
+            if (isMarker(line.view(), "...")) {
                 return null;
             }
             this.line = this.at + 1;
@@ -133,7 +134,7 @@ struct YamlReader {
     }
 
     /// The text of the line that `next` went to.
-    fn current(borrow this, indent: usize) -> String => String.from(this.lines[this.at].view()[indent..])!;
+    fn current(borrow this, indent: usize) -> String => String.from(this.lines[this.at].view()[indent..].trimEnd())!;
 
     /// Reads the node that begins with the line at hand.
     fn block(borrow mut this, indent: usize) -> YamlNode {
@@ -351,7 +352,9 @@ struct YamlReader {
             let line = this.lines[this.at].view();
             let lead = line.length - line.trimStart().length;
             if (lead == line.length) {
-                rows.push(String.create())!;
+                // Spaces beyond the indentation are text.
+                let known = column ?? line.length;
+                rows.push(String.from(if (line.length > known) line[known..] else "")!)!;
                 this.at += 1;
                 continue;
             }
@@ -627,6 +630,10 @@ fn hexDigit(b: u8) -> u32? {
 fn isYamlSpace(b: u8) -> bool => b == ' ' || b == '\t' || b == '\n';
 
 fn isFlowMark(b: u8) -> bool => b == ',' || b == '[' || b == ']' || b == '{' || b == '}';
+
+/// Whether `line` is `marker`, the start or end of a document, with a comment or without.
+fn isMarker(line: StringView, marker: StringView) -> bool =>
+    line.startsWith(marker) && withoutYamlComment(line) == marker;
 
 fn isListItem(text: StringView) -> bool => text == "-" || text.startsWith("- ");
 

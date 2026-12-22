@@ -453,12 +453,43 @@ public struct LinuxNativeBackend {
         null => null,
     };
 
-    /// Delete the files an image had before it was replaced, unless a container's overlay is still on them.
-    /// Those that stay go when the image is removed.
+    /// A new directory for the files of image `name`. Each version has its own, as containers may still be on the last one.
+    public fn newImageRootfs(borrow this, name: StringView) -> String {
+        var version = String.create();
+        version.add().text("made-").number(Clock.monotonicNanos()).done()!;
+        let imgDir = joinPath(this.paths.imagesDir.view(), safeImageDirName(name).view());
+        let dir = joinPath(imgDir.view(), version.view());
+        let rootfs = joinPath(dir.view(), "rootfs");
+        ensureDir(imgDir.view());
+        ensureDir(dir.view());
+        ensureDir(rootfs.view());
+        return rootfs;
+    }
+
+    /// Delete the files an image had before it was replaced, unless a container is still on them. Then they go when the
+    /// image is built, tagged or loaded again and no container needs them, or when it is removed.
     public fn retireRootfs(borrow this, old: StringView, current: StringView) {
-        if (old == current || !old.startsWith(
-            this.paths.imagesDir.view(),
-        ) || old.length == this.paths.imagesDir.length) {
+        if (old != current) {
+            this.removeUnusedRootfs(old);
+        }
+        // Where `newImageRootfs` made `current`, look at the image's other versions too.
+        let version = dirNameOf(current);
+        let imgDir = dirNameOf(version);
+        if (!baseNameOf(version).startsWith("made-")) {
+            return;
+        }
+        let entries = Directory.entries(imgDir).ok() ?? { return; };
+        for (ent in entries.view()) {
+            let name = bytesToString(ent.name.bytes());
+            let other = joinPath(joinPath(imgDir, name.view()).view(), "rootfs");
+            if (name.view().startsWith("made-") && other.view() != current) {
+                this.removeUnusedRootfs(other.view());
+            }
+        }
+    }
+
+    fn removeUnusedRootfs(borrow this, old: StringView) {
+        if (!old.startsWith(this.paths.imagesDir.view()) || old.length == this.paths.imagesDir.length) {
             return;
         }
         let mounts = readFileText("/proc/self/mountinfo").ok() ?? { return; };
@@ -474,7 +505,7 @@ public struct LinuxNativeBackend {
                 return;
             }
         }
-        // A pulled image's root is `<image>/<bundle>/rootfs`, and the bundle goes with it; others are `<image>/rootfs`.
+        // An image's root is `<image>/<version>/rootfs`, and the version goes with it. Older ones may be `<image>/rootfs`.
         var slashes: usize = 0;
         for (ch in old[this.paths.imagesDir.length + 1..].bytes()) {
             if (ch == '/') {
@@ -1569,11 +1600,11 @@ public struct LinuxNativeBackend {
         let dstOld = this.lookupImageRootfs(dstRef) ?? String.create();
         let dstSafe = safeImageDirName(dstName.view());
         let dstImgDir = joinPath(this.paths.imagesDir.view(), dstSafe.view());
-        let dstRootfs = joinPath(dstImgDir.view(), "rootfs");
-        let _ = cleanupDir(dstRootfs.view());
-        ensureDir(dstImgDir.view());
-        ensureDir(dstRootfs.view());
-        copyDirContents(srcRootfs.view(), dstRootfs.view())?;
+        let dstRootfs = this.newImageRootfs(dstName.view());
+        if (copyDirContents(srcRootfs.view(), dstRootfs.view()) is Err(e)) {
+            this.retireRootfs(dstRootfs.view(), "");
+            return Err(e);
+        }
         match (loadLinuxImageConfig(this.paths, srcName.view())) {
             Some(cfg) => { saveLinuxImageConfig(this.paths, dstName.view(), cfg); }
             null => { let _ = File.remove(linuxImageConfigPath(this.paths, dstName.view()).view()); }
@@ -1809,7 +1840,13 @@ public struct LinuxNativeBackend {
         for (m in spec.mounts.view()) {
             let _ = this.mountSource(m)?;
         }
-        let imageConfig = loadLinuxImageConfig(this.paths, this.imageName(spec.image.view()).view());
+        // A container keeps the settings of the image it was made from, as it does the files.
+        let configPath = joinPath(cdir.view(), "image.json");
+        let keptConfig: LinuxImageConfig? = if (isRemade) readLinuxImageConfig(configPath.view()) else null;
+        let imageConfig = keptConfig ?? loadLinuxImageConfig(this.paths, this.imageName(spec.image.view()).view());
+        if (borrow imageConfig is Some(cfg)) {
+            writeLinuxImageConfig(configPath.view(), cfg);
+        }
         let ids = if (spec.user.length > 0) {
             // Asked for, so not quietly replaced by root where the container has no other user.
             imageUserIds(spec.user.view(), imgRootfs.view(), false)?
@@ -1822,8 +1859,12 @@ public struct LinuxNativeBackend {
         };
 
         // Prefer OverlayFS copy-on-write when rootful; fall back to `cp -a` for rootless or unsupported kernels.
-        let usedOverlay = this.tryMountOverlay(cdir.view(), bdir.view(), imgRootfs.view(), rootfsDst.view());
-        if (!usedOverlay && isRemade && fileExists(joinPath(cdir.view(), "upper").view())) {
+        // A copy is there without a mount, which would hide it. (`upper` tells nothing: a mount that failed made it too.)
+        let files = Directory.entries(rootfsDst.view());
+        let isCopied = isRemade && (this.rootless || files is Ok(list) && list.length > 0);
+        let usedOverlay = !isCopied &&
+            this.tryMountOverlay(cdir.view(), bdir.view(), imgRootfs.view(), rootfsDst.view());
+        if (!usedOverlay && isRemade && !isCopied) {
             return Err(
                 BackendError.of(BackendErrorKind.CommandFailed, "the container's files cannot be mounted again"),
             );
@@ -1947,11 +1988,8 @@ public struct LinuxNativeBackend {
 
     fn pullFromTarball(borrow this, tarPath: StringView, reference: StringView) -> Result<String, BackendError> {
         this.paths.ensureDirs();
-        let safeName = safeImageDirName(reference);
-        let imgDir = joinPath(this.paths.imagesDir.view(), safeName.view());
-        let rootfs = joinPath(imgDir.view(), "rootfs");
-        ensureDir(imgDir.view());
-        ensureDir(rootfs.view());
+        let old = this.lookupImageRootfs(reference) ?? String.create();
+        let rootfs = this.newImageRootfs(reference);
 
         var xArgs = Vector<StringView>.create();
         xArgs.push("-xf")!;
@@ -1961,6 +1999,7 @@ public struct LinuxNativeBackend {
         match (captureMapped("tar", xArgs)) {
             Ok(o) => {
                 if (o.status != 0) {
+                    this.retireRootfs(rootfs.view(), "");
                     return Err(
                         BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
                     );
@@ -1969,7 +2008,8 @@ public struct LinuxNativeBackend {
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
         }
         this.recordImage(reference, "local-tar", dirSizeBytes(rootfs.view()), rootfs.view());
-        return Ok(String.from(rootfs.view())!);
+        this.retireRootfs(old.view(), rootfs.view());
+        return Ok(rootfs);
     }
 
     public fn pullWithSkopeoUmoci(borrow this, reference: StringView) -> Result<String, BackendError> {
@@ -2244,7 +2284,10 @@ impl RuntimeBackend for LinuxNativeBackend {
 
     fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> {
         let pid = this.containerPid(id);
-        let _ = this.killContainer(id, "TERM")?;
+        if (this.killContainer(id, "TERM") is Err(e)) {
+            // It may have ended by itself, even just now.
+            return if (this.inspectContainer(id) is Ok(info) && !info.isRunning()) Ok() else Err(e);
+        }
         if (pid > 0) {
             if (waitForExit(pid, 10000)) {
                 return Ok();
