@@ -1026,12 +1026,15 @@ fn parseCreateSpecFromCli(startIdx: usize) -> CreateSpec? {
             spec.health = HealthSettings.empty();
             spec.health.test.push(String.from("NONE")!)!;
             i += 1;
-        } else if (!imageFound && a.startsWith("--health-") && i + 1 < n) {
-            let given = Process.argument(i + 1) ?? "";
-            if (!setHealthOption(mut spec.health, a, given)) {
-                Console.writeErrorLine($"ceedocker: warning: {a} '{given}' is not supported, so it has no effect");
+        } else if (!imageFound && a.startsWith("--health-") && (i + 1 < n || a.indexOf("=").isSome())) {
+            // Also as Docker's documentation writes them: `--health-interval=5s`.
+            let equals = a.indexOf("=");
+            let option = if (equals is Some(at)) a[..at] else a;
+            let given = if (equals is Some(at)) a[at + 1..] else Process.argument(i + 1) ?? "";
+            if (!setHealthOption(mut spec.health, option, given)) {
+                Console.writeErrorLine($"ceedocker: warning: {option} '{given}' is not supported, so it has no effect");
             }
-            i += 2;
+            i += if (equals.isSome()) 1 else 2;
         } else if (!imageFound && (a == "-l" || a == "--label") && i + 1 < n) {
             match (parseLabelSpec(Process.argument(i + 1) ?? "")) {
                 Some(lb) => { spec.labels.push(lb)!; }

@@ -225,11 +225,8 @@ public struct AppleContainerBackend {
             args.push(String.from("com.ceedocker.auto-remove=true")!)!;
         }
         if (!spec.health.isEmpty()) {
-            var hs = String.from(HEALTH_LABEL)!;
-            hs.append("=")!;
-            appendHealthSettings(mut hs, spec.health);
             args.push(String.from("--label")!)!;
-            args.push(hs)!;
+            args.push(healthLabel(spec.health))!;
         }
         for (l in spec.labels.view()) {
             var ls = String.create();
@@ -955,6 +952,24 @@ fn parseProcessUser(process: borrow JsonValue) -> String {
     let id = user.get("id") ?? { return String.create(); };
     var out = String.create();
     out.add().number(jsonU64(id, "uid")).text(":").number(jsonU64(id, "gid")).done()!;
+    return out;
+}
+
+/// The label that holds `health`. Apple's `container` refuses a label with a second `=`, so JSON's escape stands for those
+/// in the value.
+fn healthLabel(health: borrow HealthSettings) -> String {
+    var json = String.create();
+    appendHealthSettings(mut json, health);
+    var out = String.from(HEALTH_LABEL)!;
+    out.append("=")!;
+    var isFirst = true;
+    for (part in json.view().split("=")) {
+        if (!isFirst) {
+            out.append("\\u003d")!;
+        }
+        isFirst = false;
+        out.append(part)!;
+    }
     return out;
 }
 

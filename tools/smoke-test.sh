@@ -258,6 +258,9 @@ docker -H "unix://$SOCK" rm -f "$C_HEALTH" >/dev/null
 docker -H "unix://$SOCK" run -d --name "$C_HEALTH" --health-cmd "false" --health-retries 1 "$IMG_HEALTH" >/dev/null
 becomes "$C_HEALTH" unhealthy
 docker -H "unix://$SOCK" rm -f "$C_HEALTH" >/dev/null
+"$BIN" run -d --name "$C_HEALTH" --health-cmd="test 1 = 1" --health-interval=1s "$IMG_HEALTH" >/dev/null || fail "run --health-cmd=COMMAND"
+becomes "$C_HEALTH" healthy
+docker -H "unix://$SOCK" rm -f "$C_HEALTH" >/dev/null
 docker -H "unix://$SOCK" run -d --name "$C_HEALTH" --no-healthcheck "$IMG_HEALTH" >/dev/null
 docker -H "unix://$SOCK" inspect "$C_HEALTH" | grep -q '"Health"' && fail "docker run --no-healthcheck"
 docker -H "unix://$SOCK" rm -f "$C_HEALTH" >/dev/null

@@ -182,3 +182,16 @@ fn appleImagesTellTheirHealthCheck() -> Result<void, TestFailure> {
     info.imageDigest = String.from("../../x")!;
     return Check.isTrue(imageConfigIn(root.view(), info).isNull(), "no digest");
 }
+
+@test
+fn aHealthLabelHasOneEqualsSign() -> Result<void, TestFailure> {
+    var health = HealthSettings.empty();
+    health.test.push(String.from("CMD-SHELL")!)!;
+    health.test.push(String.from("test \"$A\" = 1 && b --c=d==")!)!;
+    let label = healthLabel(health);
+    let at = label.view().indexOf("=") ?? 0;
+    let value = label.view()[at + 1..];
+    Check.isTrue(value.indexOf("=").isNull(), "the value has no equals sign")?;
+    let back = readHealthSettings(Json.parse(value.bytes())!);
+    return Check.equalText("test \"$A\" = 1 && b --c=d==", back.test[1].view());
+}
