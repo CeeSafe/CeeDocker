@@ -187,6 +187,7 @@ fn appendUserMount(out: borrow mut String, m: borrow MountInfo, comma: bool) {
     out.append(",\"options\":[")!;
     if (mtype == "tmpfs") {
         out.append("\"nosuid\",\"strictatime\",\"mode=1777\"")!;
+        out.append(if (m.readOnly) ",\"ro\"" else "")!;
     } else {
         out.append("\"rbind\"")!;
         out.append(if (m.readOnly) ",\"ro\"" else ",\"rw\"")!;

@@ -183,3 +183,20 @@ fn onlyMountPointsAreRemoved() -> Result<void, TestFailure> {
     third.finish();
     return Check.isTrue(fileExists("out/test-stubs/rootfs/made"), "without a mount, it is from the RUN");
 }
+
+@test
+fn memoryMountsCanBeReadOnly() -> Result<void, TestFailure> {
+    var mount = MountInfo {
+        source: String.create(),
+        destination: String.from("/t")!,
+        mountType: String.from("tmpfs")!,
+        readOnly: true,
+    };
+    var out = String.create();
+    appendUserMount(mut out, mount, false);
+    Check.isTrue(out.view().endsWith(",\"options\":[\"nosuid\",\"strictatime\",\"mode=1777\",\"ro\"]}"), "read-only")?;
+    mount.readOnly = false;
+    out = String.create();
+    appendUserMount(mut out, mount, false);
+    return Check.isTrue(!out.view().contains("\"ro\""), "writable");
+}
