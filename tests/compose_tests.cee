@@ -246,10 +246,10 @@ fn networksHaveTheProjectsName() -> Result<void, TestFailure> {
     );
     Check.isTrue(networkProblem(cf).isNull(), "all networks are known")?;
     Check.equalU64(4, cf.networks.length as u64)?;
-    Check.equalText("shop_front", networkName(cf, serviceNetwork(cf.services[0])).view())?;
+    Check.equalText("shop_front", serviceNetworks(cf, cf.services[0])[0].name.view())?;
     Check.equalText("back|front|", joinedList(cf.services[1].networks).view())?;
-    Check.equalText("net-9090", networkName(cf, serviceNetwork(cf.services[1])).view())?;
-    Check.equalText("shop_default", networkName(cf, serviceNetwork(cf.services[2])).view())?;
+    Check.equalText("net-9090", serviceNetworks(cf, cf.services[1])[0].name.view())?;
+    Check.equalText("shop_default", serviceNetworks(cf, cf.services[2])[0].name.view())?;
     Check.equalText("theirs", networkName(cf, "theirs").view())?;
     return Check.equalText("shop_front|shop_other|shop_default|", joinedList(ownNetworks(cf)).view());
 }
@@ -410,7 +410,7 @@ fn settingsWithoutEffectAreListed() -> Result<void, TestFailure> {
     Check.equalText("always", cf.services[0].restartPolicy.view())?;
     Check.equalText("db|job|", joinedList(cf.services[0].dependsOn).view())?;
     let file = "not supported, so without effect: name, volumes.data.driver, volumes.data.driver_opts, configs.c.content|";
-    let web = "web: not supported, so without effect: ports (long form), networks.front.aliases, depends_on.db.restart, depends_on.job.condition, privileged|";
+    let web = "web: not supported, so without effect: ports (long form), depends_on.db.restart, depends_on.job.condition, privileged|";
     var expected = String.from(file)!;
     expected.append(web)!;
     Check.equalText(expected.view(), joinedList(ignoredSettings(cf, "", true)).view())?;

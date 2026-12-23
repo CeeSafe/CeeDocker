@@ -342,9 +342,23 @@ fn pullImages(
     return Ok();
 }
 
-/// The file's name for the network a service joins. CeeDocker's containers have one network.
-fn serviceNetwork(svc: borrow ComposeService) -> StringView =>
-    if (svc.networks.length > 0) svc.networks[0].view() else "default";
+/// The networks a service joins. The first has its ports.
+fn serviceNetworks(cf: borrow ComposeFile, svc: borrow ComposeService) -> Vector<NetworkJoin> {
+    var out = Vector<NetworkJoin>.create();
+    for (key in svc.networks.view()) {
+        var join = NetworkJoin.named(networkName(cf, key.view()).view());
+        for (alias in svc.networkAliases.view()) {
+            if (alias.key.view() == key.view()) {
+                join.aliases.push(String.from(alias.value.view())!)!;
+            }
+        }
+        out.push(join)!;
+    }
+    if (out.length == 0) {
+        out.push(NetworkJoin.named(networkName(cf, "default").view()))!;
+    }
+    return out;
+}
 
 /// What is wrong with the networks the file's services name, or null.
 fn networkProblem(cf: borrow ComposeFile) -> String? {
@@ -355,6 +369,11 @@ fn networkProblem(cf: borrow ComposeFile) -> String? {
                 out.add().text(svc.name.view()).text(": network '").text(key.view()).done()!;
                 out.append("' is not in the file's top-level networks")!;
                 return Some(out);
+            }
+        }
+        for (alias in svc.networkAliases.view()) {
+            if (!isResourceName(alias.value.view())) {
+                return Some(sentence([svc.name.view(), ": invalid network alias: ", alias.value.view()][..]));
             }
         }
     }
@@ -376,26 +395,20 @@ fn makeNetworks(
         if (!serviceMatchesProfile(svc, activeProfile)) {
             continue;
         }
-        let key = serviceNetwork(svc);
-        if (svc.networks.length > 1) {
-            Console.writeErrorLine(
-                $"ceedocker compose: warning: {svc.name} joins only the first of its networks, '{key}'",
-            );
+        for (join in serviceNetworks(cf, svc).view()) {
+            let name = join.name.view();
+            if (containsName(present, name)) {
+                continue;
+            }
+            for (network in cf.networks.view()) {
+                if (network.external && networkName(cf, network.key.view()).view() == name) {
+                    return Err(missingExternal("network", name));
+                }
+            }
+            backend.createNetwork(name)?;
+            Console.writeLine($"[+] Network {name} created");
+            present.push(String.from(name)!)!;
         }
-        let name = networkName(cf, key);
-        var isPresent = false;
-        for (p in present.view()) {
-            isPresent = isPresent || p.view() == name.view();
-        }
-        if (isPresent) {
-            continue;
-        }
-        if (findResource(cf.networks, key) is Some(i) && cf.networks[i].external) {
-            return Err(missingExternal("network", name.view()));
-        }
-        backend.createNetwork(name.view())?;
-        Console.writeLine($"[+] Network {name} created");
-        present.push(name)!;
     }
     return Ok();
 }
@@ -953,7 +966,7 @@ fn composeUp(
                 spec.args.push(String.from(svc.entrypoint[i].view())!)!;
             }
         }
-        spec.network = networkName(cf, serviceNetwork(svc));
+        spec.setNetworks(serviceNetworks(cf, svc).view());
         if (svc.restartPolicy.length > 0) {
             spec.labels.push(LabelEntry {
                 key: String.from("com.ceedocker.restart")!,

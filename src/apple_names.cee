@@ -5,6 +5,9 @@
 /// A container's `extra_hosts`, as they are in the Compose file, with commas between them.
 public const EXTRA_HOSTS_LABEL: StringView = "com.ceedocker.extra-hosts";
 
+/// The aliases of a container on its networks, as `NETWORK:ALIAS` with commas between them.
+public const ALIASES_LABEL: StringView = "com.ceedocker.aliases";
+
 public const HOSTS_PATH: StringView = "/etc/hosts";
 const NAMES_BLOCK: usize = 2048;
 
@@ -60,7 +63,7 @@ public struct NamesOwner {
     public service: String;
     public project: String;
     public extraHosts: String;
-    public networks: Vector<String>;
+    public networks: Vector<NetworkJoin>;
 }
 
 fn labelValue(labels: borrow Vector<LabelEntry>, key: StringView) -> String {
@@ -73,13 +76,13 @@ fn labelValue(labels: borrow Vector<LabelEntry>, key: StringView) -> String {
 }
 
 fn ownerOf(c: borrow ContainerInfo) -> NamesOwner {
-    var networks = Vector<String>.create();
-    for (n in c.networkNames.view()) {
-        networks.push(String.from(n.view())!)!;
+    var networks = Vector<NetworkJoin>.create();
+    for (join in c.networks.view()) {
+        networks.push(join.copy())!;
     }
     return NamesOwner {
         id: String.from(c.id.view())!,
-        ip: if (c.isRunning()) addressOf(c) else String.create(),
+        ip: if (c.isRunning()) String.from(stripCidr(c.ipAddress.view()))! else String.create(),
         service: labelValue(c.labels, "com.docker.compose.service"),
         project: labelValue(c.labels, "com.docker.compose.project"),
         extraHosts: labelValue(c.labels, EXTRA_HOSTS_LABEL),
@@ -87,21 +90,36 @@ fn ownerOf(c: borrow ContainerInfo) -> NamesOwner {
     };
 }
 
-/// The container's IP address, without the length of its network's prefix.
-fn addressOf(c: borrow ContainerInfo) -> String {
-    let ip = c.ipAddress.view();
-    return String.from(ip[..ip.indexOf("/") ?? ip.length])!;
-}
-
-fn sharesNetwork(owner: borrow NamesOwner, c: borrow ContainerInfo) -> bool {
-    for (a in owner.networks.view()) {
-        for (b in c.networkNames.view()) {
-            if (a.view() == b.view()) {
-                return true;
-            }
+fn isIn(networks: borrow Vector<NetworkJoin>, name: StringView) -> bool {
+    for (join in networks.view()) {
+        if (join.name.view() == name) {
+            return true;
         }
     }
     return false;
+}
+
+/// The aliases on network `name` in the text of an `ALIASES_LABEL`.
+public fn aliasesOn(name: StringView, label: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
+    for (entry in label.split(",")) {
+        let at = entry.indexOf(":") ?? { continue; };
+        if (entry[..at] == name) {
+            out.push(String.from(entry[at + 1..])!)!;
+        }
+    }
+    return out;
+}
+
+/// The text of an `ALIASES_LABEL`, or "" for no aliases.
+public fn aliasesText(networks: borrow Vector<NetworkJoin>) -> String {
+    var entries = Vector<String>.create();
+    for (join in networks.view()) {
+        for (alias in join.aliases.view()) {
+            entries.push(sentence([join.name.view(), ":", alias.view()][..]))!;
+        }
+    }
+    return joinWords(entries, ",");
 }
 
 /// The hosts file of `owner` when the containers are `all`.
@@ -118,12 +136,15 @@ public fn namesText(owner: borrow NamesOwner, all: borrow Vector<ContainerInfo>)
         for (c in all.view()) {
             let project = c.primaryLabel("com.docker.compose.project");
             let isOwn = project.length > 0 && project == owner.project.view();
-            let ip = addressOf(c);
-            if (isOwn != wantsOwn || c.id.view() == owner.id.view() || !c.isRunning() || ip.length == 0 ||
-                !sharesNetwork(owner, c)) {
+            if (isOwn != wantsOwn || c.id.view() == owner.id.view() || !c.isRunning()) {
                 continue;
             }
-            appendHostsLine(mut out, ip.view(), c.id.view(), c.primaryLabel("com.docker.compose.service"));
+            for (join in c.networks.view()) {
+                if (join.ip.length > 0 && isIn(owner.networks, join.name.view())) {
+                    let names = namesOnNetwork(c.id.view(), c.primaryLabel("com.docker.compose.service"), join);
+                    appendHostsLine(mut out, join.ip.view(), c.id.view(), names.view());
+                }
+            }
         }
     }
     return out;
@@ -156,15 +177,13 @@ public fn prepareNames(backend: borrow AppleContainerBackend, spec: borrow Creat
     if (!hasNamesMount(spec.mounts)) {
         return Ok();
     }
-    var networks = Vector<String>.create();
-    networks.push(String.from(if (spec.network.length > 0) spec.network.view() else "default")!)!;
     let owner = NamesOwner {
         id: String.from(spec.name.view())!,
         ip: String.create(),
         service: labelValue(spec.labels, "com.docker.compose.service"),
         project: labelValue(spec.labels, "com.docker.compose.project"),
         extraHosts: labelValue(spec.labels, EXTRA_HOSTS_LABEL),
-        networks: networks,
+        networks: spec.networks("default"),
     };
     let all = backend.listContainers(false)?;
     ensureDir(namesDir().view());

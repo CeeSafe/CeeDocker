@@ -186,7 +186,7 @@ public fn parseOciRuntimeListJson(rawJson: StringView, all: bool) -> Result<Vect
                     platformOs: String.from("linux")!,
                     platformArch: String.from("unknown")!,
                     ipAddress: String.create(),
-                    networkNames: Vector<String>.create(),
+                    networks: Vector<NetworkJoin>.create(),
                     env: Vector<String>.create(),
                     ports: Vector<PortMapping>.create(),
                     mounts: Vector<MountInfo>.create(),
@@ -351,9 +351,7 @@ public fn specOfContainer(info: borrow ContainerInfo) -> CreateSpec {
         plat.append(info.platformArch.view())!;
         spec.platform = plat;
     }
-    if (info.networkNames.length > 0) {
-        spec.network = String.from(info.networkNames[0].view())!;
-    }
+    spec.setNetworks(info.networks.view());
     if (info.initExecutable.length > 0) {
         spec.entrypoint = String.from(info.initExecutable.view())!;
     }
@@ -607,8 +605,7 @@ public struct LinuxNativeBackend {
         borrow this,
         id: StringView,
         spec: borrow CreateSpec,
-        networkName: StringView,
-        ipAddress: StringView,
+        networks: borrow Vector<NetworkJoin>,
         netns: StringView,
         cniId: StringView,
     ) {
@@ -619,8 +616,16 @@ public struct LinuxNativeBackend {
         appendJsonKvU64(mut b, "created", metaNowUnixSeconds(), true);
         appendJsonKvU64(mut b, "memoryBytes", spec.memoryBytes, true);
         appendJsonKvU64(mut b, "cpus", spec.cpus as u64, true);
-        appendJsonKvString(mut b, "network", networkName, true);
-        appendJsonKvString(mut b, "ipAddress", ipAddress, true);
+        b.append(",\"networks\":[")!;
+        for (i in 0..networks.length) {
+            b.append(if (i > 0) ",{" else "{")!;
+            appendJsonKvString(mut b, "name", networks[i].name.view(), false);
+            appendJsonKvString(mut b, "ip", networks[i].ip.view(), true);
+            b.append(",\"aliases\":")!;
+            appendJsonStrArray(mut b, networks[i].aliases);
+            b.append("}")!;
+        }
+        b.append("]")!;
         appendJsonKvString(mut b, "netns", netns, true);
         // Set by this version and later, whose network has one masquerade rule for all its containers.
         appendJsonKvString(mut b, "cniId", cniId, true);
@@ -707,14 +712,9 @@ public struct LinuxNativeBackend {
         }
         info.memoryBytes = jsonU64(parsed, "memoryBytes");
         info.cpus = truncate<u32>(jsonU64(parsed, "cpus"));
-        let ip = jsonStr(parsed, "ipAddress");
-        // Older versions wrote the name of the network tool here.
-        if (ip.length > 0 && ip.view() != "pasta") {
-            info.ipAddress = ip;
-        }
-        let net = jsonStr(parsed, "network");
-        if (net.length > 0) {
-            info.networkNames.push(net)!;
+        info.networks = networksInMeta(parsed);
+        if (info.networks.length > 0) {
+            info.ipAddress = String.from(info.networks[0].ip.view())!;
         }
         info.workingDir = jsonStr(parsed, "workdir");
         info.user = jsonStr(parsed, "user");
@@ -967,7 +967,7 @@ public struct LinuxNativeBackend {
         args.push("--force")!;
         args.push(id)!;
         let _ = this.execRuntime(args);
-        this.takeDown(id, if (info.networkNames.length > 0) info.networkNames[0].view() else "", info.ports);
+        this.takeDown(id, info.ports);
         // An older version's flag does not name the image's files.
         let lower = if (layered.view().startsWith("/")) layered.view().trim() else "";
         let made = this.makeContainer(id, spec, true, lower, forRun);
@@ -983,7 +983,7 @@ public struct LinuxNativeBackend {
 
     /// Takes back all that a container has apart from its files: its network, what is mounted for it, and what was
     /// noted about its last run, but for its exit code.
-    fn takeDown(borrow this, id: StringView, netName: StringView, ports: borrow Vector<PortMapping>) {
+    fn takeDown(borrow this, id: StringView, ports: borrow Vector<PortMapping>) {
         let netns = this.readMetaNetns(id);
         if (this.rootless) {
             teardownRootlessNet(this.paths.containerDir(id).view(), 0);
@@ -991,9 +991,10 @@ public struct LinuxNativeBackend {
             let held = this.paths.netnsPath(id);
             let live = netnsForPlugins(held.view(), netns.view());
             let cniId = this.readMetaCniId(id);
-            removeBridgeHostsPeer(this.paths, id, netName);
-            cniTeardownPorts(this.paths, cniId.view(), netName, live.view(), ports);
-            cniTeardownInterface(this.paths, cniId.view(), netName, live.view(), !this.hasNetworkMasquerade(id));
+            let networks = this.networksOf(id);
+            removeBridgeHostsPeer(this.paths, id);
+            cniTeardownPorts(this.paths, cniId.view(), networks, live.view(), ports);
+            cniTeardownInterfaces(this.paths, cniId.view(), networks, live.view(), !this.hasNetworkMasquerade(id));
         }
         this.releaseNetns(id);
         this.unmountOverlayIfActive(id);
@@ -1059,7 +1060,8 @@ public struct LinuxNativeBackend {
             else if (this.rootless) {
                 if (rootlessNetTool().isSome()) "slirp" else "none"
             } else "ceedocker0";
-        let needsNetns = !this.rootless && netName != "host" && netName != "none";
+        var networks = spec.networks(netName);
+        let needsNetns = !this.rootless && usesBridges(networks);
         let isLeft = forRun && (!needsNetns || this.makeNetns(cid));
         // Redirect container stdout/stderr directly to stdio.log (a regular file avoids pipe EOF hangs).
         var shArgs = Vector<StringView>.create();
@@ -1100,13 +1102,12 @@ public struct LinuxNativeBackend {
         }
 
         // Attach CNI networking when rootful and not host/none (rootless pasta/slirp4netns was set up in prepareBundle).
-        var ipAddr = String.create();
         var netns = String.create();
         var cniId = String.create();
         if (this.rootless) {
             let meta = readFileText(this.paths.metaJsonPath(cid).view()).ok() ?? String.create();
             match (Json.parse(meta.view().bytes())) {
-                Ok(parsed) => { ipAddr = jsonStr(parsed, "ipAddress"); }
+                Ok(parsed) => { networks = networksInMeta(parsed); }
                 Err(_) => {}
             }
         } else if (needsNetns) {
@@ -1120,9 +1121,8 @@ public struct LinuxNativeBackend {
             }
             if (netns.length > 0) {
                 cniId.add().text(cid).text("-").number(Clock.monotonicNanos()).done()!;
-                match (cniSetupContainer(this.paths, cniId.view(), netName, netns.view(), spec.ports)) {
-                    Ok(ip) => {
-                        ipAddr = ip;
+                match (cniSetupContainer(this.paths, cniId.view(), mut networks, netns.view(), spec.ports)) {
+                    Ok(_) => {
                         let _ = this.holdNetns(cid, netns.view());
                     }
                     Err(e) => {
@@ -1131,8 +1131,8 @@ public struct LinuxNativeBackend {
                 }
             }
         }
-        this.writeMetaJson(cid, spec, netName, ipAddr.view(), netns.view(), cniId.view());
-        if (!this.rootless && netName != "host" && netName != "none" && ipAddr.length > 0) {
+        this.writeMetaJson(cid, spec, networks, netns.view(), cniId.view());
+        if (needsNetns && networks[0].ip.length > 0) {
             var svcAlias = String.create();
             for (l in spec.labels.view()) {
                 if (l.key.view() == "com.docker.compose.service") {
@@ -1140,7 +1140,7 @@ public struct LinuxNativeBackend {
                     break;
                 }
             }
-            syncBridgeHosts(this.paths, cid, netName, ipAddr.view(), svcAlias.view(), spec.hostname.view());
+            syncBridgeHosts(this.paths, cid, networks, svcAlias.view(), spec.hostname.view());
         }
         let gateway = hostGateway(this.paths, netName, this.rootless) ?? String.create();
         addExtraHosts(this.paths.rootfsPath(cid).view(), spec.host.extraHosts, gateway.view());
@@ -1524,6 +1524,13 @@ public struct LinuxNativeBackend {
         return waitForExit(pid, 2000);
     }
 
+    /// The networks container `id` is in.
+    fn networksOf(borrow this, id: StringView) -> Vector<NetworkJoin> {
+        let meta = readFileText(this.paths.metaJsonPath(id).view()).ok() ?? String.create();
+        return if (Json.parse(meta.view().bytes()).ok() is Some(parsed)) networksInMeta(parsed)
+            else Vector<NetworkJoin>.create();
+    }
+
     /// The id container `id` has with the network plugins: its name, for one made before it had an id of its own.
     fn readMetaCniId(borrow this, id: StringView) -> String {
         let meta = readFileText(this.paths.metaJsonPath(id).view()).ok() ?? { return String.from(id)!; };
@@ -1584,14 +1591,14 @@ public struct LinuxNativeBackend {
         match (Json.parse(meta.view().bytes())) {
             Ok(parsed) => {
                 let netns = jsonStr(parsed, "netns");
-                let netName = jsonStr(parsed, "network");
                 let cniId = jsonStr(parsed, "cniId");
                 let held = joinPath(dir, "netns");
                 if (!this.rootless && netns.length > 0) {
                     let live = netnsForPlugins(held.view(), netns.view());
                     let perContainerMasq = cniId.length == 0;
                     let netId = if (perContainerMasq) jsonStr(parsed, "id") else cniId;
-                    cniTeardownInterface(this.paths, netId.view(), netName.view(), live.view(), perContainerMasq);
+                    let networks = networksInMeta(parsed);
+                    cniTeardownInterfaces(this.paths, netId.view(), networks, live.view(), perContainerMasq);
                 }
             }
             Err(_) => {}
@@ -1841,6 +1848,12 @@ public struct LinuxNativeBackend {
             msg.append("' is already in use")!;
             return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
         }
+        for (join in spec.networks("").view()) {
+            if (!hasLinuxNetwork(this.paths, join.name.view())) {
+                let message = sentence(["network ", join.name.view(), " not found"][..]);
+                return Err(BackendError.of(BackendErrorKind.NotFound, message));
+            }
+        }
         for (entry in spec.host.extraHosts.view()) {
             let network = if (spec.network.length > 0) spec.network.view() else "ceedocker0";
             if (entry.view().endsWith(":host-gateway") && hostGateway(this.paths, network, this.rootless).isNull()) {
@@ -1894,7 +1907,7 @@ public struct LinuxNativeBackend {
         if (hasKept && !fileExists(this.paths.metaJsonPath(id).view())) {
             // Noted before anything can fail, so that the next try finds these volumes, and `volume prune` leaves them.
             ensureDir(this.paths.containerDir(id).view());
-            this.writeMetaJson(id, whole, "", "", "", "");
+            this.writeMetaJson(id, whole, Vector<NetworkJoin>.create(), "", "");
         }
         return this.runContainer(whole);
     }
@@ -1910,14 +1923,11 @@ public struct LinuxNativeBackend {
             return Err(BackendError.of(BackendErrorKind.InvalidInput, "invalid container name"));
         }
         let netns = this.readMetaNetns(id);
-        var netName = String.create();
+        let networks = this.networksOf(id);
         var ports = Vector<PortMapping>.create();
         var running = false;
         match (this.inspectContainer(id)) {
             Ok(info) => {
-                if (info.networkNames.length > 0) {
-                    netName = String.from(info.networkNames[0].view())!;
-                }
                 running = info.isRunning();
                 ports = info.ports;
             }
@@ -1952,11 +1962,11 @@ public struct LinuxNativeBackend {
         if (this.rootless) {
             teardownRootlessNet(this.paths.containerDir(id).view(), 0);
         } else if (netns.length > 0) {
-            removeBridgeHostsPeer(this.paths, id, netName.view());
+            removeBridgeHostsPeer(this.paths, id);
             let held = this.paths.netnsPath(id);
             let live = netnsForPlugins(held.view(), netns.view());
             let cniId = this.readMetaCniId(id);
-            cniTeardownPorts(this.paths, cniId.view(), netName.view(), live.view(), ports);
+            cniTeardownPorts(this.paths, cniId.view(), networks, live.view(), ports);
         }
         // The rest takes a while, mostly the network's: a process of its own does it after this returns, on the
         // directory moved out of the way of a new container of the same name.
@@ -1968,7 +1978,7 @@ public struct LinuxNativeBackend {
             let held = this.paths.netnsPath(id);
             let live = netnsForPlugins(held.view(), netns.view());
             let cniId = this.readMetaCniId(id);
-            cniTeardownInterface(this.paths, cniId.view(), netName.view(), live.view(), !this.hasNetworkMasquerade(id));
+            cniTeardownInterfaces(this.paths, cniId.view(), networks, live.view(), !this.hasNetworkMasquerade(id));
         }
         this.unmountOverlayIfActive(id);
         this.releaseNetns(id);
@@ -2305,7 +2315,9 @@ public struct LinuxNativeBackend {
             Ok(_) => {}
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
         }
-        this.writeMetaJson(id, spec, netName, rlIp.view(), "", "");
+        var networks = spec.networks(netName);
+        networks[0].ip = rlIp;
+        this.writeMetaJson(id, spec, networks, "", "");
         recordContainerCreated(id);
         return Ok(bdir);
     }
@@ -2590,10 +2602,7 @@ impl RuntimeBackend for LinuxNativeBackend {
         let id = made.id.view();
         if (this.startDetached(id, this.hasTerminal(id), false) is Err(e)) {
             // As if it had never been made. Its folder stays, as it may note volumes of the one before it.
-            let meta = readFileText(this.paths.metaJsonPath(id).view()).ok() ?? String.create();
-            let network = if (Json.parse(meta.view().bytes()).ok() is Some(parsed)) jsonStr(parsed, "network")
-                else String.create();
-            this.takeDown(id, network.view(), spec.ports);
+            this.takeDown(id, spec.ports);
             let _ = File.remove(this.paths.exitCodePath(id).view());
             for (name in made.volumes.view()) {
                 removeVolumeFolder(this.paths, name.view());

@@ -185,7 +185,6 @@ fn aClientIsToldWhatHasNoEffect() -> Result<void, TestFailure> {
          "PortBindings":{"80/tcp":[{"HostIp":"","HostPort":""}],"81/tcp":[{"HostPort":"8081"}]}}}
         """).view())?;
     return Check.equalText("""
-        network b is not joined, as a container is in one network only
         --ip is not supported, so it has no effect
 
         """, unsupportedIn("""

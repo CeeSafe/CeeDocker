@@ -63,7 +63,8 @@
 | `-w FOLDER` | Working directory |
 | `-u USER[:GROUP]` | User to run as |
 | `--entrypoint PROGRAM` | Program to run instead of the image's |
-| `--network NAME` | Network to join |
+| `--network NAME` | Network to join. May be given more than once: the first has the ports and the way to the internet. `--network name=NAME,alias=ALIAS` gives the container another name there. |
+| `--network-alias ALIAS` | Another name on the first network |
 | `--cpus N`, `-m MEMORY` | Limits, such as `--cpus 2 -m 512m`. Parts of a CPU are rounded up. |
 | `--platform OS/ARCH` | Platform of the image, such as `linux/amd64` |
 | `-i`, `-t` | Keep input open; give it a terminal |

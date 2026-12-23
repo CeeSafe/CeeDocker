@@ -162,6 +162,13 @@ public fn loadLinuxNetworkSpec(paths: borrow LinuxNativePaths, rawName: StringVi
     };
 }
 
+/// Whether there is a network `name` to join, one that every machine has included.
+public fn hasLinuxNetwork(paths: borrow LinuxNativePaths, name: StringView) -> bool =>
+    (isResourceName(
+        name,
+    ) || name.length == 0) && (isOwnNetwork(name) || name == "host" || name == "none" || name == "slirp" ||
+        fileExists(netSpecPath(paths, name).view()) || fileExists(joinPath(paths.networksDir.view(), name).view()));
+
 public fn removeLinuxNetworkSpec(paths: borrow LinuxNativePaths, name: StringView) {
     let path = netSpecPath(paths, name);
     let _ = File.remove(path.view());
@@ -241,7 +248,8 @@ public fn removeLinuxNetworkDevices(spec: borrow LinuxNetworkSpec) {
 
 /// The bridge plugin's configuration. With `perContainerMasq` it adds a firewall chain of its own for each container,
 /// as containers made before CeeDocker kept one rule for each network did; `DEL` must name the same choice as `ADD`.
-fn cniBridgeConfigJson(spec: borrow LinuxNetworkSpec, perContainerMasq: bool) -> String {
+/// Only the first of a container's networks has its default route.
+fn cniBridgeConfigJson(spec: borrow LinuxNetworkSpec, perContainerMasq: bool, isFirst: bool) -> String {
     var out = String.create();
     out.append("{\"cniVersion\":\"0.4.0\",")!;
     appendJsonKvString(mut out, "name", spec.name.view(), false);
@@ -257,7 +265,7 @@ fn cniBridgeConfigJson(spec: borrow LinuxNetworkSpec, perContainerMasq: bool) ->
         appendJsonKvString(mut out, "rangeStart", "10.88.0.2", true);
         appendJsonKvString(mut out, "rangeEnd", "10.88.0.254", true);
     }
-    out.append(",\"routes\":[{\"dst\":\"0.0.0.0/0\"}]}}")!;
+    out.append(if (isFirst) ",\"routes\":[{\"dst\":\"0.0.0.0/0\"}]}}" else "}}")!;
     return out;
 }
 
@@ -378,40 +386,44 @@ fn parseCniResultIp(resultJson: StringView) -> String {
     return String.create();
 }
 
-/// Set up loopback + CNI bridge (+ optional portmap) inside a container's network namespace.
-/// Returns the assigned container IPv4 address (empty if CNI skipped or unavailable).
-/// Attach the container whose network namespace is `netns` to network `netName`. `cniId` names it to the network
-/// plugins: unlike its name, it is not given to the next container of the same name, whose address and rules the
+/// Attach the container whose network namespace is `netns` to `networks`, as `eth0`, `eth1` and so on, and note its address on
+/// each, unless there are no network plugins. Its ports are on the first. `cniId` names it to the plugins: unlike its name, it is not given to the next container of the same name, whose address and rules the
 /// removal of this one, which ends after `rm` returns, must not take.
 public fn cniSetupContainer(
     paths: borrow LinuxNativePaths,
     cniId: StringView,
-    netName: StringView,
+    networks: borrow mut Vector<NetworkJoin>,
     netns: StringView,
     ports: borrow Vector<PortMapping>,
-) -> Result<String, BackendError> {
-    if (netName == "host" || netName == "none") {
-        return Ok(String.create());
-    }
-    let cniDir = cniPluginsDir() ?? { return Ok(String.create()); };
-    let spec = loadLinuxNetworkSpec(paths, netName);
-
+) -> Result<void, BackendError> {
+    let cniDir = cniPluginsDir() ?? { return Ok(); };
     let loCfg = cniLoopbackConfigJson();
     let _ = runCniPlugin(cniDir.view(), "loopback", "ADD", cniId, netns, "lo", loCfg.view())?;
 
-    let brCfg = cniBridgeConfigJson(spec, false);
-    let brResult = runCniPlugin(cniDir.view(), "bridge", "ADD", cniId, netns, "eth0", brCfg.view())?;
-    let ip = parseCniResultIp(brResult.view());
-    ensureNetworkMasquerade(spec);
+    for (i in 0..networks.length) {
+        let spec = loadLinuxNetworkSpec(paths, networks[i].name.view());
+        let brCfg = cniBridgeConfigJson(spec, false, i == 0);
+        let device = networkDevice(i);
+        let brResult = runCniPlugin(cniDir.view(), "bridge", "ADD", cniId, netns, device.view(), brCfg.view())?;
+        networks[i].ip = parseCniResultIp(brResult.view());
+        ensureNetworkMasquerade(spec);
 
-    if (ports.length > 0) {
-        let pmBin = joinPath(cniDir.view(), "portmap");
-        if (fileExists(pmBin.view())) {
-            let pmCfg = cniPortmapConfigJson(spec, ports, brResult.view().trim());
-            let _ = runCniPlugin(cniDir.view(), "portmap", "ADD", cniId, netns, "eth0", pmCfg.view())?;
+        if (i == 0 && ports.length > 0) {
+            let pmBin = joinPath(cniDir.view(), "portmap");
+            if (fileExists(pmBin.view())) {
+                let pmCfg = cniPortmapConfigJson(spec, ports, brResult.view().trim());
+                let _ = runCniPlugin(cniDir.view(), "portmap", "ADD", cniId, netns, "eth0", pmCfg.view())?;
+            }
         }
     }
-    return Ok(ip);
+    return Ok();
+}
+
+/// The name of the interface to the network at `index` in a container's list.
+fn networkDevice(index: usize) -> String {
+    var out = String.create();
+    out.format($"eth{index}");
+    return out;
 }
 
 /// Take back the published ports of a container, as `cniSetupContainer` set them up. Done before `rm` returns, so that
@@ -419,35 +431,41 @@ public fn cniSetupContainer(
 public fn cniTeardownPorts(
     paths: borrow LinuxNativePaths,
     cniId: StringView,
-    netName: StringView,
+    networks: borrow Vector<NetworkJoin>,
     netns: StringView,
     ports: borrow Vector<PortMapping>,
 ) {
-    if (netName == "host" || netName == "none" || netns.length == 0 || ports.length == 0) {
+    if (!usesBridges(networks) || netns.length == 0 || ports.length == 0) {
         return;
     }
     let cniDir = cniPluginsDir() ?? { return; };
-    let spec = loadLinuxNetworkSpec(paths, netName);
+    let spec = loadLinuxNetworkSpec(paths, networks[0].name.view());
     let pmCfg = cniPortmapConfigJson(spec, ports, "");
     let _ = runCniPlugin(cniDir.view(), "portmap", "DEL", cniId, netns, "eth0", pmCfg.view());
 }
 
-/// Take back a container's address and interface, and with `perContainerMasq` (see `cniBridgeConfigJson`) its own
+/// Whether a container in `networks` has an interface on a bridge, and not the machine's network or none.
+public fn usesBridges(networks: borrow Vector<NetworkJoin>) -> bool =>
+    networks.length > 0 && networks[0].name.view() != "host" && networks[0].name.view() != "none";
+
+/// Take back a container's addresses and interfaces, and with `perContainerMasq` (see `cniBridgeConfigJson`) its own
 /// firewall chain. Its loopback needs nothing: it goes with the namespace.
-public fn cniTeardownInterface(
+public fn cniTeardownInterfaces(
     paths: borrow LinuxNativePaths,
     cniId: StringView,
-    netName: StringView,
+    networks: borrow Vector<NetworkJoin>,
     netns: StringView,
     perContainerMasq: bool,
 ) {
-    if (netName == "host" || netName == "none" || netns.length == 0) {
+    if (!usesBridges(networks) || netns.length == 0) {
         return;
     }
     let cniDir = cniPluginsDir() ?? { return; };
-    let spec = loadLinuxNetworkSpec(paths, netName);
-    let brCfg = cniBridgeConfigJson(spec, perContainerMasq);
-    let _ = runCniPlugin(cniDir.view(), "bridge", "DEL", cniId, netns, "eth0", brCfg.view());
+    for (i in 0..networks.length) {
+        let spec = loadLinuxNetworkSpec(paths, networks[i].name.view());
+        let brCfg = cniBridgeConfigJson(spec, perContainerMasq, i == 0);
+        let _ = runCniPlugin(cniDir.view(), "bridge", "DEL", cniId, netns, networkDevice(i).view(), brCfg.view());
+    }
 }
 
 public fn ensureContainerResolvConf(rootfs: StringView) {
@@ -763,7 +781,8 @@ public fn appendHostsLine(out: borrow mut String, ip: StringView, name: StringVi
     out.append("\n")!;
 }
 
-fn updatePeerHostsFile(hostsPath: StringView, peerIp: StringView, peerName: StringView, peerAlias: StringView) {
+/// Has `lines` stand for the container `peerName` in a hosts file. Each of its lines follows one that marks it.
+fn updatePeerHostsFile(hostsPath: StringView, peerName: StringView, lines: StringView) {
     let existing = readFileText(hostsPath).ok() ?? String.from("127.0.0.1\tlocalhost\n::1\tlocalhost\n")!;
     var out = String.create();
     var marker = String.from("# ceedocker:")!;
@@ -784,11 +803,7 @@ fn updatePeerHostsFile(hostsPath: StringView, peerIp: StringView, peerName: Stri
             out.append("\n")!;
         }
     }
-    if (peerIp.length > 0) {
-        out.append(marker.view())!;
-        out.append("\n")!;
-        appendHostsLine(mut out, peerIp, peerName, peerAlias);
-    }
+    out.append(lines)!;
     let _ = writeFileText(hostsPath, out.view());
 }
 
@@ -884,36 +899,90 @@ public fn hostGateway(paths: borrow LinuxNativePaths, network: StringView, rootl
     return Some(loadLinuxNetworkSpec(paths, network).gateway);
 }
 
-/// Synchronize /etc/hosts entries across containers on the same bridge network
-/// so services can resolve each other by container name or `com.docker.compose.service`.
+/// The networks in a container's `meta.json`. Older versions wrote one only, and the name of a tool as its address.
+public fn networksInMeta(meta: borrow JsonValue) -> Vector<NetworkJoin> {
+    var out = Vector<NetworkJoin>.create();
+    if (meta.get("networks") is Some(given) && given.asArray() is Some(joins)) {
+        for (one in joins.view()) {
+            var join = NetworkJoin.named(jsonStr(one, "name").view());
+            join.ip = jsonStr(one, "ip");
+            join.aliases = jsonTexts(one, "aliases");
+            out.push(join)!;
+        }
+        return out;
+    }
+    let name = jsonStr(meta, "network");
+    if (name.length > 0) {
+        var join = NetworkJoin.named(name.view());
+        let ip = jsonStr(meta, "ipAddress");
+        join.ip = if (isIpv4Like(ip.view())) ip else String.create();
+        out.push(join)!;
+    }
+    return out;
+}
+
+/// Whether two names are of one network: the engine's own has several.
+public fn isSameNetwork(a: StringView, b: StringView) -> bool => a == b || isOwnNetwork(a) && isOwnNetwork(b);
+
+fn isOwnNetwork(name: StringView) -> bool =>
+    name.length == 0 || name == "default" || name == "bridge" || name == "ceedocker0";
+
+/// The lines of a hosts file for container `id`, which is in `networks`, on those that `reader` is in too. `service` is its
+/// name in Compose. A line that marks it goes before each, so that `updatePeerHostsFile` finds them again.
+fn hostsLinesOf(
+    id: StringView,
+    service: StringView,
+    networks: borrow Vector<NetworkJoin>,
+    reader: borrow Vector<NetworkJoin>,
+) -> String {
+    var out = String.create();
+    for (join in networks.view()) {
+        var isShared = false;
+        for (other in reader.view()) {
+            isShared = isShared || isSameNetwork(join.name.view(), other.name.view());
+        }
+        if (isShared && isIpv4Like(join.ip.view())) {
+            out.append(sentence(["# ceedocker:", id, "\n"][..]).view())!;
+            appendHostsLine(mut out, join.ip.view(), id, namesOnNetwork(id, service, join).view());
+        }
+    }
+    return out;
+}
+
+/// The names of container `id` on a network beside its own, with spaces between them.
+public fn namesOnNetwork(id: StringView, service: StringView, join: borrow NetworkJoin) -> String {
+    var names = Vector<String>.create();
+    if (service.length > 0 && service != id) {
+        names.push(String.from(service)!)!;
+    }
+    for (alias in join.aliases.view()) {
+        if (alias.view() != id && !containsName(names, alias.view())) {
+            names.push(String.from(alias.view())!)!;
+        }
+    }
+    return joinWords(names, " ");
+}
+
+/// Synchronize /etc/hosts entries across containers on the same bridge networks, so that they find each other by their names,
+/// `com.docker.compose.service` and aliases.
 public fn syncBridgeHosts(
     paths: borrow LinuxNativePaths,
     selfId: StringView,
-    selfNet: StringView,
-    selfIp: StringView,
-    selfAlias: StringView,
+    selfNetworks: borrow Vector<NetworkJoin>,
+    selfService: StringView,
     selfHostname: StringView,
 ) {
-    if (selfNet == "host" || selfNet == "none" || !isIpv4Like(selfIp)) {
-        return;
-    }
     let selfRootfs = paths.rootfsPath(selfId);
     let selfHostsPath = hostsPathIn(selfRootfs.view()) ?? { return; };
     var selfHosts = String.from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n")!;
-    selfHosts.append("# ceedocker:")!;
-    selfHosts.append(selfId)!;
-    selfHosts.append("\n")!;
-    appendHostsLine(mut selfHosts, selfIp, selfId, selfAlias);
+    selfHosts.append(hostsLinesOf(selfId, selfService, selfNetworks, selfNetworks).view())!;
     if (selfHostname.length > 0) {
-        appendHostsLine(mut selfHosts, selfIp, selfHostname, "");
+        appendHostsLine(mut selfHosts, selfNetworks[0].ip.view(), selfHostname, "");
     }
 
-    let entries = match (Directory.entries(paths.containersDir.view())) {
-        Ok(e) => e,
-        Err(_) => {
-            let _ = writeFileText(selfHostsPath.view(), selfHosts.view());
-            return;
-        }
+    let entries = Directory.entries(paths.containersDir.view()).ok() ?? {
+        let _ = writeFileText(selfHostsPath.view(), selfHosts.view());
+        return;
     };
     for (ent in entries.view()) {
         let peerId = bytesToString(ent.name.bytes());
@@ -923,36 +992,25 @@ public fn syncBridgeHosts(
         let metaPath = paths.metaJsonPath(peerId.view());
         let metaTxt = readFileText(metaPath.view()).ok() ?? { continue; };
         let parsed = Json.parse(metaTxt.view().bytes()).ok() ?? { continue; };
-        let peerNet = jsonStr(parsed, "network");
-        let peerIp = jsonStr(parsed, "ipAddress");
-        if (peerNet.view() != selfNet || !isIpv4Like(peerIp.view())) {
+        let peerNetworks = networksInMeta(parsed);
+        let service = if (parsed.get("labels") is Some(labels)) jsonStr(labels, "com.docker.compose.service")
+            else String.create();
+        let lines = hostsLinesOf(peerId.view(), service.view(), peerNetworks, selfNetworks);
+        if (lines.length == 0) {
             continue;
         }
-        var peerAlias = String.create();
-        match (parsed.get("labels")) {
-            Some(lv) => {
-                peerAlias = jsonStr(lv, "com.docker.compose.service");
-            }
-            null => {}
-        }
-        selfHosts.append("# ceedocker:")!;
-        selfHosts.append(peerId.view())!;
-        selfHosts.append("\n")!;
-        appendHostsLine(mut selfHosts, peerIp.view(), peerId.view(), peerAlias.view());
-
+        selfHosts.append(lines.view())!;
         let peerRootfs = paths.rootfsPath(peerId.view());
         if (hostsPathIn(peerRootfs.view()) is Some(peerHostsPath)) {
-            updatePeerHostsFile(peerHostsPath.view(), selfIp, selfId, selfAlias);
+            let own = hostsLinesOf(selfId, selfService, selfNetworks, peerNetworks);
+            updatePeerHostsFile(peerHostsPath.view(), selfId, own.view());
         }
     }
     let _ = writeFileText(selfHostsPath.view(), selfHosts.view());
 }
 
 /// Remove a container's /etc/hosts marker entry from peer containers on the same network.
-public fn removeBridgeHostsPeer(paths: borrow LinuxNativePaths, selfId: StringView, selfNet: StringView) {
-    if (selfNet.length == 0 || selfNet == "host" || selfNet == "none") {
-        return;
-    }
+public fn removeBridgeHostsPeer(paths: borrow LinuxNativePaths, selfId: StringView) {
     let entries = match (Directory.entries(paths.containersDir.view())) {
         Ok(e) => e,
         Err(_) => { return; }
@@ -965,7 +1023,7 @@ public fn removeBridgeHostsPeer(paths: borrow LinuxNativePaths, selfId: StringVi
         let peerRootfs = paths.rootfsPath(peerId.view());
         let peerHostsPath = hostsPathIn(peerRootfs.view()) ?? { continue; };
         if (fileExists(peerHostsPath.view())) {
-            updatePeerHostsFile(peerHostsPath.view(), "", selfId, "");
+            updatePeerHostsFile(peerHostsPath.view(), selfId, "");
         }
     }
 }

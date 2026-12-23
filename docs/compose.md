@@ -75,7 +75,7 @@ In a folder named `shop`, this makes the containers `shop-web` and `shop-cache`,
 | `environment`, `env_file` | A variable without a value gets the one from your shell |
 | `ports` | `"[IP:]HOST:CONTAINER[/PROTO]"`. Other forms, such as ranges, are not published, and `up` says so. |
 | `volumes` | `SOURCE:TARGET[:ro]`, where the source is a folder or a [volume](#volumes), or only a folder of the container for a [volume without a name](configuration.md#volumes-without-a-name). Relative folders start with `./` or `../`. The long form is not supported. |
-| `networks` | A service joins only the first; see [networks](#networks) |
+| `networks` | See [networks](#networks). Of their settings, only `aliases`. |
 | `secrets`, `configs` | See below |
 | `restart` | `always`, `unless-stopped`, `on-failure[:N]`. Needs the [daemon](configuration.md#restart-policies). |
 | `user`, `working_dir`, `labels`, `platform` | `platform` is for the `build` too |
@@ -100,7 +100,6 @@ with `x-`, which change nothing.
 
 ## What differs from Docker Compose
 
-- **A service joins one network**, the first it lists.
 - **`restart` leaves out services with a profile.**
 
 ## Health checks
@@ -142,7 +141,12 @@ Without the `:`, an empty value counts as set. **Write `$$` for variables that t
 services:
   api:
     image: myapi
-    networks: [back]
+    networks: [back, shared]
+  db:
+    image: mydb
+    networks:
+      back:
+        aliases: [database]      # another name for `db`, on this network only
 
 networks:
   back:                # made as <project>_back
@@ -153,8 +157,8 @@ networks:
 `name` gives a network a name of its own. `down` keeps such a network, as other projects may use it. Other settings, such as `internal` and
 `ipam`, have no effect.
 
-**A service joins only the first network in its list**, and `up` warns if there are more. Services that talk to each other
-need the same one first.
+Services find each other if they have a network in common. **The first network in a service's list** is the one that its published ports
+and its connections to the internet use.
 
 ## Volumes
 
