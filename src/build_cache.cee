@@ -50,9 +50,15 @@ public struct ContextFiles {
     /// Sizes and times, which tell whether a file changed after it was read.
     state: Sha256;
     readsContent: bool;
+    /// A mounted file keeps its owner, a copied one does not.
+    isMount: bool;
 
-    public fn create(readsContent: bool) -> ContextFiles =>
-        ContextFiles { content: Sha256.create(), state: Sha256.create(), readsContent: readsContent };
+    public fn create(readsContent: bool, isMount: bool) -> ContextFiles => ContextFiles {
+        content: Sha256.create(),
+        state: Sha256.create(),
+        readsContent: readsContent,
+        isMount: isMount,
+    };
 
     /// Adds the file or folder `path` under `root`, without what `rules` leave out. False if it cannot be read.
     public fn add(borrow mut this, root: StringView, path: StringView, rules: borrow IgnoreRules) -> bool {
@@ -96,12 +102,16 @@ public struct ContextFiles {
         this.state.update(times.view().bytes());
         var mode = String.create();
         mode.add().number(status.permissions as u64).done()!;
+        if (this.isMount) {
+            mode.add().text(" ").number(status.user as u64).text(":").number(status.group as u64).done()!;
+        }
         this.addText(name, mode.view());
         if (status.kind == FileKind.Directory) {
             this.addText("folder", "");
         } else if (status.kind == FileKind.SymbolicLink) {
             let link = File.readSymbolicLink(path).ok() ?? { return false; };
-            this.addText("link", bytesToString(link.bytes()).view());
+            // It may be no UTF-8.
+            this.addText("link", digestText(Sha256.of(link.bytes())).view());
         } else if (status.kind != FileKind.File) {
             return false;
         } else if (this.readsContent) {

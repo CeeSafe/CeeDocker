@@ -21,7 +21,7 @@ fn keysTellStepsApart() -> Result<void, TestFailure> {
 }
 
 fn contextDigests(root: StringView, path: StringView, rules: StringView) -> (String, String) {
-    var files = ContextFiles.create(true);
+    var files = ContextFiles.create(true, false);
     if (!files.add(root, path, IgnoreRules.of(rules))) {
         return (String.create(), String.create());
     }
@@ -59,6 +59,26 @@ fn contentOfTheContextCounts() -> Result<void, TestFailure> {
     Check.isTrue(written.view() != renamed.view(), "a name")?;
     let (missing, _) = contextDigests(root.view(), "link", "");
     return Check.equalText("", missing.view());
+}
+
+@test
+fn mountsOfTheContextCount() -> Result<void, TestFailure> {
+    let root = tree("mounted", ["src/a", "b"][..]);
+    var mount = RunMount.create();
+    mount.source = String.from("b")!;
+    let (file, _) = mountedContext(mount, root.view(), IgnoreRules.of(""), true);
+    Check.isTrue(file.length > 0, "a file")?;
+    let (out, _) = mountedContext(mount, root.view(), IgnoreRules.of("b"), true);
+    Check.equalText("", out.view())?;
+
+    // Targets of links that are no UTF-8.
+    let link = joinPath(root.view(), "src/link");
+    let script = "rm -f \"$1\"; ln -s \"$(printf \"$2\")\" \"$1\"";
+    let _ = Process.capture("sh", wordsOf(["-c", script, "sh", link.view(), "\\377"][..]), null);
+    let (one, _) = contextDigests(root.view(), "src", "");
+    let _ = Process.capture("sh", wordsOf(["-c", script, "sh", link.view(), "\\376"][..]), null);
+    let (other, _) = contextDigests(root.view(), "src", "");
+    return Check.isTrue(one.length > 0 && one.view() != other.view(), "where a link leads");
 }
 
 fn wordsOf(words: Slice<StringView>) -> Vector<StringView> {

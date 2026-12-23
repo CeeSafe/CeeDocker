@@ -154,7 +154,8 @@ A build also builds stages that the target does not use, if they stand before it
 As root and in the shared VM, a build reuses what earlier builds did, up to the first step that changed, and says
 `---> Using cache`. `--no-cache` runs all steps. The rules are Docker's:
 
-- `COPY`, `ADD` and `RUN --mount=type=bind` run again if a file's name, content or permissions changed, but not for a new time.
+- `COPY`, `ADD` and `RUN --mount=type=bind` run again if a file's name, content or permissions changed (for a mount, also its owner), but not for a
+  new time.
 - `RUN` runs again if the command, or an `ENV` or `ARG` before it, changed. What it downloads is not looked at, so
   `RUN apt-get update` stays as it is until something before it changes.
 - Another value of a secret, other files in a `type=cache` and other proxy variables do not count.

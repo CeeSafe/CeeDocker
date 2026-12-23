@@ -1090,7 +1090,7 @@ fn contextOf(
     rules: borrow IgnoreRules,
     readsContent: bool,
 ) -> (String, String) {
-    var files = ContextFiles.create(readsContent);
+    var files = ContextFiles.create(readsContent, false);
     if (sourcesOf(copy, root, rules) is Ok(paths)) {
         for (path in paths.view()) {
             if (!files.add(root, path.view(), rules)) {
@@ -1294,15 +1294,16 @@ fn addMount(step: borrow mut StepKey, mount: borrow RunMount) {
     step.add("required", if (mount.isRequired) "yes" else "no");
 }
 
-/// As `contextOf`, for a `--mount=type=bind` of the build context.
+/// As `contextOf`, for a `--mount=type=bind` of the build context. Also "" for what `rules` leave out.
 fn mountedContext(
     mount: borrow RunMount,
     root: StringView,
     rules: borrow IgnoreRules,
     readsContent: bool,
 ) -> (String, String) {
-    var files = ContextFiles.create(readsContent);
-    if (files.add(root, if (mount.source.length > 0) mount.source.view() else ".", rules)) {
+    var files = ContextFiles.create(readsContent, true);
+    let path = if (mount.source.length > 0) mount.source.view() else ".";
+    if (isInContext(root, path, rules).ok() == Some(true) && files.add(root, path, rules)) {
         return files.finish();
     }
     return (String.create(), String.create());
