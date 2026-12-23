@@ -2250,7 +2250,10 @@ impl RuntimeBackend for LinuxNativeBackend {
 
     fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> {
         let pid = this.containerPid(id);
-        if (this.killContainer(id, "TERM") is Err(e)) {
+        let image = readLinuxImageConfig(joinPath(this.paths.containerDir(id).view(), "image.json").view()) ??
+            LinuxImageConfig.empty();
+        let hasSignal = image.stopSignal.length > 0 && this.killContainer(id, image.stopSignal.view()).ok().isSome();
+        if (!hasSignal && this.killContainer(id, "TERM") is Err(e)) {
             // It may have ended by itself, even just now.
             return if (this.inspectContainer(id) is Ok(info) && !info.isRunning()) Ok() else Err(e);
         }

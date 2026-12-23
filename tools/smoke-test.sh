@@ -145,6 +145,12 @@ FROM --platform=$BUILDPLATFORM docker.io/library/ubuntu:$RELEASE AS base
 ARG WORD
 ARG TARGETARCH
 RUN test "$TARGETARCH" = "$(dpkg --print-architecture)"
+SHELL ["/bin/bash", "-c"]
+RUN [[ $0 == /bin/bash && -n $TARGETARCH ]]
+RUN ["touch", "/exec form"]
+RUN test -e "/exec form"
+EXPOSE 80
+STOPSIGNAL SIGINT
 ENV FIRST="a b" \
     # comments do not end it
     SAID=$WORD

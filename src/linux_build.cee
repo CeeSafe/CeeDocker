@@ -1,5 +1,5 @@
 // Pure CeeSafe Dockerfile builder for LinuxNativeBackend (zero extra daemons).
-// Supports: FROM, ARG, WORKDIR, USER, ENV, LABEL, COPY, ADD, RUN, ENTRYPOINT, CMD.
+// COPY and ADD are in build_copy.cee, and SHELL, EXPOSE, VOLUME, STOPSIGNAL and HEALTHCHECK in build_settings.cee.
 // Reuses LinuxNativeBackend's image store, OverlayFS/cp rootfs, and crun/runc execution.
 
 import json;
@@ -18,6 +18,14 @@ public struct LinuxImageConfig {
     public labels: Vector<LabelEntry>;
     /// Such as `linux/amd64`, or "" if it is not known.
     public platform: String;
+    /// What runs the commands of a Dockerfile, or nothing for `/bin/sh -c`.
+    public shell: Vector<String>;
+    /// Such as `80/tcp`.
+    public ports: Vector<String>;
+    public volumes: Vector<String>;
+    /// What `stop` sends, or "" for TERM.
+    public stopSignal: String;
+    public health: HealthSettings;
 
     public fn empty() -> LinuxImageConfig => LinuxImageConfig {
         entrypoint: Vector<String>.create(),
@@ -27,6 +35,11 @@ public struct LinuxImageConfig {
         user: String.create(),
         labels: Vector<LabelEntry>.create(),
         platform: String.create(),
+        shell: Vector<String>.create(),
+        ports: Vector<String>.create(),
+        volumes: Vector<String>.create(),
+        stopSignal: String.create(),
+        health: HealthSettings.empty(),
     };
 }
 
@@ -56,7 +69,9 @@ public fn writeLinuxImageConfig(path: StringView, cfg: borrow LinuxImageConfig) 
     for (i in 0..cfg.labels.length) {
         appendJsonKvString(mut out, cfg.labels[i].key.view(), cfg.labels[i].value.view(), i > 0);
     }
-    out.append("}}")!;
+    out.append("}")!;
+    appendSettings(mut out, cfg);
+    out.append("}")!;
     let _ = writeFileText(path, out.view());
 }
 
@@ -65,15 +80,16 @@ public fn writeLinuxImageConfig(path: StringView, cfg: borrow LinuxImageConfig) 
 public fn readLinuxImageConfig(path: StringView) -> LinuxImageConfig? {
     let raw = readFileText(path).ok() ?? { return null; };
     let parsed = Json.parse(raw.view().bytes()).ok() ?? { return null; };
-    return Some(LinuxImageConfig {
-        entrypoint: jsonStrList(parsed, "entrypoint"),
-        cmd: jsonStrList(parsed, "cmd"),
-        env: jsonStrList(parsed, "env"),
-        workdir: jsonStr(parsed, "workdir"),
-        user: jsonStr(parsed, "user"),
-        labels: jsonLabels(parsed, "labels"),
-        platform: jsonStr(parsed, "platform"),
-    });
+    var read = LinuxImageConfig.empty();
+    read.entrypoint = jsonStrList(parsed, "entrypoint");
+    read.cmd = jsonStrList(parsed, "cmd");
+    read.env = jsonStrList(parsed, "env");
+    read.workdir = jsonStr(parsed, "workdir");
+    read.user = jsonStr(parsed, "user");
+    read.labels = jsonLabels(parsed, "labels");
+    read.platform = jsonStr(parsed, "platform");
+    readSettings(parsed, mut read);
+    return Some(read);
 }
 
 public fn loadLinuxImageConfig(paths: borrow LinuxNativePaths, reference: StringView) -> LinuxImageConfig? {
@@ -119,15 +135,16 @@ public fn parseOciImageConfig(raw: StringView) -> LinuxImageConfig? {
             platform.append(part.view())!;
         }
     }
-    return Some(LinuxImageConfig {
-        entrypoint: jsonStrList(cfg, "Entrypoint"),
-        cmd: jsonStrList(cfg, "Cmd"),
-        env: jsonStrList(cfg, "Env"),
-        workdir: jsonStr(cfg, "WorkingDir"),
-        user: jsonStr(cfg, "User"),
-        labels: jsonLabels(cfg, "Labels"),
-        platform: platformNamed(platform.view(), "") ?? String.create(),
-    });
+    var read = LinuxImageConfig.empty();
+    read.entrypoint = jsonStrList(cfg, "Entrypoint");
+    read.cmd = jsonStrList(cfg, "Cmd");
+    read.env = jsonStrList(cfg, "Env");
+    read.workdir = jsonStr(cfg, "WorkingDir");
+    read.user = jsonStr(cfg, "User");
+    read.labels = jsonLabels(cfg, "Labels");
+    read.platform = platformNamed(platform.view(), "") ?? String.create();
+    readSettings(cfg, mut read);
+    return Some(read);
 }
 
 /// An OCI image configuration with the settings of an image, and without layers.
@@ -178,6 +195,7 @@ public fn ociImageConfig(cfg: borrow LinuxImageConfig) -> String {
         }
         out.append("}")!;
     }
+    appendSettings(mut out, cfg);
     out.append("},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[]}}")!;
     return out;
 }
@@ -456,31 +474,6 @@ fn splitInstruction(line: StringView) -> (String, StringView) {
     return (kw, rest);
 }
 
-fn parseCmdOrEntrypoint(rest: StringView) -> Vector<String> {
-    var out = Vector<String>.create();
-    let trimmed = rest.trim();
-    if (trimmed.startsWith("[")) {
-        match (Json.parse(trimmed.bytes())) {
-            Ok(v) => {
-                match (v.asArray()) {
-                    Some(arr) => {
-                        for (it in arr.view()) {
-                            out.push(String.from(it.asStr() ?? "")!)!;
-                        }
-                        return out;
-                    }
-                    null => {}
-                }
-            }
-            Err(_) => {}
-        }
-    }
-    out.push(String.from("/bin/sh")!)!;
-    out.push(String.from("-c")!)!;
-    out.push(String.from(trimmed)!)!;
-    return out;
-}
-
 fn stripOuterQuotes(s: StringView) -> StringView {
     if (s.length >= 2 && (s[0] == '"' && s[s.length - 1] == '"' || s[0] == '\'' && s[s.length - 1] == '\'')) {
         return s[1..s.length - 1];
@@ -545,6 +538,22 @@ fn stageNamesOf(lines: borrow Vector<String>) -> Vector<String> {
         }
     }
     return names;
+}
+
+/// An error if a line does not begin with an instruction. Without it, the build would go on without that line.
+fn checkInstructions(lines: borrow Vector<String>) -> Result<void, BackendError> {
+    var hasInlineText = false;
+    for (line in lines.view()) {
+        let (keyword, rest) = splitInstruction(line.view());
+        if (!isInstruction(keyword.view())) {
+            var msg = String.create();
+            msg.add().text("unknown instruction: ").text(keyword.view())
+                .text(if (hasInlineText) ". Text in the Dockerfile (<<EOF) is not supported" else "").done()!;
+            return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+        }
+        hasInlineText = hasInlineText || rest.contains("<<");
+    }
+    return Ok();
 }
 
 /// An image to build from.
@@ -635,6 +644,8 @@ public fn buildLinuxImageFromDockerfile(
         return Err(BackendError.of(BackendErrorKind.InvalidInput, "Dockerfile is empty"));
     }
 
+    checkInstructions(lines)?;
+
     let ignoreRules = IgnoreRules.ofBuild(contextDir, dockerfilePath.view())?;
     let stageNames = stageNamesOf(lines);
     var lastStage = stageNames.length;
@@ -709,6 +720,10 @@ public fn buildLinuxImageFromDockerfile(
         let instruction = if (kw == "COPY" || kw == "ADD") Some(
             parseCopy(kw.view(), rawRest, mut variables, cfg.env),
         ) else null;
+        applySetting(kw.view(), rawRest, mut variables, mut cfg);
+        if (kw == "RUN" && rest.startsWith("--")) {
+            variables.fail(rest[..rest.indexOf(" ") ?? rest.length], "is not supported");
+        }
         if (variables.problem.length > 0) {
             let _ = cleanupDir(workRoot.view());
             return Err(BackendError.of(BackendErrorKind.InvalidInput, variables.problem.view()));
@@ -854,9 +869,7 @@ public fn buildLinuxImageFromDockerfile(
             var runSpec = CreateSpec.empty(finalTag.view());
             runSpec.workdir = String.from(cfg.workdir.view())!;
             runSpec.env = variables.runEnvironment(cfg.env);
-            runSpec.args.push(String.from("/bin/sh")!)!;
-            runSpec.args.push(String.from("-c")!)!;
-            runSpec.args.push(String.from(rest)!)!;
+            runSpec.args = commandOf(rest, cfg.shell);
             let ids = match (imageUserIds(cfg.user.view(), buildRootfs.view(), containersHaveOnlyRoot())) {
                 Ok(v) => v,
                 Err(e) => {
@@ -923,16 +936,21 @@ public fn buildLinuxImageFromDockerfile(
                 return Err(BackendError.of(BackendErrorKind.CommandFailed, reason.view()));
             }
         } else if (kw == "CMD") {
-            cfg.cmd = parseCmdOrEntrypoint(rest);
+            cfg.cmd = commandOf(rest, cfg.shell);
             hasCmd = true;
         } else if (kw == "ENTRYPOINT") {
-            cfg.entrypoint = parseCmdOrEntrypoint(rest);
+            cfg.entrypoint = commandOf(rest, cfg.shell);
             // The base image's command was for its own entrypoint.
             if (!hasCmd) {
                 cfg.cmd = Vector<String>.create();
             }
+        } else if (kw == "ONBUILD") {
+            let warning: StringView = "[Warning] ONBUILD is not supported, so it has no effect\n";
+            logOut.append(warning)!;
+            if (streamOutput) {
+                Console.write(warning);
+            }
         }
-        // EXPOSE / VOLUME are accepted as no-ops in this minimal builder.
     }
 
     let unusedArgs = variables.unusedArgs();

@@ -1,0 +1,311 @@
+// Dockerfile instructions that only change the settings of an image: SHELL, EXPOSE, VOLUME, STOPSIGNAL and HEALTHCHECK.
+// https://docs.docker.com/reference/dockerfile/
+
+import json;
+
+/// The health check of an image, with times in nanoseconds, as in its OCI configuration. 0 stands for Docker's default.
+public struct HealthSettings {
+    /// Begins with `CMD`, `CMD-SHELL` or `NONE`. Empty if the image says nothing.
+    public test: Vector<String>;
+    public interval: u64;
+    public timeout: u64;
+    public startPeriod: u64;
+    public startInterval: u64;
+    public retries: u64;
+
+    public fn empty() -> HealthSettings => HealthSettings {
+        test: Vector<String>.create(),
+        interval: 0,
+        timeout: 0,
+        startPeriod: 0,
+        startInterval: 0,
+        retries: 0,
+    };
+}
+
+/// Whether Docker has an instruction `keyword`, which is in capitals.
+public fn isInstruction(keyword: StringView) -> bool {
+    for (known in [
+        "FROM", "ARG", "RUN", "CMD", "ENTRYPOINT", "ENV", "LABEL", "COPY", "ADD", "WORKDIR", "USER", "SHELL", "EXPOSE",
+        "VOLUME", "STOPSIGNAL", "HEALTHCHECK", "ONBUILD", "MAINTAINER",
+    ]) {
+        if (known == keyword) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The words of a JSON list of strings; null for any other text.
+public fn jsonWords(text: StringView) -> Vector<String>? {
+    if (!text.trim().startsWith("[")) {
+        return null;
+    }
+    let parsed = Json.parse(text.trim().bytes()).ok() ?? { return null; };
+    let items = parsed.asArray() ?? { return null; };
+    var out = Vector<String>.create();
+    for (item in items.view()) {
+        let word = item.asStr() ?? { return null; };
+        out.push(String.from(word)!)!;
+    }
+    return Some(out);
+}
+
+/// The command that `text` of a RUN, CMD or ENTRYPOINT stands for: a JSON list as it is, anything else by the shell.
+public fn commandOf(text: StringView, shell: borrow Vector<String>) -> Vector<String> {
+    if (jsonWords(text) is Some(words)) {
+        return words;
+    }
+    var out = Vector<String>.create();
+    for (word in shell.view()) {
+        out.push(String.from(word.view())!)!;
+    }
+    if (out.length == 0) {
+        out.push(String.from("/bin/sh")!)!;
+        out.push(String.from("-c")!)!;
+    }
+    out.push(String.from(text.trim())!)!;
+    return out;
+}
+
+/// Carries out an instruction that only changes settings. Does nothing for the others.
+public fn applySetting(
+    keyword: StringView,
+    text: StringView,
+    variables: borrow mut BuildVariables,
+    cfg: borrow mut LinuxImageConfig,
+) {
+    if (keyword == "SHELL") {
+        let words = jsonWords(text) ?? Vector<String>.create();
+        if (words.length == 0) {
+            variables.fail(keyword, "needs a JSON list, such as [\"/bin/bash\", \"-c\"]");
+        }
+        cfg.shell = words;
+    } else if (keyword == "EXPOSE") {
+        let words = filledWords(text, mut variables, cfg.env);
+        if (words.length == 0) {
+            variables.fail(keyword, "needs a port");
+        }
+        for (word in words.view()) {
+            addPorts(word.view(), mut variables, mut cfg.ports);
+        }
+    } else if (keyword == "VOLUME") {
+        let words = filledWords(text, mut variables, cfg.env);
+        if (words.length == 0) {
+            variables.fail(keyword, "needs a folder");
+        }
+        for (word in words.view()) {
+            if (word.length == 0) {
+                variables.fail(keyword, "has an empty name");
+            }
+            addOnce(mut cfg.volumes, word.view());
+        }
+    } else if (keyword == "STOPSIGNAL") {
+        let signal = variables.plain(text.trim(), cfg.env);
+        if (!isSignal(signal.view())) {
+            variables.fail(signal.view(), "is not a signal");
+        }
+        cfg.stopSignal = signal;
+    } else if (keyword == "HEALTHCHECK") {
+        cfg.health = healthOf(text, mut variables);
+    }
+}
+
+/// The words of a JSON list or between spaces, with their variables filled in.
+fn filledWords(text: StringView, variables: borrow mut BuildVariables, env: borrow Vector<String>) -> Vector<String> {
+    var out = Vector<String>.create();
+    if (jsonWords(text) is Some(items)) {
+        for (item in items.view()) {
+            out.push(variables.fill(item.view(), env))!;
+        }
+        return out;
+    }
+    let words = splitWords(text);
+    for (word in words.view()) {
+        out.push(variables.plain(word.view(), env))!;
+    }
+    return out;
+}
+
+/// Adds the ports of `80`, `53/udp` or `8000-8010/tcp`.
+fn addPorts(text: StringView, variables: borrow mut BuildVariables, ports: borrow mut Vector<String>) {
+    let slash = text.indexOf("/") ?? text.length;
+    let protocol = if (slash < text.length) lowerCase(text[slash + 1..]) else String.from("tcp")!;
+    let numbers = text[..slash];
+    let dash = numbers.indexOf("-") ?? numbers.length;
+    let first = numbers[..dash].parseInt<u16>() ?? 0;
+    let last = if (dash < numbers.length) numbers[dash + 1..].parseInt<u16>() ?? 0 else first;
+    let isKnown = protocol.view() == "tcp" || protocol.view() == "udp" || protocol.view() == "sctp";
+    if (first == 0 || last < first || !isKnown) {
+        variables.fail(text, "is not a port");
+        return;
+    }
+    for (port in (first as u32)..(last as u32) + 1) {
+        var entry = String.create();
+        entry.add().number(port as u64).text("/").text(protocol.view()).done()!;
+        addOnce(mut ports, entry.view());
+    }
+}
+
+fn addOnce(items: borrow mut Vector<String>, item: StringView) {
+    for (have in items.view()) {
+        if (have.view() == item) {
+            return;
+        }
+    }
+    items.push(String.from(item)!)!;
+}
+
+/// Whether `text` is a signal's number, or its name with or without `SIG`.
+fn isSignal(text: StringView) -> bool {
+    if (text.parseInt<u8>() is Some(number)) {
+        return number > 0 && number <= 64;
+    }
+    let name = if (text.startsWith("SIG")) text[3..] else text;
+    for (known in [
+        "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "IOT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM",
+        "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF",
+        "WINCH", "IO", "POLL", "PWR", "SYS",
+    ]) {
+        if (known == name) {
+            return true;
+        }
+    }
+    if (name == "RTMIN" || name == "RTMAX") {
+        return true;
+    }
+    let isRealTime = name.startsWith("RTMIN+") || name.startsWith("RTMAX-");
+    return isRealTime && (name[6..].parseInt<u8>() ?? 255) <= 30;
+}
+
+fn healthOf(text: StringView, variables: borrow mut BuildVariables) -> HealthSettings {
+    var health = HealthSettings.empty();
+    var rest = text.trim();
+    while (rest.startsWith("--")) {
+        let words = splitWords(rest);
+        let option = words[0].view();
+        rest = rest[option.length..].trim();
+        let eq = option.indexOf("=") ?? option.length;
+        let name = option[..eq];
+        let value = if (eq < option.length) option[eq + 1..] else "";
+        if (name == "--retries") {
+            let count = value.parseInt<u32>();
+            if (count.isNull()) {
+                variables.fail(option, "is not a number");
+            }
+            health.retries = (count ?? 0) as u64;
+            continue;
+        }
+        let time = parseDurationMs(value);
+        let nanos = (time ?? 0) * 1000000;
+        if (name == "--interval") {
+            health.interval = nanos;
+        } else if (name == "--timeout") {
+            health.timeout = nanos;
+        } else if (name == "--start-period") {
+            health.startPeriod = nanos;
+        } else if (name == "--start-interval") {
+            health.startInterval = nanos;
+        } else {
+            variables.fail(option, "is not supported");
+        }
+        if (time.isNull()) {
+            variables.fail(option, "is not a time such as 1m30s");
+        }
+    }
+    let words = splitWords(rest);
+    let kind = if (words.length > 0) lowerCase(words[0].view()) else String.create();
+    if (kind.view() == "none" && words.length == 1) {
+        health.test.push(String.from("NONE")!)!;
+        return health;
+    }
+    let command = if (kind.view() == "cmd") rest[3..].trim() else "";
+    if (command.length == 0) {
+        variables.fail("HEALTHCHECK", "needs NONE, or CMD and a command");
+        return health;
+    }
+    if (jsonWords(command) is Some(items)) {
+        health.test.push(String.from("CMD")!)!;
+        for (item in items.view()) {
+            health.test.push(String.from(item.view())!)!;
+        }
+    } else {
+        health.test.push(String.from("CMD-SHELL")!)!;
+        health.test.push(String.from(command)!)!;
+    }
+    return health;
+}
+
+/// Adds the settings of this file to a JSON object that has others before, under the names of an OCI configuration.
+public fn appendSettings(out: borrow mut String, cfg: borrow LinuxImageConfig) {
+    if (cfg.shell.length > 0) {
+        out.append(",\"Shell\":")!;
+        appendJsonStrArray(mut out, cfg.shell);
+    }
+    if (cfg.ports.length > 0) {
+        out.append(",\"ExposedPorts\":")!;
+        appendJsonSet(mut out, cfg.ports);
+    }
+    if (cfg.volumes.length > 0) {
+        out.append(",\"Volumes\":")!;
+        appendJsonSet(mut out, cfg.volumes);
+    }
+    if (cfg.stopSignal.length > 0) {
+        appendJsonKvString(mut out, "StopSignal", cfg.stopSignal.view(), true);
+    }
+    let health = borrow cfg.health;
+    if (health.test.length > 0) {
+        out.append(",\"Healthcheck\":{\"Test\":")!;
+        appendJsonStrArray(mut out, health.test);
+        for (i in 0..5) {
+            let value = if (i == 0) health.interval else if (i == 1) health.timeout else if (i == 2) health.startPeriod
+                else if (i == 3) health.startInterval else health.retries;
+            let name: StringView = if (i == 0) "Interval" else if (i == 1) "Timeout" else if (i == 2) "StartPeriod"
+                else if (i == 3) "StartInterval" else "Retries";
+            if (value > 0) {
+                appendJsonKvU64(mut out, name, value, true);
+            }
+        }
+        out.append("}")!;
+    }
+}
+
+/// Reads what `appendSettings` writes.
+public fn readSettings(obj: borrow JsonValue, cfg: borrow mut LinuxImageConfig) {
+    cfg.shell = jsonStrList(obj, "Shell");
+    cfg.ports = jsonKeys(obj, "ExposedPorts");
+    cfg.volumes = jsonKeys(obj, "Volumes");
+    cfg.stopSignal = jsonStr(obj, "StopSignal");
+    let health = obj.get("Healthcheck") ?? { return; };
+    cfg.health = HealthSettings {
+        test: jsonStrList(health, "Test"),
+        interval: jsonU64(health, "Interval"),
+        timeout: jsonU64(health, "Timeout"),
+        startPeriod: jsonU64(health, "StartPeriod"),
+        startInterval: jsonU64(health, "StartInterval"),
+        retries: jsonU64(health, "Retries"),
+    };
+}
+
+/// An object with an empty object for each of `items`, as OCI writes sets.
+fn appendJsonSet(out: borrow mut String, items: borrow Vector<String>) {
+    out.append("{")!;
+    for (i in 0..items.length) {
+        if (i > 0) {
+            out.append(",")!;
+        }
+        appendJsonString(mut out, items[i].view());
+        out.append(":{}")!;
+    }
+    out.append("}")!;
+}
+
+fn jsonKeys(obj: borrow JsonValue, key: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
+    let found = obj.get(key) ?? { return out; };
+    let members = found.asObject() ?? { return out; };
+    for (member in members.members()) {
+        out.push(String.from(member.key.view())!)!;
+    }
+    return out;
+}
