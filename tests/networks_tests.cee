@@ -1,0 +1,126 @@
+// Containers in several networks: what asks for them, and how their containers find each other.
+
+import json;
+
+/// `name=ip[alias alias] ` for each.
+fn joinsText(joins: borrow Vector<NetworkJoin>) -> String {
+    var out = String.create();
+    for (join in joins.view()) {
+        out.append(sentence([join.name.view(), "=", join.ip.view(), "[", joinWords(join.aliases, " ").view(), "] "][..]).view())!;
+    }
+    return out;
+}
+
+fn joinedByRun(line: StringView) -> String => match (runWords(line)) {
+    Ok(spec) => joinsText(spec.networks("own")),
+    Err(e) => e,
+};
+
+fn joinedByApi(body: StringView) -> String {
+    var spec = CreateSpec.empty("i");
+    return match (readNetworks(Json.parse(body.bytes())!, mut spec)) {
+        Ok(_) => joinsText(spec.networks("own")),
+        Err(e) => e,
+    };
+}
+
+fn oneJoin(name: StringView, ip: StringView, alias: StringView) -> Vector<NetworkJoin> {
+    var join = NetworkJoin.named(name);
+    join.ip = String.from(ip)!;
+    if (alias.length > 0) {
+        join.aliases.push(String.from(alias)!)!;
+    }
+    var out = Vector<NetworkJoin>.create();
+    out.push(join)!;
+    return out;
+}
+
+@test
+fn runTakesSeveralNetworks() -> Result<void, TestFailure> {
+    Check.equalText("own=[] ", joinedByRun("i").view())?;
+    Check.equalText("a=[] b=[] ", joinedByRun("--network a --net=b i").view())?;
+    Check.equalText("a=[x] b=[y z] ", joinedByRun("--network-alias x --network a --network name=b,alias=y,alias=z i").view())?;
+    Check.equalText("network a is specified more than once", joinedByRun("--network a --network a i").view())?;
+    Check.equalText("network bridge is specified more than once", joinedByRun("--network default --network bridge i").view())?;
+    Check.equalText("a container on network host cannot join others", joinedByRun("--network a --network host i").view())?;
+    Check.equalText("--network does not take ip=1.2.3.4", joinedByRun("--network name=a,ip=1.2.3.4 i").view())?;
+    return Check.equalText("invalid network alias: x/y", joinedByRun("--network-alias x/y i").view());
+}
+
+@test
+fn theApiTakesSeveralNetworks() -> Result<void, TestFailure> {
+    Check.equalText("own=[] ", joinedByApi("{}").view())?;
+    Check.equalText("own=[] ", joinedByApi("""
+        {"HostConfig":{"NetworkMode":"default"},"NetworkingConfig":{"EndpointsConfig":{"default":{"Aliases":null}}}}
+        """).view())?;
+    // The one of `NetworkMode` is the first.
+    Check.equalText("b=[y] a=[x] ", joinedByApi("""
+        {"HostConfig":{"NetworkMode":"b"},
+         "NetworkingConfig":{"EndpointsConfig":{"a":{"Aliases":["x"]},"b":{"Aliases":["y"]}}}}
+        """).view())?;
+    Check.equalText("a=[] ", joinedByApi("""
+        {"HostConfig":{"NetworkMode":"default"},"NetworkingConfig":{"EndpointsConfig":{"a":{}}}}
+        """).view())?;
+    return Check.equalText("invalid network alias: x\ny", joinedByApi("""
+        {"NetworkingConfig":{"EndpointsConfig":{"a":{"Aliases":["x\ny"]}}}}
+        """).view());
+}
+
+@test
+fn networksAreReadFromOldAndNewNotes() -> Result<void, TestFailure> {
+    let old = networksInMeta(Json.parse("{\"network\":\"a\",\"ipAddress\":\"10.88.1.2\"}".bytes())!);
+    Check.equalText("a=10.88.1.2[] ", joinsText(old).view())?;
+    let tool = networksInMeta(Json.parse("{\"network\":\"slirp\",\"ipAddress\":\"pasta\"}".bytes())!);
+    Check.equalText("slirp=[] ", joinsText(tool).view())?;
+    let given = networksInMeta(Json.parse("""
+        {"networks":[{"name":"a","ip":"10.88.1.2","aliases":["x"]},{"name":"b","ip":"10.88.2.2","aliases":[]}]}
+        """.bytes())!);
+    return Check.equalText("a=10.88.1.2[x] b=10.88.2.2[] ", joinsText(given).view());
+}
+
+@test
+fn containersKnowOthersOnSharedNetworksOnly() -> Result<void, TestFailure> {
+    var both = oneJoin("a", "10.88.1.2", "x");
+    both.push(oneJoin("b", "10.88.2.2", "y").pop()!)!;
+    let onB = hostsLinesOf("c", "svc", both, oneJoin("b", "10.88.2.3", ""));
+    Check.equalText("# ceedocker:c\n10.88.2.2\tc svc y\n", onB.view())?;
+    let onBoth = hostsLinesOf("c", "", both, both);
+    Check.equalText("# ceedocker:c\n10.88.1.2\tc x\n# ceedocker:c\n10.88.2.2\tc y\n", onBoth.view())?;
+    Check.equalText("", hostsLinesOf("c", "", both, oneJoin("d", "10.88.3.3", "")).view())?;
+    let own = hostsLinesOf("c", "", oneJoin("", "10.88.0.2", ""), oneJoin("bridge", "10.88.0.3", ""));
+    return Check.equalText("# ceedocker:c\n10.88.0.2\tc\n", own.view());
+}
+
+@test
+fn allLinesOfAContainerAreReplaced() -> Result<void, TestFailure> {
+    let path = joinPath(tree("hosts-lines", ["hosts"][..]).view(), "hosts");
+    writeFileText(path.view(), "1.1.1.1\tq\n# ceedocker:c\n1\tc\n# ceedocker:d\n2\td\n# ceedocker:c\n3\tc\n")!;
+    updatePeerHostsFile(path.view(), "c", "# ceedocker:c\n4\tc\n");
+    return Check.equalText("1.1.1.1\tq\n# ceedocker:d\n2\td\n# ceedocker:c\n4\tc\n", readFileText(path.view())!.view());
+}
+
+@test
+fn aliasesOnAppleAreInALabel() -> Result<void, TestFailure> {
+    var both = oneJoin("a", "", "x");
+    both.push(oneJoin("b", "", "y").pop()!)!;
+    Check.equalText("a:x,b:y", aliasesText(both).view())?;
+    return Check.equalText("y", joinWords(aliasesOn("b", "a:x,b:y"), " ").view());
+}
+
+@test
+fn aServiceJoinsAllItsNetworks() -> Result<void, TestFailure> {
+    var vars = ComposeVariables.create();
+    let cf = parseComposeYaml("shop", ".", """
+        services:
+          web:
+            networks:
+              front: { aliases: [www, site] }
+              back:
+          db: {}
+        networks:
+          front:
+          back: { name: shared }
+        """, mut vars);
+    Check.equalText("shop_front=[www site] shared=[] ", joinsText(serviceNetworks(cf, cf.services[0])).view())?;
+    return Check.equalText("shop_default=[] ", joinsText(serviceNetworks(cf, cf.services[1])).view());
+}

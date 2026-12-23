@@ -100,6 +100,7 @@ fn parseRunWords(words: Slice<StringView>) -> Result<CreateSpec, String> {
     if (i >= words.length) {
         return Err(String.from("missing IMAGE")!);
     }
+    checkNetworks(spec)?;
     spec.image = String.from(words[i])!;
     for (word in words[i + 1..]) {
         spec.args.push(String.from(word)!)!;
@@ -135,7 +136,9 @@ fn setRunOption(spec: borrow mut CreateSpec, option: StringView, value: StringVi
     if (option == "--name") {
         spec.name = String.from(value)!;
     } else if (option == "--network" || option == "--net") {
-        spec.network = String.from(value)!;
+        addNetwork(mut spec, parseNetworkOption(value)?);
+    } else if (option == "--network-alias") {
+        spec.aliases.push(String.from(networkAlias(value)?)!)!;
     } else if (option == "--platform") {
         spec.platform = String.from(value)!;
     } else if (option == "-h" || option == "--hostname") {
@@ -513,7 +516,6 @@ const CONFIG_OPTIONS: StringView = """
     """;
 
 const ENDPOINT_OPTIONS: StringView = """
-    Aliases --network-alias
     DriverOpts driver options of a network
     GwPriority a network's gw-priority
     IPAMConfig --ip
@@ -652,20 +654,98 @@ fn noteUnpublished(out: borrow mut Vector<String>, host: borrow JsonValue) {
     }
 }
 
-/// A container joins the network of `NetworkMode` only, without settings of its own there.
+/// Adds a network to those of `spec`.
+fn addNetwork(spec: borrow mut CreateSpec, join: NetworkJoin) {
+    if (spec.network.length == 0) {
+        spec.network = String.from(join.name.view())!;
+        for (alias in join.aliases.view()) {
+            spec.aliases.push(String.from(alias.view())!)!;
+        }
+    } else {
+        spec.moreNetworks.push(join)!;
+    }
+}
+
+/// The network of `--network NAME` or `--network name=NAME,alias=ALIAS`.
+fn parseNetworkOption(value: StringView) -> Result<NetworkJoin, String> {
+    var join = NetworkJoin.named("");
+    for (part in value.split(",")) {
+        let at = part.indexOf("=") ?? part.length;
+        let isName = at == part.length || part[..at] == "name";
+        let given = if (at == part.length) part else part[at + 1..];
+        if (isName && given.length > 0 && join.name.length == 0) {
+            join.name = String.from(given)!;
+        } else if (part[..at] == "alias") {
+            join.aliases.push(String.from(networkAlias(given)?)!)!;
+        } else {
+            return Err(sentence(["--network does not take ", part][..]));
+        }
+    }
+    if (join.name.length == 0) {
+        return Err(String.from("--network needs a name")!);
+    }
+    return Ok(join);
+}
+
+/// `name`, if it can stand in a hosts file.
+fn networkAlias(name: StringView) -> Result<StringView, String> {
+    if (!isResourceName(name)) {
+        return Err(sentence(["invalid network alias: ", name][..]));
+    }
+    return Ok(name);
+}
+
+/// What is wrong with the networks of `spec` together.
+fn checkNetworks(spec: borrow CreateSpec) -> Result<void, String> {
+    let networks = spec.networks("");
+    for (i in 0..networks.length) {
+        let name = networks[i].name.view();
+        if (networks.length > 1 && (name == "host" || name == "none")) {
+            return Err(sentence(["a container on network ", name, " cannot join others"][..]));
+        }
+        for (k in 0..i) {
+            if (isSameNetwork(networks[k].name.view(), name)) {
+                return Err(sentence(["network ", name, " is specified more than once"][..]));
+            }
+        }
+    }
+    return Ok();
+}
+
+/// The networks in the body of a request to make a container: that of `NetworkMode`, which is the first, and those of
+/// `EndpointsConfig`.
+fn readNetworks(parsed: borrow JsonValue, spec: borrow mut CreateSpec) -> Result<void, String> {
+    let mode = if (parsed.get("HostConfig") is Some(host)) jsonStr(host, "NetworkMode") else String.create();
+    let isNamed = mode.length > 0 && mode.view() != "default";
+    if (isNamed) {
+        spec.network = String.from(mode.view())!;
+    }
+    let networking = parsed.get("NetworkingConfig") ?? { return Ok(); };
+    let given = networking.get("EndpointsConfig") ?? { return Ok(); };
+    let endpoints = given.asObject() ?? { return Ok(); };
+    for (member in endpoints.members()) {
+        var join = NetworkJoin.named(member.key.view());
+        for (alias in jsonTexts(member.value, "Aliases").view()) {
+            join.aliases.push(String.from(networkAlias(alias.view())?)!)!;
+        }
+        if (isNamed && isSameNetwork(mode.view(), join.name.view())) {
+            spec.aliases = join.aliases;
+        } else if (!isNamed && join.name.view() == "default" && endpoints.members().length == 1) {
+            // The engine's own, which has no need of a name.
+            spec.aliases = join.aliases;
+        } else {
+            addNetwork(mut spec, join);
+        }
+    }
+    return checkNetworks(spec);
+}
+
+/// A container has no settings of its own on a network but aliases.
 fn noteNetworks(out: borrow mut Vector<String>, parsed: borrow JsonValue) {
     let networking = parsed.get("NetworkingConfig") ?? { return; };
     let given = networking.get("EndpointsConfig") ?? { return; };
     let endpoints = given.asObject() ?? { return; };
-    let joined = if (parsed.get("HostConfig") is Some(host)) jsonStr(host, "NetworkMode") else String.create();
     for (member in endpoints.members()) {
-        if (endpoints.members().length > 1 && member.key.view() != joined.view()) {
-            out.push(
-                sentence(
-                    ["network ", member.key.view(), " is not joined, as a container is in one network only"][..],
-                ),
-            )!;
-        }
         let settings = member.value.asObject() ?? { continue; };
         for (setting in settings.members()) {
             if (optionOf(ENDPOINT_OPTIONS, setting.key.view()) is Some(option) && !isUnset(setting.value)) {

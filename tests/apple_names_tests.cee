@@ -7,7 +7,9 @@ fn container(id: StringView, ip: StringView, network: StringView, project: Strin
     c.id = String.from(id)!;
     c.status = String.from(if (ip.length > 0) "running" else "stopped")!;
     c.ipAddress = String.from(ip)!;
-    c.networkNames.push(String.from(network)!)!;
+    var join = NetworkJoin.named(network);
+    join.ip = String.from(stripCidr(ip))!;
+    c.networks.push(join)!;
     c.labels.push(LabelEntry { key: String.from("com.docker.compose.project")!, value: String.from(project)! })!;
     c.labels.push(LabelEntry { key: String.from("com.docker.compose.service")!, value: String.from(service)! })!;
     return c;

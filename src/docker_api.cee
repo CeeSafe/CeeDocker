@@ -283,15 +283,7 @@ fn appendContainerSummaryJson(out: borrow mut String, c: borrow ContainerInfo) {
     out.append("}")!;
 
     out.append(",\"NetworkSettings\":{\"Networks\":{")!;
-    for (i in 0..c.networkNames.length) {
-        if (i > 0) {
-            out.append(",")!;
-        }
-        appendJsonString(mut out, c.networkNames[i].view());
-        out.append(":{")!;
-        appendJsonKvString(mut out, "IPAddress", stripCidr(c.ipAddress.view()), false);
-        out.append("}")!;
-    }
+    appendNetworks(mut out, c);
     out.append("}}")!;
 
     appendMounts(mut out, c);
@@ -412,18 +404,24 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
     out.append(",\"NetworkSettings\":{\"IPAddress\":")!;
     appendJsonString(mut out, stripCidr(c.ipAddress.view()));
     out.append(",\"Networks\":{")!;
-    for (i in 0..c.networkNames.length) {
-        if (i > 0) {
-            out.append(",")!;
-        }
-        appendJsonString(mut out, c.networkNames[i].view());
-        out.append(":{")!;
-        appendJsonKvString(mut out, "IPAddress", stripCidr(c.ipAddress.view()), false);
-        out.append("}")!;
-    }
+    appendNetworks(mut out, c);
     out.append("}}")!;
     appendMounts(mut out, c);
     out.append("}")!;
+}
+
+fn appendNetworks(out: borrow mut String, c: borrow ContainerInfo) {
+    for (i in 0..c.networks.length) {
+        if (i > 0) {
+            out.append(",")!;
+        }
+        appendJsonString(mut out, c.networks[i].name.view());
+        out.append(":{")!;
+        appendJsonKvString(mut out, "IPAddress", c.networks[i].ip.view(), false);
+        out.append(",\"Aliases\":")!;
+        appendJsonStrArray(mut out, c.networks[i].aliases);
+        out.append("}")!;
+    }
 }
 
 fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, String> {
@@ -530,16 +528,13 @@ fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, Str
         }
     }
 
+    readNetworks(parsed, mut spec)?;
     match (parsed.get("HostConfig")) {
         Some(hc) => {
             spec.removeAfter = jsonBool(hc, "AutoRemove");
             readHostSettings(hc, mut spec)?;
             spec.memoryBytes = jsonU64(hc, "Memory");
             spec.cpus = wholeCpus(jsonU64(hc, "NanoCpus"));
-            let netMode = jsonStr(hc, "NetworkMode");
-            if (netMode.length > 0 && netMode.view() != "default") {
-                spec.network = netMode;
-            }
             match (hc.get("RestartPolicy")) {
                 Some(rp) => {
                     let rpName = jsonStr(rp, "Name");

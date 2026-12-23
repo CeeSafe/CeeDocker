@@ -132,9 +132,13 @@ public struct AppleContainerBackend {
         return root;
     }
 
-    /// `asked` with what gives the container a hosts file with its extra hosts.
-    fn withExtraHosts(borrow this, asked: borrow CreateSpec) -> Result<CreateSpec, BackendError> {
+    /// `asked` with what gives the container a hosts file with its extra hosts, and others one with its aliases.
+    fn withNames(borrow this, asked: borrow CreateSpec) -> Result<CreateSpec, BackendError> {
         var spec = asked.copy();
+        let aliases = aliasesText(spec.networks("default"));
+        if (aliases.length > 0) {
+            spec.labels.push(LabelEntry { key: String.from(ALIASES_LABEL)!, value: aliases })!;
+        }
         if (asked.host.extraHosts.length == 0) {
             return Ok(spec);
         }
@@ -179,6 +183,9 @@ public struct AppleContainerBackend {
         }
         if (spec.host.extraHosts.length > 0 && !canMountNames(this.version().view())) {
             out.push(String.from("--add-host needs version 1.0 or later of Apple's container, so it has no effect")!)!;
+        }
+        if (aliasesText(spec.networks("default")).length > 0 && !hasNamesMount(spec.mounts)) {
+            out.push(String.from("on apple-container only containers of Compose find others by --network-alias")!)!;
         }
         for (mount in spec.mounts.view()) {
             if (isNewVolume(mount)) {
@@ -226,9 +233,11 @@ public struct AppleContainerBackend {
             args.push(String.from("--entrypoint")!)!;
             args.push(String.from(spec.entrypoint.view())!)!;
         }
-        if (spec.network.length > 0) {
-            args.push(String.from("--network")!)!;
-            args.push(String.from(spec.network.view())!)!;
+        for (join in spec.networks("").view()) {
+            if (join.name.length > 0) {
+                args.push(String.from("--network")!)!;
+                args.push(String.from(join.name.view())!)!;
+            }
         }
         if (spec.platform.length > 0) {
             args.push(String.from("--platform")!)!;
@@ -401,9 +410,7 @@ public struct AppleContainerBackend {
             plat.append(info.platformArch.view())!;
             spec.platform = plat;
         }
-        if (info.networkNames.length > 0) {
-            spec.network = String.from(info.networkNames[0].view())!;
-        }
+        spec.setNetworks(info.networks.view());
         if (info.initExecutable.length > 0) {
             spec.entrypoint = String.from(info.initExecutable.view())!;
         }
@@ -794,7 +801,7 @@ impl RuntimeBackend for AppleContainerBackend {
     }
 
     fn createContainer(borrow this, asked: borrow CreateSpec) -> Result<String, BackendError> {
-        let spec = this.withExtraHosts(asked)?;
+        let spec = this.withNames(asked)?;
         prepareNames(this, spec)?;
         let args = this.buildContainerArgs("create", spec);
         let raw = this.execOwned(args)?;
@@ -805,7 +812,7 @@ impl RuntimeBackend for AppleContainerBackend {
     }
 
     fn runContainer(borrow this, asked: borrow CreateSpec) -> Result<String, BackendError> {
-        let spec = this.withExtraHosts(asked)?;
+        let spec = this.withNames(asked)?;
         prepareNames(this, spec)?;
         let args = this.buildContainerArgs("run", spec);
         let raw = this.execOwned(args)?;
@@ -1079,7 +1086,7 @@ fn imageConfigIn(root: StringView, info: borrow ContainerInfo) -> LinuxImageConf
     return null;
 }
 
-fn joinWords(words: borrow Vector<String>, between: StringView) -> String {
+public fn joinWords(words: borrow Vector<String>, between: StringView) -> String {
     var out = String.create();
     for (word in words.view()) {
         out.append(if (out.length > 0) between else "")!;
@@ -1105,7 +1112,7 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
         platformOs: String.create(),
         platformArch: String.create(),
         ipAddress: String.create(),
-        networkNames: Vector<String>.create(),
+        networks: Vector<NetworkJoin>.create(),
         env: Vector<String>.create(),
         ports: Vector<PortMapping>.create(),
         mounts: Vector<MountInfo>.create(),
@@ -1134,11 +1141,13 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
                     for (n in nets.view()) {
                         let addr = jsonStrEither(n, "address", "ipv4Address");
                         if (addr.length > 0 && info.ipAddress.length == 0) {
-                            info.ipAddress = addr;
+                            info.ipAddress = String.from(addr.view())!;
                         }
                         let nname = jsonStr(n, "network");
                         if (nname.length > 0) {
-                            info.networkNames.push(nname)!;
+                            var join = NetworkJoin.named(nname.view());
+                            join.ip = String.from(stripCidr(addr.view()))!;
+                            info.networks.push(join)!;
                         }
                     }
                 }
@@ -1312,13 +1321,13 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
                                 let nname = jsonStr(n, "network");
                                 if (nname.length > 0) {
                                     var seen = false;
-                                    for (existing in info.networkNames.view()) {
-                                        if (existing.view() == nname.view()) {
+                                    for (existing in info.networks.view()) {
+                                        if (existing.name.view() == nname.view()) {
                                             seen = true;
                                         }
                                     }
                                     if (!seen) {
-                                        info.networkNames.push(nname)!;
+                                        info.networks.push(NetworkJoin.named(nname.view()))!;
                                     }
                                 }
                                 match (n.get("options")) {
@@ -1351,6 +1360,13 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
                                 if (mem.key.view() == HEALTH_LABEL) {
                                     if (Json.parse(val.bytes()).ok() is Some(health)) {
                                         info.health = readHealthSettings(health);
+                                    }
+                                    continue;
+                                }
+                                if (mem.key.view() == ALIASES_LABEL) {
+                                    for (at in 0..info.networks.length) {
+                                        let aliases = aliasesOn(info.networks[at].name.view(), val);
+                                        info.networks[at].aliases = aliases;
                                     }
                                     continue;
                                 }

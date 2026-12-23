@@ -90,6 +90,24 @@ public struct LabelEntry {
     public value: String;
 }
 
+/// A network a container is in.
+public struct NetworkJoin {
+    public name: String;
+    /// Its names there beside its own.
+    public aliases: Vector<String>;
+    /// Its address there, or "" while it has none.
+    public ip: String;
+
+    public fn named(name: StringView) -> NetworkJoin =>
+        NetworkJoin { name: String.from(name)!, aliases: Vector<String>.create(), ip: String.create() };
+
+    public fn copy(borrow this) -> NetworkJoin => NetworkJoin {
+        name: String.from(this.name.view())!,
+        aliases: copyWords(this.aliases),
+        ip: String.from(this.ip.view())!,
+    };
+}
+
 /// A container summary/detail record.
 public struct ContainerInfo {
     public id: String;
@@ -110,7 +128,8 @@ public struct ContainerInfo {
     public platformOs: String;
     public platformArch: String;
     public ipAddress: String;
-    public networkNames: Vector<String>;
+    /// The first is the one that `ipAddress` is of.
+    public networks: Vector<NetworkJoin>;
     public env: Vector<String>;
     public ports: Vector<PortMapping>;
     public mounts: Vector<MountInfo>;
@@ -192,7 +211,11 @@ public struct CreateSpec {
     public ports: Vector<PortMapping>;
     public mounts: Vector<MountInfo>;
     public labels: Vector<LabelEntry>;
+    /// The network its default route and its ports are on; "" for the engine's own.
     public network: String;
+    /// Its other names on `network`.
+    public aliases: Vector<String>;
+    public moreNetworks: Vector<NetworkJoin>;
     public platform: String;
     public cpus: u32;
     public memoryBytes: u64;
@@ -219,6 +242,8 @@ public struct CreateSpec {
         mounts: Vector<MountInfo>.create(),
         labels: Vector<LabelEntry>.create(),
         network: String.create(),
+        aliases: Vector<String>.create(),
+        moreNetworks: Vector<NetworkJoin>.create(),
         platform: String.create(),
         cpus: 0,
         memoryBytes: 0,
@@ -230,6 +255,30 @@ public struct CreateSpec {
         health: HealthSettings.empty(),
         host: HostSettings.empty(),
     };
+
+    /// The networks to join, with `unnamed` as the first where none is named.
+    public fn networks(borrow this, unnamed: StringView) -> Vector<NetworkJoin> {
+        var out = Vector<NetworkJoin>.create();
+        var first = NetworkJoin.named(if (this.network.length > 0) this.network.view() else unnamed);
+        first.aliases = copyWords(this.aliases);
+        out.push(first)!;
+        for (other in this.moreNetworks.view()) {
+            out.push(other.copy())!;
+        }
+        return out;
+    }
+
+    public fn setNetworks(borrow mut this, joins: Slice<NetworkJoin>) {
+        this.moreNetworks = Vector<NetworkJoin>.create();
+        for (i in 0..joins.length) {
+            if (i == 0) {
+                this.network = String.from(joins[0].name.view())!;
+                this.aliases = copyWords(joins[0].aliases);
+            } else {
+                this.moreNetworks.push(joins[i].copy())!;
+            }
+        }
+    }
 
     public fn copy(borrow this) -> CreateSpec {
         var out = CreateSpec.empty(this.image.view());
@@ -262,7 +311,7 @@ public struct CreateSpec {
                 value: String.from(l.value.view())!,
             })!;
         }
-        out.network = String.from(this.network.view())!;
+        out.setNetworks(this.networks("").view());
         out.platform = String.from(this.platform.view())!;
         out.cpus = this.cpus;
         out.memoryBytes = this.memoryBytes;

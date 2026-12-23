@@ -295,7 +295,7 @@ cat > "$TMP/$PROJECT/compose.yml" <<'YAML'
 services:
   app:
     image: docker.io/library/ubuntu:${SMOKE_TAG}
-    networks: [inner]
+    networks: [inner, outer]
     depends_on:
       db:
         condition: service_healthy
@@ -311,10 +311,11 @@ services:
     configs:
       - source: app_cfg
         target: /etc/smoke-app/app.conf
-    command: "/bin/sh -c 'getent hosts db; echo $$SMOKE_ENV; cat /mntdata/m.txt; cat /run/secrets/db_pass; echo; cat /run/configs/app.conf; echo; cat /etc/smoke-app/app.conf; echo; sleep 30'"
+    command: "/bin/sh -c 'getent hosts db; getent hosts database; echo $$SMOKE_ENV; cat /mntdata/m.txt; cat /run/secrets/db_pass; echo; cat /run/configs/app.conf; echo; cat /etc/smoke-app/app.conf; echo; sleep 30'"
   db:
       networks:
-          inner:
+          outer:
+              aliases: [database]
       command: >
           /bin/sh -c 'echo ${SMOKE_WORD:-DB_OK};
           sleep 30'
@@ -325,6 +326,7 @@ services:
           timeout: 1s
 networks:
   inner:
+  outer:
 volumes:
   kept:
 secrets:
@@ -357,7 +359,7 @@ echo "$CLOGS" | grep -q "SECRET_SMOKE_OK" || fail "compose secret mount"
 echo "$CLOGS" | grep -q "CONFIG_SMOKE_OK" || fail "compose config mount"
 "$BIN" exec "$( "$BIN" compose -f "$TMP/$PROJECT/compose.yml" ps | awk '/app/{print $1; exit}' )" cat /etc/smoke-app/app.conf | grep -q "CONFIG_SMOKE_OK" || fail "compose config absolute target path"
 echo "$CLOGS" | grep -q "DB_OK" || fail "compose depends_on db"
-echo "$CLOGS" | grep -q "^[0-9][0-9.]* .*$PROJECT-db" || fail "compose services find each other by name"
+echo "$CLOGS" | grep -q "^[0-9][0-9.]* .*$PROJECT-db .*database" || fail "compose services find each other by name and alias"
 "$BIN" compose -f "$TMP/$PROJECT/compose.yml" restart >/dev/null
 "$BIN" compose -f "$TMP/$PROJECT/compose.yml" down >/dev/null
 "$BIN" networks | grep -q "${PROJECT}_inner" && fail "compose down removes the file's networks"

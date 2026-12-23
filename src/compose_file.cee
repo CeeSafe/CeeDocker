@@ -55,6 +55,8 @@ struct ComposeService {
     needsHealthy: Vector<String>;
     labels: Vector<LabelEntry>;
     networks: Vector<String>;
+    /// The aliases of each network, by its key.
+    networkAliases: Vector<LabelEntry>;
     secrets: Vector<ComposeMountRef>;
     configs: Vector<ComposeMountRef>;
     /// Its settings that have no effect, such as `build.cache_from`.
@@ -105,6 +107,7 @@ fn emptyService(name: StringView) -> ComposeService => ComposeService {
     needsHealthy: Vector<String>.create(),
     labels: Vector<LabelEntry>.create(),
     networks: Vector<String>.create(),
+    networkAliases: Vector<LabelEntry>.create(),
     secrets: Vector<ComposeMountRef>.create(),
     configs: Vector<ComposeMountRef>.create(),
     ignored: Vector<String>.create(),
@@ -238,6 +241,15 @@ fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut Compose
             let names = readNames(key, value, mut ignored, mut vars);
             if (key == "networks") {
                 svc.networks = names;
+                for (k in 0..value.keys.length) {
+                    let given = value.items[k].find("aliases") ?? { continue; };
+                    for (alias in readTexts(key, value.items[k].items[given], mut ignored, mut vars).view()) {
+                        svc.networkAliases.push(LabelEntry {
+                            key: String.from(value.keys[k].view())!,
+                            value: String.from(alias.view())!,
+                        })!;
+                    }
+                }
             } else {
                 svc.dependsOn = names;
                 for (k in 0..value.keys.length) {
@@ -525,7 +537,7 @@ fn readNames(
             // `up` starts services in order and waits for their health checks, which is what the other conditions ask.
             let isMet = key == "depends_on" && settings.keys[k].view() == "condition" &&
                 vars.fill(settings.items[k].text.view()).view() != "service_completed_successfully";
-            if (!isMet) {
+            if (!isMet && !(key == "networks" && settings.keys[k].view() == "aliases")) {
                 ignore(mut ignored, key, name, settings.keys[k].view());
             }
         }

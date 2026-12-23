@@ -354,7 +354,8 @@ public struct SharedVmBackend {
     }
 
     fn runNew(borrow this, command: StringView, spec: borrow CreateSpec) -> Result<String, BackendError> {
-        let args = this.apple.buildContainerArgs(command, spec);
+        var args = this.apple.buildContainerArgs(command, spec);
+        nameNetworkAliases(mut args, spec);
         var words = Vector<StringView>.create();
         for (arg in args.view()) {
             words.push(arg.view())!;
@@ -884,8 +885,11 @@ fn parseApiContainer(obj: borrow JsonValue) -> ContainerInfo {
         if (settings.get("Networks") is Some(networks)) {
             if (networks.asObject() is Some(members)) {
                 for (m in members.members()) {
-                    info.networkNames.push(String.from(m.key.view())!)!;
+                    var join = NetworkJoin.named(m.key.view());
                     let ip = jsonStr(m.value, "IPAddress");
+                    join.ip = String.from(ip.view())!;
+                    join.aliases = jsonTexts(m.value, "Aliases");
+                    info.networks.push(join)!;
                     if (info.ipAddress.length == 0 && ip.length > 0) {
                         info.ipAddress = ip;
                     }
@@ -906,4 +910,22 @@ fn parseApiContainer(obj: borrow JsonValue) -> ContainerInfo {
         }
     }
     return info;
+}
+
+/// Adds the aliases of `spec` to the networks in `args`, which Apple's `container` takes in another form.
+fn nameNetworkAliases(args: borrow mut Vector<String>, spec: borrow CreateSpec) {
+    let networks = spec.networks("");
+    var at: usize = 0;
+    for (i in 0..args.length - 1) {
+        if (at >= networks.length || args[i].view() != "--network") {
+            continue;
+        }
+        var word = sentence(["name=", networks[at].name.view()][..]);
+        for (alias in networks[at].aliases.view()) {
+            word.append(",alias=")!;
+            word.append(alias.view())!;
+        }
+        args[i + 1] = word;
+        at += 1;
+    }
 }

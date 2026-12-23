@@ -129,7 +129,7 @@ public struct CeeVmBackend {
             platformOs: String.from(os)!,
             platformArch: String.from("arm64")!,
             ipAddress: String.create(),
-            networkNames: Vector<String>.create(),
+            networks: Vector<NetworkJoin>.create(),
             env: Vector<String>.create(),
             ports: Vector<PortMapping>.create(),
             mounts: Vector<MountInfo>.create(),
@@ -157,7 +157,7 @@ public struct CeeVmBackend {
                 let mode = if (part.length > 8) part[8..].trim() else "nat";
                 var netName = String.from("ceevm-")!;
                 netName.append(mode)!;
-                info.networkNames.push(netName)!;
+                info.networks.push(NetworkJoin.named(netName.view()))!;
                 inForward = false;
             } else if (part.startsWith("forward ")) {
                 inForward = true;

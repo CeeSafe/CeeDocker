@@ -17,7 +17,7 @@ fn containersAreReadFromTheApi() -> Result<void, TestFailure> {
     Check.equalText("web", list[0].name.view())?;
     Check.isTrue(list[0].isRunning(), "web runs")?;
     Check.equalText("10.88.1.2", list[0].ipAddress.view())?;
-    Check.equalText("n1", list[0].networkNames[0].view())?;
+    Check.equalText("n1", list[0].networks[0].name.view())?;
     Check.equalText("b", list[0].primaryLabel("a"))?;
     Check.isTrue(list[0].mounts[0].readOnly, "the mount is read-only")?;
     // The Docker API says exited; the rest of CeeDocker says stopped.

@@ -174,7 +174,7 @@ fn makeImageVolumes(
     return Ok();
 }
 
-fn containsName(names: borrow Vector<String>, name: StringView) -> bool {
+public fn containsName(names: borrow Vector<String>, name: StringView) -> bool {
     for (one in names.view()) {
         if (one.view() == name) {
             return true;
