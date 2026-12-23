@@ -1,6 +1,6 @@
 # Design: a layer cache for the Linux builder
 
-Status: the first two of the [three parts](#in-three-pull-requests) are done. It is about `shared-vm` and `linux-native`;
+Status: done, in [three parts](#in-three-pull-requests). It is about `shared-vm` and `linux-native`;
 `apple-container` uses BuildKit, which has a cache.
 
 ## Goal
@@ -72,7 +72,8 @@ old one are no longer found, and cannot end up on different files.
 1. **Overlay instead of copies**, without reuse: done. Each stage is one mount, and a build makes one full copy instead of one for each
    stage and one more. The builder's main function, about 470 lines, is split into steps.
 2. **Keys and reuse**, with `--no-cache` and Docker's `nocache`. Done. Reused steps say `Using cache`, as in Docker.
-3. **Size limit and removal**: after a build, the layers not used for longest go until the rest is below the limit.
+3. **Size limit and removal**: done. After a build, the layers not used for longest go until the rest is below the limit. Of one build,
+   the last steps go first, as they are of no use without those before. A layer that `--no-cache` replaced goes at once.
 
 Measured after the second part, with `node:22` on a busy Mac: a rebuild without changes takes 0.1 seconds instead of 11 to 15, and one
 with a changed file in the second of three steps 6 seconds, mostly for the full copy.
@@ -90,6 +91,5 @@ at a time, to see that exactly the right steps run again; two builds at once; a 
 ## Decided
 
 1. The cache is on by default, as in Docker.
-2. Its limit is 10 GB, with a variable to change it.
-3. `docker builder prune` empties it. `docker image prune` will then leave the build caches alone, as in Docker. Until the third part
-   is done, it empties the layers and the caches of `RUN --mount=type=cache`.
+2. Its limit is 10 GB, with the variable `CEEDOCKER_BUILD_CACHE_SIZE` to change it. The caches of `RUN --mount=type=cache` do not count.
+3. `docker builder prune` empties it. `docker image prune` leaves the build caches alone, as in Docker.

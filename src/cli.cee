@@ -32,6 +32,7 @@ fn printUsage() {
                ceedocker save -o OUT.tar IMAGE save an image to a tar archive
                ceedocker load -i IN.tar [-t TAG] load an image from a tar archive
                ceedocker rmi IMAGE             remove an image
+               ceedocker builder prune         remove what builds keep for each other
                ceedocker networks              list networks
                ceedocker network create|rm NAME
                ceedocker volumes               list volumes
@@ -1502,6 +1503,9 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             Err(e) => dieBackend(e),
         };
     }
+    if (command == "builder") {
+        return cmdBuilder(ActiveBackend.configured());
+    }
     if (command == "rmi") {
         let names = namesFromCli(2, false) ?? { return 1; };
         var code: i32 = 0;
@@ -1614,6 +1618,21 @@ fn cmdDaemon() -> i32 {
         }
     }
     return runDaemon(sock.view());
+}
+
+fn cmdBuilder(backend: borrow ActiveBackend) -> i32 {
+    if ((Process.argument(2) ?? "") != "prune" || Process.argumentCount() > 3) {
+        Console.writeErrorLine("usage: ceedocker builder prune");
+        return 1;
+    }
+    return match (backend.pruneBuilds()) {
+        Ok(pruned) => {
+            let size = formatBytes(pruned.bytes);
+            Console.writeLine($"Total reclaimed space: {size}");
+            0
+        }
+        Err(e) => dieBackend(e),
+    };
 }
 
 public fn dispatchCli(command: StringView) -> i32 {
@@ -1976,6 +1995,9 @@ public fn dispatchCli(command: StringView) -> i32 {
             }
             Err(e) => dieBackend(e),
         };
+    }
+    if (command == "builder") {
+        return cmdBuilder(ActiveBackend.configured());
     }
     if (command == "rmi") {
         let names = namesFromCli(2, false) ?? { return 1; };

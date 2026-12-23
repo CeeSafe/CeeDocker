@@ -248,6 +248,10 @@ public struct SharedVmBackend {
         addOption(mut args, "--cpus", settingOr("CEEDOCKER_SHARED_VM_CPUS", "4"), "", "");
         addOption(mut args, "--memory", settingOr("CEEDOCKER_SHARED_VM_MEMORY", "4g"), "", "");
         addOption(mut args, "--env", "HOME=", SHARED_VM_DATA, "");
+        let limit = Environment.variable("CEEDOCKER_BUILD_CACHE_SIZE") ?? "";
+        if (limit.length > 0) {
+            addOption(mut args, "--env", "CEEDOCKER_BUILD_CACHE_SIZE=", limit, "");
+        }
         addOption(mut args, "--env", "CEEDOCKER_TMPDIR=", SHARED_VM_DATA, "/tmp");
         let volume = this.dataVolume();
         addOption(mut args, "--volume", volume.view(), ":", SHARED_VM_DATA);
@@ -536,6 +540,14 @@ public struct SharedVmBackend {
             words.push(reference)!;
         }
         return this.capture(words);
+    }
+
+    public fn pruneBuilds(borrow this) -> Result<BuildPrune, BackendError> {
+        let raw = this.call("POST", "/build/prune", "")?;
+        let parsed = parseApi(raw.view())?;
+        var pruned = BuildPrune.create();
+        pruned.bytes = jsonU64(parsed, "SpaceReclaimed");
+        return Ok(pruned);
     }
 
     public fn pruneImages(borrow this) -> Result<String, BackendError> => this.call("POST", "/images/prune", "");

@@ -262,6 +262,22 @@ public struct ActiveBackend {
             reference,
         ) else if (this.isLinux) this.linux.loadImage(tarPath, reference) else this.apple.loadImage(tarPath, reference);
 
+    /// Removes what builds keep for each other.
+    public fn pruneBuilds(borrow this) -> Result<BuildPrune, BackendError> {
+        if (this.isShared) {
+            return this.shared.pruneBuilds();
+        }
+        if (this.isLinux) {
+            return this.linux.pruneBuilds();
+        }
+        return Err(
+            BackendError.of(
+                BackendErrorKind.Unsupported,
+                "Apple's `container` keeps what builds share in its builder: `container builder delete --force` removes that",
+            ),
+        );
+    }
+
     public fn pruneImages(borrow this) -> Result<String, BackendError> =>
         if (this.isShared) this.shared.pruneImages()
             else if (this.isLinux) this.linux.pruneImages()

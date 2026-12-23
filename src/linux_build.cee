@@ -783,17 +783,32 @@ public fn buildLinuxImageFromDockerfile(
     let done = runSteps(backend, options, lines, lastStage, mut state);
     state.stepLock = null;
     if (borrow mut state.store is Some(store)) {
-        store.sync();
+        store.finish();
     }
     let saved = match (done) {
         Ok(_) => saveBuiltImage(backend, mut state),
         Err(e) => Err(e),
     };
     folder.remove();
+    // Now nothing of this build needs the layers.
+    state.store = null;
+    trimLayersAfterBuild(backend, mut state.log);
     let image = saved?;
     // Not before: a mount of this build may be on them.
     backend.retireRootfs(image.oldRootfs.view(), image.rootfs.view());
     return Ok(state.log.text);
+}
+
+fn trimLayersAfterBuild(backend: borrow LinuxNativeBackend, log: borrow mut BuildLog) {
+    let setting = Environment.variable("CEEDOCKER_BUILD_CACHE_SIZE") ?? "";
+    let limit = layersLimit(setting) ?? {
+        var warning = String.create();
+        warning.add().text("CEEDOCKER_BUILD_CACHE_SIZE is no size such as 20g: ").text(setting).text("\n").done()!;
+        log.addError(warning.view());
+        DEFAULT_LIMIT
+    };
+    // If another build is running, it does this when it ends.
+    let _ = trimLayers(backend.paths.buildLayersDir().view(), limit);
 }
 
 fn runSteps(
@@ -945,6 +960,9 @@ fn takeOrBeginStep(state: borrow mut BuildState, key: StringView) -> Result<bool
     }
     if (found is Some(id)) {
         state.stepLock = null;
+        if (borrow mut state.store is Some(store)) {
+            store.noteUse(id.view());
+        }
         state.stages[last].files.addLayer(joinPath(id.view(), "f").view())?;
         state.stages[last].layer = id;
         state.log.add(" ---> Using cache\n");

@@ -145,7 +145,7 @@ image, unless the command writes it there. In a Compose file, use
 [`build.secrets`](compose.md#secrets-for-a-build). Builds over the Docker API cannot give secrets.
 
 A `RUN --mount=type=cache` keeps its files from one build to the next, in `linux/build-cache/` of the
-[data folder](configuration.md). `docker image prune` empties the caches that no build is using.
+[data folder](configuration.md). `ceedocker builder prune` empties the caches that no build is using.
 
 A build also builds stages that the target does not use, if they stand before it.
 
@@ -165,8 +165,9 @@ Also as in Docker, each step works on top of the files of the one before. If a `
 `ln`, only the name it uses changes.
 
 If two builds need the same step, the second waits for the first. The results are in `linux/build-layers/` of the
-[data folder](configuration.md), which only root can read, as a command may have written a secret into a file. They have no size limit
-yet: `docker image prune` removes them all, unless a build is running. Images do not need them.
+[data folder](configuration.md), which only root can read, as a command may have written a secret into a file. After a build, those that were not used for longest
+are removed until the rest is below 10 GB; [`CEEDOCKER_BUILD_CACHE_SIZE`](configuration.md#environment-variables) changes that, and
+`0` keeps none. `ceedocker builder prune` removes them all, unless a build is running. Images do not need them.
 
 ### Security
 

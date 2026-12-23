@@ -4,6 +4,9 @@
 // linux/build-layers/<id>/f         the files
 // linux/build-layers/<id>/key       the key it was made for, and the machine's boot
 // linux/build-layers/<id>/synced    is there when the files are surely on the disk
+// linux/build-layers/<id>/size      the size of the files
+// linux/build-layers/<id>/used      when a build last used it
+// linux/build-layers/gone-<id>      is being removed
 // linux/build-layers/keys/<key>     the ID of the layer for a key
 // linux/build-layers/locks          place 0 is for the store, the others for keys
 
@@ -169,8 +172,9 @@ public struct LayerStore {
     boot: String;
     /// Shared with other builds. It ends with this.
     lock: File;
-    /// The layers this build made.
+    /// The layers this build made, and those it used, which are all.
     made: Vector<String>;
+    used: Vector<String>;
 
     /// Null if there cannot be one.
     public fn open(folder: StringView) -> LayerStore? {
@@ -181,7 +185,6 @@ public struct LayerStore {
         if (lock.lock(FileLock.Shared, 0, 1) is Err(_)) {
             return null;
         }
-        // Only now, as `removeLayers` removes it.
         ensureDir(joinPath(folder, "keys").view());
         let boot = readFileText("/proc/sys/kernel/random/boot_id").ok() ?? String.create();
         return Some(LayerStore {
@@ -189,6 +192,7 @@ public struct LayerStore {
             boot: String.from(boot.view().trim())!,
             lock: lock,
             made: Vector<String>.create(),
+            used: Vector<String>.create(),
         });
     }
 
@@ -251,22 +255,63 @@ public struct LayerStore {
             return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
         }
         this.made.push(String.from(id.view())!)!;
+        this.noteUse(id.view());
         return Ok(id);
     }
 
-    /// Makes sure that the layers of this build are on the disk, for builds after a crash of the machine.
-    public fn sync(borrow mut this) {
+    public fn noteUse(borrow mut this, id: StringView) {
+        this.used.push(String.from(id)!)!;
+    }
+
+    /// Ends the use of the store: the layers of this build are then on the disk, for builds after a crash of the machine,
+    /// and have the time of their use and their size.
+    public fn finish(borrow mut this) {
+        for (id in this.made.view()) {
+            let layer = joinPath(this.folder.view(), id.view());
+            var size = String.create();
+            size.add().number(dirSizeBytes(joinPath(layer.view(), "f").view())).done()!;
+            let _ = writeFileText(joinPath(layer.view(), "size").view(), size.view());
+        }
+        let now = microseconds(Clock.now());
+        for (i in 0..this.used.length) {
+            // The later ones are older, as they are of no use without those before.
+            var time = String.create();
+            time.add().number(now - i as u64).done()!;
+            let layer = joinPath(this.folder.view(), this.used[i].view());
+            let _ = writeFileText(joinPath(layer.view(), "used").view(), time.view());
+        }
         if (this.made.length > 0 && runMapped("sync", ["-f", this.folder.view()][..]).isOk()) {
             for (id in this.made.view()) {
                 let layer = joinPath(this.folder.view(), id.view());
                 let _ = writeFileText(joinPath(layer.view(), "synced").view(), "");
             }
         }
-        this.made = Vector<String>.create();
     }
 }
 
 const ID_LENGTH: usize = 20;
+const GONE: StringView = "gone-";
+
+const DEFAULT_LIMIT: u64 = 10737418240;
+
+/// How large the layers of all builds may be together, by the variable `CEEDOCKER_BUILD_CACHE_SIZE`, such as `20g`. Null
+/// if that is no size.
+public fn layersLimit(setting: StringView) -> u64? {
+    let text = setting.trim();
+    if (text.length == 0) {
+        return Some(DEFAULT_LIMIT);
+    }
+    var digits: usize = 0;
+    while (digits < text.length && text[digits] >= '0' && text[digits] <= '9') {
+        digits += 1;
+    }
+    let unit = text[digits..].trim();
+    let isKnown = unit.length == 0 || isUnit(unit, ["b", "k", "kb", "kib", "m", "mb", "mib", "g", "gb", "gib"][..]);
+    // More digits would not fit when multiplied.
+    return if (digits == 0 || digits > 9 && unit.length > 0 || digits > 18 || !isKnown) null else Some(
+        parseMemoryBytes(text),
+    );
+}
 
 fn timeText(time: UnixTime) -> String {
     var text = String.create();
@@ -298,19 +343,94 @@ fn keepFiles(
     return File.rename(fresh, index);
 }
 
-/// Removes all layers in the store `folder`, unless a build is running. Says whether it did.
-public fn removeLayers(folder: StringView) -> bool {
-    let names = Directory.list(folder).ok() ?? { return false; };
-    let lock = File.openOrCreate(joinPath(folder, "locks").view()).ok() ?? { return false; };
-    if (lock.tryLock(FileLock.Exclusive, 0, 1).ok() != Some(true)) {
-        return false;
+/// What was removed.
+public struct BuildPrune {
+    public ids: Vector<String>;
+    public bytes: u64;
+
+    public fn create() -> BuildPrune => BuildPrune { ids: Vector<String>.create(), bytes: 0 };
+}
+
+struct LayerUse {
+    id: String;
+    key: String;
+    size: u64;
+    /// When a build last used it, in microseconds since 1970. 0 if no key leads to it, so that none will.
+    time: u64;
+}
+
+fn useOfLayer(folder: StringView, id: StringView) -> LayerUse {
+    let layer = joinPath(folder, id);
+    let note = readFileText(joinPath(layer.view(), "key").view()).ok() ?? String.create();
+    let key = String.from(note.view()[..note.view().indexOf("\n") ?? note.length])!;
+    let leadsTo = readFileText(joinPath(joinPath(folder, "keys").view(), key.view()).view()).ok() ?? String.create();
+    var time: u64 = 0;
+    if (key.length > 0 && leadsTo.view() == id) {
+        // A build that was killed has not written these.
+        let written = File.status(layer.view()).ok();
+        time = match (readFileText(joinPath(layer.view(), "used").view())) {
+            Ok(text) => parseU64Simple(text.view()),
+            Err(_) => match (written) {
+                Some(status) => microseconds(status.modified),
+                null => 0,
+            },
+        };
     }
-    // Without the keys first, a build would find layers that are half gone.
-    let _ = cleanupDir(joinPath(folder, "keys").view());
-    for (name in names.view()) {
-        if (name.view() != "locks") {
-            let _ = cleanupDir(joinPath(folder, name.view()).view());
+    let size = match (readFileText(joinPath(layer.view(), "size").view())) {
+        Ok(text) => parseU64Simple(text.view()),
+        Err(_) => dirSizeBytes(joinPath(layer.view(), "f").view()),
+    };
+    return LayerUse { id: String.from(id)!, key: key, size: size, time: time };
+}
+
+fn microseconds(time: UnixTime) -> u64 => truncate<u64>(time.seconds) * 1000000 + (time.nanoseconds as u64) / 1000;
+
+/// Removes the layers in the store `folder` that were not used for longest, until the rest has at most `limit` bytes. Null
+/// if a build is running, which may be using them.
+public fn trimLayers(folder: StringView, limit: u64) -> BuildPrune? {
+    var pruned = BuildPrune.create();
+    if (!fileExists(folder)) {
+        return Some(pruned);
+    }
+    var gone = Vector<String>.create();
+    {
+        let lock = File.openOrCreate(joinPath(folder, "locks").view()).ok() ?? { return null; };
+        if (lock.tryLock(FileLock.Exclusive, 0, 1).ok() != Some(true)) {
+            return null;
+        }
+        var layers = Vector<LayerUse>.create();
+        for (name in (Directory.list(folder).ok() ?? Vector<String>.create()).view()) {
+            if (name.view().startsWith(GONE)) {
+                gone.push(joinPath(folder, name.view()))!;
+            } else if (name.length == ID_LENGTH) {
+                layers.push(useOfLayer(folder, name.view()))!;
+            }
+        }
+        layers.sortBy((a, b) => if (a.time > b.time) -1 else if (a.time == b.time) 0 else 1);
+        var total: u64 = 0;
+        var isFull = limit == 0;
+        for (layer in layers.view()) {
+            total += layer.size;
+            isFull = isFull || total > limit;
+            if (!isFull && layer.time > 0) {
+                continue;
+            }
+            // Only renamed while no build can start. The key goes first, so that it never leads to nothing.
+            if (layer.time > 0) {
+                let _ = File.remove(joinPath(joinPath(folder, "keys").view(), layer.key.view()).view());
+            }
+            var name = String.from(GONE)!;
+            name.append(layer.id.view())!;
+            let away = joinPath(folder, name.view());
+            if (File.rename(joinPath(folder, layer.id.view()).view(), away.view()).isOk()) {
+                gone.push(away)!;
+                pruned.bytes += layer.size;
+                pruned.ids.push(String.from(layer.id.view())!)!;
+            }
         }
     }
-    return true;
+    for (path in gone.view()) {
+        let _ = cleanupDir(path.view());
+    }
+    return Some(pruned);
 }
