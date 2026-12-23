@@ -99,6 +99,39 @@ public struct AppleContainerBackend {
         }
     }
 
+    /// Fills in the health check of a container's image. Apple's `container` leaves that out of what it says about images,
+    /// but keeps the image's configuration as it is, in the layout of OCI.
+    fn addImageHealth(borrow this, info: borrow mut ContainerInfo) {
+        if (this.storedImageConfig(info) is Some(image)) {
+            info.health.fillFrom(image.health, image.shell);
+        }
+    }
+
+    fn storedImageConfig(borrow this, info: borrow ContainerInfo) -> LinuxImageConfig? {
+        let home = Environment.variable("HOME") ?? "";
+        let usual = joinPath(home, "Library/Application Support/com.apple.container/content");
+        if (imageConfigIn(usual.view(), info) is Some(found)) {
+            return Some(found);
+        }
+        let root = this.contentRoot();
+        return if (root.length > 0 && root.view() != usual.view()) imageConfigIn(root.view(), info) else null;
+    }
+
+    /// Where Apple's `container` keeps images, as it says itself while it runs. Asked once: that starts a process.
+    fn contentRoot(borrow this) -> String {
+        var guard = APPLE_CONTENT_ROOT.lock();
+        let known = guard.data();
+        if (known.length > 0) {
+            return String.from(known[0].view())!;
+        }
+        let dataRoot = this.status().dataRoot;
+        let root = if (dataRoot.length > 0) joinPath(dataRoot.view(), "content") else String.create();
+        if (root.length > 0) {
+            known.push(String.from(root.view())!)!;
+        }
+        return root;
+    }
+
     fn buildContainerArgs(borrow this, subcmd: StringView, spec: borrow CreateSpec) -> Vector<String> {
         var args = Vector<String>.create();
         args.push(String.from(subcmd)!)!;
@@ -191,6 +224,10 @@ public struct AppleContainerBackend {
             args.push(String.from("--label")!)!;
             args.push(String.from("com.ceedocker.auto-remove=true")!)!;
         }
+        if (!spec.health.isEmpty()) {
+            args.push(String.from("--label")!)!;
+            args.push(healthLabel(spec.health))!;
+        }
         for (l in spec.labels.view()) {
             var ls = String.create();
             ls.append(l.key.view())!;
@@ -274,6 +311,7 @@ public struct AppleContainerBackend {
         spec.openStdin = info.openStdin;
         spec.cpus = info.cpus;
         spec.memoryBytes = info.memoryBytes;
+        spec.health = info.health.copy();
         if (info.platformOs.length > 0 && info.platformArch.length > 0) {
             var plat = String.create();
             plat.append(info.platformOs.view())!;
@@ -632,7 +670,8 @@ impl RuntimeBackend for AppleContainerBackend {
         match (parsed.asArray()) {
             Some(arr) => {
                 for (item in arr.view()) {
-                    let info = parseContainerObject(item);
+                    var info = parseContainerObject(item);
+                    this.addImageHealth(mut info);
                     if (all || info.isRunning()) {
                         list.push(info)!;
                     }
@@ -660,10 +699,14 @@ impl RuntimeBackend for AppleContainerBackend {
                 if (arr.length == 0) {
                     return Err(BackendError.of(BackendErrorKind.NotFound, "Container not found"));
                 }
-                return Ok(parseContainerObject(arr[0]));
+                var info = parseContainerObject(arr[0]);
+                this.addImageHealth(mut info);
+                return Ok(info);
             }
             null => {
-                return Ok(parseContainerObject(parsed));
+                var info = parseContainerObject(parsed);
+                this.addImageHealth(mut info);
+                return Ok(info);
             }
         }
     }
@@ -893,6 +936,12 @@ const OPEN_STDIN_LABEL: StringView = "com.ceedocker.open-stdin";
 /// Marks a container made with `--rm`, which `container inspect` does not show. It is not shown among the labels.
 const AUTO_REMOVE_LABEL: StringView = "com.ceedocker.auto-remove";
 
+/// See `contentRoot`.
+static APPLE_CONTENT_ROOT: Mutex<Vector<String>> = Mutex<Vector<String>>.constant(Vector<String>.empty());
+
+/// Holds a container's own health check, as JSON. It is not shown among the labels.
+const HEALTH_LABEL: StringView = "com.ceedocker.health";
+
 /// The user in a container's `initProcess`: numbers, or the text it was given.
 fn parseProcessUser(process: borrow JsonValue) -> String {
     let user = process.get("user") ?? { return String.create(); };
@@ -904,6 +953,46 @@ fn parseProcessUser(process: borrow JsonValue) -> String {
     var out = String.create();
     out.add().number(jsonU64(id, "uid")).text(":").number(jsonU64(id, "gid")).done()!;
     return out;
+}
+
+/// The label that holds `health`. Apple's `container` refuses a label with a second `=`, so JSON's escape stands for those
+/// in the value.
+fn healthLabel(health: borrow HealthSettings) -> String {
+    var json = String.create();
+    appendHealthSettings(mut json, health);
+    var out = String.from(HEALTH_LABEL)!;
+    out.append("=")!;
+    var isFirst = true;
+    for (part in json.view().split("=")) {
+        if (!isFirst) {
+            out.append("\\u003d")!;
+        }
+        isFirst = false;
+        out.append(part)!;
+    }
+    return out;
+}
+
+/// The settings of the image of `info`, for its platform, in the OCI layout at `root`.
+fn imageConfigIn(root: StringView, info: borrow ContainerInfo) -> LinuxImageConfig? {
+    let path = ociBlobPath(root, info.imageDigest.view()) ?? { return null; };
+    let index = readFileText(path.view()).ok() ?? { return null; };
+    let parsed = Json.parse(index.view().bytes()).ok() ?? { return null; };
+    if (parsed.get("config").isSome()) {
+        return imageConfigOf(root, index.view());
+    }
+    let list = parsed.get("manifests") ?? { return null; };
+    let manifests = list.asArray() ?? { return null; };
+    for (entry in manifests.view()) {
+        if (entry.get("platform") is Some(platform) &&
+            jsonStr(platform, "os").view() == info.platformOs.view() &&
+            jsonStr(platform, "architecture").view() == info.platformArch.view()) {
+            let file = ociBlobPath(root, jsonStr(entry, "digest").view()) ?? { return null; };
+            let manifest = readFileText(file.view()).ok() ?? { return null; };
+            return imageConfigOf(root, manifest.view());
+        }
+    }
+    return null;
 }
 
 public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
@@ -932,12 +1021,15 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
         openStdin: false,
         autoRemove: false,
         hostname: String.create(),
+        health: HealthSettings.empty(),
+        run: String.create(),
     };
 
     let live = liveStatus(obj);
     if (info.status.length == 0) {
         info.status = jsonStr(live, "state");
     }
+    info.run = jsonStr(live, "startedDate");
 
     // Attached runtime networks (carry IP addresses when running)
     match (live.get("networks")) {
@@ -1155,6 +1247,12 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
                                 let val = mem.value.asStr() ?? "";
                                 if (mem.key.view() == OPEN_STDIN_LABEL) {
                                     info.openStdin = true;
+                                    continue;
+                                }
+                                if (mem.key.view() == HEALTH_LABEL) {
+                                    if (Json.parse(val.bytes()).ok() is Some(health)) {
+                                        info.health = readHealthSettings(health);
+                                    }
                                     continue;
                                 }
                                 if (mem.key.view() == AUTO_REMOVE_LABEL) {

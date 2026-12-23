@@ -6,6 +6,7 @@ What does not work, or not as you may expect. Limits that belong to one feature 
 ## All engines
 
 - **Restart policies need the daemon**, and `on-failure` ignores the exit code. See [restart policies](configuration.md#restart-policies).
+- **Health checks need the daemon.** See [health checks](configuration.md#health-checks).
 - **Only stopped containers can be renamed.**
 - **`docker start -ai`** connects your keyboard only if the container was made with `-i`.
 - **`docker attach`** without a terminal: press Ctrl-C three times to leave.
@@ -18,6 +19,7 @@ What does not work, or not as you may expect. Limits that belong to one feature 
 - **`docker attach` cannot send input** to a container that is already running. Use `docker exec -it`.
 - **`docker stats` shows zeros.** Apple's `container` is not asked for its figures.
 - **`docker exec -d`** waits half a second for the command to fail. A later failure shows only in the exit code.
+- **A health check that runs out of time** and ignores `SIGTERM` goes on in the container, as Apple's `container` cannot end it otherwise.
 - **Terminal size:** a command that asks for it at once may see none, as it is set just after the start.
 - **Containers not made by CeeDocker** may show no creation time.
 

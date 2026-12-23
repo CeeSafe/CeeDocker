@@ -1530,6 +1530,7 @@ struct EventSnapItem {
     name: String;
     image: String;
     running: bool;
+    health: String;
 }
 
 struct EventPollResult {
@@ -1559,6 +1560,7 @@ fn pollEventTransitions(
     var next = Vector<EventSnapItem>.create();
     for (c in all.view()) {
         let running = c.isRunning();
+        let health = if (running) shownHealth(c) else String.create();
         if (isFirst) {
             if (running && eventMatchesFilterRaw(filtersJson, c.id.view(), c.name.view(), "start")) {
                 lines.push(formatContainerEventLine(c.id.view(), c.name.view(), c.image.view(), "start", nowSec))!;
@@ -1567,6 +1569,15 @@ fn pollEventTransitions(
             match (findEventSnap(prev, c.id.view())) {
                 Some(idx) => {
                     let wasRunning = prev[idx].running;
+                    var action = String.from("health_status: ")!;
+                    action.append(health.view())!;
+                    if (health.length > 0 && health.view() != "starting" && health.view() != prev[idx].health.view() &&
+                        (eventMatchesFilterRaw(filtersJson, c.id.view(), c.name.view(), "health_status") ||
+                            eventMatchesFilterRaw(filtersJson, c.id.view(), c.name.view(), action.view()))) {
+                        lines.push(
+                            formatContainerEventLine(c.id.view(), c.name.view(), c.image.view(), action.view(), nowSec),
+                        )!;
+                    }
                     if (!wasRunning && running) {
                         if (eventMatchesFilterRaw(filtersJson, c.id.view(), c.name.view(), "start")) {
                             lines.push(
@@ -1600,6 +1611,7 @@ fn pollEventTransitions(
             name: String.from(c.name.view())!,
             image: String.from(c.image.view())!,
             running: running,
+            health: health,
         })!;
     }
 
@@ -1715,6 +1727,11 @@ const SUPERVISE_INTERVAL_MS: u64 = 2000;
 const SUPERVISE_LOOKS: u32 = 30;
 
 fn superviseRestartPoliciesLoop() {
+    // Checking health may take long, so it has a thread of its own.
+    let health = Channel<HealthNews>.create(16)!;
+    let news = health.clone();
+    let _ = Thread.service("health", move () => watchHealth(health));
+    var anyChecked = false;
     var trackers = Vector<RestartTracker>.create();
     // Listing starts a process, so with nothing to supervise it is done about once a minute. A new container shows
     // in the metadata, which is written near its creation, not at it: hence the looks after a change.
@@ -1748,8 +1765,15 @@ fn superviseRestartPoliciesLoop() {
             // For what was started or stopped without CeeDocker.
             writeNames(all);
         }
+        let checked = healthTargets(all);
+        if (checked.length > 0 || anyChecked) {
+            anyChecked = checked.length > 0;
+            let _ = news.send(HealthNews.Running(checked));
+        }
         var stoppedNow = Vector<String>.create();
         for (c in all.view()) {
+            // Also one that is stopped, so that its next start is noticed soon.
+            anySupervised = anySupervised || c.health.isCheck();
             // Apple's runtime removes `--rm` containers itself. An attached run removes its own.
             if (backend.isLinuxNative() && backend.linux.isAutoRemove(c.id.view())) {
                 anySupervised = true;

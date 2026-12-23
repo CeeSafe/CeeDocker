@@ -94,6 +94,10 @@ public struct ContainerInfo {
     /// Whether it was made with `--rm`.
     public autoRemove: bool;
     public hostname: String;
+    /// Its own health check, filled in from its image's.
+    public health: HealthSettings;
+    /// Another text for each time it was started; "" if the engine does not tell.
+    public run: String;
 
     public fn isRunning(borrow this) -> bool => this.status == "running";
 
@@ -170,6 +174,8 @@ public struct CreateSpec {
     public openStdin: bool;
     public removeAfter: bool;
     public detach: bool;
+    /// What it says of its image's health check, or in place of it.
+    public health: HealthSettings;
 
     public fn empty(image: StringView) -> CreateSpec => CreateSpec {
         name: String.create(),
@@ -192,6 +198,7 @@ public struct CreateSpec {
         openStdin: false,
         removeAfter: false,
         detach: true,
+        health: HealthSettings.empty(),
     };
 }
 

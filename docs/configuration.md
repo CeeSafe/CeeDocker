@@ -53,6 +53,15 @@ or with the label.
 - A container you stop yourself stays stopped, with `always` too.
 - `on-failure` does not look at the exit code: a container that ended well is started again too. `N` is the most times it is started again.
 
+## Health checks
+
+A container has the health check of its image, from `HEALTHCHECK` in its Dockerfile. [Options of `run`](cli.md#options-of-run-and-create),
+`docker run --health-cmd` and the like, or `healthcheck` in a [Compose file](compose.md#health-checks) change it or turn it off.
+
+- **The daemon runs the checks**, by the same rules as Docker, and notices a new container within about 2 seconds. Without it, a container stays at `starting`.
+- `ceedocker ps`, `docker ps` and `docker inspect` show `starting`, `healthy` or `unhealthy`. `docker inspect` also has the last 5 results, and `docker events` tells of changes.
+- **An unhealthy container goes on running**, as in Docker. A restart policy does not look at health.
+
 ## Files
 
 Everything is under `~/.ceedocker`:

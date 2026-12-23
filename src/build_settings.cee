@@ -3,26 +3,6 @@
 
 import json;
 
-/// The health check of an image, with times in nanoseconds, as in its OCI configuration. 0 stands for Docker's default.
-public struct HealthSettings {
-    /// Begins with `CMD`, `CMD-SHELL` or `NONE`. Empty if the image says nothing.
-    public test: Vector<String>;
-    public interval: u64;
-    public timeout: u64;
-    public startPeriod: u64;
-    public startInterval: u64;
-    public retries: u64;
-
-    public fn empty() -> HealthSettings => HealthSettings {
-        test: Vector<String>.create(),
-        interval: 0,
-        timeout: 0,
-        startPeriod: 0,
-        startInterval: 0,
-        retries: 0,
-    };
-}
-
 /// Whether Docker has an instruction `keyword`, which is in capitals.
 public fn isInstruction(keyword: StringView) -> bool {
     for (known in [
@@ -276,20 +256,9 @@ public fn appendSettings(out: borrow mut String, cfg: borrow LinuxImageConfig) {
     if (cfg.stopSignal.length > 0) {
         appendJsonKvString(mut out, "StopSignal", cfg.stopSignal.view(), true);
     }
-    let health = borrow cfg.health;
-    if (health.test.length > 0) {
-        out.append(",\"Healthcheck\":{\"Test\":")!;
-        appendJsonStrArray(mut out, health.test);
-        for (i in 0..5) {
-            let value = if (i == 0) health.interval else if (i == 1) health.timeout else if (i == 2) health.startPeriod
-                else if (i == 3) health.startInterval else health.retries;
-            let name: StringView = if (i == 0) "Interval" else if (i == 1) "Timeout" else if (i == 2) "StartPeriod"
-                else if (i == 3) "StartInterval" else "Retries";
-            if (value > 0) {
-                appendJsonKvU64(mut out, name, value, true);
-            }
-        }
-        out.append("}")!;
+    if (cfg.health.test.length > 0) {
+        out.append(",\"Healthcheck\":")!;
+        appendHealthSettings(mut out, cfg.health);
     }
 }
 
@@ -299,15 +268,9 @@ public fn readSettings(obj: borrow JsonValue, cfg: borrow mut LinuxImageConfig) 
     cfg.ports = jsonKeys(obj, "ExposedPorts");
     cfg.volumes = jsonKeys(obj, "Volumes");
     cfg.stopSignal = jsonStr(obj, "StopSignal");
-    let health = obj.get("Healthcheck") ?? { return; };
-    cfg.health = HealthSettings {
-        test: jsonStrList(health, "Test"),
-        interval: jsonU64(health, "Interval"),
-        timeout: jsonU64(health, "Timeout"),
-        startPeriod: jsonU64(health, "StartPeriod"),
-        startInterval: jsonU64(health, "StartInterval"),
-        retries: jsonU64(health, "Retries"),
-    };
+    if (obj.get("Healthcheck") is Some(health)) {
+        cfg.health = readHealthSettings(health);
+    }
 }
 
 /// An object with an empty object for each of `items`, as OCI writes sets.

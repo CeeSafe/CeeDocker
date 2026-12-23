@@ -19,16 +19,6 @@ struct ComposeMountRef {
     target: String;
 }
 
-/// When a service is healthy. A time or number that is not in the file is 0.
-struct ComposeHealthcheck {
-    /// A shell command, or "" for none.
-    command: String;
-    intervalMs: u64;
-    timeoutMs: u64;
-    startPeriodMs: u64;
-    retries: u64;
-}
-
 struct ComposeService {
     name: String;
     image: String;
@@ -46,7 +36,8 @@ struct ComposeService {
     user: String;
     restartPolicy: String;
     hostname: String;
-    healthcheck: ComposeHealthcheck;
+    /// Its own. What it does not say comes from the image.
+    healthcheck: HealthSettings;
     command: Vector<String>;
     workdir: String;
     ports: Vector<String>;
@@ -93,13 +84,7 @@ fn emptyService(name: StringView) -> ComposeService => ComposeService {
     user: String.create(),
     restartPolicy: String.create(),
     hostname: String.create(),
-    healthcheck: ComposeHealthcheck {
-        command: String.create(),
-        intervalMs: 0,
-        timeoutMs: 0,
-        startPeriodMs: 0,
-        retries: 0,
-    },
+    healthcheck: HealthSettings.empty(),
     command: Vector<String>.create(),
     workdir: String.create(),
     ports: Vector<String>.create(),
@@ -291,13 +276,13 @@ fn readHealthcheck(
     node: borrow YamlNode,
     ignored: borrow mut Vector<String>,
     vars: borrow mut ComposeVariables,
-) -> ComposeHealthcheck {
-    var check = emptyService(service).healthcheck;
+) -> HealthSettings {
+    var check = HealthSettings.empty();
     var isDisabled = false;
     for (i in 0..node.keys.length) {
         let part = node.keys[i].view();
         if (part == "test") {
-            check.command = healthcheckCommand(node.items[i], mut vars);
+            check.test = healthcheckTest(node.items[i], mut vars);
             continue;
         }
         let text = vars.fill(node.items[i].text.view());
@@ -308,15 +293,18 @@ fn readHealthcheck(
             let count = text.view().parseInt<u32>();
             isGood = count.isSome();
             check.retries = (count ?? 0) as u64;
-        } else if (part == "interval" || part == "timeout" || part == "start_period") {
+        } else if (part == "interval" || part == "timeout" || part == "start_period" || part == "start_interval") {
             let time = parseDurationMs(text.view());
             isGood = time.isSome();
+            let nanos = (time ?? 0) * 1000000;
             if (part == "interval") {
-                check.intervalMs = time ?? 0;
+                check.interval = nanos;
             } else if (part == "timeout") {
-                check.timeoutMs = time ?? 0;
+                check.timeout = nanos;
+            } else if (part == "start_period") {
+                check.startPeriod = nanos;
             } else {
-                check.startPeriodMs = time ?? 0;
+                check.startInterval = nanos;
             }
         } else {
             ignore(mut ignored, "healthcheck", part, "");
@@ -329,7 +317,8 @@ fn readHealthcheck(
         }
     }
     if (isDisabled) {
-        check.command.clear();
+        check.test = Vector<String>.create();
+        check.test.push(String.from("NONE")!)!;
     }
     return check;
 }
@@ -614,27 +603,19 @@ fn readFileRefs(
     return out;
 }
 
-/// The shell command of a healthcheck's `test`: text, or a list that begins with CMD or CMD-SHELL.
-fn healthcheckCommand(test: borrow YamlNode, vars: borrow mut ComposeVariables) -> String {
+/// A healthcheck's `test`: a shell command, or a list that begins with NONE, CMD or CMD-SHELL.
+fn healthcheckTest(test: borrow YamlNode, vars: borrow mut ComposeVariables) -> Vector<String> {
+    var out = Vector<String>.create();
     if (test.kind != YamlKind.List) {
-        return vars.fill(test.text.view());
+        let command = vars.fill(test.text.view());
+        if (command.length > 0) {
+            out.push(String.from("CMD-SHELL")!)!;
+            out.push(command)!;
+        }
+        return out;
     }
-    var out = String.create();
-    for (i in 0..test.items.length) {
-        let word = vars.fill(test.items[i].text.view());
-        if (i == 0) {
-            if (word.view() == "NONE") {
-                return out;
-            }
-            if (word.view() == "CMD-SHELL") {
-                return if (test.items.length > 1) vars.fill(test.items[1].text.view()) else out;
-            }
-            continue;
-        }
-        if (out.length > 0) {
-            out.append(" ")!;
-        }
-        out.append(shellQuote(word.view()).view())!;
+    for (item in test.items.view()) {
+        out.push(vars.fill(item.text.view()))!;
     }
     return out;
 }

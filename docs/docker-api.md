@@ -36,8 +36,9 @@ These have no support: `pause`, `unpause`, `update`, `commit`, `export`, `diff`,
 | `-v` | Use it instead of `--mount`, which is ignored |
 | `-p`, `--network` | One network |
 | `--memory`, `--cpus` | |
+| `--health-cmd` and the other `--health-…`, `--no-healthcheck` | See [health checks](configuration.md#health-checks) |
 
-So `--privileged`, `--cap-add`, `--add-host`, `--dns`, `--tmpfs` and `--health-cmd`, among others, have no effect.
+So `--privileged`, `--cap-add`, `--add-host`, `--dns` and `--tmpfs`, among others, have no effect.
 
 ## Notes
 

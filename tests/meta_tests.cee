@@ -44,7 +44,7 @@ fn oldExecSessionsAreCleared() -> Result<void, TestFailure> {
         // As version 1 left it.
         var old = Connection.open(path.view())!;
         old.executeScript(
-            "INSERT INTO exec_session VALUES ('exec-1', 'web', 0, 0, x'00'); DROP TABLE setting; PRAGMA user_version = 1;",
+            "INSERT INTO exec_session VALUES ('exec-1', 'web', 0, 0, x'00'); DROP TABLE setting; DROP TABLE container_health; PRAGMA user_version = 1;",
         )!;
     }
     var store = MetaStore.open(root.view())!;
@@ -69,7 +69,7 @@ fn settingsLastAndAreAddedToAnOlderDatabase() -> Result<void, TestFailure> {
     {
         // As version 2 left it.
         var old = Connection.open(path.view())!;
-        old.executeScript("DROP TABLE setting; PRAGMA user_version = 2;")!;
+        old.executeScript("DROP TABLE setting; DROP TABLE container_health; PRAGMA user_version = 2;")!;
     }
     {
         var store = MetaStore.open(root.view())!;

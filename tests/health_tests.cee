@@ -1,0 +1,197 @@
+import json;
+
+fn checkOf(json: StringView) -> HealthSettings => readHealthSettings(Json.parse(json.bytes())!);
+
+fn probeOf(code: i64, output: StringView) -> ProbeResult => ProbeResult {
+    start: String.from("2026-01-02T03:04:05Z")!,
+    end: String.from("2026-01-02T03:04:06Z")!,
+    code: code,
+    output: String.from(output)!,
+};
+
+fn settingsText(health: borrow HealthSettings) -> String {
+    var out = String.create();
+    appendHealthSettings(mut out, health);
+    return out;
+}
+
+/// The status after each of `codes`, a second apart from the first at `ageMs`.
+fn statusesAfter(health: borrow HealthSettings, codes: Slice<i64>, ageMs: u64) -> String {
+    var state = HealthState.fresh("1", 0);
+    var out = String.create();
+    for (i in 0..codes.length) {
+        state.add(health, probeOf(codes[i], ""), ageMs + i as u64 * 1000);
+        out.add().text(state.status.view()).text(" ").number(state.streak).text("|").done()!;
+    }
+    return out;
+}
+
+@test
+fn containersFillInTheImagesHealthCheck() -> Result<void, TestFailure> {
+    let image = checkOf("{\"Test\":[\"CMD-SHELL\",\"a\"],\"Interval\":5,\"Timeout\":6,\"Retries\":7}");
+    var bash = Vector<String>.create();
+    bash.push(String.from("/bin/bash")!)!;
+    bash.push(String.from("-c")!)!;
+
+    var none = HealthSettings.empty();
+    none.fillFrom(image, bash);
+    Check.equalText(settingsText(image).view(), settingsText(none).view())?;
+    Check.equalText("/bin/bash|-c|a|", joinedList(probeCommand(none)).view())?;
+
+    var some = checkOf("{\"Test\":[\"CMD\",\"b\",\"c d\"],\"Interval\":9}");
+    some.fillFrom(image, bash);
+    Check.equalText(
+        "{\"Test\":[\"CMD\",\"b\",\"c d\"],\"Interval\":9,\"Timeout\":6,\"Retries\":7}",
+        settingsText(some).view(),
+    )?;
+    Check.equalText("b|c d|", joinedList(probeCommand(some)).view())?;
+    Check.equalText("/bin/sh|-c|a|", joinedList(probeCommand(image)).view())?;
+
+    var off = checkOf("{\"Test\":[\"NONE\"]}");
+    off.fillFrom(image, bash);
+    Check.isTrue(!off.isCheck() && !off.isEmpty(), "turned off")?;
+    return Check.isTrue(!HealthSettings.empty().isCheck() && HealthSettings.empty().isEmpty(), "nothing said");
+}
+
+@test
+fn failuresInARowMakeUnhealthy() -> Result<void, TestFailure> {
+    let usual = checkOf("{\"Test\":[\"CMD\",\"a\"]}");
+    Check.equalText(
+        "starting 1|starting 2|unhealthy 3|unhealthy 4|healthy 0|healthy 1|healthy 2|unhealthy 3|",
+        statusesAfter(usual, [1, 1, -1, 1, 0, 1, 137, 1][..], 0).view(),
+    )?;
+    // In the start period failures do not count, but after a success they do.
+    let slow = checkOf("{\"Test\":[\"CMD\",\"a\"],\"Retries\":1,\"StartPeriod\":2000000000}");
+    Check.equalText("starting 0|starting 0|unhealthy 1|", statusesAfter(slow, [1, 1, 1][..], 0).view())?;
+    return Check.equalText("healthy 0|unhealthy 1|", statusesAfter(slow, [0, 1][..], 0).view());
+}
+
+@test
+fn checksAreAsFrequentAsAsked() -> Result<void, TestFailure> {
+    let usual = checkOf("{\"Test\":[\"CMD\",\"a\"]}");
+    Check.equalU64(30000, usual.waitMs(true, 0))?;
+    let slow = checkOf("{\"Test\":[\"CMD\",\"a\"],\"Interval\":7000000000,\"StartPeriod\":60000000000}");
+    Check.equalU64(5000, slow.waitMs(true, 59999))?;
+    Check.equalU64(7000, slow.waitMs(true, 60000))?;
+    Check.equalU64(7000, slow.waitMs(false, 0))?;
+    let own = checkOf("{\"Test\":[\"CMD\",\"a\"],\"StartInterval\":250000000,\"StartPeriod\":60000000000}");
+    return Check.equalU64(250, own.waitMs(true, 0));
+}
+
+@test
+fn healthIsNotedForOneRun() -> Result<void, TestFailure> {
+    let root = tree("health", ["a"][..]);
+    let health = checkOf("{\"Test\":[\"CMD\",\"a\"],\"Retries\":2}");
+    var store = MetaStore.open(root.view()).ok()!;
+    Check.isTrue((store.health("web").ok()!).isNull(), "nothing yet")?;
+    // Without a beginning, a result belongs to nothing.
+    store.addProbe("web", "1", health, probeOf(0, "")).ok()!;
+    Check.isTrue((store.health("web").ok()!).isNull(), "not begun")?;
+
+    store.beginHealth("web", "1").ok()!;
+    for (i in 0..7) {
+        store.addProbe("web", "1", health, probeOf(i as i64, "said \"é\"\nand more")).ok()!;
+    }
+    // The daemon begins again when it is started, but the container goes on.
+    store.beginHealth("web", "1").ok()!;
+    let noted = (store.health("web").ok()!) ?? HealthState.fresh("", 0);
+    Check.isTrue(noted.status.view() == "unhealthy" && noted.streak == 6 && noted.log.length == 5, "seven results")?;
+    Check.isTrue(noted.log[0].code == 2 && noted.log[4].code == 6, "the last five")?;
+    Check.equalText("said \"é\"\nand more", noted.log[4].output.view())?;
+
+    // Another run: what is still on its way from the one before does not count.
+    store.beginHealth("web", "2").ok()!;
+    store.addProbe("web", "1", health, probeOf(0, "")).ok()!;
+    let next = (store.health("web").ok()!) ?? HealthState.fresh("", 0);
+    Check.isTrue(next.status.view() == "starting" && next.log.length == 0, "a new start")?;
+    store.removeCreated("web").ok()!;
+    return Check.isTrue((store.health("web").ok()!).isNull(), "removed with its container");
+}
+
+@test
+fn healthIsShownForWhatRuns() -> Result<void, TestFailure> {
+    var info = parseContainerObject(Json.parse("{\"status\":\"running\"}".bytes())!);
+    info.run = String.from("2")!;
+    Check.equalText("", healthStatus(info, null).view())?;
+    info.health = checkOf("{\"Test\":[\"CMD\",\"a\"]}");
+    var state = HealthState.fresh("1", 0);
+    state.status = String.from("healthy")!;
+    Check.equalText("starting", healthStatus(info, null).view())?;
+    let earlier: HealthState? = Some(HealthState.of(state.text().view())!);
+    Check.equalText("starting", healthStatus(info, earlier).view())?;
+    state.run = String.from("2")!;
+    let current: HealthState? = Some(state);
+    Check.equalText("healthy", healthStatus(info, current).view())?;
+    info.status = String.from("stopped")!;
+    Check.equalText("unhealthy", healthStatus(info, current).view())?;
+    return Check.equalText("", healthStatus(info, null).view());
+}
+
+@test
+fn monitorsFollowTheContainers() -> Result<void, TestFailure> {
+    var before = Vector<HealthMonitor>.create();
+    let health = checkOf("{\"Test\":[\"CMD\",\"a\"]}");
+    before.push(HealthMonitor {
+        target: HealthTarget { id: String.from("web")!, run: String.from("1")!, health: health.copy() },
+        due: 5,
+        isProbing: true,
+    })!;
+    Check.isTrue(waitForNext(before).isNull(), "nothing to do while it is checked")?;
+    before[0].isProbing = false;
+    Check.isTrue(waitForNext(before) == Some(0u64), "overdue")?;
+    var same = Vector<HealthTarget>.create();
+    same.push(HealthTarget { id: String.from("web")!, run: String.from("1")!, health: health.copy() })!;
+    let kept = nextMonitors(before, same);
+    Check.isTrue(kept.length == 1 && kept[0].due == 5, "it goes on")?;
+    return Check.isTrue(nextMonitors(kept, Vector<HealthTarget>.create()).length == 0, "it has ended");
+}
+
+@test
+fn appleImagesTellTheirHealthCheck() -> Result<void, TestFailure> {
+    let root = tree("content", ["blobs/sha256/x"][..]);
+    var digests = Vector<String>.create();
+    for (letter in ["a", "b", "c"]) {
+        var digest = String.from("sha256:")!;
+        for (_i in 0..64) {
+            digest.append(letter)!;
+        }
+        digests.push(digest)!;
+    }
+    let other = digests[0].view();
+    var index = String.create();
+    index.add().text("{\"manifests\":[{\"digest\":\"").text(other).text(
+        "\",\"platform\":{\"os\":\"linux\",\"architecture\":\"amd64\"}},{\"digest\":\"",
+    ).text(digests[1].view()).text("\",\"platform\":{\"os\":\"linux\",\"architecture\":\"arm64\"}}]}").done()!;
+    var manifest = String.create();
+    manifest.add().text("{\"config\":{\"digest\":\"").text(digests[2].view()).text("\"}}").done()!;
+    let config = "{\"config\":{\"Shell\":[\"/bin/ash\",\"-c\"],\"Healthcheck\":{\"Test\":[\"CMD-SHELL\",\"a\"]}}}";
+    let texts = [index.view(), manifest.view(), config];
+    for (i in 0..3) {
+        let _ = writeFileText((ociBlobPath(root.view(), digests[i].view())!).view(), texts[i]);
+    }
+
+    var info = parseContainerObject(Json.parse("{}".bytes())!);
+    info.imageDigest = String.from(other)!;
+    info.platformOs = String.from("linux")!;
+    info.platformArch = String.from("arm64")!;
+    let image = imageConfigIn(root.view(), info) ?? LinuxImageConfig.empty();
+    info.health.fillFrom(image.health, image.shell);
+    Check.equalText("/bin/ash|-c|a|", joinedList(probeCommand(info.health)).view())?;
+    info.platformArch = String.from("riscv64")!;
+    Check.isTrue(imageConfigIn(root.view(), info).isNull(), "no such platform")?;
+    info.imageDigest = String.from("../../x")!;
+    return Check.isTrue(imageConfigIn(root.view(), info).isNull(), "no digest");
+}
+
+@test
+fn aHealthLabelHasOneEqualsSign() -> Result<void, TestFailure> {
+    var health = HealthSettings.empty();
+    health.test.push(String.from("CMD-SHELL")!)!;
+    health.test.push(String.from("test \"$A\" = 1 && b --c=d==")!)!;
+    let label = healthLabel(health);
+    let at = label.view().indexOf("=") ?? 0;
+    let value = label.view()[at + 1..];
+    Check.isTrue(value.indexOf("=").isNull(), "the value has no equals sign")?;
+    let back = readHealthSettings(Json.parse(value.bytes())!);
+    return Check.equalText("test \"$A\" = 1 && b --c=d==", back.test[1].view());
+}

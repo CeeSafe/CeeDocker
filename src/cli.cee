@@ -21,7 +21,7 @@ fn printUsage() {
         ceedocker setup [--use]         register docker context 'ceedocker'
                ceedocker ps [-a|--all]         list containers
                ceedocker inspect ID            inspect a container (JSON)
-               ceedocker run [-d] [--rm] [--name N] [-p H:C] [-v S:D] [-e K=V] [--network NET] IMAGE [CMD...]
+               ceedocker run [-d] [--rm] [--name N] [-p H:C] [-v S:D] [-e K=V] [--network NET] [--health-cmd CMD] IMAGE [CMD...]
                ceedocker start|stop|kill|rm [-f] ID
                ceedocker logs [-n N] ID        fetch container logs
                ceedocker exec ID CMD...        run a command in a running container
@@ -329,13 +329,15 @@ fn cmdPs(backend: borrow AppleContainerBackend) -> i32 {
         Ok(v) => v,
         Err(e) => { return dieBackend(e); }
     };
-    Console.writeLine("CONTAINER ID   IMAGE                                  STATE     IP               MEM");
+    Console.writeLine(
+        "CONTAINER ID   IMAGE                                  STATE                IP               MEM",
+    );
     for (c in list.view()) {
         let id = padRight(c.shortId(), 14);
         let imgRaw = c.image.view();
         let imgClip = if (imgRaw.length > 37) imgRaw[..37] else imgRaw;
         let img = padRight(imgClip, 38);
-        let st = padRight(c.status.view(), 9);
+        let st = padRight(statusWithHealth(c).view(), 20);
         let ip = padRight(if (c.ipAddress.length > 0) c.ipAddress.view() else "-", 16);
         let mem = formatBytes(c.memoryBytes);
         Console.writeLine($"{id} {img} {st} {ip} {mem}");
@@ -933,6 +935,34 @@ fn cmdOciSpec() -> i32 {
     return 0;
 }
 
+/// Sets one of `run`'s options for the health check. Returns false for an unknown one, or a wrong value.
+fn setHealthOption(health: borrow mut HealthSettings, option: StringView, value: StringView) -> bool {
+    if (option == "--health-cmd") {
+        health.test = Vector<String>.create();
+        health.test.push(String.from("CMD-SHELL")!)!;
+        health.test.push(String.from(value)!)!;
+        return value.length > 0;
+    }
+    if (option == "--health-retries") {
+        let count = value.parseInt<u32>() ?? { return false; };
+        health.retries = count as u64;
+        return true;
+    }
+    let time = (parseDurationMs(value) ?? { return false; }) * 1000000;
+    if (option == "--health-interval") {
+        health.interval = time;
+    } else if (option == "--health-timeout") {
+        health.timeout = time;
+    } else if (option == "--health-start-period") {
+        health.startPeriod = time;
+    } else if (option == "--health-start-interval") {
+        health.startInterval = time;
+    } else {
+        return false;
+    }
+    return true;
+}
+
 fn parseCreateSpecFromCli(startIdx: usize) -> CreateSpec? {
     let n = Process.argumentCount();
     var i = startIdx;
@@ -992,6 +1022,19 @@ fn parseCreateSpecFromCli(startIdx: usize) -> CreateSpec? {
         } else if (!imageFound && a == "--entrypoint" && i + 1 < n) {
             spec.entrypoint = String.from(Process.argument(i + 1) ?? "")!;
             i += 2;
+        } else if (!imageFound && a == "--no-healthcheck") {
+            spec.health = HealthSettings.empty();
+            spec.health.test.push(String.from("NONE")!)!;
+            i += 1;
+        } else if (!imageFound && a.startsWith("--health-") && (i + 1 < n || a.indexOf("=").isSome())) {
+            // Also as Docker's documentation writes them: `--health-interval=5s`.
+            let equals = a.indexOf("=");
+            let option = if (equals is Some(at)) a[..at] else a;
+            let given = if (equals is Some(at)) a[at + 1..] else Process.argument(i + 1) ?? "";
+            if (!setHealthOption(mut spec.health, option, given)) {
+                Console.writeErrorLine($"ceedocker: warning: {option} '{given}' is not supported, so it has no effect");
+            }
+            i += if (equals.isSome()) 1 else 2;
         } else if (!imageFound && (a == "-l" || a == "--label") && i + 1 < n) {
             match (parseLabelSpec(Process.argument(i + 1) ?? "")) {
                 Some(lb) => { spec.labels.push(lb)!; }
@@ -1180,13 +1223,15 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             Ok(v) => v,
             Err(e) => { return dieBackend(e); }
         };
-        Console.writeLine("CONTAINER ID   IMAGE                                  STATE     IP               MEM");
+        Console.writeLine(
+            "CONTAINER ID   IMAGE                                  STATE                IP               MEM",
+        );
         for (c in list.view()) {
             let id = padRight(c.shortId(), 14);
             let imgRaw = c.image.view();
             let imgClip = if (imgRaw.length > 37) imgRaw[..37] else imgRaw;
             let img = padRight(imgClip, 38);
-            let st = padRight(c.status.view(), 9);
+            let st = padRight(statusWithHealth(c).view(), 20);
             let ip = padRight(if (c.ipAddress.length > 0) c.ipAddress.view() else "-", 16);
             let mem = formatBytes(c.memoryBytes);
             Console.writeLine($"{id} {img} {st} {ip} {mem}");
@@ -1204,6 +1249,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         appendJsonKvString(mut out, "id", c.id.view(), false);
         appendJsonKvString(mut out, "image", c.image.view(), true);
         appendJsonKvString(mut out, "status", c.status.view(), true);
+        appendJsonKvString(mut out, "health", shownHealth(c).view(), true);
         appendJsonKvString(mut out, "bundle", c.imageDigest.view(), true);
         appendJsonKvString(mut out, "ipAddress", c.ipAddress.view(), true);
         appendJsonKvU64(mut out, "memoryBytes", c.memoryBytes, true);

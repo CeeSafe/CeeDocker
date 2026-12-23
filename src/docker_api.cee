@@ -247,7 +247,15 @@ fn appendContainerSummaryJson(out: borrow mut String, c: borrow ContainerInfo) {
     appendJsonKvString(mut out, "Command", c.command.view(), true);
     appendJsonKvU64(mut out, "Created", lookupContainerCreated(c.id.view()), true);
     appendJsonKvString(mut out, "State", dockerState(c.status.view()), true);
-    appendJsonKvString(mut out, "Status", if (c.isRunning()) "Up" else "Exited (0)", true);
+    var status = String.from(if (c.isRunning()) "Up" else "Exited (0)")!;
+    let health = if (c.isRunning()) shownHealth(c) else String.create();
+    if (health.length > 0) {
+        // The words of Docker.
+        status.append(if (health.view() == "starting") " (health: " else " (")!;
+        status.append(health.view())!;
+        status.append(")")!;
+    }
+    appendJsonKvString(mut out, "Status", status.view(), true);
 
     out.append(",\"Ports\":[")!;
     for (i in 0..c.ports.length) {
@@ -319,6 +327,18 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
     appendJsonKvBool(mut out, "Restarting", false, true);
     appendJsonKvBool(mut out, "Dead", false, true);
     appendJsonKvU64(mut out, "ExitCode", exitCode, true);
+    let noted = if (c.health.isCheck()) lookupHealth(c.id.view()) else null;
+    let health = healthStatus(c, noted);
+    if (health.length > 0) {
+        // What was noted in an earlier run says nothing about this one.
+        let isOfRun = match (borrow noted) {
+            Some(state) => !c.isRunning() || state.run.view() == c.run.view(),
+            null => false,
+        };
+        let state = if (isOfRun) noted ?? HealthState.fresh("", 0) else HealthState.fresh("", 0);
+        out.append(",\"Health\":")!;
+        state.appendTo(mut out, health.view());
+    }
     out.append("}")!;
     out.append(",\"Config\":{")!;
     appendJsonKvString(mut out, "Hostname", if (c.hostname.length > 0) c.hostname.view() else c.id.view(), false);
@@ -327,6 +347,10 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
     appendJsonKvString(mut out, "User", c.user.view(), true);
     appendJsonKvBool(mut out, "Tty", c.tty, true);
     appendJsonKvBool(mut out, "OpenStdin", c.openStdin, true);
+    if (c.health.test.length > 0) {
+        out.append(",\"Healthcheck\":")!;
+        appendHealthSettings(mut out, c.health);
+    }
     out.append(",\"Env\":[")!;
     for (i in 0..c.env.length) {
         if (i > 0) {
@@ -458,6 +482,10 @@ fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, Str
             }
         }
         null => {}
+    }
+
+    if (parsed.get("Healthcheck") is Some(health)) {
+        spec.health = readHealthSettings(health);
     }
 
     match (parsed.get("HostConfig")) {
@@ -706,6 +734,12 @@ fn containerMatchesFilters(c: borrow ContainerInfo, filtersJson: StringView) -> 
     }
     if (!matchesFilterValues(parsed, "status", dockerState(c.status.view()), false)) {
         return false;
+    }
+    if (parsed.get("health").isSome()) {
+        let health = shownHealth(c);
+        if (!matchesFilterValues(parsed, "health", if (health.length > 0) health.view() else "none", false)) {
+            return false;
+        }
     }
     return matchesLabelFilters(parsed, c.labels);
 }
