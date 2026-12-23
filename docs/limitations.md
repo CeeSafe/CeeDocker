@@ -32,7 +32,7 @@ Version 1.8.0 has none of these problems:
 ## `linux-native` and `shared-vm`
 
 - **`ping` does not work** in containers: they do not get `NET_RAW`.
-- **Files changed on the Mac (`shared-vm`):** for up to a second, the VM may see a file as it was when it last looked: cut to its old length, or missing. This matters to scripts that write a file and build at once.
+- **Files changed on the Mac (`shared-vm`):** for up to a second, a container that is already running may see a file as it was when it last looked: cut to its old length, or missing. Builds, Compose and new containers see it as it is.
 - **`docker run` without `-d` needs the daemon to stay up**, as the container belongs to it. Containers with `-d` do not.
 - **`docker attach` can send input** only to a container started with `-dt`.
 - **`--rm` with `-d`** is carried out by the daemon a few seconds after the container ends. Without a daemon, the container stays.

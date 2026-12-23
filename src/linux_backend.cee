@@ -997,6 +997,7 @@ public struct LinuxNativeBackend {
     /// for it and exits with its code; `<runtime> start` does none of that. `run` makes the container anew, so the
     /// created one is deleted, and its network namespace, which CNI has set up, is held by a mount for the new one.
     public fn prepareAttachedRun(borrow this, id: StringView, isTty: bool) -> Result<void, BackendError> {
+        forgetSharedFiles();
         let cfgPath = this.paths.configJsonPath(id);
         var config = match (readFileText(cfgPath.view())) {
             Ok(s) => s,
@@ -2175,6 +2176,7 @@ impl RuntimeBackend for LinuxNativeBackend {
     }
 
     fn createContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> {
+        forgetSharedFiles();
         var cid = String.from(spec.name.view())!;
         if (cid.length == 0) {
             let nanos = Clock.monotonicNanos();
@@ -2206,6 +2208,7 @@ impl RuntimeBackend for LinuxNativeBackend {
     }
 
     fn startContainer(borrow this, id: StringView) -> Result<void, BackendError> {
+        forgetSharedFiles();
         this.remakeEnded(id)?;
         if (this.hasTerminal(id)) {
             return this.startWithTerminal(id);
