@@ -46,6 +46,135 @@ public fn endsContainer(method: StringView, path: StringView) -> bool {
     return method == "DELETE" || method == "POST" && (path.endsWith("/stop") || path.endsWith("/kill"));
 }
 
+/// Whether a request only fetches files, which may be a lot: an image, or files of a container.
+public fn isDownload(method: StringView, path: StringView) -> bool {
+    if (method != "GET") {
+        return false;
+    }
+    return path.startsWith("/images/") && path.endsWith("/get") ||
+        path.startsWith("/containers/") && (path.endsWith("/archive") || path.endsWith("/export"));
+}
+
+/// How long the answer that starts with `raw` is, with its head. Null if it does not say, or if the head is not complete.
+public fn replyLength(raw: Slice<u8>) -> u64? {
+    let end = findHeaderEnd(raw) ?? { return null; };
+    let head = StringView.fromUtf8(raw[..end]) ?? { return null; };
+    for (line in head.split("\r\n")) {
+        if (startsWithIgnoreCase(line, "content-length:")) {
+            return Some(end as u64 + 4 + parseU64Simple(line[15..].trim()));
+        }
+    }
+    return null;
+}
+
+/// What a client has got of a download so far.
+public struct Download {
+    /// Its length and digest.
+    sent: u64;
+    digest: String;
+    /// The same of the answer that is coming in, which starts from the beginning again after a cut.
+    position: u64;
+    hash: Sha256;
+    head: Vector<u8>;
+
+    public fn create() -> Download => Download {
+        sent: 0,
+        digest: String.create(),
+        position: 0,
+        hash: Sha256.create(),
+        head: Vector<u8>.create(),
+    };
+
+    /// Takes the next bytes of the answer, and says from which of them on the client needs them. Null if it is another
+    /// answer than the one that the client has the beginning of.
+    public fn take(borrow mut this, bytes: Slice<u8>) -> usize? {
+        if (this.head.length < 65536 && findHeaderEnd(this.head.view()).isNull()) {
+            let _ = this.head.extend(bytes);
+        }
+        let known = if (this.position < this.sent) this.sent - this.position else 0;
+        let from = if (known < bytes.length as u64) truncate<usize>(known) else bytes.length;
+        this.hash.update(bytes[..from]);
+        this.position += from as u64;
+        if (known > 0 && this.position == this.sent) {
+            let digest = digestText(this.hash.finish());
+            if (digest.view() != this.digest.view()) {
+                return null;
+            }
+        }
+        this.hash.update(bytes[from..]);
+        this.position += (bytes.length - from) as u64;
+        return Some(from);
+    }
+
+    /// Whether the answer ended where it said, or did not say where.
+    public fn isWhole(borrow this) -> bool => match (replyLength(this.head.view())) {
+        Some(length) => this.position >= length,
+        null => findHeaderEnd(this.head.view()).isSome(),
+    };
+
+    fn hasSent(borrow this) -> bool => this.sent > 0 || this.position > 0;
+
+    /// After a cut: the next bytes are from a new answer.
+    public fn startAgain(borrow mut this) {
+        if (this.position > this.sent) {
+            this.sent = this.position;
+            this.digest = digestText(this.hash.finish());
+        }
+        this.position = 0;
+        this.hash = Sha256.create();
+        this.head.clear();
+    }
+}
+
+/// How often a download is asked for. Apple's `container` 1.8.0 may cut one connection after the other for some seconds.
+const DOWNLOAD_TRIES: i32 = 12;
+
+/// Passes on the answer to `request`, a download. If the connection to the VM breaks, it goes on with a new one: Apple's
+/// `container` can close one that is in use (https://github.com/apple/containerization/pull/911). False if there was no
+/// answer.
+async fn relayDownload(
+    client: borrow AsyncUnixStream,
+    socket: StringView,
+    request: Slice<u8>,
+) -> Result<bool, AsyncError> {
+    var download = Download.create();
+    var buf = Vector<u8>.create();
+    buf.resize(65536, 0)!;
+    for (i in 0..DOWNLOAD_TRIES) {
+        if (i > 0) {
+            download.startAgain();
+            await Timer.sleep(200)?;
+        }
+        let engine = match (await AsyncUnixStream.connect(socket)) {
+            Ok(e) => e,
+            Err(_) => {
+                if (i == 0) {
+                    return Ok(false);
+                }
+                continue;
+            }
+        };
+        if ((await engine.write(request)).isErr()) {
+            continue;
+        }
+        loop {
+            let n = (await engine.read(mut buf.viewMut()[..])).ok() ?? 0;
+            if (n == 0) {
+                break;
+            }
+            // Of another answer, the client must not get the rest: it sees that its own is too short.
+            let from = download.take(buf.view()[..n]) ?? { return Ok(true); };
+            if (from < n) {
+                await client.write(buf.view()[from..n])?;
+            }
+        }
+        if (download.isWhole()) {
+            return Ok(true);
+        }
+    }
+    return Ok(download.hasSent());
+}
+
 /// Serve one client of the daemon's socket from the engine in the VM.
 public async fn relayToSharedVm(client: AsyncUnixStream) -> Result<void, AsyncError> {
     var head = Vector<u8>.create();
@@ -66,6 +195,13 @@ public async fn relayToSharedVm(client: AsyncUnixStream) -> Result<void, AsyncEr
         return await answer(borrow client, HttpResponse.text(200, "OK", said.view()));
     }
     let socket = await Async.blocking(() => SharedVmBackend.default().socketPath);
+    if (isDownload(line.method.view(), line.path.view())) {
+        if (!await relayDownload(borrow client, socket.view(), head.view())?) {
+            return await answer(borrow client, HttpResponse.error(sharedVmNotRunning()));
+        }
+        let _ = client.shutdownWrite();
+        return Ok();
+    }
     let engine = match (await AsyncUnixStream.connect(socket.view())) {
         Ok(e) => e,
         Err(_) => { return await answer(borrow client, HttpResponse.error(sharedVmNotRunning())); }
