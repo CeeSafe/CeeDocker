@@ -1,0 +1,9 @@
+// `docker events`: which requests ask for them.
+
+@test
+fn eventsAreAskedForWithAndWithoutATime() -> Result<void, TestFailure> {
+    Check.isTrue(isEventsRequest("GET", "/v1.45/events"), "without a time")?;
+    Check.isTrue(isEventsRequest("GET", "/events?filters=%7B%7D"), "with a filter")?;
+    Check.isTrue(isEventsRequest("GET", "/v1.45/events?since=1&until=2"), "with times")?;
+    return Check.isFalse(isEventsRequest("POST", "/events") || isEventsRequest("GET", "/containers/events/json"), "others");
+}
