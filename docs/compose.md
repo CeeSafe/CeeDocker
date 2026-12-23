@@ -28,12 +28,27 @@ ceedocker compose up
 | Option | Meaning |
 |---|---|
 | `-f FILE` | The file to use. Otherwise `compose.yml`, `compose.yaml`, `docker-compose.yml` or `docker-compose.yaml` here. |
+| `-p NAME`, `--project-name NAME` | The [project's name](#the-projects-name) |
 | `--profile NAME` | For `up`: also start services with this profile. One name only. |
 
 `up` always runs in the background, and **replaces existing containers** of the project, so what they wrote outside
 volumes is lost.
 
-The project is named after the folder of the file. A container is named `<project>-<service>`, or as `container_name` says.
+## The project's name
+
+It is the first of these that there is:
+
+1. `-p NAME`
+2. `COMPOSE_PROJECT_NAME`, in your shell or the `.env` file
+3. `name: NAME` at the top of the file
+4. The name of the file's folder
+
+It has small letters, digits, `-` and `_`, and begins with a letter or digit. In a folder's name, other characters become `-`. A container
+is named `<project>-<service>`, or as `container_name` says.
+
+**Earlier versions ignored `name` in the file.** After the update, such a project gets new containers and empty volumes. It warns as
+long as there are some with the folder's name. `ceedocker compose -p FOLDER down` removes the old containers. To go on with
+your data, set `name` to the old name, or [copy the volumes](#volumes-from-earlier-versions).
 
 ## Example
 
@@ -59,7 +74,7 @@ volumes:
   data:
 ```
 
-In a folder named `shop`, this makes the containers `shop-web` and `shop-cache`, the network `shop_default` and the volume `shop_data`.
+In a folder named `shop`, or with `name: shop` at the top, this makes the containers `shop-web` and `shop-cache`, the network `shop_default` and the volume `shop_data`.
 
 ## Keys of a service
 

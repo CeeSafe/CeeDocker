@@ -95,10 +95,111 @@ fn sanitizeProjectName(raw: StringView) -> String {
             out.push('-')!;
         }
     }
-    if (out.length == 0) {
+    // Containers and volumes cannot begin with these.
+    var start: usize = 0;
+    while (start < out.length && (out[start] == '-' || out[start] == '_')) {
+        start += 1;
+    }
+    if (start == out.length) {
         return String.from("ceedocker")!;
     }
-    return bytesToString(out.view());
+    return bytesToString(out.view()[start..]);
+}
+
+/// Whether Compose allows a project to be called `name`.
+fn isProjectName(name: StringView) -> bool {
+    for (ch in name.bytes()) {
+        if (!(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-' || ch == '_')) {
+            return false;
+        }
+    }
+    return name.length > 0 && !name.startsWith("-") && !name.startsWith("_");
+}
+
+/// The name of a project whose file has the text `yaml`: `option`, which is what `-p` says, or COMPOSE_PROJECT_NAME, or the
+/// file's `name`, or that of its folder. An error says what is wrong with it.
+fn chooseProjectName(
+    option: StringView,
+    yaml: StringView,
+    folder: StringView,
+    vars: borrow mut ComposeVariables,
+) -> Result<String, String> {
+    var name = String.from(option)!;
+    if (name.length == 0) {
+        name = vars.lookUp(PROJECT_NAME_VARIABLE) ?? String.create();
+    }
+    if (name.length == 0) {
+        name = projectNameIn(yaml, mut vars);
+    }
+    if (name.length == 0) {
+        name = String.from(folder)!;
+    }
+    if (!isProjectName(name.view())) {
+        return Err(
+            sentence(
+                [
+                    "the project cannot be called '", name.view(),
+                    "': use small letters, digits, '-' and '_', and begin with a letter or digit",
+                ][..],
+            ),
+        );
+    }
+    vars.project = String.from(name.view())!;
+    return Ok(name);
+}
+
+/// Before CeeDocker knew `name`, the project was called `old`, after its folder. Tells about the containers it still has under that
+/// name, and with `isStarting` about its volumes.
+fn warnOfOldName(backend: borrow ActiveBackend, cf: borrow ComposeFile, old: StringView, isStarting: bool) {
+    var containers = Vector<String>.create();
+    for (c in (backend.listContainers(true).ok() ?? { return; }).view()) {
+        for (svc in cf.services.view()) {
+            if (c.primaryLabel("com.docker.compose.project") == old &&
+                c.primaryLabel("com.docker.compose.service") == svc.name.view()) {
+                containers.push(String.from(c.name.view())!)!;
+                break;
+            }
+        }
+    }
+    var volumes = Vector<String>.create();
+    let present = if (isStarting) backend.listVolumes().ok() ?? Vector<VolumeInfo>.create()
+        else Vector<VolumeInfo>.create();
+    for (volume in oldVolumes(cf, old).view()) {
+        if (hasVolume(present, volume.view())) {
+            volumes.push(String.from(volume.view())!)!;
+        }
+    }
+    if (containers.length == 0 && volumes.length == 0) {
+        return;
+    }
+    Console.writeErrorLine(
+        $"ceedocker compose: warning: this project is now called {cf.project}, as its file says, and was called {old} before",
+    );
+    if (containers.length > 0) {
+        let names = joinWords(containers, ", ");
+        Console.writeErrorLine(
+            $"  It still has containers of that name: {names}. `ceedocker compose -p {old} down` removes them.",
+        );
+    }
+    if (volumes.length > 0) {
+        let names = joinWords(volumes, ", ");
+        Console.writeErrorLine(
+            $"  Its data may still be in {names}. To go on using it, set `name: {old}` in the file.",
+        );
+    }
+}
+
+/// What the volumes of the file were called when the project was called `old`.
+fn oldVolumes(cf: borrow ComposeFile, old: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
+    for (volume in usedVolumes(cf, "").view()) {
+        let name = resourceName(cf, cf.volumes, volume.view());
+        // Those with a name of their own do not depend on the project's.
+        if (name.view() == sentence([cf.project.view(), "_", volume.view()][..]).view()) {
+            out.push(sentence([old, "_", volume.view()][..]))!;
+        }
+    }
+    return out;
 }
 
 fn inferProjectName(filePath: StringView) -> String {
@@ -1287,6 +1388,7 @@ fn composeExec(backend: borrow ActiveBackend, cf: borrow ComposeFile, startIdx: 
 
 public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
     var fileOverride = String.create();
+    var projectOption = String.create();
     var activeProfile = String.create();
     var noCache = false;
     var sub = String.create();
@@ -1301,6 +1403,12 @@ public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
         } else if (a == "--profile" && i + 1 < n) {
             activeProfile = String.from(Process.argument(i + 1) ?? "")!;
             i += 2;
+        } else if ((a == "-p" || a == "--project-name") && i + 1 < n) {
+            projectOption = String.from(Process.argument(i + 1) ?? "")!;
+            i += 2;
+        } else if (a.startsWith("--project-name=")) {
+            projectOption = String.from(a[15..])!;
+            i += 1;
         } else if (a == "--no-cache") {
             noCache = true;
             i += 1;
@@ -1310,12 +1418,18 @@ public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
             sub = String.from(a)!;
             subEndIdx = i + 1;
             i += 1;
+            if (a == "exec") {
+                // The rest is the command's, which may have options of the same name.
+                break;
+            }
         } else {
             i += 1;
         }
     }
     if (sub.length == 0) {
-        Console.writeLine("usage: ceedocker compose [-f compose.yml] <up|build|exec|stop|restart|down|ps|logs>");
+        Console.writeLine(
+            "usage: ceedocker compose [-f compose.yml] [-p NAME] <up|build|exec|stop|restart|down|ps|logs>",
+        );
         return 1;
     }
     let path = findComposeFile(fileOverride.view()) ?? {
@@ -1330,12 +1444,22 @@ public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
             return 1;
         }
     };
-    let project = inferProjectName(path.view());
     let baseDir = dirNameOf(path.view());
     var vars = ComposeVariables.create();
     if (readFileText(joinPath(baseDir, ".env").view()) is Ok(dotEnv)) {
         vars.addDotEnv(dotEnv.view());
     }
+    let folder = inferProjectName(path.view());
+    let isNamedByFile = projectOption.length == 0 && (vars.lookUp(
+        PROJECT_NAME_VARIABLE,
+    ) ?? String.create()).length == 0;
+    let project = match (chooseProjectName(projectOption.view(), yaml.view(), folder.view(), mut vars)) {
+        Ok(name) => name,
+        Err(problem) => {
+            Console.writeErrorLine($"ceedocker compose: {path}: {problem}");
+            return 1;
+        }
+    };
     let cf = parseComposeYaml(project.view(), baseDir, yaml.view(), mut vars);
     if (vars.problem.length > 0) {
         Console.writeErrorLine($"ceedocker compose: {path}: {vars.problem}");
@@ -1344,6 +1468,9 @@ public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
     if (networkProblem(cf) is Some(problem)) {
         Console.writeErrorLine($"ceedocker compose: {path}: {problem}");
         return 1;
+    }
+    if (isNamedByFile && project.view() != folder.view() && sub.view() != "build") {
+        warnOfOldName(backend, cf, folder.view(), sub.view() == "up" || sub.view() == "restart");
     }
     if (sub.view() == "up") {
         return composeUp(backend, cf, true, activeProfile.view());
@@ -1369,6 +1496,6 @@ public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
     if (sub.view() == "logs") {
         return composeLogs(backend, cf);
     }
-    Console.writeLine("usage: ceedocker compose [-f compose.yml] <up|build|exec|stop|restart|down|ps|logs>");
+    Console.writeLine("usage: ceedocker compose [-f compose.yml] [-p NAME] <up|build|exec|stop|restart|down|ps|logs>");
     return 1;
 }

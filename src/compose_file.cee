@@ -152,12 +152,20 @@ fn parseComposeYaml(
             cf.secrets = readFileRefs(key, node, mut cf.ignored, mut vars);
         } else if (key == "configs") {
             cf.configs = readFileRefs(key, node, mut cf.ignored, mut vars);
-        } else if (key != "version" && !key.startsWith("x-")) {
-            // `version` has no meaning any more, and `x-` marks what is for others.
+        } else if (key != "version" && key != "name" && !key.startsWith("x-")) {
+            // `projectNameIn` reads `name`, `version` has no meaning any more, and `x-` marks what is for others.
             ignore(mut cf.ignored, key, "", "");
         }
     }
     return cf;
+}
+
+/// The project's name as the file has it at its top, or "".
+public fn projectNameIn(yaml: StringView, vars: borrow mut ComposeVariables) -> String {
+    // `parseComposeYaml` tells about mistakes.
+    let root = parseYaml(yaml).ok() ?? { return String.create(); };
+    let at = root.find("name") ?? { return String.create(); };
+    return vars.fill(root.items[at].text.view());
 }
 
 /// Notes that the setting `a.b.c` has no effect. `b` and `c` may be "".

@@ -3,16 +3,22 @@
 /// In the shared VM, what the variables of the Mac are called that mean something else there, such as HOME.
 public const CALLER_VARIABLE_PREFIX: StringView = "CEEDOCKER_CALLER_";
 
+/// Names the project, in the environment or `.env`. In the file, it is the name that the project has.
+public const PROJECT_NAME_VARIABLE: StringView = "COMPOSE_PROJECT_NAME";
+
 /// The variables a Compose file can use: those of the caller, then those of the `.env` file beside it.
 public struct ComposeVariables {
     dotEnv: Vector<LabelEntry>;
     unset: Vector<String>;
+    /// The project's name once it is known, or "".
+    public project: String;
     /// The first thing that was wrong, or "".
     public problem: String;
 
     public fn create() -> ComposeVariables => ComposeVariables {
         dotEnv: Vector<LabelEntry>.create(),
         unset: Vector<String>.create(),
+        project: String.create(),
         problem: String.create(),
     };
 
@@ -127,6 +133,9 @@ public struct ComposeVariables {
     }
 
     public fn lookUp(borrow this, name: StringView) -> String? {
+        if (this.project.length > 0 && name == PROJECT_NAME_VARIABLE) {
+            return Some(String.from(this.project.view())!);
+        }
         if (callerVariable(name) is Some(value)) {
             return Some(value);
         }

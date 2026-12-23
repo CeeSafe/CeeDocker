@@ -347,6 +347,8 @@ fi
 echo "$CUP" | grep -q "$PROJECT-app.ceedocker.local" || fail "compose up prints the address"
 "$BIN" networks | grep -q "${PROJECT}_inner" || fail "compose makes the file's networks"
 "$BIN" volumes | grep -q "${PROJECT}_kept" || fail "compose makes the project's volumes"
+"$BIN" compose -p "$PROJECT-other" -f "$TMP/$PROJECT/compose.yml" ps | grep -q "$PROJECT-app" && fail "compose -p is another project"
+"$BIN" compose -p "$PROJECT" -f "$TMP/$PROJECT/compose.yml" ps | grep -q "$PROJECT-app" || fail "compose -p"
 for _ in 1 2 3 4 5 6 7 8 9 10; do
     sleep 1
     CLOGS=$("$BIN" compose -f "$TMP/$PROJECT/compose.yml" logs)

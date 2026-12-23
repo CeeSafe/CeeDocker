@@ -372,6 +372,44 @@ fn nestedKeysAreNotTheServices() -> Result<void, TestFailure> {
     );
 }
 
+fn chosenName(option: StringView, dotEnv: StringView, yaml: StringView, folder: StringView) -> String {
+    var vars = ComposeVariables.create();
+    vars.addDotEnv(dotEnv);
+    return match (chooseProjectName(option, yaml, folder, mut vars)) {
+        Ok(name) => name,
+        Err(_) => String.from("an error")!,
+    };
+}
+
+@test
+fn aProjectsNameComesFromTheFirstThatHasOne() -> Result<void, TestFailure> {
+    let named = "name: shop\nservices: {}\n";
+    Check.equalText("mine", chosenName("mine", "COMPOSE_PROJECT_NAME=env", named, "folder").view())?;
+    Check.equalText("env", chosenName("", "COMPOSE_PROJECT_NAME=env", named, "folder").view())?;
+    Check.equalText("shop", chosenName("", "COMPOSE_PROJECT_NAME=", named, "folder").view())?;
+    Check.equalText("folder", chosenName("", "", "services: {}\n", "folder").view())?;
+    Check.equalText("shop-test", chosenName("", "STAGE=test", "name: shop-${STAGE:-dev}\n", "folder").view())?;
+    for (wrong in ["Shop", "a b", "-a", "_a", "a.b"]) {
+        Check.equalText("an error", chosenName(wrong, "", "", "folder").view())?;
+    }
+    Check.equalText("my-app", sanitizeProjectName("My App").view())?;
+    Check.equalText("config", sanitizeProjectName(".config").view())?;
+    return Check.equalText("ceedocker", sanitizeProjectName("...").view());
+}
+
+@test
+fn theFileKnowsTheProjectsName() -> Result<void, TestFailure> {
+    var vars = ComposeVariables.create();
+    vars.addDotEnv("COMPOSE_PROJECT_NAME=env");
+    let yaml = "name: shop\nservices:\n  web:\n    image: x/${COMPOSE_PROJECT_NAME}\n    volumes: [data:/d, own:/o, /new]\nvolumes:\n  own: { name: kept }\n";
+    let name = chooseProjectName("mine", yaml, "folder", mut vars).ok()!;
+    let cf = parseComposeYaml(name.view(), ".", yaml, mut vars);
+    Check.equalText("x/mine", cf.services[0].image.view())?;
+    Check.equalU64(0, cf.ignored.length as u64)?;
+    Check.equalText("mine_data", resourceName(cf, cf.volumes, "data").view())?;
+    return Check.equalText("folder_data|", joinedList(oldVolumes(cf, "folder")).view());
+}
+
 @test
 fn settingsWithoutEffectAreListed() -> Result<void, TestFailure> {
     let cf = read(
@@ -409,7 +447,7 @@ fn settingsWithoutEffectAreListed() -> Result<void, TestFailure> {
     );
     Check.equalText("always", cf.services[0].restartPolicy.view())?;
     Check.equalText("db|job|", joinedList(cf.services[0].dependsOn).view())?;
-    let file = "not supported, so without effect: name, volumes.data.driver, volumes.data.driver_opts, configs.c.content|";
+    let file = "not supported, so without effect: volumes.data.driver, volumes.data.driver_opts, configs.c.content|";
     let web = "web: not supported, so without effect: ports (long form), depends_on.db.restart, depends_on.job.condition, privileged|";
     var expected = String.from(file)!;
     expected.append(web)!;
