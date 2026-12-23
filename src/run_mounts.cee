@@ -70,6 +70,7 @@ public struct BuildSecret {
     public fn of(text: StringView) -> BuildSecret? {
         var secret = BuildSecret { id: String.create(), path: String.create(), variable: String.create() };
         var isVariable = false;
+        var isFile = false;
         for (field in text.split(",")) {
             let eq = field.indexOf("=") ?? { return null; };
             let key = field[..eq];
@@ -82,6 +83,7 @@ public struct BuildSecret {
                 secret.variable = String.from(value)!;
             } else if (key == "type" && (value == "file" || value == "env")) {
                 isVariable = value == "env";
+                isFile = value == "file";
             } else {
                 return null;
             }
@@ -91,6 +93,9 @@ public struct BuildSecret {
         }
         if (isVariable && secret.variable.length == 0) {
             secret.variable = String.from(if (secret.path.length > 0) secret.path.view() else secret.id.view())!;
+        }
+        if (isFile && secret.path.length == 0) {
+            secret.path = String.from(secret.id.view())!;
         }
         return Some(secret);
     }
@@ -344,7 +349,8 @@ public struct ReadyMounts {
     copies: String;
     /// The folder with the values of secrets, or "".
     secrets: String;
-    /// Paths that the image does not have, which the OCI runtime makes in it to mount something there.
+    rootfs: String;
+    /// Paths in `rootfs` that it does not have, which the OCI runtime makes to mount something there.
     stubs: Vector<String>;
     /// Their locks end with them.
     locks: Vector<File>;
@@ -358,11 +364,13 @@ public struct ReadyMounts {
         if (this.stubs.length > 0) {
             var args = Vector<StringView>.create();
             args.push("-c")!;
-            // Only what is still empty. The second round is for folders that held another one.
+            // Only what is still empty, and still in the image: the RUN may have put a link in the place of a folder. The
+            // second round is for folders that held another one.
             args.push(
-                "for n in 1 2; do for p; do if [ -L \"$p\" ]; then :; elif [ -d \"$p\" ]; then rmdir \"$p\" 2>/dev/null; elif [ -f \"$p\" ] && [ ! -s \"$p\" ]; then rm -f \"$p\"; fi; done; done; :",
+                "r=$(readlink -f \"$1\") || exit 0; shift; for n in 1 2; do for p; do f=$r$p; [ \"$(readlink -f \"$f\")\" = \"$f\" ] || continue; if [ -d \"$f\" ]; then rmdir \"$f\" 2>/dev/null; elif [ -f \"$f\" ] && [ ! -s \"$f\" ]; then rm -f \"$f\"; fi; done; done; :",
             )!;
             args.push("sh")!;
+            args.push(this.rootfs.view())!;
             for (stub in this.stubs.view()) {
                 args.push(stub.view())!;
             }
@@ -380,12 +388,12 @@ public struct ReadyMounts {
         })!;
     }
 
-    /// Notes what the OCI runtime will make under `rootfs` for `target`.
-    fn noteStubs(borrow mut this, rootfs: StringView, target: StringView) {
-        let place = pathInRoot(rootfs, target) ?? { return; };
+    /// Notes what the OCI runtime will make in the image for `target`.
+    fn noteStubs(borrow mut this, target: StringView) {
+        let place = pathInRoot(this.rootfs.view(), target) ?? { return; };
         var path = place.view();
-        while (path.length > rootfs.length && File.kind(path).ok() == Some(null)) {
-            this.stubs.push(String.from(path)!)!;
+        while (path.length > this.rootfs.length && File.kind(path).ok() == Some(null)) {
+            this.stubs.push(String.from(path[this.rootfs.length..])!)!;
             path = dirNameOf(path);
         }
     }
@@ -408,6 +416,7 @@ public fn prepareMounts(
         env: Vector<String>.create(),
         copies: String.from(scratch)!,
         secrets: String.create(),
+        rootfs: String.from(rootfs)!,
         stubs: Vector<String>.create(),
         locks: Vector<File>.create(),
     };
@@ -424,6 +433,7 @@ public fn prepareMounts(
         var part = String.create();
         part.add().number(i as u64).done()!;
         let copy = joinPath(scratch, part.view());
+        let before = ready.mounts.length;
         let done = match (mount.kind) {
             RunMountKind.Bind => prepareBind(mount, roots[i].view(), rules, copy.view(), mut ready),
             RunMountKind.Cache => prepareCache(mount, roots[i].view(), caches, mut ready),
@@ -437,8 +447,9 @@ public fn prepareMounts(
             ready.finish();
             return Err(e);
         }
-        if (mount.target.length > 0) {
-            ready.noteStubs(rootfs, mount.target.view());
+        // There is no mount for a secret that is not given: what the RUN makes there is its own.
+        if (ready.mounts.length > before) {
+            ready.noteStubs(mount.target.view());
         }
     }
     return Ok(ready);
@@ -566,6 +577,11 @@ fn prepareCache(
         }
     }
     let place = joinPath(caches, name.view());
+    // One build at a time makes a new cache, or another could already have its files in the one that this replaces.
+    let making = cacheLock(caches, name.view())?;
+    if (making.lock(FileLock.Exclusive, 1, 1) is Err(e)) {
+        return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+    }
     if (!fileExists(place.view())) {
         // Made under another name, so that a build that stops here leaves no half of it.
         var fresh = String.from(place.view())!;
@@ -577,12 +593,10 @@ fn prepareCache(
         }
         if (File.rename(fresh.view(), place.view()) is Err(e)) {
             let _ = cleanupDir(fresh.view());
-            // Another build may just have made it.
-            if (!fileExists(place.view())) {
-                return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
-            }
+            return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
         }
     }
+    let _ = making.unlock(1, 1);
     ready.add(place.view(), mount.target.view(), "bind", mount.isReadOnly);
     return Ok();
 }

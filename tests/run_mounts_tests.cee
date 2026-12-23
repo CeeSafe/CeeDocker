@@ -98,6 +98,8 @@ fn buildSecretsAreRead() -> Result<void, TestFailure> {
     Check.equalText("a  V", secretText("id=a,env=V").view())?;
     Check.equalText("a a ", secretText("type=file,id=a,source=a").view())?;
     Check.equalText("a V V", secretText("type=env,id=a,src=V").view())?;
+    Check.equalText("a a ", secretText("type=file,id=a").view())?;
+    Check.equalText("a  ", secretText("id=a").view())?;
     Check.equalText("wrong", secretText("src=x").view())?;
     Check.equalText("wrong", secretText("a").view())?;
     var words = Vector<StringView>.create();
@@ -130,4 +132,54 @@ fn cachesAreLockedAndPruned() -> Result<void, TestFailure> {
     held.unlock(0, 1).ok();
     Check.equalU64(1, pruneCaches(caches))?;
     return Check.isTrue(!fileExists(joinPath(caches, "abc").view()), "the cache is gone");
+}
+
+fn preparedFor(text: StringView, rootfs: StringView) -> ReadyMounts? {
+    var variables = BuildVariables.create(Vector<LabelEntry>.create());
+    let (mounts, _) = parseRunMounts(text, "/", mut variables, Vector<String>.create());
+    var roots = Vector<String>.create();
+    for (_ in mounts.view()) {
+        roots.push(String.create())!;
+    }
+    let rules = IgnoreRules.ofBuild("out/test-stubs", "out/test-stubs/Dockerfile").ok() ?? { return null; };
+    return prepareMounts(
+        mounts,
+        roots,
+        rules,
+        Vector<BuildSecret>.create(),
+        rootfs,
+        "out/test-stubs/caches",
+        "out/test-stubs/scratch",
+        false,
+    ).ok();
+}
+
+@test
+fn onlyMountPointsAreRemoved() -> Result<void, TestFailure> {
+    let _ = cleanupDir("out/test-stubs");
+    for (folder in ["out", "out/test-stubs", "out/test-stubs/rootfs", "out/test-stubs/outside", "out/test-stubs/outside/b"]) {
+        ensureDir(folder);
+    }
+    let rootfs: StringView = "out/test-stubs/rootfs";
+    var ready = preparedFor("--mount=type=tmpfs,target=/a/b x", rootfs) ?? { return Check.isTrue(false, "prepared"); };
+    ensureDir("out/test-stubs/rootfs/a");
+    ensureDir("out/test-stubs/rootfs/a/b");
+    ready.finish();
+    Check.isTrue(!fileExists("out/test-stubs/rootfs/a"), "a mount point and its parent go")?;
+
+    // A RUN can put a link to somewhere else in the place of the folder.
+    var second = preparedFor("--mount=type=tmpfs,target=/a/b x", rootfs) ?? { return Check.isTrue(false, "again"); };
+    var args = Vector<StringView>.create();
+    args.push("-s")!;
+    args.push("../outside")!;
+    args.push("out/test-stubs/rootfs/a")!;
+    let _ = Process.capture("ln", args, null);
+    Check.isTrue(fileExists("out/test-stubs/rootfs/a/b"), "the link leads outside")?;
+    second.finish();
+    Check.isTrue(fileExists("out/test-stubs/outside/b"), "what is outside the image stays")?;
+
+    var third = preparedFor("--mount=type=secret,id=none,target=/made x", rootfs) ?? { return Check.isTrue(false, "secret"); };
+    ensureDir("out/test-stubs/rootfs/made");
+    third.finish();
+    return Check.isTrue(fileExists("out/test-stubs/rootfs/made"), "without a mount, it is from the RUN");
 }
