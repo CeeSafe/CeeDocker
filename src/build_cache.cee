@@ -85,6 +85,10 @@ public struct ContextFiles {
         if (rules.list(root, pathUnder(root, place.view()), "", mut listing) is Err(_)) {
             return false;
         }
+        if (this.isMount) {
+            // Then a copy is mounted, which has other permissions than the folder.
+            this.addText("left out", if (listing.isPart) "some" else "none");
+        }
         listing.names.sortBy((a, b) => if (a.view() < b.view()) -1 else if (a.view() == b.view()) 0 else 1);
         for (name in listing.names.view()) {
             if (!this.addFile(joinPath(place.view(), name.view()).view(), name.view())) {
@@ -123,11 +127,13 @@ public struct ContextFiles {
             this.addText("link", digestText(Sha256.of(link.bytes())).view());
         } else if (status.kind != FileKind.File) {
             return false;
-        } else if (this.readsContent) {
-            let (digest, _) = digestOfFile(path).ok() ?? { return false; };
-            this.content.update(digest.view().bytes());
+        } else {
             if (status.links > 1) {
                 this.addLink(status.device, status.inode, name);
+            }
+            if (this.readsContent) {
+                let (digest, _) = digestOfFile(path).ok() ?? { return false; };
+                this.content.update(digest.view().bytes());
             }
         }
         return true;
