@@ -602,6 +602,7 @@ fn spawnLinuxAttachedRun(
     isTty: bool,
 ) -> Result<ChildProcess, IoError> {
     let bundle = backend.paths.bundleDir(containerId);
+    let pidFile = backend.paths.pidFilePath(containerId);
     var script = String.create();
     var args = Vector<StringView>.create();
     var opts = ChildOptions.inherit();
@@ -614,9 +615,12 @@ fn spawnLinuxAttachedRun(
         opts.setEnvironment("CEEDOCKER_RUN_RUNTIME", backend.runtimePath.view())!;
         opts.setEnvironment("CEEDOCKER_RUN_BUNDLE", bundle.view())!;
         opts.setEnvironment("CEEDOCKER_RUN_ID", containerId)!;
+        opts.setEnvironment("CEEDOCKER_RUN_PID", pidFile.view())!;
         setTerminalEnvironment(mut opts, openTerminal(containerId));
         script.append(TERMINAL_PRELUDE)!;
-        script.append("exec \"$CEEDOCKER_RUN_RUNTIME\" run --bundle \"$CEEDOCKER_RUN_BUNDLE\" \"$CEEDOCKER_RUN_ID\"")!;
+        script.append(
+            "exec \"$CEEDOCKER_RUN_RUNTIME\" run --bundle \"$CEEDOCKER_RUN_BUNDLE\" --pid-file \"$CEEDOCKER_RUN_PID\" \"$CEEDOCKER_RUN_ID\"",
+        )!;
         args.push("-qec")!;
         args.push(script.view())!;
         args.push("/dev/null")!;
@@ -625,6 +629,8 @@ fn spawnLinuxAttachedRun(
     args.push("run")!;
     args.push("--bundle")!;
     args.push(bundle.view())!;
+    args.push("--pid-file")!;
+    args.push(pidFile.view())!;
     args.push(containerId)!;
     return Process.spawn(backend.runtimePath.view(), args, opts);
 }
@@ -660,17 +666,18 @@ fn runAttached(
             let _ = outputCh.send(outputChunk(2, isTty, msg.view().bytes()));
             outputCh.close();
             stdinCh.close();
-            backend.linux.finishAttachedRun(id, 125);
+            backend.linux.finishRun(id, backend.linux.currentRun(id).view(), 125);
             finishAttachedRun(token, 125);
             return;
         }
     }
+    let run = backend.linux.currentRun(id);
     let spawned = spawnLinuxAttachedRun(borrow backend.linux, id, isTty);
     let logPath = backend.linux.paths.logPath(id);
     let code = superviseChild(spawned, isTty, holdInput, logPath.view(), borrow outputCh, stdinCh).code;
     closeTerminal(id);
     outputCh.close();
-    backend.linux.finishAttachedRun(id, code);
+    backend.linux.finishRun(id, run.view(), code);
     finishAttachedRun(token, code);
 }
 
@@ -958,7 +965,7 @@ fn attachTarget(id: StringView) -> AttachTarget {
     let onlyCreated = backend.isLinuxNative();
     if (onlyCreated) {
         // `docker start -a` of a container that has ended attaches before it starts it.
-        let _ = backend.linux.remakeEnded(id);
+        let _ = backend.linux.remakeEnded(id, false);
     }
     return match (backend.inspectContainer(id)) {
         Ok(info) =>
@@ -1325,7 +1332,7 @@ enum WaitPoll {
     /// It has, with this exit code.
     Ended(i64),
     Running,
-    /// It is not running, and may not have been started yet. No runtime says how it ended: only attached runs know.
+    /// It is not running, and may not have been started yet. Apple's `container` does not say how one ended.
     Stopped,
     Missing,
 }
@@ -1692,6 +1699,10 @@ fn parseRestartMaxRetries(policy: StringView) -> u64? {
     return null;
 }
 
+/// Whether `policy` has a container started again that ended with `exitCode`, which is null where nobody knows it.
+fn restartsAfter(policy: StringView, exitCode: i64?) -> bool =>
+    !policy.startsWith("on-failure") || exitCode != Some(0i64);
+
 fn restartContainerWithRecreateFallback(
     backend: borrow ActiveBackend,
     info: borrow ContainerInfo,
@@ -1820,6 +1831,10 @@ fn superviseRestartPoliciesLoop() {
                 continue;
             }
             if (isContainerManuallyStopped(c.id.view())) {
+                continue;
+            }
+            let exitCode: i64? = if (backend.isLinuxNative()) backend.linux.recordedExitCode(c.id.view()) else null;
+            if (!restartsAfter(policy, exitCode)) {
                 continue;
             }
             let limit = maxOpt ?? 0;

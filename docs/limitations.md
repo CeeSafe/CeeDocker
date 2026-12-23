@@ -5,7 +5,7 @@ What does not work, or not as you may expect. Limits that belong to one feature 
 
 ## All engines
 
-- **Restart policies need the daemon**, and `on-failure` ignores the exit code. See [restart policies](configuration.md#restart-policies).
+- **Restart policies need the daemon**. See [restart policies](configuration.md#restart-policies).
 - **Health checks need the daemon.** See [health checks](configuration.md#health-checks).
 - **Only stopped containers can be renamed.**
 - **`docker start -ai`** connects your keyboard only if the container was made with `-i`.
@@ -41,10 +41,9 @@ Version 1.8.0 has none of these problems:
   Other commands, such as `docker load`, `docker build` and `docker logs -f`, end with an error or too early: run them again.
 - **`docker run` without `-d` needs the daemon to stay up**, as the container belongs to it. Containers with `-d` do not.
 - **`docker attach` can send input** only to a container started with `-dt`.
-- **`--rm` with `-d`** is carried out by the daemon a few seconds after the container ends. Without a daemon, the container stays.
 - **A container started again gets a new IP address.** It keeps its files.
 - **After the machine restarts**, containers show as stopped once the daemon runs. Without it, `ceedocker start` does not find them.
-- **Exit codes:** that of a container without a client attached is not kept, and shows as 0.
+- **Exit codes:** a container that was running when the machine stopped, or whose `linux-ended` shell was killed, shows 255.
 - **`push`** of images you build has only been tested with a local `registry:2`.
 
 ## `linux-native` without root

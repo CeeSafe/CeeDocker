@@ -229,6 +229,14 @@ docker -H "unix://$SOCK" run --rm --name "$C_FG" docker.io/library/ubuntu:latest
 grep -q "FG_OUT" "$TMP/fg.out" || fail "docker run stdout"
 grep -q "FG_ERR" "$TMP/fg.err" || fail "docker run stderr"
 docker -H "unix://$SOCK" ps -a | grep -q "$C_FG" && fail "docker run --rm left its container"
+if [ "${CEEDOCKER_BACKEND:-}" = shared-vm ]; then
+    # Apple's runtime does not tell how a detached container ended.
+    docker -H "unix://$SOCK" run -d --name "$C_FG" docker.io/library/ubuntu:latest /bin/sh -c "exit 7" >/dev/null
+    RC=$(docker -H "unix://$SOCK" wait "$C_FG")
+    [ "$RC" = 7 ] || fail "docker wait: $RC, not 7"
+    docker -H "unix://$SOCK" ps -a | grep "$C_FG" | grep -q "Exited (7)" || fail "docker ps -a exit code"
+    docker -H "unix://$SOCK" rm "$C_FG" >/dev/null
+fi
 echo "FG_STDIN_OK" | docker -H "unix://$SOCK" run --rm -i --name "$C_FG" docker.io/library/ubuntu:latest cat |
     grep -q "FG_STDIN_OK" || fail "docker run -i stdin"
 docker -H "unix://$SOCK" rm -f "$C_NEW" >/dev/null

@@ -1166,9 +1166,16 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         return 0;
     }
     if (command == "linux-tty-run") {
-        // Not for users: `startWithTerminal` starts it, to hold a detached container's terminal.
+        // Not for users: `startDetached` starts it, to hold a detached container's terminal.
         let id = Process.argument(2) ?? { return 1; };
-        return backend.runWithTerminal(id, Process.argument(3) ?? "", Process.argument(4) ?? "");
+        let run = Process.argument(5) ?? "";
+        return backend.runWithTerminal(id, Process.argument(3) ?? "", Process.argument(4) ?? "", run);
+    }
+    if (command == "linux-ended") {
+        // Not for users: `startDetached` has it started when a detached container has ended.
+        let id = Process.argument(2) ?? { return 1; };
+        backend.finishDetachedRun(id, Process.argument(3) ?? "", (Process.argument(4) ?? "").parseInt<i64>() ?? 255);
+        return 0;
     }
     if (command == "stop") {
         let names = namesFromCli(2, false) ?? { return 1; };
