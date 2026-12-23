@@ -348,6 +348,9 @@ if "$BIN" doctor --json | grep -Eq '"backend":"(shared-vm|linux-native)"'; then
     echo "TWO $TMP" >"$TMP/secret/f"
     [ "$(cached)" = 0 ] || fail "a changed file runs its steps again"
     docker -H "unix://$SOCK" run --rm "$IMG_SECRET" cat /g | grep -q TWO || fail "the image after a changed file"
+    "$BIN" builder prune | grep -q "Total reclaimed space" || fail "builder prune"
+    [ "$(cached)" = 0 ] || fail "builder prune removes the steps"
+    docker -H "unix://$SOCK" run --rm "$IMG_SECRET" cat /g | grep -q TWO || fail "the image after builder prune"
 fi
 pass "built-in compose, and builds of one tag at once"
 

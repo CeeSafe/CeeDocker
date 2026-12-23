@@ -154,10 +154,73 @@ fn layersAreFoundByTheirKey() -> Result<void, TestFailure> {
         Check.isTrue(store.find(key.view()).isNull(), "a layer of another boot")?;
         let _ = writeFileText(joinPath(joinPath(folder.view(), id.view()).view(), "synced").view(), "");
         Check.isTrue(store.find(key.view()).isSome(), "a layer that is on the disk")?;
-        Check.isTrue(!removeLayers(folder.view()), "a build is running")?;
+        Check.isTrue(trimLayers(folder.view(), 0).isNull(), "a build is running")?;
     }
-    Check.isTrue(removeLayers(folder.view()), "no build is running")?;
-    Check.equalText("locks|", joinedList(Directory.list(folder.view()).ok() ?? Vector<String>.create()).view())?;
-    let _ = LayerStore.open(folder.view());
-    return Check.isTrue(fileExists(joinPath(folder.view(), "keys").view()), "a place for keys again");
+    let pruned = trimLayers(folder.view(), 0) ?? { return Check.isTrue(false, "no build is running"); };
+    Check.isTrue(pruned.ids.length == 1 && pruned.bytes > 0, "one layer")?;
+    Check.equalText("", joinedList(Directory.list(joinPath(folder.view(), "keys").view()).ok()!).view())?;
+    return Check.isTrue((trimLayers(joinPath(root.view(), "none").view(), 0) ?? pruned).ids.length == 0, "no store");
+}
+
+/// Keeps a layer of 1000 bytes and a bit in `folder`, used at `time`, and gives its key.
+fn keptLayer(folder: StringView, name: StringView, time: StringView) -> String {
+    let work = joinPath(folder, "..");
+    let files = joinPath(work.view(), name);
+    ensureDir(files.view());
+    let _ = writeFileText(joinPath(files.view(), "file").view(), name);
+    let key = keyOf(name, "", "");
+    var store = LayerStore.open(folder)!;
+    var scratch = String.from(files.view())!;
+    scratch.append(".kept")!;
+    let id = store.keep(files.view(), key.view(), scratch.view()).ok()!;
+    store.finish();
+    let _ = writeFileText(joinPath(joinPath(folder, id.view()).view(), "used").view(), time);
+    let _ = writeFileText(joinPath(joinPath(folder, id.view()).view(), "size").view(), "1000");
+    return key;
+}
+
+fn keptOf(folder: StringView, keys: borrow Vector<String>) -> String {
+    let store = LayerStore.open(folder)!;
+    var out = String.create();
+    for (key in keys.view()) {
+        out.append(if (store.find(key.view()).isSome()) "x" else "-")!;
+    }
+    return out;
+}
+
+@test
+fn oldestLayersGoFirst() -> Result<void, TestFailure> {
+    let root = tree("limit", ["a"][..]);
+    let folder = joinPath(root.view(), "store");
+    var keys = Vector<String>.create();
+    keys.push(keptLayer(folder.view(), "one", "300"))!;
+    keys.push(keptLayer(folder.view(), "two", "100"))!;
+    keys.push(keptLayer(folder.view(), "three", "400"))!;
+    keys.push(keptLayer(folder.view(), "four", "200"))!;
+    let none = trimLayers(folder.view(), 4000) ?? BuildPrune.create();
+    Check.isTrue(none.ids.length == 0 && keptOf(folder.view(), keys).view() == "xxxx", "the limit itself is allowed")?;
+    let two = trimLayers(folder.view(), 2999) ?? BuildPrune.create();
+    Check.isTrue(two.ids.length == 2 && two.bytes == 2000, "two too many")?;
+    Check.equalText("x-x-", keptOf(folder.view(), keys).view())?;
+
+    // `--no-cache` made the layer again: no key leads to the old one.
+    let _ = keptLayer(folder.view(), "one", "500");
+    let replaced = trimLayers(folder.view(), 100000) ?? BuildPrune.create();
+    Check.isTrue(replaced.ids.length == 1 && keptOf(folder.view(), keys).view() == "x-x-", "the replaced one")?;
+
+    // What a stopped process left is removed, whatever the limit.
+    ensureDir(joinPath(folder.view(), "gone-x/f").view());
+    let _ = trimLayers(folder.view(), 100000);
+    return Check.isTrue(!fileExists(joinPath(folder.view(), "gone-x").view()), "half removed");
+}
+
+@test
+fn limitsAreSizes() -> Result<void, TestFailure> {
+    Check.isTrue(layersLimit("") == Some(10737418240u64), "the default")?;
+    Check.isTrue(layersLimit("2g") == Some(2147483648u64) && layersLimit(" 500 MB ") == Some(524288000u64), "units")?;
+    Check.isTrue(layersLimit("0") == Some(0u64), "nothing")?;
+    for (wrong in ["x", "10x", "-1", "g", "1.5g", "99999999999g"]) {
+        Check.isTrue(layersLimit(wrong).isNull(), wrong)?;
+    }
+    return Ok();
 }

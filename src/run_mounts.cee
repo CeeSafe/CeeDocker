@@ -684,10 +684,9 @@ fn writeBytes(path: StringView, bytes: Slice<u8>) -> Result<void, IoError> {
     return Ok();
 }
 
-/// Removes the caches in the folder `caches` that no build has at the moment, and says how many they were.
-public fn pruneCaches(caches: StringView) -> u64 {
-    var count: u64 = 0;
-    let names = Directory.list(caches).ok() ?? { return 0; };
+/// Removes the caches in the folder `caches` that no build has at the moment, and adds them to `pruned`.
+public fn pruneCaches(caches: StringView, pruned: borrow mut BuildPrune) {
+    let names = Directory.list(caches).ok() ?? { return; };
     for (name in names.view()) {
         if (name.view().endsWith(".lock")) {
             continue;
@@ -698,9 +697,11 @@ public fn pruneCaches(caches: StringView) -> u64 {
         if (file.tryLock(FileLock.Exclusive, 0, 1).ok() != Some(true)) {
             continue;
         }
-        if (cleanupDir(joinPath(caches, name.view()).view()).ok().isSome()) {
-            count += 1;
+        let path = joinPath(caches, name.view());
+        let size = dirSizeBytes(path.view());
+        if (cleanupDir(path.view()).isOk()) {
+            pruned.bytes += size;
+            pruned.ids.push(String.from(name.view())!)!;
         }
     }
-    return count;
 }

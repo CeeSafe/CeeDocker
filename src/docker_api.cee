@@ -1636,6 +1636,30 @@ public fn routeDockerApi(
         }
     }
 
+    // POST /build/prune
+    if (cleanPath == "/build/prune" && method == "POST") {
+        for (name in ["filters", "keep-storage", "reserved-space", "max-used-space", "min-free-space"]) {
+            let value = queryParam(query, name);
+            if (value.length > 0 && value.view() != "0" && urlDecode(value.view()).view() != "{}") {
+                var msg = String.create();
+                msg.add().text("builder prune removes all that no build is using, and does not support ").text(name)
+                    .done()!;
+                return HttpResponse.error(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+            }
+        }
+        let pruned = match (backend.pruneBuilds()) {
+            Ok(p) => p,
+            Err(e) => { return HttpResponse.error(e); }
+        };
+        var out = String.from("{\"CachesDeleted\":[")!;
+        for (i in 0..pruned.ids.length) {
+            out.append(if (i > 0) "," else "")!;
+            appendJsonString(mut out, pruned.ids[i].view());
+        }
+        out.add().text("],\"SpaceReclaimed\":").number(pruned.bytes).text("}").done()!;
+        return HttpResponse.json(200, "OK", out);
+    }
+
     // POST /images/prune
     if (cleanPath == "/images/prune" && method == "POST") {
         let before = backend.listImages().ok() ?? Vector<ImageInfo>.create();

@@ -87,6 +87,7 @@ In a running container, `ceedocker exec -it NAME sh` works. `exec` also takes `-
 | `pull IMAGE` | Pulls an image. On `linux-native`, also takes the path of a `.tar` file system. |
 | `push IMAGE` | Pushes an image to its registry |
 | `build [-t TAG] [-f FILE] [--target STAGE] [--build-arg NAME=VALUE] [--platform OS/ARCH] [--secret id=NAME,src=FILE] [--no-cache] [FOLDER]` | Builds an image from a Dockerfile |
+| `builder prune` | Removes the steps and caches that builds keep for each other. Not on `apple-container`, where `container builder delete --force` does. |
 | `tag IMAGE NEW` | Gives an image another name |
 | `rmi IMAGE...` | Removes images. With `linux-native` and `shared-vm`, not one that a container or a running build uses |
 | `save -o FILE.tar IMAGE` | Saves an image to a file |

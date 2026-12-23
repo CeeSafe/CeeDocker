@@ -12,6 +12,12 @@ The daemon keeps the variables it was started with. After a change, run `ceedock
 | `CEEDOCKER_CONTAINER_BIN` | Apple's `container` program | `/usr/local/bin/container` |
 | `CEEDOCKER_OCI_RUNTIME` | Path of `crun` or `runc` | `crun`, else `runc`, from `PATH` |
 
+For `linux-native` and `shared-vm`:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `CEEDOCKER_BUILD_CACHE_SIZE` | Most space for [reusable build steps](engines.md#steps-that-are-reused), such as `20g`. `0` keeps none. | `10g` |
+
 For `shared-vm`:
 
 | Variable | Meaning | Default |

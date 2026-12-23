@@ -127,10 +127,13 @@ fn cachesAreLockedAndPruned() -> Result<void, TestFailure> {
     second.unlock(0, 1).ok();
     // The daemon has several builds in one process.
     Check.isTrue(second.tryLock(FileLock.Exclusive, 0, 1).ok() == Some(false), "no exclusive lock beside it")?;
-    Check.equalU64(0, pruneCaches(caches))?;
+    var pruned = BuildPrune.create();
+    pruneCaches(caches, mut pruned);
+    Check.isTrue(pruned.ids.length == 0, "in use")?;
     Check.isTrue(fileExists(joinPath(caches, "abc").view()), "a cache in use stays")?;
     held.unlock(0, 1).ok();
-    Check.equalU64(1, pruneCaches(caches))?;
+    pruneCaches(caches, mut pruned);
+    Check.isTrue(pruned.ids.length == 1, "one cache")?;
     return Check.isTrue(!fileExists(joinPath(caches, "abc").view()), "the cache is gone");
 }
 

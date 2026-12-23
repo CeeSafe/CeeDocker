@@ -18,14 +18,14 @@ your home folder.
 |---|---|
 | Containers | `run`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `rename`, `ps`, `inspect`, `wait` |
 | Input and output | `logs`, `attach`, `exec`, `cp`, `top`, `stats`, `events` |
-| Images | `images`, `pull`, `push`, `build`, `tag`, `rmi`, `save`, `load`, `image prune` |
+| Images | `images`, `pull`, `push`, `build`, `tag`, `rmi`, `save`, `load`, `image prune`, `builder prune` |
 | Networks, volumes | `ls`, `create`, `inspect`, `rm` |
 | Engine | `version`, `info` |
 
 ## What does not
 
 These have no support: `pause`, `unpause`, `update`, `commit`, `export`, `diff`, `network connect`, `network disconnect`, and
-`prune` for anything but images.
+`prune` for anything but images and builds.
 
 **Options of `docker run` that CeeDocker does not know are ignored without a message.** It knows these:
 
@@ -42,6 +42,7 @@ So `--privileged`, `--cap-add`, `--add-host`, `--dns`, `--tmpfs` and `--health-c
 ## Notes
 
 - **`docker build`:** CeeDocker does not serve BuildKit. If `docker build` uses it, set `DOCKER_BUILDKIT=0`.
+- **`docker builder prune`** removes all that no build is using, and takes only the options `-a` and `-f`.
 - **`docker compose`:** not tested. Use [`ceedocker compose`](compose.md).
 - **`docker stats`:** real figures on `linux-native` and `shared-vm`; zeros on `apple-container`.
 - **`docker wait`:** gives the exit code of a container that a client was attached to, else 0.
