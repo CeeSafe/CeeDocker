@@ -487,6 +487,7 @@ fn buildComposeService(
     cf: borrow ComposeFile,
     svc: borrow ComposeService,
     imageTag: StringView,
+    noCache: bool,
 ) -> Result<void, BackendError> {
     let ctx = resolveRelativePath(cf.baseDir.view(), svc.buildContext.view());
     let secrets = buildSecretOptions(cf, svc)?;
@@ -512,6 +513,9 @@ fn buildComposeService(
     for (arg in svc.buildArgs.view()) {
         bArgs.push("--build-arg")!;
         bArgs.push(arg.view())!;
+    }
+    if (noCache) {
+        bArgs.push("--no-cache")!;
     }
     for (secret in secrets.view()) {
         bArgs.push("--secret")!;
@@ -914,7 +918,7 @@ fn composeUp(
         Console.writeErrorLine($"ceedocker compose: warning: {line}");
     }
     // Before the others are pulled: a service may use the image that another one builds.
-    if (rebuild && composeBuild(backend, cf, Some(activeProfile)) != 0) {
+    if (rebuild && composeBuild(backend, cf, Some(activeProfile), false) != 0) {
         return 1;
     }
     if (pullImages(backend, cf, activeProfile) is Err(e)) {
@@ -1192,7 +1196,12 @@ fn imageOf(cf: borrow ComposeFile, svc: borrow ComposeService) -> String {
 
 /// Builds the images of the services in `profile`, or of all if it is null. In the order of `depends_on`, as an image may
 /// be made from that of another service.
-fn composeBuild(backend: borrow ActiveBackend, cf: borrow ComposeFile, profile: StringView?) -> i32 {
+fn composeBuild(
+    backend: borrow ActiveBackend,
+    cf: borrow ComposeFile,
+    profile: StringView?,
+    noCache: bool,
+) -> i32 {
     let order = composeStartOrder(cf);
     for (i in order.view()) {
         let svc = borrow cf.services[i];
@@ -1200,7 +1209,7 @@ fn composeBuild(backend: borrow ActiveBackend, cf: borrow ComposeFile, profile: 
             continue;
         }
         let image = imageOf(cf, svc);
-        if (buildComposeService(backend, cf, svc, image.view()) is Err(e)) {
+        if (buildComposeService(backend, cf, svc, image.view(), noCache) is Err(e)) {
             Console.writeErrorLine($"ceedocker compose: build failed for {svc.name}: {e.message}");
             return 1;
         }
@@ -1272,6 +1281,7 @@ fn composeExec(backend: borrow ActiveBackend, cf: borrow ComposeFile, startIdx: 
 public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
     var fileOverride = String.create();
     var activeProfile = String.create();
+    var noCache = false;
     var sub = String.create();
     var subEndIdx: usize = 2;
     let n = Process.argumentCount();
@@ -1284,6 +1294,9 @@ public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
         } else if (a == "--profile" && i + 1 < n) {
             activeProfile = String.from(Process.argument(i + 1) ?? "")!;
             i += 2;
+        } else if (a == "--no-cache") {
+            noCache = true;
+            i += 1;
         } else if (a == "-d" || a == "--detach") {
             i += 1;
         } else if (sub.length == 0) {
@@ -1329,7 +1342,7 @@ public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
         return composeUp(backend, cf, true, activeProfile.view());
     }
     if (sub.view() == "build") {
-        return composeBuild(backend, cf, null);
+        return composeBuild(backend, cf, null, noCache);
     }
     if (sub.view() == "exec") {
         return composeExec(backend, cf, subEndIdx);

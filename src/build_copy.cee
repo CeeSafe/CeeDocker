@@ -317,6 +317,35 @@ fn charValue(text: StringView) -> u32 {
     return value;
 }
 
+/// The paths under `sourceRoot` that `copy` takes. It is an error if one of its sources stands for none.
+public fn sourcesOf(
+    copy: borrow CopyInstruction,
+    sourceRoot: StringView,
+    rules: borrow IgnoreRules,
+) -> Result<Vector<String>, BackendError> {
+    var paths = Vector<String>.create();
+    for (source in copy.sources.view()) {
+        let isPattern = hasWildcard(source.view());
+        let matches = matchingPaths(sourceRoot, source.view());
+        if (matches.length == 0) {
+            return Err(noSuchSource(source.view()));
+        }
+        let before = paths.length;
+        for (path in matches.view()) {
+            if (copy.from.length > 0 || isInContext(sourceRoot, path.view(), rules)?) {
+                paths.push(String.from(path.view())!)!;
+            }
+        }
+        if (paths.length == before) {
+            return Err(noSuchSource(source.view()));
+        }
+        if (isPattern && paths.length > 1 && !copy.namesDirectory()) {
+            return Err(needsDirectory());
+        }
+    }
+    return Ok(paths);
+}
+
 /// Carries out `copy`. The sources are under `sourceRoot`, and what `rules` leave out of a build context is not
 /// taken. `scratch` is a directory that does not exist, which this may make.
 public fn copyIntoImage(
@@ -329,26 +358,7 @@ public fn copyIntoImage(
     scratch: StringView,
 ) -> Result<void, BackendError> {
     let keepsOwners = copy.from.length > 0;
-    var paths = Vector<String>.create();
-    for (source in copy.sources.view()) {
-        let isPattern = hasWildcard(source.view());
-        let matches = matchingPaths(sourceRoot, source.view());
-        if (matches.length == 0) {
-            return Err(noSuchSource(source.view()));
-        }
-        let before = paths.length;
-        for (path in matches.view()) {
-            if (keepsOwners || isInContext(sourceRoot, path.view(), rules)?) {
-                paths.push(String.from(path.view())!)!;
-            }
-        }
-        if (paths.length == before) {
-            return Err(noSuchSource(source.view()));
-        }
-        if (isPattern && paths.length > 1 && !copy.namesDirectory()) {
-            return Err(needsDirectory());
-        }
-    }
+    let paths = sourcesOf(copy, sourceRoot, rules)?;
 
     var owner = String.create();
     if (copy.owner.length > 0 && !containersHaveOnlyRoot()) {

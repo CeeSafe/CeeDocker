@@ -529,17 +529,26 @@ fn parseFromStage(line: StringView) -> (StringView, StringView) {
 
 struct BuiltStage {
     files: StageFiles;
+    /// The ID of its last layer. No other files have it.
+    layer: String;
     /// The file with its image settings, once it is done.
     config: String;
     args: Vector<LabelEntry>;
 }
 
+/// Files to take from, which are not those of the build context.
+struct SourceFiles {
+    rootfs: String;
+    /// Other files have another one.
+    id: String;
+}
+
 /// What a build tells.
-struct BuildLog {
+public struct BuildLog {
     text: String;
     isShown: bool;
 
-    fn add(borrow mut this, text: StringView) {
+    public fn add(borrow mut this, text: StringView) {
         this.text.append(text)!;
         if (this.isShown) {
             Console.write(text);
@@ -571,6 +580,15 @@ struct BuildState {
     /// The settings of the last stage.
     cfg: LinuxImageConfig;
     hasCmd: bool;
+    /// Null if steps cannot be kept.
+    store: LayerStore?;
+    noCache: bool;
+    /// Keeps other builds from doing the same step.
+    stepLock: File?;
+
+    /// Whether it is worth to find out what a step takes.
+    fn keepsSteps(borrow this) -> bool =>
+        this.store.isSome() && this.stages[this.stages.length - 1].files.hasLayers();
 
     fn rootfs(borrow this) -> StringView => this.stages[this.stages.length - 1].files.rootfs.view();
 }
@@ -613,12 +631,25 @@ fn fromRootfs(
     backend: borrow LinuxNativeBackend,
     name: StringView,
     state: borrow mut BuildState,
-) -> Result<String, BackendError> {
+) -> Result<SourceFiles, BackendError> {
     if (findStage(state.stageNames, name) is Some(index) && index + 1 < state.stages.length) {
-        return Ok(String.from(state.stages[index].files.rootfs.view())!);
+        state.stages[index].files.show()?;
+        return Ok(SourceFiles {
+            rootfs: String.from(state.stages[index].files.rootfs.view())!,
+            id: String.from(state.stages[index].layer.view())!,
+        });
     }
     let image = baseImage(backend, name, state.platform.view(), state.native.view(), mut state.log)?;
-    return Ok(String.from(image.rootfs.view())!);
+    let id = imageFilesId(image.rootfs.view());
+    return Ok(SourceFiles { rootfs: image.rootfs, id: id });
+}
+
+/// An ID for the files of an image. Each version of an image has its own folder.
+fn imageFilesId(rootfs: StringView) -> String {
+    let status = File.status(rootfs).ok() ?? { return newLayerId(rootfs); };
+    var id = String.from(rootfs)!;
+    id.add().text(" ").number(status.inode).text(" ").text(timeText(status.changed).view()).done()!;
+    return id;
 }
 
 /// The image `image` for `platform`, which is pulled if it is not here. Without a platform, it is the one that containers
@@ -745,8 +776,16 @@ public fn buildLinuxImageFromDockerfile(
         stages: Vector<BuiltStage>.create(),
         cfg: LinuxImageConfig.empty(),
         hasCmd: false,
+        store: if (backend.rootless) null else LayerStore.open(backend.paths.buildLayersDir().view()),
+        noCache: options.noCache,
+        stepLock: null,
     };
-    let saved = match (runSteps(backend, options, lines, lastStage, mut state)) {
+    let done = runSteps(backend, options, lines, lastStage, mut state);
+    state.stepLock = null;
+    if (borrow mut state.store is Some(store)) {
+        store.sync();
+    }
+    let saved = match (done) {
         Ok(_) => saveBuiltImage(backend, mut state),
         Err(e) => Err(e),
     };
@@ -819,7 +858,6 @@ fn startStage(
     if (state.stages.length > 0) {
         let last = state.stages.length - 1;
         writeLinuxImageConfig(state.stages[last].config.view(), state.cfg);
-        state.stages[last].files.finish()?;
         state.stages[last].args = state.variables.stageArgs();
         state.cfg = LinuxImageConfig.empty();
     }
@@ -849,16 +887,23 @@ fn startStage(
     let folder = joinPath(state.folder.view(), name.view());
     var config = String.from(folder.view())!;
     config.append(".json")!;
-    var files = StageFiles.empty(folder.view());
+    let storeFolder = match (borrow state.store) {
+        Some(store) => String.from(store.folder.view())!,
+        null => String.create(),
+    };
+    var files = StageFiles.empty(folder.view(), storeFolder.view(), false);
+    var layer = String.from("scratch")!;
     state.variables.beginStage(Vector<LabelEntry>.create());
     if (baseStage is Some(index)) {
-        let base = borrow state.stages[index];
-        files = StageFiles.onStage(folder.view(), base.files, !backend.rootless)?;
-        if (readLinuxImageConfig(base.config.view()) is Some(baseCfg)) {
+        files = StageFiles.onStage(folder.view(), mut state.stages[index].files)?;
+        layer = String.from(state.stages[index].layer.view())!;
+        if (readLinuxImageConfig(state.stages[index].config.view()) is Some(baseCfg)) {
             state.cfg = baseCfg;
         }
-        state.variables.beginStage(base.args);
-    } else if (baseImg != "scratch") {
+        state.variables.beginStage(state.stages[index].args);
+    } else if (baseImg == "scratch") {
+        files = StageFiles.empty(folder.view(), storeFolder.view(), !backend.rootless);
+    } else {
         let base = baseImage(backend, baseImg, platform.view(), state.native.view(), mut state.log)?;
         // Once it is mounted, nobody removes it.
         let lock = backend.lockImage(base.name.view())?;
@@ -867,7 +912,8 @@ fn startStage(
             msg.add().text("the image ").text(baseImg).text(" was just removed or replaced: build again").done()!;
             return Err(BackendError.of(BackendErrorKind.NotFound, msg.view()));
         }
-        files = StageFiles.onFolder(folder.view(), base.rootfs.view(), !backend.rootless)?;
+        files = StageFiles.onFolder(folder.view(), base.rootfs.view(), storeFolder.view(), !backend.rootless)?;
+        layer = imageFilesId(base.rootfs.view());
         if (loadLinuxImageConfig(backend.paths, base.name.view()) is Some(baseCfg)) {
             state.cfg = baseCfg;
         }
@@ -875,8 +921,57 @@ fn startStage(
     if (state.cfg.platform.length == 0) {
         state.cfg.platform = if (platform.length > 0) platform else String.from(state.native.view())!;
     }
-    state.stages.push(BuiltStage { files: files, config: config, args: Vector<LabelEntry>.create() })!;
+    state.stages.push(BuiltStage { files: files, layer: layer, config: config, args: Vector<LabelEntry>.create() })!;
     state.hasCmd = false;
+    return Ok();
+}
+
+/// The key of a step after the files so far.
+fn stepKey(state: borrow BuildState, step: StringView) -> StepKey =>
+    StepKey.create(state.stages[state.stages.length - 1].layer.view(), step);
+
+/// Takes the layer that an earlier build kept for `key`, and says true. Else it makes the files ready for the step, which
+/// `endStep` has to end. Without a key, the step is done and not kept.
+fn takeOrBeginStep(state: borrow mut BuildState, key: StringView) -> Result<bool, BackendError> {
+    let last = state.stages.length - 1;
+    var found: String? = null;
+    if (borrow state.store is Some(store) && key.length > 0 && !state.noCache && state.stages[last].files.hasLayers()) {
+        found = store.find(key);
+        if (found.isNull()) {
+            state.stepLock = Some(store.lockStep(key, mut state.log)?);
+            // The build it waited for may have done it.
+            found = store.find(key);
+        }
+    }
+    if (found is Some(id)) {
+        state.stepLock = null;
+        state.stages[last].files.addLayer(joinPath(id.view(), "f").view())?;
+        state.stages[last].layer = id;
+        state.log.add(" ---> Using cache\n");
+        return Ok(true);
+    }
+    state.stages[last].files.beginStep()?;
+    return Ok(false);
+}
+
+/// Ends a step, and keeps what it wrote for `key`.
+fn endStep(state: borrow mut BuildState, key: StringView) -> Result<void, BackendError> {
+    let last = state.stages.length - 1;
+    let changes = state.stages[last].files.endStep();
+    var layer = newLayerId(state.stages[last].layer.view());
+    if (changes.length > 0) {
+        var isKept = false;
+        if (borrow mut state.store is Some(store) && key.length > 0) {
+            var scratch = String.from(changes.view())!;
+            scratch.append(".kept")!;
+            layer = store.keep(changes.view(), key, scratch.view())?;
+            isKept = true;
+        }
+        let path = if (isKept) joinPath(layer.view(), "f") else changes;
+        state.stages[last].files.addLayer(path.view())?;
+    }
+    state.stages[last].layer = layer;
+    state.stepLock = null;
     return Ok();
 }
 
@@ -900,9 +995,17 @@ fn changeSettings(keyword: StringView, text: StringView, state: borrow mut Build
         let folder = stripOuterQuotes(filled.view());
         if (folder.length > 0) {
             state.cfg.workdir = containerPath(state.cfg.workdir.view(), folder);
+            checkVariables(state.variables)?;
+            var step = stepKey(state, keyword);
+            step.add("path", state.cfg.workdir.view());
+            let key = step.finish();
+            if (takeOrBeginStep(mut state, key.view())?) {
+                return Ok();
+            }
             if (pathInRoot(state.rootfs(), state.cfg.workdir.view()) is Some(path)) {
                 ensureDirMapped(path.view());
             }
+            endStep(mut state, key.view())?;
         }
     } else if (keyword == "USER") {
         let filled = state.variables.fill(text, state.cfg.env);
@@ -934,17 +1037,69 @@ fn copyFilesOf(
 ) -> Result<void, BackendError> {
     let copy = parseCopy(keyword, text, line.inlineTexts, mut state.variables, state.cfg.env);
     checkVariables(state.variables)?;
-    let source = if (copy.from.length > 0) fromRootfs(backend, copy.from.view(), mut state)?
-        else String.from(options.context.view())!;
-    return copyIntoImage(
+    var root = String.from(options.context.view())!;
+    var step = stepKey(state, keyword);
+    step.add("target", containerPath(state.cfg.workdir.view(), copy.target.view()).view());
+    step.add("folder", if (copy.namesDirectory()) "yes" else "no");
+    step.add("owner", copy.owner.view());
+    step.add("mode", copy.mode.view());
+    for (inlineText in copy.texts.view()) {
+        step.add("name", inlineText.key.view());
+        step.add("text", inlineText.value.view());
+    }
+    step.addAll("sources", copy.sources);
+    var isKnown = true;
+    // What tells whether files of the context changed while they were copied.
+    var before = String.create();
+    if (copy.from.length > 0) {
+        let source = fromRootfs(backend, copy.from.view(), mut state)?;
+        root = source.rootfs;
+        step.add("from", source.id.view());
+    } else if (state.keepsSteps()) {
+        let (content, files) = contextOf(copy, root.view(), state.rules, true);
+        isKnown = content.length > 0;
+        step.add("content", content.view());
+        before = files;
+    }
+    let key = if (isKnown) step.finish() else String.create();
+    if (takeOrBeginStep(mut state, key.view())?) {
+        return Ok();
+    }
+    copyIntoImage(
         copy,
         keyword == "ADD",
-        source.view(),
+        root.view(),
         state.rules,
         state.rootfs(),
         state.cfg.workdir.view(),
         joinPath(state.folder.view(), "copy").view(),
-    );
+    )?;
+    if (before.length > 0) {
+        forgetSharedFiles();
+        let (_, after) = contextOf(copy, root.view(), state.rules, false);
+        isKnown = after.view() == before.view();
+    }
+    return endStep(mut state, if (isKnown) key.view() else "");
+}
+
+/// The digests of the content and of the state of what `copy` takes from the build context `root`. They are "" if
+/// something cannot be read: then the copy fails too, or is not kept.
+fn contextOf(
+    copy: borrow CopyInstruction,
+    root: StringView,
+    rules: borrow IgnoreRules,
+    readsContent: bool,
+) -> (String, String) {
+    var files = ContextFiles.create(readsContent);
+    if (sourcesOf(copy, root, rules) is Ok(paths)) {
+        for (path in paths.view()) {
+            if (!files.add(root, path.view(), rules)) {
+                return (String.create(), String.create());
+            }
+        }
+        return files.finish();
+    }
+    return (String.create(), String.create());
 }
 
 /// Does a `RUN`.
@@ -962,7 +1117,6 @@ fn runCommand(
     }
     checkVariables(state.variables)?;
     let contextDir = options.context.view();
-    ensureContainerResolvConf(state.rootfs());
     var runSpec = CreateSpec.empty(state.tag.view());
     runSpec.workdir = String.from(state.cfg.workdir.view())!;
     runSpec.env = state.variables.runEnvironment(state.cfg.env);
@@ -980,6 +1134,45 @@ fn runCommand(
             runSpec.args = shellCommand(text.view(), state.cfg.shell);
         }
     }
+    var step = stepKey(state, "RUN");
+    step.addAll("command", runSpec.args);
+    step.add("script", match (borrow script) {
+        Some(text) => text.view(),
+        null => "",
+    });
+    step.addAll("env", state.variables.keyEnvironment(state.cfg.env));
+    step.add("user", state.cfg.user.view());
+    step.add("workdir", state.cfg.workdir.view());
+    step.add("platform", state.cfg.platform.view());
+    var isKnown = true;
+    var before = String.create();
+    var roots = Vector<String>.create();
+    for (mount in runMounts.view()) {
+        addMount(mut step, mount);
+        if (mount.from.length == 0) {
+            if (mount.kind == RunMountKind.Bind && state.keepsSteps()) {
+                let (content, files) = mountedContext(mount, contextDir, state.rules, true);
+                isKnown = isKnown && content.length > 0;
+                step.add("content", content.view());
+                before.append(files.view())!;
+            }
+            // The OCI runtime would take a relative path from the bundle.
+            let here = Directory.current().ok() ?? String.create();
+            roots.push(if (contextDir.startsWith("/")) String.from(contextDir)! else joinPath(
+                here.view(),
+                contextDir,
+            ))!;
+            continue;
+        }
+        let source = fromRootfs(backend, mount.from.view(), mut state)?;
+        step.add("from", source.id.view());
+        roots.push(source.rootfs)!;
+    }
+    let key = if (isKnown) step.finish() else String.create();
+    if (takeOrBeginStep(mut state, key.view())?) {
+        return Ok();
+    }
+    ensureContainerResolvConf(state.rootfs());
     let ids = imageUserIds(state.cfg.user.view(), state.rootfs(), containersHaveOnlyRoot())?;
     let opts = OciOptions {
         rootless: backend.rootless,
@@ -993,19 +1186,6 @@ fn runCommand(
         processUid: ids.uid,
         processGid: ids.gid,
     };
-    var roots = Vector<String>.create();
-    for (mount in runMounts.view()) {
-        if (mount.from.length == 0) {
-            // The OCI runtime would take a relative path from the bundle.
-            let here = Directory.current().ok() ?? String.create();
-            roots.push(if (contextDir.startsWith("/")) String.from(contextDir)! else joinPath(
-                here.view(),
-                contextDir,
-            ))!;
-            continue;
-        }
-        roots.push(fromRootfs(backend, mount.from.view(), mut state)?)!;
-    }
     var ready = prepareMounts(
         runMounts,
         roots,
@@ -1079,7 +1259,53 @@ fn runCommand(
         }
         return Err(BackendError.of(BackendErrorKind.CommandFailed, reason.view()));
     }
-    return Ok();
+    if (before.length > 0) {
+        forgetSharedFiles();
+        var after = String.create();
+        for (mount in runMounts.view()) {
+            if (mount.kind == RunMountKind.Bind && mount.from.length == 0) {
+                let (_, files) = mountedContext(mount, contextDir, state.rules, false);
+                after.append(files.view())!;
+            }
+        }
+        isKnown = after.view() == before.view();
+    }
+    return endStep(mut state, if (isKnown) key.view() else "");
+}
+
+/// Adds the options of a `--mount`. Values of secrets and what is in a cache do not make a `RUN` another one.
+fn addMount(step: borrow mut StepKey, mount: borrow RunMount) {
+    var kind = String.create();
+    kind.add().number(match (mount.kind) {
+        RunMountKind.Bind => 0,
+        RunMountKind.Cache => 1,
+        RunMountKind.Tmpfs => 2,
+        RunMountKind.Secret => 3,
+    }).done()!;
+    step.add("mount", kind.view());
+    step.add("source", mount.source.view());
+    step.add("target", mount.target.view());
+    step.add("id", mount.id.view());
+    step.add("variable", mount.variable.view());
+    step.add("mode", mount.mode.view());
+    step.add("uid", mount.uid.view());
+    step.add("gid", mount.gid.view());
+    step.add("readonly", if (mount.isReadOnly) "yes" else "no");
+    step.add("required", if (mount.isRequired) "yes" else "no");
+}
+
+/// As `contextOf`, for a `--mount=type=bind` of the build context.
+fn mountedContext(
+    mount: borrow RunMount,
+    root: StringView,
+    rules: borrow IgnoreRules,
+    readsContent: bool,
+) -> (String, String) {
+    var files = ContextFiles.create(readsContent);
+    if (files.add(root, if (mount.source.length > 0) mount.source.view() else ".", rules)) {
+        return files.finish();
+    }
+    return (String.create(), String.create());
 }
 
 struct SavedImage {
@@ -1103,15 +1329,27 @@ fn saveBuiltImage(
     let imgDir = joinPath(backend.paths.imagesDir.view(), safeName.view());
     let lock = backend.lockImage(finalName.view())?;
     let oldRootfs = backend.lookupImageRootfs(finalName.view()) ?? String.create();
-    let finalRootfs = backend.newImageRootfs(finalName.view());
-    if (state.stages[state.stages.length - 1].files.moveTo(finalRootfs.view()) is Err(e)) {
+    let last = state.stages.length - 1;
+    // The last layer of the image, beside its files.
+    let oldLayer = readFileText(joinPath(dirNameOf(oldRootfs.view()), "layer").view()).ok() ?? String.create();
+    let isSame = oldRootfs.length > 0 && oldLayer.view() == state.stages[last].layer.view() && fileExists(
+        oldRootfs.view(),
+    );
+    let finalRootfs = if (isSame) String.from(oldRootfs.view())! else backend.newImageRootfs(finalName.view());
+    if (!isSame && state.stages[last].files.moveTo(finalRootfs.view()) is Err(e)) {
         backend.retireRootfs(finalRootfs.view(), "");
         return Err(e);
     }
     saveLinuxImageConfig(backend.paths, finalName.view(), state.cfg);
     // The layout of a pulled image this one replaces, which a push would send.
     let _ = cleanupDir(joinPath(imgDir.view(), "oci").view());
-    backend.recordImage(finalName.view(), "local-build", dirSizeBytes(finalRootfs.view()), finalRootfs.view());
+    if (!isSame) {
+        let _ = writeFileText(
+            joinPath(dirNameOf(finalRootfs.view()), "layer").view(),
+            state.stages[last].layer.view(),
+        );
+        backend.recordImage(finalName.view(), "local-build", dirSizeBytes(finalRootfs.view()), finalRootfs.view());
+    }
 
     var doneLine = String.create();
     doneLine.add().text("Successfully built ").text(state.tag.view()).text("\n").done()!;

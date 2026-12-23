@@ -915,6 +915,8 @@ fn handleDockerBuild(backend: borrow ActiveBackend, query: StringView, tarPath: 
     options.target = queryParam(query, "target");
     options.platform = queryParam(query, "platform");
     options.args = buildArgsOfQuery(query);
+    let noCache = queryParam(query, "nocache");
+    options.noCache = noCache.view() == "1" || noCache.view() == "true";
 
     var bArgs = Vector<StringView>.create();
     bArgs.push("build")!;
@@ -931,6 +933,9 @@ fn handleDockerBuild(backend: borrow ActiveBackend, query: StringView, tarPath: 
     if (options.platform.length > 0) {
         bArgs.push("--platform")!;
         bArgs.push(options.platform.view())!;
+    }
+    if (options.noCache) {
+        bArgs.push("--no-cache")!;
     }
     var settings = Vector<String>.create();
     for (arg in options.args.view()) {

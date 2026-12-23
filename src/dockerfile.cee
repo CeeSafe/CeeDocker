@@ -17,6 +17,8 @@ public struct BuildOptions {
     public secrets: Vector<BuildSecret>;
     /// A `--secret` that is wrong, or "".
     public wrongSecret: String;
+    /// Whether to do all steps, and not take what earlier builds kept.
+    public noCache: bool;
 
     public fn create() -> BuildOptions => BuildOptions {
         tag: String.create(),
@@ -27,6 +29,7 @@ public struct BuildOptions {
         args: Vector<LabelEntry>.create(),
         secrets: Vector<BuildSecret>.create(),
         wrongSecret: String.create(),
+        noCache: false,
     };
 
     /// Reads the words after `ceedocker build`. It skips options it does not know.
@@ -38,6 +41,10 @@ public struct BuildOptions {
             i += 1;
             if (!word.startsWith("-")) {
                 options.context = String.from(word)!;
+                continue;
+            }
+            if (word == "--no-cache" || word.startsWith("--no-cache=")) {
+                options.noCache = word != "--no-cache=false";
                 continue;
             }
             let eq = if (word.startsWith("--")) word.indexOf("=") ?? word.length else word.length;
@@ -204,6 +211,15 @@ public struct BuildVariables {
                 setEnv(mut out, pairText(entry).view());
             }
         }
+        for (entry in this.keyEnvironment(env).view()) {
+            setEnv(mut out, entry.view());
+        }
+        return out;
+    }
+
+    /// What of `runEnvironment` makes a `RUN` another one: without the proxies that no `ARG` asks for.
+    public fn keyEnvironment(borrow this, env: borrow Vector<String>) -> Vector<String> {
+        var out = Vector<String>.create();
         for (entry in this.stage.view()) {
             setEnv(mut out, pairText(entry).view());
         }

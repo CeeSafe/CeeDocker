@@ -1,4 +1,4 @@
-// The folder of a build, and the files of its stages: an OverlayFS mount on what is there already, or a copy of that.
+// The folder of a build, and the files of its stages: an OverlayFS mount of layers, or a copy of all files.
 
 /// Linux cuts the options of a mount at 4096 bytes without an error, and the last layers would be missing.
 const MAX_MOUNT_OPTIONS: usize = 4000;
@@ -67,90 +67,221 @@ fn removeBuildFiles(folder: StringView) {
     let names = Directory.list(folder).ok() ?? Vector<String>.create();
     for (name in names.view()) {
         let stage = joinPath(folder, name.view());
-        if (fileExists(joinPath(stage.view(), "work").view())) {
-            unmountFolder(joinPath(stage.view(), "rootfs").view());
-        }
-        // `finish` was stopped.
+        // Only a stage of layers has it.
         if (fileExists(joinPath(stage.view(), "none").view())) {
+            unmountFolder(joinPath(stage.view(), "rootfs").view());
             unmountFolder(joinPath(stage.view(), "pin").view());
         }
     }
     let _ = cleanupDir(folder);
 }
 
-/// The files of a stage.
+/// The files of a stage: layers, or a copy where there is no OverlayFS.
 public struct StageFiles {
     /// Also the OCI bundle of its `RUN`s.
     public folder: String;
+    /// Where the files are, after `show` or `beginStep`.
     public rootfs: String;
-    /// The folders that `rootfs` is a mount of, the topmost first. Empty if it is not a mount.
-    lowers: Vector<String>;
+    /// The topmost first: absolute paths, or `<id>/f` in `store`. Empty for a copy.
+    layers: Vector<String>;
+    store: String;
+    isMounted: bool;
+    /// How many folders for changes it has had.
+    changes: u64;
 
-    /// A stage without files.
-    public fn empty(folder: StringView) -> StageFiles {
-        let rootfs = joinPath(folder, "rootfs");
+    /// Without files.
+    public fn empty(folder: StringView, store: StringView, canMount: bool) -> StageFiles {
+        var stage = StageFiles {
+            folder: String.from(folder)!,
+            rootfs: joinPath(folder, "rootfs"),
+            layers: Vector<String>.create(),
+            store: String.from(store)!,
+            isMounted: false,
+            changes: 0,
+        };
         ensureDir(folder);
-        ensureDir(rootfs.view());
-        return StageFiles { folder: String.from(folder)!, rootfs: rootfs, lowers: Vector<String>.create() };
-    }
-
-    /// A stage with the files of the folder `base`. What it changes stays out of them.
-    public fn onFolder(folder: StringView, base: StringView, canMount: bool) -> Result<StageFiles, BackendError> {
-        var lowers = Vector<String>.create();
-        lowers.push(String.from(base)!)!;
-        return onLayers(folder, lowers, base, canMount);
-    }
-
-    /// A stage with the files of the stage `base`, which is done.
-    public fn onStage(folder: StringView, base: borrow StageFiles, canMount: bool) -> Result<StageFiles, BackendError> {
-        var lowers = Vector<String>.create();
-        if (base.lowers.length == 0) {
-            lowers.push(String.from(base.rootfs.view())!)!;
+        ensureDir(stage.rootfs.view());
+        if (canMount && !hasMountSign(folder)) {
+            ensureDir(stage.nothing().view());
+            let start = joinPath(folder, "empty");
+            ensureDir(start.view());
+            stage.layers.push(start)!;
+            if (stage.show().isOk()) {
+                return stage;
+            }
+            stage.layers.clear();
         }
-        for (lower in base.lowers.view()) {
-            lowers.push(String.from(lower.view())!)!;
-        }
-        return onLayers(folder, lowers, base.rootfs.view(), canMount);
+        return stage;
     }
 
-    /// Ends the changes, so that other stages can use the files.
-    public fn finish(borrow mut this) -> Result<void, BackendError> {
-        if (this.lowers.length == 0) {
+    /// With the files of the folder `base`, which stays as it is.
+    public fn onFolder(
+        folder: StringView,
+        base: StringView,
+        store: StringView,
+        canMount: bool,
+    ) -> Result<StageFiles, BackendError> {
+        var stage = StageFiles.empty(folder, store, canMount && !hasMountSign(base));
+        if (stage.layers.length > 0) {
+            stage.hide();
+            stage.layers.clear();
+            stage.layers.push(String.from(base)!)!;
+            // As long as this mount is there, the image's files are not removed.
+            let pin = joinPath(folder, "pin");
+            ensureDir(pin.view());
+            if (stage.mount(stage.layers, "", pin.view())) {
+                return Ok(stage);
+            }
+            stage.layers.clear();
+        }
+        copyDirContents(base, stage.rootfs.view())?;
+        return Ok(stage);
+    }
+
+    /// With the files of the stage `base`.
+    public fn onStage(folder: StringView, base: borrow mut StageFiles) -> Result<StageFiles, BackendError> {
+        var stage = StageFiles.empty(folder, base.store.view(), base.layers.length > 0);
+        if (stage.layers.length == 0) {
+            base.show()?;
+            copyDirContents(base.rootfs.view(), stage.rootfs.view())?;
+            return Ok(stage);
+        }
+        stage.hide();
+        stage.layers.clear();
+        for (layer in base.layers.view()) {
+            stage.layers.push(String.from(layer.view())!)!;
+        }
+        return Ok(stage);
+    }
+
+    /// Whether what a step changes is apart from the files before it.
+    public fn hasLayers(borrow this) -> bool => this.layers.length > 0;
+
+    /// An empty folder, as a read-only mount needs two layers.
+    fn nothing(borrow this) -> String => joinPath(this.folder.view(), "none");
+
+    /// Mounts `layers` at `place`: read-only, or with `changes` in the stage's folder for what is written.
+    fn mount(borrow this, layers: borrow Vector<String>, changes: StringView, place: StringView) -> bool {
+        let options = this.options(layers, changes) ?? { return false; };
+        var args = Vector<StringView>.create();
+        for (word in [
+            "-c",
+            // The layers of the store have short names from there.
+            "cd \"$1\" || exit 1; if [ -n \"$4\" ]; then mkdir -p \"$4\" \"$4.work\" && chown --reference=\"$5\" \"$4\" && chmod --reference=\"$5\" \"$4\" || exit 1; fi; exec mount -t overlay overlay -o \"$2\" \"$3\"",
+            "sh",
+            if (this.store.length > 0) this.store.view() else "/",
+            options.view(),
+            place,
+            changes,
+            layers[0].view(),
+        ]) {
+            args.push(word)!;
+        }
+        return match (Process.capture("sh", args, null)) {
+            Ok(o) => o.status == 0,
+            Err(_) => false,
+        };
+    }
+
+    /// The options to mount `layers`. Null if Linux would misread them.
+    fn options(borrow this, layers: borrow Vector<String>, changes: StringView) -> String? {
+        // A renamed folder or a new owner is then stored in full, so that a layer can be below others.
+        var options = String.from("index=off,redirect_dir=off,metacopy=off,lowerdir=")!;
+        for (i in 0..layers.length) {
+            options.append(if (i > 0) ":" else "")!;
+            options.append(layers[i].view())!;
+        }
+        if (changes.length > 0) {
+            options.add().text(",upperdir=").text(changes).text(",workdir=").text(changes).text(".work").done()!;
+        } else if (layers.length == 1) {
+            options.add().text(":").text(this.nothing().view()).done()!;
+        }
+        return if (options.length > MAX_MOUNT_OPTIONS) null else Some(options);
+    }
+
+    /// Makes the files readable at `rootfs`.
+    public fn show(borrow mut this) -> Result<void, BackendError> {
+        if (this.layers.length > 0 && !this.isMounted) {
+            if (!this.mount(this.layers, "", this.rootfs.view())) {
+                return Err(cannotMount(this.rootfs.view()));
+            }
+            this.isMounted = true;
+        }
+        return Ok();
+    }
+
+    fn hide(borrow mut this) {
+        if (this.isMounted) {
+            unmountFolder(this.rootfs.view());
+            this.isMounted = false;
+        }
+    }
+
+    fn changesPath(borrow this) -> String {
+        var name = String.from("changes-")!;
+        name.add().number(this.changes).done()!;
+        return joinPath(this.folder.view(), name.view());
+    }
+
+    /// Makes the files ready for a step that writes to them.
+    public fn beginStep(borrow mut this) -> Result<void, BackendError> {
+        if (this.layers.length == 0) {
             return Ok();
         }
-        // An image that nothing is mounted on can be removed, so there is a second mount while the first one changes.
-        let pin = joinPath(this.folder.view(), "pin");
-        let nothing = joinPath(this.folder.view(), "none");
-        ensureDir(pin.view());
-        ensureDir(nothing.view());
-        var pinned = Vector<String>.create();
-        pinned.push(String.from(nothing.view())!)!;
-        for (lower in this.lowers.view()) {
-            pinned.push(String.from(lower.view())!)!;
-        }
-        let pinOptions = overlayOptions(pinned, "") ?? { return Err(cannotMount(pin.view())); };
-        if (!mountOverlay(pinOptions.view(), pin.view())) {
-            return Err(cannotMount(pin.view()));
-        }
-        // The folder with the changes must not belong to a mount that can write when it is below another.
-        unmountFolder(this.rootfs.view());
-        var layers = Vector<String>.create();
-        layers.push(joinPath(this.folder.view(), "upper"))!;
-        for (lower in this.lowers.view()) {
-            layers.push(String.from(lower.view())!)!;
-        }
-        let options = overlayOptions(layers, "") ?? { return Err(cannotMount(this.rootfs.view())); };
-        if (!mountOverlay(options.view(), this.rootfs.view())) {
+        this.hide();
+        this.changes += 1;
+        if (!this.mount(this.layers, this.changesPath().view(), this.rootfs.view())) {
             return Err(cannotMount(this.rootfs.view()));
         }
-        this.lowers = layers;
-        unmountFolder(pin.view());
+        this.isMounted = true;
+        return Ok();
+    }
+
+    /// Ends a step, and gives the folder with what it wrote, which has to be added as a layer. It is "" for a copy.
+    public fn endStep(borrow mut this) -> String {
+        if (this.layers.length == 0) {
+            return String.create();
+        }
+        this.hide();
+        return this.changesPath();
+    }
+
+    /// Puts a layer on top: an absolute path, or `<id>/f` in the store.
+    public fn addLayer(borrow mut this, layer: StringView) -> Result<void, BackendError> {
+        var next = Vector<String>.create();
+        next.push(String.from(layer)!)!;
+        for (other in this.layers.view()) {
+            next.push(String.from(other.view())!)!;
+        }
+        this.hide();
+        var room = String.from(this.changesPath().view())!;
+        room.append("0000")!;
+        if (this.options(next, room.view()).isNull()) {
+            this.flatten()?;
+            this.layers.insert(0, String.from(layer)!)!;
+            return Ok();
+        }
+        this.layers = next;
+        return Ok();
+    }
+
+    /// Puts a copy of all files in the place of the layers, which are too many for a mount.
+    fn flatten(borrow mut this) -> Result<void, BackendError> {
+        this.show()?;
+        this.changes += 1;
+        let copy = this.changesPath();
+        ensureDir(copy.view());
+        copyDirContents(this.rootfs.view(), copy.view())?;
+        this.hide();
+        this.layers.clear();
+        this.layers.push(copy)!;
         return Ok();
     }
 
     /// Puts the files into `target`, an empty folder. The stage may have none afterwards.
-    public fn moveTo(borrow this, target: StringView) -> Result<void, BackendError> {
-        if (this.lowers.length > 0) {
+    public fn moveTo(borrow mut this, target: StringView) -> Result<void, BackendError> {
+        if (this.layers.length > 0) {
+            this.show()?;
             return copyDirContents(this.rootfs.view(), target);
         }
         // `mv` would put them into the folder, not in its place.
@@ -159,67 +290,8 @@ public struct StageFiles {
     }
 }
 
-fn onLayers(
-    folder: StringView,
-    lowers: Vector<String>,
-    files: StringView,
-    canMount: bool,
-) -> Result<StageFiles, BackendError> {
-    var stage = StageFiles.empty(folder);
-    if (canMount && overlayOptions(lowers, folder) is Some(options)) {
-        let upper = joinPath(folder, "upper");
-        ensureDir(upper.view());
-        // It is the root folder of the mount.
-        copyOwnerAndMode(files, upper.view())?;
-        ensureDir(joinPath(folder, "work").view());
-        if (mountOverlay(options.view(), stage.rootfs.view())) {
-            stage.lowers = lowers;
-            return Ok(stage);
-        }
-    }
-    copyDirContents(files, stage.rootfs.view())?;
-    return Ok(stage);
-}
-
-fn copyOwnerAndMode(from: StringView, to: StringView) -> Result<void, BackendError> {
-    var reference = String.from("--reference=")!;
-    reference.append(from)!;
-    runMapped("chown", [reference.view(), to][..])?;
-    return runMapped("chmod", [reference.view(), to][..]);
-}
-
-/// The options to mount `layers`, the topmost first, with the changes in `folder`, or read-only if that is "". Null if
-/// Linux would misread them.
-fn overlayOptions(layers: borrow Vector<String>, folder: StringView) -> String? {
-    // A renamed folder or a new owner is then stored in full, so that a layer can be below others.
-    var options = String.from("index=off,redirect_dir=off,metacopy=off,lowerdir=")!;
-    for (i in 0..layers.length) {
-        options.append(if (i > 0) ":" else "")!;
-        options.append(layers[i].view())!;
-        if (hasMountSign(layers[i].view())) {
-            return null;
-        }
-    }
-    if (folder.length > 0) {
-        options.add().text(",upperdir=").text(folder).text("/upper,workdir=").text(folder).text("/work").done()!;
-    }
-    // The mount that `finish` makes has shorter ones.
-    return if (options.length > MAX_MOUNT_OPTIONS || hasMountSign(folder)) null else Some(options);
-}
-
 /// Whether `path` has a character that means something in the options of a mount.
 fn hasMountSign(path: StringView) -> bool => path.contains(":") || path.contains(",") || path.contains("\\");
-
-fn mountOverlay(options: StringView, place: StringView) -> bool {
-    var args = Vector<StringView>.create();
-    for (word in ["-t", "overlay", "overlay", "-o", options, place]) {
-        args.push(word)!;
-    }
-    return match (Process.capture("mount", args, null)) {
-        Ok(o) => o.status == 0,
-        Err(_) => false,
-    };
-}
 
 fn cannotMount(path: StringView) -> BackendError {
     var msg = String.from("the files of a stage cannot be mounted at ")!;
