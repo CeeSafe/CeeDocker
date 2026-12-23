@@ -186,13 +186,96 @@ fn appendUserMount(out: borrow mut String, m: borrow MountInfo, comma: bool) {
     appendJsonKvString(mut out, "source", if (mtype == "tmpfs") "tmpfs" else m.source.view(), true);
     out.append(",\"options\":[")!;
     if (mtype == "tmpfs") {
-        out.append("\"nosuid\",\"strictatime\",\"mode=1777\"")!;
+        if (m.source.length == 0) {
+            out.append("\"nosuid\",\"strictatime\",\"mode=1777\"")!;
+        }
+        for (option in m.source.view().split(",")) {
+            if (option.length > 0) {
+                out.append(if (out.view().endsWith("[")) "" else ",")!;
+                appendJsonString(mut out, option);
+            }
+        }
         out.append(if (m.readOnly) ",\"ro\"" else "")!;
     } else {
         out.append("\"rbind\"")!;
         out.append(if (m.readOnly) ",\"ro\"" else ",\"rw\"")!;
     }
     out.append("]}")!;
+}
+
+/// What a container may do if nothing else is asked for. Docker also has `NET_RAW`, `MKNOD` and `AUDIT_WRITE`.
+const USUAL_CAPABILITIES: StringView =
+    " CHOWN DAC_OVERRIDE FOWNER FSETID KILL SETGID SETUID SETPCAP NET_BIND_SERVICE SYS_CHROOT SETFCAP ";
+
+/// The number of the last capability that this kernel knows. A runtime refuses others.
+fn lastCapability() -> u64 {
+    let text = readFileText("/proc/sys/kernel/cap_last_cap").ok() ?? { return 40; };
+    return text.view().trim().parseInt<u64>() ?? 40;
+}
+
+fn isNamed(words: borrow Vector<String>, name: StringView) -> bool {
+    for (word in words.view()) {
+        if (word.view() == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The capabilities of a container, by Docker's rules: one named itself counts more than `ALL`, and one dropped more than one
+/// added, but for `ALL` with some dropped or added.
+fn grantedCapabilities(host: borrow HostSettings, last: u64) -> Vector<String> {
+    var out = Vector<String>.create();
+    var number: u64 = 0;
+    for (short in CAPABILITIES.split(" ")) {
+        let name = sentence(["CAP_", short][..]);
+        let isAdded = isNamed(host.capAdd, name.view());
+        let isDropped = isNamed(host.capDrop, name.view());
+        let isGranted = if (isNamed(host.capAdd, "ALL")) !isDropped
+            else if (isNamed(host.capDrop, "ALL")) isAdded
+            else (isAdded || isAmong(USUAL_CAPABILITIES, short)) && !isDropped;
+        if (isGranted && number <= last) {
+            out.push(name)!;
+        }
+        number += 1;
+    }
+    return out;
+}
+
+/// The system calls that no container may make, each with the capabilities of which one allows it, as in Docker.
+const BLOCKED_CALLS: StringView = """
+    kexec_load SYS_BOOT
+    kexec_file_load SYS_BOOT
+    reboot SYS_BOOT
+    swapon SYS_ADMIN
+    swapoff SYS_ADMIN
+    mount SYS_ADMIN
+    umount2 SYS_ADMIN
+    pivot_root SYS_ADMIN
+    init_module SYS_MODULE
+    finit_module SYS_MODULE
+    delete_module SYS_MODULE
+    acct SYS_PACCT
+    bpf SYS_ADMIN BPF
+    perf_event_open SYS_ADMIN PERFMON
+    ptrace SYS_PTRACE
+    open_by_handle_at DAC_READ_SEARCH
+    userfaultfd SYS_PTRACE
+    """;
+
+fn blockedCalls(granted: borrow Vector<String>) -> Vector<String> {
+    var out = Vector<String>.create();
+    for (line in BLOCKED_CALLS.split("\n")) {
+        let end = line.indexOf(" ") ?? { continue; };
+        var isAllowed = false;
+        for (short in line[end + 1..].split(" ")) {
+            isAllowed = isAllowed || isNamed(granted, sentence(["CAP_", short][..]).view());
+        }
+        if (!isAllowed) {
+            out.push(String.from(line[..end])!)!;
+        }
+    }
+    return out;
 }
 
 /// Generate a complete OCI Runtime Spec v1.0.2 `config.json` document for `crun` / `runc`.
@@ -249,8 +332,10 @@ public fn generateOciConfigJson(spec: borrow CreateSpec, opts: borrow OciOptions
     appendJsonKvBool(mut out, "noNewPrivileges", true, true);
     out.append(",\"rlimits\":[{\"type\":\"RLIMIT_NOFILE\",\"hard\":65536,\"soft\":65536}]")!;
     out.append(",\"capabilities\":{")!;
-    let caps =
-        "[\"CAP_CHOWN\",\"CAP_DAC_OVERRIDE\",\"CAP_FOWNER\",\"CAP_FSETID\",\"CAP_KILL\",\"CAP_SETGID\",\"CAP_SETUID\",\"CAP_SETPCAP\",\"CAP_NET_BIND_SERVICE\",\"CAP_SYS_CHROOT\",\"CAP_SETFCAP\"]";
+    let granted = grantedCapabilities(spec.host, lastCapability());
+    var list = String.create();
+    appendJsonStrArray(mut list, granted);
+    let caps = list.view();
     out.append("\"bounding\":")!;
     out.append(caps)!;
     out.append(",\"effective\":")!;
@@ -262,7 +347,9 @@ public fn generateOciConfigJson(spec: borrow CreateSpec, opts: borrow OciOptions
     out.append("}}")!;
 
     // root
-    out.append(",\"root\":{\"path\":\"rootfs\",\"readonly\":false}")!;
+    out.append(",\"root\":{\"path\":\"rootfs\"")!;
+    appendJsonKvBool(mut out, "readonly", spec.host.readOnlyRoot, true);
+    out.append("}")!;
 
     // hostname
     let hn = if (opts.hostname.length > 0) opts.hostname.view()
@@ -368,9 +455,13 @@ public fn generateOciConfigJson(spec: borrow CreateSpec, opts: borrow OciOptions
         }
         out.append("}")!;
     }
-    out.append(
-        ",\"seccomp\":{\"defaultAction\":\"SCMP_ACT_ALLOW\",\"architectures\":[\"SCMP_ARCH_X86_64\",\"SCMP_ARCH_AARCH64\"],\"syscalls\":[{\"names\":[\"kexec_load\",\"kexec_file_load\",\"reboot\",\"swapon\",\"swapoff\",\"mount\",\"umount2\",\"pivot_root\",\"init_module\",\"finit_module\",\"delete_module\",\"acct\",\"bpf\",\"perf_event_open\",\"ptrace\",\"open_by_handle_at\",\"userfaultfd\"],\"action\":\"SCMP_ACT_ERRNO\",\"errnoRet\":1}]}",
-    )!;
+    let blocked = blockedCalls(granted);
+    if (blocked.length > 0) {
+        out.append(",\"seccomp\":{\"defaultAction\":\"SCMP_ACT_ALLOW\",\"architectures\":[")!;
+        out.append("\"SCMP_ARCH_X86_64\",\"SCMP_ARCH_AARCH64\"],\"syscalls\":[{\"names\":")!;
+        appendJsonStrArray(mut out, blocked);
+        out.append(",\"action\":\"SCMP_ACT_ERRNO\",\"errnoRet\":1}]}")!;
+    }
     out.append(
         ",\"maskedPaths\":[\"/proc/acpi\",\"/proc/kcore\",\"/proc/keys\",\"/proc/latency_stats\",\"/proc/timer_list\",\"/proc/sched_debug\",\"/sys/firmware\"]",
     )!;

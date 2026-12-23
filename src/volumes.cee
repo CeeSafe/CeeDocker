@@ -68,6 +68,29 @@ fn addImageVolumes(spec: borrow mut CreateSpec, folders: Slice<String>) -> Vecto
     return names;
 }
 
+fn depthOf(mount: borrow MountInfo) -> usize {
+    let path = containerPath("/", mount.destination.view());
+    var depth: usize = 0;
+    for (byte in path.view().bytes()) {
+        depth += if (byte == '/') 1usize else 0usize;
+    }
+    return depth;
+}
+
+/// Puts a mount before those in folders of its own, which it would hide otherwise.
+fn putOuterMountsFirst(spec: borrow mut CreateSpec) {
+    for (i in 1..spec.mounts.length) {
+        var at = i;
+        while (at > 0 && depthOf(spec.mounts[at - 1]) > depthOf(spec.mounts[i])) {
+            at -= 1;
+        }
+        if (at < i) {
+            let mount = spec.mounts.remove(i);
+            spec.mounts.insert(at, mount)!;
+        }
+    }
+}
+
 /// Gives the volumes that `spec` asks for without a name (`-v FOLDER`) one, and returns the names.
 fn nameNewVolumes(spec: borrow mut CreateSpec) -> Vector<String> {
     var names = Vector<String>.create();

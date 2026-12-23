@@ -366,6 +366,10 @@ public struct SharedVmBackend {
                 words.insert(1, "-v")!;
             }
         }
+        for (entry in spec.host.extraHosts.view()) {
+            words.insert(1, entry.view())!;
+            words.insert(1, "--add-host")!;
+        }
         if (spec.hostname.length > 0) {
             words.insert(1, spec.hostname.view())!;
             words.insert(1, "--hostname")!;

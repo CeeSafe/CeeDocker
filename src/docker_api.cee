@@ -302,11 +302,13 @@ fn appendMounts(out: borrow mut String, c: borrow ContainerInfo) {
         }
         let m = borrow c.mounts[i];
         out.append("{")!;
-        appendJsonKvString(mut out, "Type", m.mountType.view(), false);
-        if (m.mountType.view() == "volume" && !m.source.view().startsWith("/")) {
+        let isTmpfs = m.mountType.view() == "tmpfs";
+        let hasName = !isTmpfs && !m.source.view().startsWith("/");
+        appendJsonKvString(mut out, "Type", if (hasName) "volume" else m.mountType.view(), false);
+        if (hasName) {
             appendJsonKvString(mut out, "Name", m.source.view(), true);
         }
-        appendJsonKvString(mut out, "Source", m.source.view(), true);
+        appendJsonKvString(mut out, "Source", if (isTmpfs) "" else m.source.view(), true);
         appendJsonKvString(mut out, "Destination", m.destination.view(), true);
         appendJsonKvBool(mut out, "RW", !m.readOnly, true);
         out.append("}")!;
@@ -374,11 +376,19 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
     out.append(",\"HostConfig\":{")!;
     appendJsonKvU64(mut out, "Memory", c.memoryBytes, false);
     appendJsonKvU64(mut out, "NanoCpus", (c.cpus as u64) * 1000000000, true);
+    appendJsonKvBool(mut out, "ReadonlyRootfs", c.host.readOnlyRoot, true);
+    out.append(",\"CapAdd\":")!;
+    appendJsonStrArray(mut out, c.host.capAdd);
+    out.append(",\"CapDrop\":")!;
+    appendJsonStrArray(mut out, c.host.capDrop);
+    out.append(",\"ExtraHosts\":")!;
+    appendJsonStrArray(mut out, c.host.extraHosts);
     out.append(",\"Binds\":[")!;
     var hasBind = false;
     for (i in 0..c.mounts.length) {
-        if (c.mounts[i].mountType.view() == "volume" && !c.mounts[i].source.view().startsWith("/")) {
-            // Its image's, and not asked for.
+        let kind = c.mounts[i].mountType.view();
+        if (kind == "tmpfs" || kind == "volume" && !c.mounts[i].source.view().startsWith("/")) {
+            // It has no source, or none that was asked for.
             continue;
         }
         if (hasBind) {
@@ -519,6 +529,7 @@ fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, Str
     match (parsed.get("HostConfig")) {
         Some(hc) => {
             spec.removeAfter = jsonBool(hc, "AutoRemove");
+            readHostSettings(hc, mut spec)?;
             spec.memoryBytes = jsonU64(hc, "Memory");
             spec.cpus = wholeCpus(jsonU64(hc, "NanoCpus"));
             let netMode = jsonStr(hc, "NetworkMode");

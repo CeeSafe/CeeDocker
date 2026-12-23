@@ -45,6 +45,10 @@ struct ComposeService {
     env: Vector<String>;
     envFiles: Vector<String>;
     extraHosts: Vector<String>;
+    capAdd: Vector<String>;
+    capDrop: Vector<String>;
+    readOnly: bool;
+    tmpfs: Vector<String>;
     profiles: Vector<String>;
     dependsOn: Vector<String>;
     /// Those of `dependsOn` that must be healthy first.
@@ -92,6 +96,10 @@ fn emptyService(name: StringView) -> ComposeService => ComposeService {
     env: Vector<String>.create(),
     envFiles: Vector<String>.create(),
     extraHosts: Vector<String>.create(),
+    capAdd: Vector<String>.create(),
+    capDrop: Vector<String>.create(),
+    readOnly: false,
+    tmpfs: Vector<String>.create(),
     profiles: Vector<String>.create(),
     dependsOn: Vector<String>.create(),
     needsHealthy: Vector<String>.create(),
@@ -218,6 +226,14 @@ fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut Compose
             } else {
                 svc.extraHosts = readTexts(key, value, mut ignored, mut vars);
             }
+        } else if (key == "cap_add") {
+            svc.capAdd = readTexts(key, value, mut ignored, mut vars);
+        } else if (key == "cap_drop") {
+            svc.capDrop = readTexts(key, value, mut ignored, mut vars);
+        } else if (key == "read_only") {
+            svc.readOnly = readText(key, value, mut ignored, mut vars).view() == "true";
+        } else if (key == "tmpfs") {
+            svc.tmpfs = readTexts(key, value, mut ignored, mut vars);
         } else if (key == "networks" || key == "depends_on") {
             let names = readNames(key, value, mut ignored, mut vars);
             if (key == "networks") {

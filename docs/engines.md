@@ -174,7 +174,8 @@ are removed until the rest is below 10 GB; [`CEEDOCKER_BUILD_CACHE_SIZE`](config
 ### Security
 
 Containers get a reduced set of capabilities, and a seccomp filter blocks calls such as `mount`, `ptrace` and `bpf`. `ping`
-does not work, because `NET_RAW` is not among the capabilities.
+does not work, because `NET_RAW` is not among the capabilities. [`--cap-add` and `--cap-drop`](cli.md#options-of-run-and-create)
+change them, and the filter then lets through what an added capability is for. `--privileged` does not exist.
 
 ## `ceevm`
 
