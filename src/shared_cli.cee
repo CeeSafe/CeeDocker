@@ -81,11 +81,12 @@ fn runInSharedVm(backend: borrow SharedVmBackend, command: StringView) -> i32 {
     args.push("-w")!;
     args.push(if (isShared) cwd else "/")!;
     var renamed = Vector<String>.create();
-    if ((command == "compose" || command == "build") && Environment.variables() is Ok(variables)) {
-        // Compose files and `--build-arg NAME` read the caller's variables. Given by name alone, their values stay out of
+    let takesEnv = command == "run" || command == "create" || command == "exec";
+    if ((command == "compose" || command == "build" || takesEnv) && Environment.variables() is Ok(variables)) {
+        // Compose files, `--build-arg NAME` and `-e NAME` read the caller's variables. Given by name alone, their values stay out of
         // the process list.
         for (v in variables) {
-            if (command == "build" && !namesVariable(words, v.name)) {
+            if (command == "build" && !namesVariable(words, v.name) || takesEnv && !takesVariable(words, v.name)) {
                 continue;
             }
             if (isForCompose(v.name)) {

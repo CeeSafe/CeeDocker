@@ -336,6 +336,17 @@ public fn setEnv(env: borrow mut Vector<String>, entry: StringView) {
     env.push(String.from(entry)!)!;
 }
 
+/// Takes out the entries without a `=`: `-e NAME` for a variable that the caller does not have, which so removes the image's.
+public fn dropUnset(env: borrow mut Vector<String>) {
+    var kept = Vector<String>.create();
+    for (entry in env.view()) {
+        if (entry.view().indexOf("=").isSome()) {
+            kept.push(String.from(entry.view())!)!;
+        }
+    }
+    *env = kept;
+}
+
 /// Fill in what `spec` leaves to its image, as Docker does: an entrypoint of its own also drops the image's command,
 /// and its environment and labels win over the image's.
 public fn applyImageConfig(spec: borrow mut CreateSpec, cfg: borrow LinuxImageConfig) {

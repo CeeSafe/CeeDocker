@@ -1098,6 +1098,7 @@ public fn joinWords(words: borrow Vector<String>, between: StringView) -> String
 
 public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
     var info = ContainerInfo {
+        uid: String.create(),
         id: String.create(),
         name: String.create(),
         image: String.create(),

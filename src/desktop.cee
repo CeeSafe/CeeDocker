@@ -341,7 +341,7 @@ fn containersView(
 
         var selId = String.create();
         selId.add().text("sel-").number(i as u64).done()!;
-        if (Controls.button(mut ui, selId.view(), c.shortId())) {
+        if (Controls.button(mut ui, selId.view(), c.shortName())) {
             a.selectContainer = Some(i);
         }
         if (isSystemContainer(c)) {

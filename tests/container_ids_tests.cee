@@ -1,0 +1,96 @@
+// The IDs of containers, and `-e NAME`.
+
+fn addContainer(paths: borrow LinuxNativePaths, name: StringView, uid: StringView) {
+    ensureDir(paths.containerDir(name).view());
+    let _ = writeFileText(paths.metaJsonPath(name).view(), "{}");
+    if (uid.length > 0) {
+        noteUid(paths, name, uid);
+    }
+}
+
+fn longId(start: StringView) -> String {
+    var id = String.from(start)!;
+    while (id.length < 64) {
+        id.append("0")!;
+    }
+    return id;
+}
+
+fn namedBy(paths: borrow LinuxNativePaths, given: StringView) -> String => match (containerNamed(paths, given)) {
+    Ok(name) => name,
+    Err(e) => e.message,
+};
+
+@test
+fn onlyTheStartOfAnIdStandsForAContainer() -> Result<void, TestFailure> {
+    let paths = volumePaths(tree("ids-named", ["containers/"][..]).view());
+    addContainer(paths, "shop-db-backup", longId("abcd1").view());
+    addContainer(paths, "web", longId("abcd2").view());
+    addContainer(paths, "beef", longId("1234").view());
+    addContainer(paths, "other", longId("beef").view());
+    Check.equalText("web", namedBy(paths, "web").view())?;
+    Check.equalText("web", namedBy(paths, "abcd2").view())?;
+    Check.equalText("web", namedBy(paths, longId("abcd2").view()).view())?;
+    Check.equalText("more than one container has an ID that starts with abcd", namedBy(paths, "abcd").view())?;
+    // The start of a name, too short a start, and an ID of none.
+    Check.equalText("shop-db", namedBy(paths, "shop-db").view())?;
+    Check.equalText("123", namedBy(paths, "123").view())?;
+    Check.equalText("abcd3", namedBy(paths, "abcd3").view())?;
+    // A name comes first.
+    Check.equalText("beef", namedBy(paths, "beef").view())?;
+    return Check.equalText("other", namedBy(paths, "beef0").view());
+}
+
+@test
+fn whatIsLeftOfAContainerHasNoId() -> Result<void, TestFailure> {
+    let paths = volumePaths(tree("ids-left", ["containers/"][..]).view());
+    addContainer(paths, "gone", longId("abcd1").view());
+    let _ = writeFileText(paths.notMadePath("gone").view(), "");
+    return Check.equalText("abcd1", namedBy(paths, "abcd1").view());
+}
+
+@test
+fn aContainerWithoutANotedIdHasAFixedOne() -> Result<void, TestFailure> {
+    let paths = volumePaths(tree("ids-old", ["containers/"][..]).view());
+    addContainer(paths, "old", "");
+    let uid = uidOf(paths, "old");
+    Check.isTrue(uid.length == 64 && isIdStart(uid.view()), uid.view())?;
+    Check.equalText(uid.view(), uidOf(paths, "old").view())?;
+    Check.isTrue(uid.view() != uidOf(paths, "old2").view(), "another name, another ID")?;
+    return Check.equalText("old", namedBy(paths, uid.view()[..12]).view());
+}
+
+@test
+fn requestsNameTheContainer() -> Result<void, TestFailure> {
+    let paths = volumePaths(tree("ids-target", ["containers/"][..]).view());
+    addContainer(paths, "web", longId("abcd2").view());
+    let cases = [
+        ["/v1.45/containers/abcd2/json?size=1", "/v1.45/containers/web/json?size=1"],
+        ["/containers/abcd2", "/containers/web"],
+        ["/containers/abcd2?force=1", "/containers/web?force=1"],
+        ["/containers/json?all=1", "/containers/json?all=1"],
+        ["/images/x/containers/abcd2/json", "/images/x/containers/abcd2/json"],
+        ["/events?a=/containers/abcd2", "/events?a=/containers/abcd2"],
+    ];
+    for (one in cases) {
+        Check.equalText(one[1], (withContainerName(paths, one[0]).ok() ?? String.create()).view())?;
+    }
+    return Ok();
+}
+
+@test
+fn aVariableWithoutAValueIsTheCallers() -> Result<void, TestFailure> {
+    Check.equalText("A=", withCallersValue("A=").view())?;
+    Check.equalText("CEEDOCKER_NOT_SET", withCallersValue("CEEDOCKER_NOT_SET").view())?;
+    let path = Environment.variable("PATH") ?? "";
+    Check.equalText(sentence(["PATH=", path][..]).view(), withCallersValue("PATH").view())?;
+    var env = Vector<String>.create();
+    for (entry in ["A=1", "B", "C="]) {
+        env.push(String.from(entry)!)!;
+    }
+    dropUnset(mut env);
+    Check.equalText("A=1 C=", joinWords(env, " ").view())?;
+    let words = commandWords(["-e", "A", "--env=B", "-e", "C=1", "i"][..]);
+    Check.isTrue(takesVariable(words, "A") && takesVariable(words, "B"), "taken")?;
+    return Check.isFalse(takesVariable(words, "C") || takesVariable(words, "i"), "not taken");
+}

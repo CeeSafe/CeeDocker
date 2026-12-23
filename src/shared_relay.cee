@@ -229,10 +229,14 @@ public async fn relayToSharedVm(client: AsyncUnixStream) -> Result<void, AsyncEr
     }
     let status = replyStatus(reply.view());
     let problems = await Async.blocking(() => syncPorts(SharedVmBackend.default()));
-    if (started is Some(id) && status >= 200 && status < 300) {
+    if (started is Some(given) && status >= 200 && status < 300 && problems.length > 0) {
+        let name = await Async.blocking(() => match (SharedVmBackend.default().inspectContainer(given.view())) {
+            Ok(info) => info.id,
+            Err(_) => String.create(),
+        });
         for (p in problems.view()) {
             let pid = p.containerId.view();
-            if (pid == id.view() || pid.startsWith(id.view())) {
+            if (pid == name.view()) {
                 await Async.blocking(() => {
                     let _ = SharedVmBackend.default().stopContainer(pid);
                 });

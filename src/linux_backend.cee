@@ -178,6 +178,7 @@ public fn parseOciRuntimeListJson(rawJson: StringView, all: bool) -> Result<Vect
                 var run = String.create();
                 run.add().number(jsonU64(item, "pid")).done()!;
                 list.push(ContainerInfo {
+                    uid: String.create(),
                     id: String.from(id.view())!,
                     name: id,
                     image: if (image.length > 0) image else String.from("oci-bundle")!,
@@ -732,6 +733,7 @@ public struct LinuxNativeBackend {
         if (img.length > 0) {
             info.image = img;
         }
+        info.uid = uidOf(this.paths, info.id.view());
         info.memoryBytes = jsonU64(parsed, "memoryBytes");
         info.cpus = truncate<u32>(jsonU64(parsed, "cpus"));
         info.networks = networksInMeta(parsed);
@@ -1076,6 +1078,7 @@ public struct LinuxNativeBackend {
         let bdir = this.prepareBundle(cid, spec, isRemade, lower)?;
         let logFile = this.paths.logPath(cid);
         if (!isRemade) {
+            noteUid(this.paths, cid, newHexId().view());
             let _ = writeFileText(logFile.view(), "");
         }
 
@@ -1214,7 +1217,7 @@ public struct LinuxNativeBackend {
             let _ = this.execRuntimeChecked(commandWords(["delete", "--force", id][..]))?;
         }
         let _ = File.remove(this.paths.pidFilePath(id).view());
-        let run = newVolumeName();
+        let run = newHexId();
         match (writeFileText(this.paths.runPath(id).view(), run.view())) {
             Ok(_) => {}
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
@@ -1741,7 +1744,11 @@ public struct LinuxNativeBackend {
         }
 
         var b = String.create();
-        b.add().text("{\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":").number(cpuUsageNs).text(
+        b.append("{")!;
+        // The Docker client shows these two, and not what it was asked for.
+        appendJsonKvString(mut b, "id", info.fullId(), false);
+        appendJsonKvString(mut b, "name", sentence(["/", info.name.view()][..]).view(), true);
+        b.add().text(",\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":").number(cpuUsageNs).text(
             "}},\"memory_stats\":{\"usage\":",
         ).number(memUsage).text(",\"limit\":").number(memLimit).text(
             "},\"blkio_stats\":{\"io_service_bytes_recursive\":[{\"op\":\"Read\",\"value\":",
@@ -1785,6 +1792,7 @@ public struct LinuxNativeBackend {
             for (e in options.env.view()) {
                 setEnv(mut env, e.view());
             }
+            dropUnset(mut env);
             for (e in env.view()) {
                 flags.push(String.from("--env")!)!;
                 flags.push(String.from(e.view())!)!;
@@ -1839,12 +1847,16 @@ public struct LinuxNativeBackend {
             // It is the same container, so a volume that it emptied stays empty.
             spec.mounts[i].noCopy = true;
         }
+        let uid = uidOf(this.paths, oldId);
         let _ = this.createContainer(spec)?;
         if (created > 0) {
             recordContainerCreatedAt(newName, created);
         }
         // Its volumes are the new one's.
-        return this.removeOnly(oldId, true);
+        this.removeOnly(oldId, true)?;
+        // Docker Compose goes on with the ID after it has renamed a container.
+        noteUid(this.paths, newName, uid.view());
+        return Ok();
     }
 
     /// Removes the container and the volumes it has from its image, unless another uses them.
@@ -2327,6 +2339,7 @@ public struct LinuxNativeBackend {
             Some(cfg) => { applyImageConfig(mut effSpec, cfg); }
             null => {}
         }
+        dropUnset(mut effSpec.env);
 
         var rlIp = String.create();
         var rlNetNs = String.create();

@@ -135,6 +135,25 @@ fn setRunFlag(spec: borrow mut CreateSpec, option: StringView, on: bool) -> bool
     return true;
 }
 
+/// The variable of an `-e` option. `NAME` alone takes the value that the caller has, and stays as it is without one.
+public fn withCallersValue(entry: StringView) -> String {
+    if (entry.length > 0 && entry.indexOf("=").isNull() && callerVariable(entry) is Some(value)) {
+        return sentence([entry, "=", value.view()][..]);
+    }
+    return String.from(entry)!;
+}
+
+/// Whether `words`, the arguments of `run`, `create` or `exec`, may take the caller's variable `name` with `-e NAME`.
+public fn takesVariable(words: borrow Vector<StringView>, name: StringView) -> bool {
+    for (i in 0..words.length) {
+        if ((words[i] == "-e" || words[i] == "--env") && i + 1 < words.length && words[i + 1] == name ||
+            words[i].startsWith("--env=") && words[i][6..] == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Sets an option that takes a value. Returns false if there is none of that name.
 fn setRunOption(spec: borrow mut CreateSpec, option: StringView, value: StringView) -> Result<bool, String> {
     if (option == "--name") {
@@ -148,7 +167,7 @@ fn setRunOption(spec: borrow mut CreateSpec, option: StringView, value: StringVi
     } else if (option == "-h" || option == "--hostname") {
         spec.hostname = String.from(value)!;
     } else if (option == "-e" || option == "--env") {
-        spec.env.push(String.from(value)!)!;
+        spec.env.push(withCallersValue(value))!;
     } else if (option == "-w" || option == "--workdir") {
         spec.workdir = String.from(value)!;
     } else if (option == "-u" || option == "--user") {

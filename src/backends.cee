@@ -123,6 +123,14 @@ public struct ActiveBackend {
             id,
         ) else if (this.isLinux) this.linux.inspectContainer(id) else this.apple.inspectContainer(id);
 
+    /// The name of the container that `given`, a name, an ID or the start of an ID, stands for. See container_ids.cee.
+    public fn containerNamed(borrow this, given: StringView) -> Result<String, BackendError> =>
+        if (this.isLinux) containerNamed(this.linux.paths, given) else Ok(String.from(given)!);
+
+    /// The ID that the Docker API has for container `name`.
+    public fn containerUid(borrow this, name: StringView) -> String =>
+        if (this.isLinux) uidOf(this.linux.paths, name) else String.from(name)!;
+
     /// What `spec` asks for that this engine cannot do, a sentence for each.
     public fn withoutEffect(borrow this, spec: borrow CreateSpec) -> Vector<String> =>
         if (this.isShared || this.isLinux) Vector<String>.create() else this.apple.withoutEffect(spec);

@@ -236,7 +236,7 @@ fn dockerState(status: StringView) -> StringView =>
 
 fn appendContainerSummaryJson(out: borrow mut String, c: borrow ContainerInfo) {
     out.append("{")!;
-    appendJsonKvString(mut out, "Id", c.id.view(), false);
+    appendJsonKvString(mut out, "Id", c.fullId(), false);
     out.append(",\"Names\":[")!;
     var slashName = String.create();
     slashName.append("/")!;
@@ -320,7 +320,7 @@ fn stripCidr(ip: StringView) -> StringView => match (ip.indexOf("/")) {
 
 fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, exitCode: u64) {
     out.append("{")!;
-    appendJsonKvString(mut out, "Id", c.id.view(), false);
+    appendJsonKvString(mut out, "Id", c.fullId(), false);
     var slashName = String.create();
     slashName.append("/")!;
     slashName.append(c.name.view())!;
@@ -739,7 +739,7 @@ fn containerMatchesFilters(c: borrow ContainerInfo, filtersJson: StringView) -> 
         Ok(v) => v,
         Err(_) => { return true; }
     };
-    if (!matchesFilterValues(parsed, "id", c.id.view(), true)) {
+    if (!matchesFilterValues(parsed, "id", c.fullId(), true)) {
         return false;
     }
     if (!matchesFilterValues(parsed, "name", c.name.view(), true)) {
@@ -1404,7 +1404,7 @@ public fn routeDockerApi(
         }
         var b = String.create();
         b.append("{")!;
-        appendJsonKvString(mut b, "Id", given, false);
+        appendJsonKvString(mut b, "Id", backend.containerUid(given).view(), false);
         b.append(",\"Warnings\":")!;
         appendJsonStrArray(mut b, warnings);
         b.append("}")!;
@@ -1779,7 +1779,7 @@ public fn routeDockerApi(
             var b = String.create();
             b.append("{")!;
             appendJsonKvString(mut b, "ID", rec.id.view(), false);
-            appendJsonKvString(mut b, "ContainerID", rec.containerId.view(), true);
+            appendJsonKvString(mut b, "ContainerID", backend.containerUid(rec.containerId.view()).view(), true);
             match (execState(rec.id.view())) {
                 ExecState.Exited(code) => {
                     appendJsonKvBool(mut b, "Running", false, true);
@@ -1830,10 +1830,10 @@ public fn routeDockerApi(
         let nowSec = metaNowUnixSeconds();
         var b = String.create();
         for (c in running.view()) {
-            if (!eventMatchesFilterRaw(filtersJson.view(), c.id.view(), c.name.view(), "start")) {
+            if (!eventMatchesFilterRaw(filtersJson.view(), c.fullId(), c.name.view(), "start")) {
                 continue;
             }
-            let line = formatContainerEventLine(c.id.view(), c.name.view(), c.image.view(), "start", nowSec);
+            let line = formatContainerEventLine(c.fullId(), c.name.view(), c.image.view(), "start", nowSec);
             b.append(line.view())!;
         }
         return HttpResponse.json(200, "OK", b);

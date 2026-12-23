@@ -1,0 +1,87 @@
+// The IDs of containers on `linux-native`: 64 hexadecimal digits, as Docker's. The engine itself knows a container by its name.
+// An ID, or its start, becomes a name where a request or a command comes in, and names become IDs in the Docker API's answers.
+
+/// The least of an ID that stands for it. Shorter ones are too close to names, as `db`, for a script that removes a
+/// container which may not exist.
+const SHORTEST_START: usize = 4;
+
+/// 64 random hexadecimal digits.
+public fn newHexId() -> String {
+    var bytes = [0u8; 32];
+    Random.fill(mut bytes[..])!;
+    var id = String.create();
+    for (b in bytes[..]) {
+        id.format($"{b:02x}");
+    }
+    return id;
+}
+
+/// Whether `text` could be an ID or the start of one.
+public fn isIdStart(text: StringView) -> bool {
+    for (b in text.bytes()) {
+        if (!(b >= '0' && b <= '9' || b >= 'a' && b <= 'f')) {
+            return false;
+        }
+    }
+    return text.length >= SHORTEST_START && text.length <= 64;
+}
+
+fn uidPath(paths: borrow LinuxNativePaths, name: StringView) -> String =>
+    joinPath(paths.containerDir(name).view(), "uid");
+
+/// Gives container `name` the ID `uid`.
+public fn noteUid(paths: borrow LinuxNativePaths, name: StringView, uid: StringView) {
+    let _ = writeFileText(uidPath(paths, name).view(), uid);
+}
+
+/// The ID of container `name`.
+public fn uidOf(paths: borrow LinuxNativePaths, name: StringView) -> String {
+    let noted = readFileText(uidPath(paths, name).view()).ok() ?? String.create();
+    if (noted.length == 64 && isIdStart(noted.view())) {
+        return noted;
+    }
+    // Made by a version without IDs: every process has to find the same one.
+    let digest = digestText(Sha256.of(sentence(["ceedocker container ", name][..]).view().bytes()));
+    return String.from(if (digest.view().startsWith("sha256:")) digest.view()[7..] else digest.view())!;
+}
+
+/// Whether there is a container `name`, and not only what is left for the next one of that name.
+fn isMade(paths: borrow LinuxNativePaths, name: StringView) -> bool =>
+    isResourceName(name) && fileExists(paths.metaJsonPath(name).view()) && !fileExists(paths.notMadePath(name).view());
+
+/// The name of the container that `given` stands for: its name, its ID or the start of its ID. What stands for none is
+/// returned as it is, for the caller to miss. The start of a name stands for nothing: `rm -f shop-db` must
+/// never remove `shop-db-backup`.
+public fn containerNamed(paths: borrow LinuxNativePaths, given: StringView) -> Result<String, BackendError> {
+    if (!isIdStart(given) || isMade(paths, given)) {
+        return Ok(String.from(given)!);
+    }
+    var found: String? = null;
+    for (name in (Directory.list(paths.containersDir.view()).ok() ?? Vector<String>.create()).view()) {
+        if (!isMade(paths, name.view()) || !uidOf(paths, name.view()).view().startsWith(given)) {
+            continue;
+        }
+        if (found.isSome()) {
+            let message = sentence(["more than one container has an ID that starts with ", given][..]);
+            return Err(BackendError.of(BackendErrorKind.InvalidInput, message.view()));
+        }
+        found = Some(String.from(name.view())!);
+    }
+    return Ok(found ?? String.from(given)!);
+}
+
+/// The target of an API request with the container's name in place of its ID.
+public fn withContainerName(paths: borrow LinuxNativePaths, target: StringView) -> Result<String, BackendError> {
+    let before = "/containers/";
+    let at = target.indexOf(before) ?? { return Ok(String.from(target)!); };
+    let query = target.indexOf("?") ?? target.length;
+    // Only a version may come before it.
+    if (at > query || target[..at].lastIndexOf("/") is Some(slash) && slash > 0) {
+        return Ok(String.from(target)!);
+    }
+    let from = at + before.length;
+    let rest = target[from..query];
+    let end = from + (rest.indexOf("/") ?? rest.length);
+    let name = containerNamed(paths, target[from..end])?;
+    return Ok(sentence([target[..from], name.view(), target[end..]][..]));
+}
