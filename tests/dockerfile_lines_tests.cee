@@ -45,6 +45,9 @@ fn inlineTextsAreRead() -> Result<void, TestFailure> {
     // None of these begins a text.
     Check.equalText("RUN echo $((1<<2)) \"<<A\"|RUN b|", shownLines("RUN echo $((1<<2)) \"<<A\"\nRUN b").view())?;
     Check.equalText("RUN echo $((1 << 2))|RUN b|", shownLines("RUN echo $((1 << 2))\nRUN b").view())?;
+    Check.equalText("RUN echo $((1 <<2))|RUN b|", shownLines("RUN echo $((1 <<2))\nRUN b").view())?;
+    Check.equalText("RUN echo $((1 <<2)) <<E {E$:x\n}|", shownLines("RUN echo $((1 <<2)) <<E\nx\nE").view())?;
+    Check.equalText("RUN cat <<\"a'b\" {a'b:x\n}|", shownLines("RUN cat <<\"a'b\"\nx\na'b").view())?;
     Check.equalText("RUN cat <<<x|ENV A=<<B|RUN b|", shownLines("RUN cat <<<x\nENV A=<<B\nRUN b").view())?;
     return Check.equalText(
         "the text after <<EOF needs a line with only EOF at its end",
@@ -102,4 +105,19 @@ fn copyTakesInlineTexts() -> Result<void, TestFailure> {
     Check.equalText("f|A=1\n|B=|/d/", copiedTexts("COPY <<A f <<B /d/\n1\nA\nB").view())?;
     Check.equalText("<<E: cannot be the target", copiedTexts("COPY f <<E\nE").view())?;
     return Check.equalText("FOO%%y: is not supported in '${…}'", copiedTexts("COPY <<E /a\n${FOO%%y}\nE").view());
+}
+
+@test
+fn severalTextsNeedAFolder() -> Result<void, TestFailure> {
+    let to = tree("texts", ["app/old.txt"][..]);
+    let lines = linesOf("COPY <<A <<B /config\n1\nA\n2\nB");
+    var variables = BuildVariables.create(Vector<LabelEntry>.create());
+    let (_, rest) = splitInstruction(lines[0].text.view());
+    let copy = parseCopy("COPY", rest, lines[0].inlineTexts, mut variables, Vector<String>.create());
+    let done = copyIntoImage(copy, false, to.view(), IgnoreRules.of(""), to.view(), "/", "out/test-texts-scratch");
+    let message = match (done) {
+        Ok(_) => String.create(),
+        Err(e) => e.message,
+    };
+    return Check.equalText("The target must end with a / to take more than one file", message.view());
 }

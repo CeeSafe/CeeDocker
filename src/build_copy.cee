@@ -346,12 +346,7 @@ public fn copyIntoImage(
             return Err(noSuchSource(source.view()));
         }
         if (isPattern && paths.length > 1 && !copy.namesDirectory()) {
-            return Err(
-                BackendError.of(
-                    BackendErrorKind.InvalidInput,
-                    "The target must end with a / to take more than one file",
-                ),
-            );
+            return Err(needsDirectory());
         }
     }
 
@@ -362,6 +357,13 @@ public fn copyIntoImage(
     }
 
     let target = containerPath(workdir, copy.target.view());
+    if (paths.length + copy.texts.length > 1 && !copy.namesDirectory()) {
+        // Each would replace the one before.
+        let place = pathInRoot(rootfs, target.view()) ?? { return Err(noSuchSource(target.view())); };
+        if (File.kind(place.view()).ok() != Some(Some(PathKind.Directory))) {
+            return Err(needsDirectory());
+        }
+    }
     var textFolder = String.from(scratch)!;
     textFolder.append("-texts")!;
     for (i in 0..paths.length + copy.texts.length) {
@@ -504,6 +506,9 @@ fn copyListed(
     )?;
     return Ok(true);
 }
+
+fn needsDirectory() -> BackendError =>
+    BackendError.of(BackendErrorKind.InvalidInput, "The target must end with a / to take more than one file");
 
 fn noSuchSource(path: StringView) -> BackendError {
     var msg = String.from("There is no file to copy named ")!;

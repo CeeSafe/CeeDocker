@@ -94,7 +94,10 @@ fn readInlineTexts(
     }
     var next = at;
     let words = wordsWithInlineNames(rest);
+    // After `((` or with a space, it can be a shift, such as `$((1 << 2))`.
+    var mayBeShift = false;
     for (word in words.view()) {
+        mayBeShift = mayBeShift || word.view().contains("((");
         var inlineText = inlineTextOf(word.view()) ?? { continue; };
         var i = next;
         var isDone = false;
@@ -116,13 +119,12 @@ fn readInlineTexts(
         if (isDone) {
             next = i;
             instruction.inlineTexts.push(inlineText)!;
-        } else if (!word.view().contains(" ")) {
+        } else if (!mayBeShift && !word.view().contains(" ")) {
             var msg = String.create();
             msg.add().text("the text after <<").text(inlineText.name.view()).text(" needs a line with only ")
                 .text(inlineText.name.view()).text(" at its end").done()!;
             return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
         }
-        // With a space it can be something else, such as `$((1 << 2))`.
     }
     return Ok(next);
 }
@@ -170,21 +172,23 @@ public fn inlineTextOf(word: StringView) -> InlineText? {
     }
     var name = String.create();
     var hasQuotes = false;
+    var quote: u8 = 0;
     var i: usize = 0;
     while (i < written.length) {
         let b = written[i];
-        if (b == '"' || b == '\'') {
+        let isQuote = b == '"' || b == '\'';
+        if (isQuote && (quote == 0 || quote == b)) {
+            quote = if (quote == 0) b else 0;
             hasQuotes = true;
-        } else {
-            if (b == '\\' && i + 1 < written.length) {
-                i += 1;
-            }
-            let length = charLength(written[i..]);
-            name.append(written[i..i + length])!;
-            i += length;
+            i += 1;
             continue;
         }
-        i += 1;
+        if (b == '\\' && quote != '\'' && i + 1 < written.length) {
+            i += 1;
+        }
+        let length = charLength(written[i..]);
+        name.append(written[i..i + length])!;
+        i += length;
     }
     if (name.length == 0) {
         return null;
