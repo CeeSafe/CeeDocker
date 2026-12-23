@@ -5,7 +5,7 @@
 /// A container's `extra_hosts`, as they are in the Compose file, with commas between them.
 public const EXTRA_HOSTS_LABEL: StringView = "com.ceedocker.extra-hosts";
 
-const HOSTS_PATH: StringView = "/etc/hosts";
+public const HOSTS_PATH: StringView = "/etc/hosts";
 const NAMES_BLOCK: usize = 2048;
 
 fn namesDir() -> String => joinPath(CeeDockerPaths.default().root.view(), "hosts");

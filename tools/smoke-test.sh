@@ -268,7 +268,12 @@ docker -H "unix://$SOCK" rm -f "$C_HEALTH" >/dev/null
 docker -H "unix://$SOCK" run -d --name "$C_HEALTH" --no-healthcheck "$IMG_HEALTH" >/dev/null
 docker -H "unix://$SOCK" inspect "$C_HEALTH" | grep -q '"Health"' && fail "docker run --no-healthcheck"
 docker -H "unix://$SOCK" rm -f "$C_HEALTH" >/dev/null
-pass "Docker Engine API socket (health checks, filters, platform, rename, logs, exec -i, stderr, top, stats, events, cp, POST /build, image tag/get/load)"
+# What a container may do, on every engine.
+SAID=$(docker -H "unix://$SOCK" run --rm --name "$C_HEALTH" --read-only --cap-drop ALL --tmpfs /t --add-host known:1.2.3.4 docker.io/library/ubuntu:latest sh -c 'touch /x; touch /t/x && echo TMPFS; grep CapEff /proc/self/status; grep known /etc/hosts' 2>&1)
+for part in "Read-only file system" TMPFS 0000000000000000 1.2.3.4; do
+    echo "$SAID" | grep -q "$part" || fail "--read-only, --cap-drop, --tmpfs and --add-host: $SAID"
+done
+pass "Docker Engine API socket (health checks, rights, filters, platform, rename, logs, exec -i, stderr, top, stats, events, cp, POST /build, image tag/get/load)"
 
 echo "==> 4. Built-in compose (depends_on, variables, networks, env_file, mem_limit, bind mount, secrets, configs, restart, build.secrets)"
 echo "MOUNT_SMOKE_OK" > "$TMP/$PROJECT/data/m.txt"

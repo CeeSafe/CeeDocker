@@ -80,7 +80,8 @@ In a folder named `shop`, this makes the containers `shop-web` and `shop-cache`,
 | `restart` | `always`, `unless-stopped`, `on-failure[:N]`. Needs the [daemon](configuration.md#restart-policies). |
 | `user`, `working_dir`, `labels`, `platform` | `platform` is for the `build` too |
 | `mem_limit`, `deploy.resources.limits.memory` | Such as `512m` or `2g`. There is no limit for CPUs. |
-| `extra_hosts` | A list of `host:ip`. `host-gateway` is not supported. On `apple-container`, needs Apple's `container` 1.0 or later. |
+| `extra_hosts` | A list of `host:ip`. `host-gateway` is [the host](cli.md#options-of-run-and-create). On `apple-container`, needs Apple's `container` 1.0 or later. |
+| `cap_add`, `cap_drop`, `read_only`, `tmpfs` | As [for `run`](cli.md#options-of-run-and-create) |
 | `profiles` | |
 
 The file can use all common YAML: any indentation, lists and maps in brackets, text over several lines with `|` and `>`, and
@@ -91,7 +92,7 @@ anchors with `&`, `*` and `<<`. If it is not valid, `up` names the line.
 `up` warns about settings that it does not support, in one line for each service that it starts and one for the rest of the file:
 
 ```text
-ceedocker compose: warning: web: not supported, so without effect: build.cache_from, tmpfs
+ceedocker compose: warning: web: not supported, so without effect: build.cache_from, dns
 ```
 
 The services start all the same, so check whether yours can do without them. There is no warning for `version`, `expose` and names that begin

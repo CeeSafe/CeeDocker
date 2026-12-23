@@ -34,12 +34,13 @@ These have no support: `pause`, `unpause`, `update`, `commit`, `export`, `diff`,
 | `--name`, `--platform`, `--label`, `--rm`, `--restart` | |
 | `-e`, `-u`, `-w`, `--entrypoint`, `-i`, `-t`, `-d` | |
 | `--hostname` | Not on `apple-container`, where it is always the container's name |
-| `-v` | Use it instead of `--mount`. [Without a source](configuration.md#volumes-without-a-name), the folder gets a new volume. |
+| `-v`, `--mount`, `--tmpfs` | Of `--mount`, the types `bind`, `volume` and `tmpfs`, without options for propagation, drivers and `volume-nocopy`. `-v` [without a source](configuration.md#volumes-without-a-name), gives the folder a new volume. |
+| `--read-only`, `--cap-add`, `--cap-drop`, `--add-host` | See [`run`](cli.md#options-of-run-and-create) |
 | `-p`, `--network` | One network. A port needs a fixed number on the host: `-p 8080:80`. |
 | `--memory`, `--cpus` | Parts of a CPU are rounded up |
 | `--health-cmd` and the other `--health-…`, `--no-healthcheck` | See [health checks](configuration.md#health-checks) |
 
-So `--privileged`, `--cap-add`, `--cap-drop`, `--read-only`, `--add-host`, `--dns` and `--tmpfs`, among others, have no effect.
+So `--privileged`, `--security-opt`, `--dns`, `--device` and `--ulimit`, among others, have no effect.
 **A container may have more rights than you asked for**, so look at the warnings.
 
 ## Notes

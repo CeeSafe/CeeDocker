@@ -117,6 +117,8 @@ fn setRunFlag(spec: borrow mut CreateSpec, option: StringView, on: bool) -> bool
         spec.tty = on;
     } else if (option == "--rm") {
         spec.removeAfter = on;
+    } else if (option == "--read-only") {
+        spec.host.readOnlyRoot = on;
     } else if (option == "--no-healthcheck") {
         if (on) {
             spec.health = HealthSettings.empty();
@@ -177,6 +179,16 @@ fn setRunOption(spec: borrow mut CreateSpec, option: StringView, value: StringVi
             );
         };
         spec.mounts.push(mount)!;
+    } else if (option == "--mount") {
+        spec.mounts.push(parseMountOption(value)?)!;
+    } else if (option == "--tmpfs") {
+        spec.mounts.push(tmpfsGiven(value)?)!;
+    } else if (option == "--add-host") {
+        spec.host.extraHosts.push(parseExtraHost(value)?)!;
+    } else if (option == "--cap-add") {
+        spec.host.capAdd.push(capabilityNamed(value)?)!;
+    } else if (option == "--cap-drop") {
+        spec.host.capDrop.push(capabilityNamed(value)?)!;
     } else if (option.startsWith("--health-")) {
         if (!setHealthOption(mut spec.health, option, value)) {
             warnOption(sentence([option, " '", value, "' is not supported, so it has no effect"][..]).view());
@@ -193,6 +205,220 @@ fn warnOption(text: StringView) {
 
 fn notAValue(option: StringView, value: StringView, wanted: StringView) -> String =>
     sentence([option, " '", value, "' is not ", wanted][..]);
+
+/// The capabilities of Linux by their numbers, from 0.
+public const CAPABILITIES: StringView =
+    "CHOWN DAC_OVERRIDE DAC_READ_SEARCH FOWNER FSETID KILL SETGID SETUID SETPCAP LINUX_IMMUTABLE NET_BIND_SERVICE NET_BROADCAST NET_ADMIN NET_RAW IPC_LOCK IPC_OWNER SYS_MODULE SYS_RAWIO SYS_CHROOT SYS_PTRACE SYS_PACCT SYS_ADMIN SYS_BOOT SYS_NICE SYS_RESOURCE SYS_TIME SYS_TTY_CONFIG MKNOD LEASE AUDIT_WRITE AUDIT_CONTROL SETFCAP MAC_OVERRIDE MAC_ADMIN SYSLOG WAKE_ALARM BLOCK_SUSPEND AUDIT_READ PERFMON BPF CHECKPOINT_RESTORE";
+
+/// `net_raw` or `CAP_NET_RAW` as `CAP_NET_RAW`. `ALL` stays as it is.
+public fn capabilityNamed(text: StringView) -> Result<String, String> {
+    if (text.equalsIgnoreAsciiCase("ALL")) {
+        return Ok(String.from("ALL")!);
+    }
+    let short = if (text.startsWithIgnoreAsciiCase("CAP_")) text[4..] else text;
+    for (known in CAPABILITIES.split(" ")) {
+        if (known.equalsIgnoreAsciiCase(short)) {
+            return Ok(sentence(["CAP_", known][..]));
+        }
+    }
+    return Err(sentence(["unknown capability '", text, "'"][..]));
+}
+
+/// `NAME:ADDRESS` or `NAME=ADDRESS`, where the address may be `host-gateway`, with the colon.
+public fn parseExtraHost(text: StringView) -> Result<String, String> {
+    let at = text.indexOf("=") ?? text.indexOf(":") ?? 0;
+    let name = text[..at].trim();
+    let address = if (at > 0) text[at + 1..].trim() else "";
+    let isAddress = isIpv4Like(address) || address.indexOf(":").isSome() || address == "host-gateway";
+    if (name.length == 0 || !isAddress) {
+        return Err(sentence(["'", text, "' is not HOST:IP"][..]));
+    }
+    return Ok(sentence([name, ":", address][..]));
+}
+
+/// A `tmpfs` on `folder` with `options`, as `size=1m,mode=700`. As in Docker, it holds no programs or devices if the options
+/// do not say otherwise.
+public fn tmpfsMount(folder: StringView, options: StringView) -> Result<MountInfo, String> {
+    if (!folder.startsWith("/")) {
+        return Err(sentence(["a tmpfs needs an absolute path, not '", folder, "'"][..]));
+    }
+    var given = Vector<StringView>.create();
+    var readOnly = false;
+    for (option in options.split(",")) {
+        if (option == "ro") {
+            readOnly = true;
+        } else if (option.length > 0 && option != "rw") {
+            let name = option[..option.indexOf("=") ?? option.length];
+            let isKnown = isAmong(
+                if (name.length < option.length) " size mode uid gid nr_inodes nr_blocks "
+                    else " exec noexec suid nosuid dev nodev relatime noatime strictatime ",
+                name,
+            );
+            if (!isKnown) {
+                return Err(sentence(["unknown tmpfs option '", option, "'"][..]));
+            }
+            given.push(option)!;
+        }
+    }
+    var all = String.create();
+    for (flag in ["noexec", "nosuid", "nodev"]) {
+        var isGiven = false;
+        for (option in given.view()) {
+            isGiven = isGiven || option == flag || option == flag[2..];
+        }
+        if (!isGiven) {
+            all.append(if (all.length > 0) "," else "")!;
+            all.append(flag)!;
+        }
+    }
+    for (option in given.view()) {
+        all.append(if (all.length > 0) "," else "")!;
+        all.append(option)!;
+    }
+    return Ok(MountInfo {
+        source: all,
+        destination: String.from(folder)!,
+        mountType: String.from("tmpfs")!,
+        readOnly: readOnly,
+    });
+}
+
+/// The same for `FOLDER[:OPTIONS]`.
+public fn tmpfsGiven(text: StringView) -> Result<MountInfo, String> {
+    let end = text.indexOf(":") ?? text.length;
+    return tmpfsMount(text[..end], if (end < text.length) text[end + 1..] else "");
+}
+
+/// Whether `word` is among those of `words`, which have a space on each side.
+fn isAmong(words: StringView, word: StringView) -> bool =>
+    words.indexOf(sentence([" ", word, " "][..]).view()).isSome();
+
+/// A mount of `kind`, "" for a volume, as `--mount` and Docker's API give it.
+fn mountOfKind(kind: StringView, source: StringView, folder: StringView, readOnly: bool) -> Result<MountInfo, String> {
+    if (!folder.startsWith("/")) {
+        return Err(String.from("a mount needs a target with an absolute path")!);
+    }
+    if (kind == "bind" && !source.startsWith("/")) {
+        return Err(sentence(["a mount of type bind needs a source with an absolute path, not '", source, "'"][..]));
+    }
+    if (kind != "bind" && kind != "volume" && kind.length > 0) {
+        return Err(sentence(["mounts of type '", kind, "' are not supported"][..]));
+    }
+    if (kind != "bind" && source.length > 0 && !isResourceName(source)) {
+        return Err(sentence(["'", source, "' is not a volume's name"][..]));
+    }
+    var mount = newVolumeMount(folder);
+    if (source.length > 0) {
+        mount.source = String.from(source)!;
+        mount.mountType = String.from("bind")!;
+    }
+    mount.readOnly = readOnly;
+    return Ok(mount);
+}
+
+/// `type=bind,src=/a,dst=/b,readonly`, as `--mount` takes it.
+fn parseMountOption(text: StringView) -> Result<MountInfo, String> {
+    var kind: StringView = "";
+    var source: StringView = "";
+    var folder: StringView = "";
+    var readOnly = false;
+    var options = String.create();
+    for (part in text.split(",")) {
+        let at = part.indexOf("=") ?? part.length;
+        let key = part[..at];
+        let value = if (at < part.length) part[at + 1..] else "";
+        if (key == "type") {
+            kind = value;
+        } else if (key == "source" || key == "src") {
+            source = value;
+        } else if (key == "target" || key == "destination" || key == "dst") {
+            folder = value;
+        } else if (key == "readonly" || key == "ro") {
+            readOnly = value != "false" && value != "0";
+        } else if (key == "tmpfs-size" || key == "tmpfs-mode") {
+            options.append(sentence([",", key[6..], "=", value][..]).view())!;
+        } else {
+            return Err(sentence(["--mount does not support '", part, "'"][..]));
+        }
+    }
+    if (kind == "tmpfs") {
+        var mount = tmpfsMount(folder, options.view())?;
+        mount.readOnly = readOnly;
+        return Ok(mount);
+    }
+    if (options.length > 0) {
+        return Err(String.from("tmpfs-size and tmpfs-mode are for type=tmpfs")!);
+    }
+    return mountOfKind(kind, source, folder, readOnly);
+}
+
+fn octal(value: u64) -> String {
+    var digits = String.create();
+    var shift: u32 = 12;
+    while (shift > 0) {
+        shift -= 3;
+        let digit = value >> shift & 7u64;
+        digits.format($"{digit}");
+    }
+    return digits;
+}
+
+/// What `HostConfig` of Docker's API says about mounts, names and rights.
+public fn readHostSettings(host: borrow JsonValue, spec: borrow mut CreateSpec) -> Result<void, String> {
+    spec.host.readOnlyRoot = jsonBool(host, "ReadonlyRootfs");
+    for (word in jsonTexts(host, "CapAdd").view()) {
+        spec.host.capAdd.push(capabilityNamed(word.view())?)!;
+    }
+    for (word in jsonTexts(host, "CapDrop").view()) {
+        spec.host.capDrop.push(capabilityNamed(word.view())?)!;
+    }
+    for (word in jsonTexts(host, "ExtraHosts").view()) {
+        spec.host.extraHosts.push(parseExtraHost(word.view())?)!;
+    }
+    if (host.get("Tmpfs") is Some(tmpfs) && tmpfs.asObject() is Some(folders)) {
+        for (folder in folders.members()) {
+            spec.mounts.push(tmpfsMount(folder.key.view(), folder.value.asStr() ?? "")?)!;
+        }
+    }
+    let given = host.get("Mounts") ?? { return Ok(); };
+    let mounts = given.asArray() ?? { return Ok(); };
+    for (one in mounts.view()) {
+        let kind = jsonStr(one, "Type");
+        let folder = jsonStr(one, "Target");
+        let readOnly = jsonBool(one, "ReadOnly");
+        if (kind.view() != "tmpfs") {
+            spec.mounts.push(mountOfKind(kind.view(), jsonStr(one, "Source").view(), folder.view(), readOnly)?)!;
+            continue;
+        }
+        var options = String.create();
+        if (one.get("TmpfsOptions") is Some(asked)) {
+            let size = jsonU64(asked, "SizeBytes");
+            let mode = jsonU64(asked, "Mode");
+            if (size > 0) {
+                options.format($"size={size}");
+            }
+            if (mode > 0) {
+                options.append(",mode=")!;
+                options.append(octal(mode).view())!;
+            }
+        }
+        var mount = tmpfsMount(folder.view(), options.view())?;
+        mount.readOnly = readOnly;
+        spec.mounts.push(mount)!;
+    }
+    return Ok();
+}
+
+/// The texts of the array `key`.
+public fn jsonTexts(object: borrow JsonValue, key: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
+    let given = object.get(key) ?? { return out; };
+    let items = given.asArray() ?? { return out; };
+    for (item in items.view()) {
+        out.push(String.from(item.asStr() ?? "")!)!;
+    }
+    return out;
+}
 
 const NANOS_PER_CPU: u64 = 1000000000;
 
@@ -232,8 +458,6 @@ const HOST_OPTIONS: StringView = """
     BlkioDeviceWriteIOps --device-write-iops
     BlkioWeight --blkio-weight
     BlkioWeightDevice --blkio-weight-device
-    CapAdd --cap-add
-    CapDrop --cap-drop
     CgroupParent --cgroup-parent
     CgroupnsMode --cgroupns
     CpuPeriod --cpu-period
@@ -249,7 +473,6 @@ const HOST_OPTIONS: StringView = """
     Dns --dns
     DnsOptions --dns-option
     DnsSearch --dns-search
-    ExtraHosts --add-host
     GroupAdd --group-add
     Init --init
     IpcMode --ipc
@@ -258,20 +481,17 @@ const HOST_OPTIONS: StringView = """
     MemoryReservation --memory-reservation
     MemorySwap --memory-swap
     MemorySwappiness --memory-swappiness
-    Mounts --mount
     OomKillDisable --oom-kill-disable
     OomScoreAdj --oom-score-adj
     PidMode --pid
     PidsLimit --pids-limit
     Privileged --privileged
     PublishAllPorts --publish-all
-    ReadonlyRootfs --read-only
     Runtime --runtime
     SecurityOpt --security-opt
     ShmSize --shm-size
     StorageOpt --storage-opt
     Sysctls --sysctl
-    Tmpfs --tmpfs
     UTSMode --uts
     Ulimits --ulimit
     UsernsMode --userns
@@ -281,7 +501,7 @@ const HOST_OPTIONS: StringView = """
 
 /// Fields of `HostConfig` that are carried out, are for the client itself, or are for Windows.
 const KNOWN_HOST_FIELDS: StringView =
-    " Binds ContainerIDFile NetworkMode PortBindings RestartPolicy AutoRemove ConsoleSize Memory NanoCpus Isolation MaskedPaths ReadonlyPaths CpuCount CpuPercent IOMaximumIOps IOMaximumBandwidth ";
+    " Binds Mounts Tmpfs CapAdd CapDrop ReadonlyRootfs ExtraHosts ContainerIDFile NetworkMode PortBindings RestartPolicy AutoRemove ConsoleSize Memory NanoCpus Isolation MaskedPaths ReadonlyPaths CpuCount CpuPercent IOMaximumIOps IOMaximumBandwidth ";
 
 /// The same for the other settings, which are not in `HostConfig`. Others there only describe the container.
 const CONFIG_OPTIONS: StringView = """
@@ -376,13 +596,14 @@ public fn unsupportedOptions(parsed: borrow JsonValue) -> Vector<String> {
     if (parsed.get("HostConfig") is Some(host) && host.asObject() is Some(hostFields)) {
         for (member in hostFields.members()) {
             let field = member.key.view();
-            let isKnown = KNOWN_HOST_FIELDS.indexOf(sentence([" ", field, " "][..]).view()).isSome();
+            let isKnown = isAmong(KNOWN_HOST_FIELDS, field);
             if (!isKnown && !isUnset(member.value) && !isUsual(field, member.value)) {
                 let option = optionOf(HOST_OPTIONS, field) ?? String.from(field)!;
                 noteIgnored(mut out, option.view());
             }
         }
         noteUnpublished(mut out, host);
+        noteMountOptions(mut out, host);
         let nanos = jsonU64(host, "NanoCpus");
         if (nanos % NANOS_PER_CPU > 0) {
             var asked = String.create();
@@ -394,6 +615,22 @@ public fn unsupportedOptions(parsed: borrow JsonValue) -> Vector<String> {
     }
     noteNetworks(mut out, parsed);
     return out;
+}
+
+/// What `--mount` says beyond the kind, the places and `readonly`.
+fn noteMountOptions(out: borrow mut Vector<String>, host: borrow JsonValue) {
+    let given = host.get("Mounts") ?? { return; };
+    let mounts = given.asArray() ?? { return; };
+    for (one in mounts.view()) {
+        for (field in ["BindOptions", "VolumeOptions"]) {
+            if (one.get(field) is Some(options) && !isUnset(options)) {
+                noteIgnored(
+                    mut out,
+                    if (field == "BindOptions") "a bind-… option of --mount" else "a volume-… option of --mount",
+                );
+            }
+        }
+    }
 }
 
 /// Ports without a number on the host: Docker would choose one.

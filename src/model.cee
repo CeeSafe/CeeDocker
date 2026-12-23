@@ -53,10 +53,35 @@ public struct PortMapping {
 
 /// A volume/bind mount attached to a container.
 public struct MountInfo {
+    /// A path, a volume's name, or "" for a new volume without one. For a `tmpfs`, its options, as `size=1m,mode=700`.
     public source: String;
     public destination: String;
     public mountType: String;
     public readOnly: bool;
+}
+
+/// What a container may do other than usual, and which hosts it knows by name.
+public struct HostSettings {
+    /// Capabilities as `CAP_NET_RAW`, or `ALL`.
+    public capAdd: Vector<String>;
+    public capDrop: Vector<String>;
+    public readOnlyRoot: bool;
+    /// `NAME:ADDRESS`, where the address may be `host-gateway`.
+    public extraHosts: Vector<String>;
+
+    public fn empty() -> HostSettings => HostSettings {
+        capAdd: Vector<String>.create(),
+        capDrop: Vector<String>.create(),
+        readOnlyRoot: false,
+        extraHosts: Vector<String>.create(),
+    };
+
+    public fn copy(borrow this) -> HostSettings => HostSettings {
+        capAdd: copyWords(this.capAdd),
+        capDrop: copyWords(this.capDrop),
+        readOnlyRoot: this.readOnlyRoot,
+        extraHosts: copyWords(this.extraHosts),
+    };
 }
 
 /// A key-value label.
@@ -96,6 +121,7 @@ public struct ContainerInfo {
     public hostname: String;
     /// Its own health check, filled in from its image's.
     public health: HealthSettings;
+    public host: HostSettings;
     /// Another text for each time it was started; "" if the engine does not tell.
     public run: String;
 
@@ -176,6 +202,7 @@ public struct CreateSpec {
     public detach: bool;
     /// What it says of its image's health check, or in place of it.
     public health: HealthSettings;
+    public host: HostSettings;
 
     public fn empty(image: StringView) -> CreateSpec => CreateSpec {
         name: String.create(),
@@ -199,6 +226,7 @@ public struct CreateSpec {
         removeAfter: false,
         detach: true,
         health: HealthSettings.empty(),
+        host: HostSettings.empty(),
     };
 
     public fn copy(borrow this) -> CreateSpec {
@@ -242,6 +270,7 @@ public struct CreateSpec {
         out.removeAfter = this.removeAfter;
         out.detach = this.detach;
         out.health = this.health.copy();
+        out.host = this.host.copy();
         return out;
     }
 }

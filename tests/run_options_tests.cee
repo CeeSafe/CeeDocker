@@ -46,6 +46,102 @@ fn runTellsWhatItDoesNotKnow() -> Result<void, TestFailure> {
 }
 
 @test
+fn rightsAndMountsAreRead() -> Result<void, TestFailure> {
+    let spec = runWords(
+        "--read-only --cap-drop all --cap-add net_raw --cap-add=CAP_CHOWN --add-host a:1.2.3.4 --add-host b=host-gateway --tmpfs /run:size=1m,exec,ro --mount type=tmpfs,dst=/t,tmpfs-mode=700 --mount src=v,dst=/v,readonly --mount dst=/new --mount type=bind,src=/tmp,dst=/b img",
+    ).ok()!;
+    Check.isTrue(spec.host.readOnlyRoot, "read-only")?;
+    Check.equalText("ALL", spec.host.capDrop[0].view())?;
+    Check.equalText("CAP_NET_RAW,CAP_CHOWN", joinWords(spec.host.capAdd, ",").view())?;
+    Check.equalText("a:1.2.3.4,b:host-gateway", joinWords(spec.host.extraHosts, ",").view())?;
+    Check.equalText("nosuid,nodev,size=1m,exec", spec.mounts[0].source.view())?;
+    Check.isTrue(spec.mounts[0].readOnly && !spec.mounts[1].readOnly, "ro of a tmpfs")?;
+    Check.equalText("noexec,nosuid,nodev,mode=700", spec.mounts[1].source.view())?;
+    Check.isTrue(spec.mounts[2].readOnly && spec.mounts[2].source.view() == "v", "a volume")?;
+    Check.isTrue(isNewVolume(spec.mounts[3]) && spec.mounts[4].source.view() == "/tmp", "a new one, and a folder")?;
+    // As the engine in the VM reads what the Mac read before.
+    return Check.equalText("nosuid,nodev,size=1m,exec", tmpfsMount("/run", "nosuid,nodev,size=1m,exec").ok()!.source.view());
+}
+
+@test
+fn wrongRightsAndMountsAreRefused() -> Result<void, TestFailure> {
+    Check.equalText("unknown capability 'fly'", runMistake("--cap-drop fly img").view())?;
+    Check.equalText("'a' is not HOST:IP", runMistake("--add-host a img").view())?;
+    Check.equalText("unknown tmpfs option 'x=1'", runMistake("--tmpfs /a:x=1 img").view())?;
+    Check.equalText("--mount does not support 'bind-propagation=shared'", runMistake("--mount bind-propagation=shared img").view())?;
+    Check.isTrue(runWords("--mount type=bind,src=rel,dst=/a img").isErr() && runWords("--mount src=v img").isErr(), "paths")?;
+    return Check.isTrue(runWords("--mount type=image,src=i,dst=/a img").isErr(), "a kind that there is not");
+}
+
+@test
+fn aClientsRightsAndMountsAreRead() -> Result<void, TestFailure> {
+    let spec = parseCreateSpec("n", """
+        {"Image":"i","HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"ExtraHosts":["h:::1"],"Tmpfs":{"/run":"size=64m"},
+         "Mounts":[{"Type":"volume","Target":"/y","ReadOnly":true},
+          {"Type":"tmpfs","Target":"/t","TmpfsOptions":{"SizeBytes":1048576,"Mode":448}}]}}
+        """).ok()!;
+    Check.isTrue(spec.host.readOnlyRoot && spec.host.capDrop[0].view() == "ALL", "rights")?;
+    Check.equalText("h:::1", spec.host.extraHosts[0].view())?;
+    Check.equalText("noexec,nosuid,nodev,size=64m", spec.mounts[0].source.view())?;
+    Check.isTrue(isNewVolume(spec.mounts[1]) && spec.mounts[1].readOnly, "a new volume")?;
+    return Check.equalText("noexec,nosuid,nodev,size=1048576,mode=0700", spec.mounts[2].source.view());
+}
+
+fn granted(line: StringView, last: u64) -> String =>
+    joinWords(grantedCapabilities(runWords(line).ok()!.host, last), " ");
+
+@test
+fn capabilitiesFollowDockersRules() -> Result<void, TestFailure> {
+    Check.equalText("CAP_CHOWN CAP_NET_RAW", granted("--cap-drop ALL --cap-add CHOWN --cap-add NET_RAW img", 40).view())?;
+    Check.isTrue(granted("--cap-drop CHOWN img", 40).view().indexOf("CAP_CHOWN").isNull(), "one dropped")?;
+    let all = granted("--cap-add ALL --cap-drop NET_ADMIN img", 13);
+    Check.isTrue(all.view().endsWith("CAP_NET_RAW") && all.view().indexOf("NET_ADMIN").isNull(), "all that there are but one")?;
+    let few = grantedCapabilities(runWords("img").ok()!.host, 40);
+    let more = grantedCapabilities(runWords("--cap-add SYS_ADMIN img").ok()!.host, 40);
+    Check.isTrue(isNamed(blockedCalls(few), "mount") && isNamed(blockedCalls(few), "ptrace"), "usual filter")?;
+    return Check.isTrue(!isNamed(blockedCalls(more), "mount") && isNamed(blockedCalls(more), "ptrace"), "mount is allowed");
+}
+
+@test
+fn outerMountsComeFirst() -> Result<void, TestFailure> {
+    var spec = runWords("-v a:/x/y/z -v b:/x -v c:/w/v -v d:/x/y img").ok()!;
+    putOuterMountsFirst(mut spec);
+    var order = String.create();
+    for (mount in spec.mounts.view()) {
+        order.append(mount.source.view())!;
+    }
+    return Check.equalText("bcda", order.view());
+}
+
+@test
+fn hostsFilesStayInTheContainer() -> Result<void, TestFailure> {
+    let root = tree("hosts", ["c/etc/", "outside", "d/etc/hosts -> ../../outside", "e/x", "f/etc/hosts/"][..]);
+    var entries = Vector<String>.create();
+    entries.push(String.from("a:1.2.3.4")!)!;
+    entries.push(String.from("b:host-gateway")!)!;
+    let first = joinPath(root.view(), "c");
+    addExtraHosts(first.view(), entries, "10.0.0.1");
+    addExtraHosts(first.view(), entries, "10.0.0.1");
+    Check.equalText(
+        "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n1.2.3.4\ta\n10.0.0.1\tb\n",
+        readFileText(joinPath(root.view(), "c/etc/hosts").view()).ok()!.view(),
+    )?;
+    // A link leads to a file of the container, not of the machine.
+    let before = readFileText(joinPath(root.view(), "outside").view()).ok()!;
+    addExtraHosts(joinPath(root.view(), "d").view(), entries, "");
+    Check.equalText(before.view(), readFileText(joinPath(root.view(), "outside").view()).ok()!.view())?;
+    Check.isTrue(hostsPathIn(joinPath(root.view(), "e").view()).isNull(), "no /etc")?;
+    return Check.isTrue(hostsPathIn(joinPath(root.view(), "f").view()).isNull(), "a folder");
+}
+
+@test
+fn theDefaultRoutesGatewayIsRead() -> Result<void, TestFailure> {
+    let routes = "Iface\tDestination\tGateway \tFlags\neth0\t0040A8C0\t00000000\t0001\neth0\t00000000\t0140A8C0\t0003\n";
+    Check.equalText("192.168.64.1", (defaultGateway(routes) ?? String.create()).view())?;
+    return Check.isTrue(defaultGateway("").isNull(), "none");
+}
+
+@test
 fn partsOfCpusAreRoundedUp() -> Result<void, TestFailure> {
     Check.isTrue(parseNanoCpus("1.5") == Some(1500000000u64) && parseNanoCpus(".25") == Some(250000000u64), "read")?;
     Check.isTrue(parseNanoCpus("0").isNull() && parseNanoCpus("-1").isNull() && parseNanoCpus("1.x").isNull(), "refused")?;

@@ -52,6 +52,11 @@
 | `-p [IP:]HOST:CONTAINER[/PROTO]` | Publish a port |
 | `-v SOURCE:TARGET[:ro]` | Mount a volume or a folder. Give a folder as an absolute path. |
 | `-v TARGET` | Give the folder a [new volume](configuration.md#volumes-without-a-name) |
+| `--mount type=TYPE,src=SOURCE,dst=TARGET[,readonly]` | The same as `-v`, for the types `bind`, `volume` and `tmpfs` (without `src`, but with `tmpfs-size` and `tmpfs-mode`) |
+| `--tmpfs TARGET[:OPTIONS]` | A folder in memory, such as `/run:size=64m,mode=700`. Programs in it do not run without the option `exec`. |
+| `--read-only` | The container cannot change its own files, only what is mounted |
+| `--cap-add NAME`, `--cap-drop NAME` | Give or take a capability, such as `NET_RAW` for `ping`, or `ALL` |
+| `--add-host NAME:IP` | Let it know a host by name. The IP `host-gateway` is your machine, also from the shared VM; a server there must listen on more than `127.0.0.1`. |
 | `-h`, `--hostname NAME` | Its name for itself. Not on `apple-container`, where that is always the container's name. |
 | `-e KEY=VALUE` | Set a variable |
 | `-l KEY=VALUE` | Set a label |

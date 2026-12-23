@@ -132,11 +132,53 @@ public struct AppleContainerBackend {
         return root;
     }
 
+    /// `asked` with what gives the container a hosts file with its extra hosts.
+    fn withExtraHosts(borrow this, asked: borrow CreateSpec) -> Result<CreateSpec, BackendError> {
+        var spec = asked.copy();
+        if (asked.host.extraHosts.length == 0) {
+            return Ok(spec);
+        }
+        if (spec.name.length == 0) {
+            let nanos = Clock.monotonicNanos();
+            spec.name.format($"cee-{nanos}");
+        }
+        var gateway = String.create();
+        for (entry in asked.host.extraHosts.view()) {
+            if (entry.view().endsWith(":host-gateway") && gateway.length == 0) {
+                let wanted = if (spec.network.length > 0) spec.network.view() else "default";
+                for (network in this.listNetworks()?.view()) {
+                    if (network.id.view() == wanted) {
+                        gateway = String.from(network.gateway.view())!;
+                    }
+                }
+                if (gateway.length == 0) {
+                    return Err(BackendError.of(BackendErrorKind.Unsupported, "host-gateway needs a network"));
+                }
+            }
+        }
+        var known = Vector<String>.create();
+        for (entry in asked.host.extraHosts.view()) {
+            known.push(withGateway(entry.view(), gateway.view()))!;
+        }
+        spec.labels.push(LabelEntry { key: String.from(EXTRA_HOSTS_LABEL)!, value: joinWords(known, ",") })!;
+        var hasHosts = false;
+        for (mount in spec.mounts.view()) {
+            hasHosts = hasHosts || mount.destination.view() == HOSTS_PATH;
+        }
+        if (!hasHosts && canMountNames(this.version().view())) {
+            spec.mounts.push(namesMount(spec.name.view()))!;
+        }
+        return Ok(spec);
+    }
+
     /// What `spec` asks for that Apple's `container` cannot do, a sentence for each.
     public fn withoutEffect(borrow this, spec: borrow CreateSpec) -> Vector<String> {
         var out = Vector<String>.create();
         if (spec.hostname.length > 0) {
             out.push(String.from("--hostname has no effect on apple-container, where it is the container's name")!)!;
+        }
+        if (spec.host.extraHosts.length > 0 && !canMountNames(this.version().view())) {
+            out.push(String.from("--add-host needs version 1.0 or later of Apple's container, so it has no effect")!)!;
         }
         for (mount in spec.mounts.view()) {
             if (isNewVolume(mount)) {
@@ -223,8 +265,26 @@ public struct AppleContainerBackend {
             args.push(String.from("--publish")!)!;
             args.push(ps)!;
         }
+        if (spec.host.readOnlyRoot) {
+            args.push(String.from("--read-only")!)!;
+        }
+        for (name in spec.host.capAdd.view()) {
+            args.push(String.from("--cap-add")!)!;
+            args.push(String.from(name.view())!)!;
+        }
+        for (name in spec.host.capDrop.view()) {
+            args.push(String.from("--cap-drop")!)!;
+            args.push(String.from(name.view())!)!;
+        }
         for (m in spec.mounts.view()) {
-            if (m.source.length > 0 && m.destination.length > 0) {
+            if (m.mountType.view() == "tmpfs") {
+                args.push(String.from("--tmpfs")!)!;
+                args.push(
+                    sentence(
+                        [m.destination.view(), ":", m.source.view(), if (m.readOnly) ",ro" else ""][..],
+                    ),
+                )!;
+            } else if (m.source.length > 0 && m.destination.length > 0) {
                 var ms = String.create();
                 // A container made again under another name has a file of its own.
                 ms.append(if (isNamesMount(m)) namesFile(spec.name.view()) else String.from(m.source.view())!)!;
@@ -325,6 +385,7 @@ public struct AppleContainerBackend {
         let created = lookupContainerCreated(oldId);
         var spec = CreateSpec.empty(info.image.view());
         spec.name = String.from(newName)!;
+        spec.host = info.host.copy();
         spec.detach = true;
         spec.workdir = String.from(info.workingDir.view())!;
         spec.user = String.from(info.user.view())!;
@@ -732,7 +793,8 @@ impl RuntimeBackend for AppleContainerBackend {
         }
     }
 
-    fn createContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> {
+    fn createContainer(borrow this, asked: borrow CreateSpec) -> Result<String, BackendError> {
+        let spec = this.withExtraHosts(asked)?;
         prepareNames(this, spec)?;
         let args = this.buildContainerArgs("create", spec);
         let raw = this.execOwned(args)?;
@@ -742,7 +804,8 @@ impl RuntimeBackend for AppleContainerBackend {
         return Ok(outId);
     }
 
-    fn runContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> {
+    fn runContainer(borrow this, asked: borrow CreateSpec) -> Result<String, BackendError> {
+        let spec = this.withExtraHosts(asked)?;
         prepareNames(this, spec)?;
         let args = this.buildContainerArgs("run", spec);
         let raw = this.execOwned(args)?;
@@ -1016,6 +1079,15 @@ fn imageConfigIn(root: StringView, info: borrow ContainerInfo) -> LinuxImageConf
     return null;
 }
 
+fn joinWords(words: borrow Vector<String>, between: StringView) -> String {
+    var out = String.create();
+    for (word in words.view()) {
+        out.append(if (out.length > 0) between else "")!;
+        out.append(word.view())!;
+    }
+    return out;
+}
+
 public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
     var info = ContainerInfo {
         id: String.create(),
@@ -1043,6 +1115,7 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
         autoRemove: false,
         hostname: String.create(),
         health: HealthSettings.empty(),
+        host: HostSettings.empty(),
         run: String.create(),
     };
 
@@ -1193,7 +1266,8 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
                                     null => {}
                                 }
                                 info.mounts.push(MountInfo {
-                                    source: jsonStr(m, "source"),
+                                    source: if (mtype.view() == "tmpfs") joinWords(jsonTexts(m, "options"), ",")
+                                        else jsonStr(m, "source"),
                                     destination: jsonStr(m, "destination"),
                                     mountType: mtype,
                                     readOnly: ro,
@@ -1206,6 +1280,9 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
                 null => {}
             }
 
+            info.host.readOnlyRoot = jsonBool(cfg, "readOnly");
+            info.host.capAdd = jsonTexts(cfg, "capAdd");
+            info.host.capDrop = jsonTexts(cfg, "capDrop");
             match (cfg.get("publishedPorts")) {
                 Some(portsVal) => {
                     match (portsVal.asArray()) {

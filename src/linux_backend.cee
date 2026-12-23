@@ -189,6 +189,7 @@ public fn parseOciRuntimeListJson(rawJson: StringView, all: bool) -> Result<Vect
                     autoRemove: false,
                     hostname: String.create(),
                     health: HealthSettings.empty(),
+                    host: HostSettings.empty(),
                     run: run,
                 })!;
             }
@@ -320,6 +321,7 @@ public fn specOfContainer(info: borrow ContainerInfo) -> CreateSpec {
     spec.cpus = info.cpus;
     spec.memoryBytes = info.memoryBytes;
     spec.health = info.health.copy();
+    spec.host = info.host.copy();
     if (info.platformOs.length > 0 && info.platformArch.length > 0) {
         var plat = String.create();
         plat.append(info.platformOs.view())!;
@@ -612,6 +614,13 @@ public struct LinuxNativeBackend {
             b.append(",\"health\":")!;
             appendHealthSettings(mut b, spec.health);
         }
+        appendJsonKvBool(mut b, "readOnlyRoot", spec.host.readOnlyRoot, true);
+        b.append(",\"capAdd\":")!;
+        appendJsonStrArray(mut b, spec.host.capAdd);
+        b.append(",\"capDrop\":")!;
+        appendJsonStrArray(mut b, spec.host.capDrop);
+        b.append(",\"extraHosts\":")!;
+        appendJsonStrArray(mut b, spec.host.extraHosts);
         b.append(",\"args\":[")!;
         for (i in 0..spec.args.length) {
             if (i > 0) {
@@ -692,6 +701,12 @@ public struct LinuxNativeBackend {
         info.openStdin = jsonBool(parsed, "openStdin");
         info.autoRemove = jsonBool(parsed, "autoRemove");
         info.initExecutable = jsonStr(parsed, "entrypoint");
+        info.host = HostSettings {
+            capAdd: jsonTexts(parsed, "capAdd"),
+            capDrop: jsonTexts(parsed, "capDrop"),
+            readOnlyRoot: jsonBool(parsed, "readOnlyRoot"),
+            extraHosts: jsonTexts(parsed, "extraHosts"),
+        };
         // Beside its process: a container is made anew for each start, and a process ID may come again.
         info.run.add().text(" ").number(jsonU64(parsed, "created")).done()!;
         if (parsed.get("health") is Some(health)) {
@@ -1041,6 +1056,8 @@ public struct LinuxNativeBackend {
             }
             syncBridgeHosts(this.paths, cid, netName, ipAddr.view(), svcAlias.view(), spec.hostname.view());
         }
+        let gateway = hostGateway(this.paths, netName, this.rootless) ?? String.create();
+        addExtraHosts(this.paths.rootfsPath(cid).view(), spec.host.extraHosts, gateway.view());
         return Ok();
     }
 
@@ -2008,6 +2025,7 @@ public struct LinuxNativeBackend {
         effSpec.openStdin = spec.openStdin;
         effSpec.removeAfter = spec.removeAfter;
         effSpec.detach = spec.detach;
+        effSpec.host = spec.host.copy();
         for (a in spec.args.view()) {
             effSpec.args.push(String.from(a.view())!)!;
         }
@@ -2373,8 +2391,20 @@ impl RuntimeBackend for LinuxNativeBackend {
             msg.append("' is already in use")!;
             return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
         }
+        for (entry in spec.host.extraHosts.view()) {
+            let network = if (spec.network.length > 0) spec.network.view() else "ceedocker0";
+            if (entry.view().endsWith(":host-gateway") && hostGateway(this.paths, network, this.rootless).isNull()) {
+                return Err(
+                    BackendError.of(
+                        BackendErrorKind.Unsupported,
+                        "host-gateway needs a network, and does not work without root",
+                    ),
+                );
+            }
+        }
         let using = lockVolumes(this.paths, FileLock.Shared)?;
         var whole = spec.copy();
+        putOuterMountsFirst(mut whole);
         var volumes = nameNewVolumes(mut whole);
         if (loadLinuxImageConfig(this.paths, this.imageName(spec.image.view()).view()) is Some(image)) {
             let ofImage = addImageVolumes(mut whole, image.volumes.view());

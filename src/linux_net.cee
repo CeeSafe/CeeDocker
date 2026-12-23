@@ -792,6 +792,98 @@ fn updatePeerHostsFile(hostsPath: StringView, peerIp: StringView, peerName: Stri
     let _ = writeFileText(hostsPath, out.view());
 }
 
+/// Where the `/etc/hosts` of the files under `rootfs` is on this machine. A running container may have made anything of it, such
+/// as a link to a file of the machine or a pipe that would never answer: a link leads to a place under `rootfs`, and it is
+/// null if there is something other than a file, or no `/etc`.
+fn hostsPathIn(rootfs: StringView) -> String? {
+    let etc = pathInRoot(rootfs, "/etc") ?? { return null; };
+    if (File.kind(etc.view()).ok() != Some(Some(PathKind.Directory))) {
+        return null;
+    }
+    let path = pathInRoot(rootfs, "/etc/hosts") ?? { return null; };
+    return match (File.kind(path.view())) {
+        Ok(Some(PathKind.File)) => Some(path),
+        Ok(null) => Some(path),
+        _ => null,
+    };
+}
+
+/// Adds the lines of `entries` to the hosts file under `rootfs`. `gateway` is the address of `host-gateway`.
+public fn addExtraHosts(rootfs: StringView, entries: borrow Vector<String>, gateway: StringView) {
+    if (entries.length == 0) {
+        return;
+    }
+    let path = hostsPathIn(rootfs) ?? { return; };
+    var text = readFileText(path.view()).ok() ?? String.create();
+    if (text.length == 0) {
+        text.append("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n")!;
+    }
+    if (!text.view().endsWith("\n")) {
+        text.append("\n")!;
+    }
+    for (entry in entries.view()) {
+        var line = String.create();
+        let known = withGateway(entry.view(), gateway);
+        // A container started again has them already, if its file was not written anew.
+        if (appendExtraHost(mut line, known.view()) && text.view().indexOf(line.view()).isNull()) {
+            text.append(line.view())!;
+        }
+    }
+    let _ = writeFileText(path.view(), text.view());
+}
+
+/// `entry` with `gateway` in place of `host-gateway`.
+public fn withGateway(entry: StringView, gateway: StringView) -> String =>
+    if (entry.endsWith(":host-gateway")) sentence([entry[..entry.length - 12], gateway][..]) else String.from(entry)!;
+
+/// The gateway of the default route in `routes`, the text of `/proc/net/route`.
+fn defaultGateway(routes: StringView) -> String? {
+    for (line in routes.split("\n")) {
+        var fields = Vector<StringView>.create();
+        for (field in line.split("\t")) {
+            fields.push(field.trim())!;
+        }
+        if (fields.length < 3 || fields[1] != "00000000" || fields[2].length != 8 || fields[2] == "00000000") {
+            continue;
+        }
+        // The bytes of the address from the last to the first.
+        var out = String.create();
+        for (i in 0..4usize) {
+            let at = 6 - 2 * i;
+            let byte = parseHexByte(fields[2][at..at + 2]) ?? { return null; };
+            out.format($"{byte}");
+            out.append(if (i < 3) "." else "")!;
+        }
+        return Some(out);
+    }
+    return null;
+}
+
+fn parseHexByte(text: StringView) -> u32? {
+    var value: u32 = 0;
+    for (c in text.bytes()) {
+        let digit = if (c >= '0' && c <= '9') c - '0' else if (c >= 'A' && c <= 'F') c - 'A' + 10 else { return null; };
+        value = value * 16 + (digit as u32);
+    }
+    return Some(value);
+}
+
+/// The address at which containers on `network` reach this machine: `host-gateway`. In the shared VM that is the Mac.
+/// Null if there is none.
+public fn hostGateway(paths: borrow LinuxNativePaths, network: StringView, rootless: bool) -> String? {
+    if (network == "host") {
+        return Some(String.from("127.0.0.1")!);
+    }
+    if (rootless || network == "none") {
+        return null;
+    }
+    if (isSharedVmGuest()) {
+        let routes = readFileText("/proc/net/route").ok() ?? { return null; };
+        return defaultGateway(routes.view());
+    }
+    return Some(loadLinuxNetworkSpec(paths, network).gateway);
+}
+
 /// Synchronize /etc/hosts entries across containers on the same bridge network
 /// so services can resolve each other by container name or `com.docker.compose.service`.
 public fn syncBridgeHosts(
@@ -806,12 +898,7 @@ public fn syncBridgeHosts(
         return;
     }
     let selfRootfs = paths.rootfsPath(selfId);
-    let selfEtc = joinPath(selfRootfs.view(), "etc");
-    match (File.kind(selfEtc.view())) {
-        Ok(Some(PathKind.Directory)) => {}
-        _ => { return; }
-    }
-    let selfHostsPath = joinPath(selfEtc.view(), "hosts");
+    let selfHostsPath = hostsPathIn(selfRootfs.view()) ?? { return; };
     var selfHosts = String.from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n")!;
     selfHosts.append("# ceedocker:")!;
     selfHosts.append(selfId)!;
@@ -854,13 +941,8 @@ public fn syncBridgeHosts(
         appendHostsLine(mut selfHosts, peerIp.view(), peerId.view(), peerAlias.view());
 
         let peerRootfs = paths.rootfsPath(peerId.view());
-        let peerEtc = joinPath(peerRootfs.view(), "etc");
-        match (File.kind(peerEtc.view())) {
-            Ok(Some(PathKind.Directory)) => {
-                let peerHostsPath = joinPath(peerEtc.view(), "hosts");
-                updatePeerHostsFile(peerHostsPath.view(), selfIp, selfId, selfAlias);
-            }
-            _ => {}
+        if (hostsPathIn(peerRootfs.view()) is Some(peerHostsPath)) {
+            updatePeerHostsFile(peerHostsPath.view(), selfIp, selfId, selfAlias);
         }
     }
     let _ = writeFileText(selfHostsPath.view(), selfHosts.view());
@@ -881,7 +963,7 @@ public fn removeBridgeHostsPeer(paths: borrow LinuxNativePaths, selfId: StringVi
             continue;
         }
         let peerRootfs = paths.rootfsPath(peerId.view());
-        let peerHostsPath = joinPath(peerRootfs.view(), "etc/hosts");
+        let peerHostsPath = hostsPathIn(peerRootfs.view()) ?? { continue; };
         if (fileExists(peerHostsPath.view())) {
             updatePeerHostsFile(peerHostsPath.view(), "", selfId, "");
         }
