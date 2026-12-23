@@ -186,7 +186,7 @@ fn appendUserMount(out: borrow mut String, m: borrow MountInfo, comma: bool) {
     appendJsonKvString(mut out, "source", if (mtype == "tmpfs") "tmpfs" else m.source.view(), true);
     out.append(",\"options\":[")!;
     if (mtype == "tmpfs") {
-        out.append("\"nosuid\",\"strictatime\",\"mode=755\"")!;
+        out.append("\"nosuid\",\"strictatime\",\"mode=1777\"")!;
     } else {
         out.append("\"rbind\"")!;
         out.append(if (m.readOnly) ",\"ro\"" else ",\"rw\"")!;

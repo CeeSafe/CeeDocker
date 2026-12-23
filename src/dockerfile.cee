@@ -14,6 +14,9 @@ public struct BuildOptions {
     /// What the image is for, such as `linux/amd64`, or "" for this machine.
     public platform: String;
     public args: Vector<LabelEntry>;
+    public secrets: Vector<BuildSecret>;
+    /// A `--secret` that is wrong, or "".
+    public wrongSecret: String;
 
     public fn create() -> BuildOptions => BuildOptions {
         tag: String.create(),
@@ -22,6 +25,8 @@ public struct BuildOptions {
         target: String.create(),
         platform: String.create(),
         args: Vector<LabelEntry>.create(),
+        secrets: Vector<BuildSecret>.create(),
+        wrongSecret: String.create(),
     };
 
     /// Reads the words after `ceedocker build`. It skips options it does not know.
@@ -38,7 +43,7 @@ public struct BuildOptions {
             let eq = if (word.startsWith("--")) word.indexOf("=") ?? word.length else word.length;
             let name = word[..eq];
             if (name != "-t" && name != "--tag" && name != "-f" && name != "--file" && name != "--target" &&
-                name != "--build-arg" && name != "--platform") {
+                name != "--build-arg" && name != "--platform" && name != "--secret") {
                 continue;
             }
             var value: StringView = "";
@@ -56,6 +61,11 @@ public struct BuildOptions {
                 options.target = String.from(value)!;
             } else if (name == "--platform") {
                 options.platform = String.from(value)!;
+            } else if (name == "--secret") {
+                match (BuildSecret.of(value)) {
+                    Some(secret) => { options.secrets.push(secret)!; }
+                    null => { options.wrongSecret = String.from(value)!; }
+                }
             } else {
                 options.addArg(value);
             }
@@ -75,8 +85,14 @@ public struct BuildOptions {
     }
 }
 
-/// Whether the words after `ceedocker build` have `--build-arg NAME`, which takes the caller's value.
-public fn namesBuildArg(words: borrow Vector<StringView>, name: StringView) -> bool {
+/// Whether the words after `ceedocker build` take the caller's variable `name`: with `--build-arg NAME`, or for a secret.
+public fn namesVariable(words: borrow Vector<StringView>, name: StringView) -> bool {
+    let options = BuildOptions.of(words);
+    for (secret in options.secrets.view()) {
+        if (secret.reads(name)) {
+            return true;
+        }
+    }
     for (i in 0..words.length) {
         if (words[i] == "--build-arg" && i + 1 < words.length && words[i + 1] == name) {
             return true;

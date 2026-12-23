@@ -1,0 +1,692 @@
+// `RUN --mount` of a Dockerfile: https://docs.docker.com/reference/dockerfile/#run---mount
+
+@derive(Equal)
+public enum RunMountKind {
+    Bind,
+    Cache,
+    Tmpfs,
+    Secret,
+}
+
+@derive(Equal)
+public enum CacheSharing {
+    Shared,
+    Private,
+    Locked,
+}
+
+/// One `--mount` of a `RUN`.
+public struct RunMount {
+    public kind: RunMountKind;
+    /// The stage or image that `source` is in, or "" for the build context.
+    public from: String;
+    public source: String;
+    /// An absolute path in the container, or "" for a secret that has none.
+    public target: String;
+    /// The name of the cache or the secret.
+    public id: String;
+    /// The environment variable for a secret, or "".
+    public variable: String;
+    /// For `chmod`, or "".
+    public mode: String;
+    public uid: String;
+    public gid: String;
+    public sharing: CacheSharing;
+    public isReadOnly: bool;
+    public isRequired: bool;
+
+    fn create() -> RunMount => RunMount {
+        kind: RunMountKind.Bind,
+        from: String.create(),
+        source: String.create(),
+        target: String.create(),
+        id: String.create(),
+        variable: String.create(),
+        mode: String.create(),
+        uid: String.create(),
+        gid: String.create(),
+        sharing: CacheSharing.Shared,
+        isReadOnly: true,
+        isRequired: false,
+    };
+
+    /// `UID:GID` for `chown`.
+    fn owner(borrow this) -> String {
+        var out = String.create();
+        out.add().text(if (this.uid.length > 0) this.uid.view() else "0").text(":")
+            .text(if (this.gid.length > 0) this.gid.view() else "0").done()!;
+        return out;
+    }
+}
+
+/// What `--secret` gives a build: `id=NAME,src=FILE` or `id=NAME,env=VARIABLE`.
+public struct BuildSecret {
+    public id: String;
+    public path: String;
+    /// The caller's variable with the value, or "".
+    public variable: String;
+
+    /// Null if `text` is not a secret. One with only an `id` is the variable or else the file of that name.
+    public fn of(text: StringView) -> BuildSecret? {
+        var secret = BuildSecret { id: String.create(), path: String.create(), variable: String.create() };
+        var isVariable = false;
+        for (field in text.split(",")) {
+            let eq = field.indexOf("=") ?? { return null; };
+            let key = field[..eq];
+            let value = field[eq + 1..];
+            if (key == "id") {
+                secret.id = String.from(value)!;
+            } else if (key == "src" || key == "source") {
+                secret.path = String.from(value)!;
+            } else if (key == "env") {
+                secret.variable = String.from(value)!;
+            } else if (key == "type" && (value == "file" || value == "env")) {
+                isVariable = value == "env";
+            } else {
+                return null;
+            }
+        }
+        if (secret.id.length == 0) {
+            return null;
+        }
+        if (isVariable && secret.variable.length == 0) {
+            secret.variable = String.from(if (secret.path.length > 0) secret.path.view() else secret.id.view())!;
+        }
+        return Some(secret);
+    }
+
+    /// Whether the value may come from the caller's variable `name`.
+    public fn reads(borrow this, name: StringView) -> bool =>
+        if (this.variable.length > 0) this.variable.view() == name else this.path.length == 0 && this.id.view() == name;
+
+    /// The value; null if it is a variable that the caller does not have.
+    fn value(borrow this) -> Result<Vector<u8>?, BackendError> {
+        let name = if (this.variable.length > 0) this.variable.view() else this.id.view();
+        if (this.path.length == 0 || this.variable.length > 0) {
+            if (callerVariable(name) is Some(text)) {
+                var bytes = Vector<u8>.create();
+                bytes.extend(text.view().bytes())!;
+                return Ok(Some(bytes));
+            }
+            if (this.variable.length > 0) {
+                return Ok(null);
+            }
+        }
+        let path = if (this.path.length > 0) this.path.view() else this.id.view();
+        return match (readRawBytesFile(path)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) => {
+                var msg = String.create();
+                msg.add().text("the secret ").text(this.id.view()).text(" cannot be read from ").text(path).text(": ")
+                    .text(e.message()).done()!;
+                Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()))
+            }
+        };
+    }
+}
+
+/// Reads the options after `RUN`, and gives the place in `text` where its command begins. What is wrong with them is in
+/// `variables.problem`.
+public fn parseRunMounts(
+    text: StringView,
+    workdir: StringView,
+    variables: borrow mut BuildVariables,
+    env: borrow Vector<String>,
+) -> (Vector<RunMount>, usize) {
+    var mounts = Vector<RunMount>.create();
+    var at: usize = 0;
+    loop {
+        while (at < text.length && (text[at] == ' ' || text[at] == '\t')) {
+            at += 1;
+        }
+        if (!text[at..].startsWith("--")) {
+            break;
+        }
+        let words = splitWords(text[at..]);
+        let word = words[0].view();
+        at += word.length;
+        if (!word.startsWith("--mount=")) {
+            variables.fail(word[..word.indexOf("=") ?? word.length], "is not supported");
+            break;
+        }
+        mounts.push(parseRunMount(word[8..], workdir, mut variables, env))!;
+    }
+    return (mounts, at);
+}
+
+fn parseRunMount(
+    text: StringView,
+    workdir: StringView,
+    variables: borrow mut BuildVariables,
+    env: borrow Vector<String>,
+) -> RunMount {
+    var mount = RunMount.create();
+    var writes: bool? = null;
+    var hasSharing = false;
+    var hasSize = false;
+    let fields = splitFields(text);
+    for (field in fields.view()) {
+        let plain = variables.plain(field.view(), env);
+        let eq = plain.view().indexOf("=") ?? plain.length;
+        let key = lowerCase(plain.view()[..eq]);
+        let name = key.view();
+        let hasValue = eq < plain.length;
+        let value = if (hasValue) plain.view()[eq + 1..] else "";
+        if (name == "ro" || name == "readonly" || name == "rw" || name == "readwrite" || name == "required") {
+            let isSet = if (hasValue) flagValue(value) else Some(true);
+            let flag = isSet ?? {
+                variables.fail(plain.view(), "is neither true nor false");
+                return mount;
+            };
+            if (name == "required") {
+                mount.isRequired = flag;
+            } else {
+                writes = Some(if (name.startsWith("ro") || name == "readonly") !flag else flag);
+            }
+            continue;
+        }
+        if (value.length == 0) {
+            variables.fail(plain.view(), "needs a value in --mount");
+            return mount;
+        }
+        if (name == "type") {
+            let kind = lowerCase(value);
+            if (kind.view() == "bind") {
+                mount.kind = RunMountKind.Bind;
+            } else if (kind.view() == "cache") {
+                mount.kind = RunMountKind.Cache;
+            } else if (kind.view() == "tmpfs") {
+                mount.kind = RunMountKind.Tmpfs;
+            } else if (kind.view() == "secret") {
+                mount.kind = RunMountKind.Secret;
+            } else {
+                variables.fail(plain.view(), "is not supported in --mount");
+                return mount;
+            }
+        } else if (name == "from") {
+            if (field.view().contains("$")) {
+                variables.fail(field.view(), "cannot have a variable. Name a stage that is FROM it instead");
+            }
+            mount.from = String.from(value)!;
+        } else if (name == "source" || name == "src") {
+            mount.source = String.from(value)!;
+        } else if (name == "target" || name == "dst" || name == "destination") {
+            mount.target = String.from(value)!;
+        } else if (name == "id") {
+            mount.id = String.from(value)!;
+        } else if (name == "env") {
+            mount.variable = String.from(value)!;
+        } else if (name == "size") {
+            hasSize = true;
+        } else if (name == "mode" && isOctal(value)) {
+            mount.mode = String.from(value)!;
+        } else if (name == "uid" && isNumber(value)) {
+            mount.uid = String.from(value)!;
+        } else if (name == "gid" && isNumber(value)) {
+            mount.gid = String.from(value)!;
+        } else if (name == "sharing") {
+            hasSharing = true;
+            let sharing = lowerCase(value);
+            if (sharing.view() == "private") {
+                mount.sharing = CacheSharing.Private;
+            } else if (sharing.view() == "locked") {
+                mount.sharing = CacheSharing.Locked;
+            } else if (sharing.view() != "shared") {
+                variables.fail(plain.view(), "is not shared, private or locked");
+            }
+        } else {
+            variables.fail(plain.view(), "is not a valid option of --mount");
+        }
+    }
+
+    let isCache = mount.kind == RunMountKind.Cache;
+    let isSecret = mount.kind == RunMountKind.Secret;
+    let isTmpfs = mount.kind == RunMountKind.Tmpfs;
+    let hasOwner = mount.mode.length > 0 || mount.uid.length > 0 || mount.gid.length > 0;
+    if (hasSharing && !isCache) {
+        variables.fail("sharing", "is only for --mount=type=cache");
+    }
+    if (hasSize && !isTmpfs) {
+        variables.fail("size", "is only for --mount=type=tmpfs");
+    }
+    if ((mount.variable.length > 0 || mount.isRequired) && !isSecret) {
+        variables.fail(if (mount.isRequired) "required" else "env", "is only for --mount=type=secret");
+    }
+    if (hasOwner && !isCache && !isSecret) {
+        variables.fail("mode, uid and gid", "are only for --mount=type=cache and --mount=type=secret");
+    }
+    if (isSecret) {
+        if (mount.from.length > 0) {
+            variables.fail("from", "is not for --mount=type=secret");
+        }
+        if (mount.source.length > 0 && mount.id.length > 0) {
+            variables.fail("--mount=type=secret", "takes either id or source");
+        }
+        if (mount.source.length > 0) {
+            mount.id = String.from(mount.source.view())!;
+        }
+        if (mount.id.length == 0) {
+            mount.id = String.from(baseNameOf(mount.target.view()))!;
+        }
+        if (mount.id.length == 0) {
+            variables.fail("--mount=type=secret", "needs an id or a target");
+        }
+        if (mount.target.length == 0 && mount.variable.length == 0) {
+            mount.target = joinPath("/run/secrets", baseNameOf(mount.id.view()));
+        }
+        if (mount.target.length > 0) {
+            mount.target = containerPath(workdir, mount.target.view());
+        }
+        return mount;
+    }
+    if (isCache && mount.id.length == 0) {
+        // A relative target means the same cache in each WORKDIR.
+        let clean = containerPath("", mount.target.view());
+        mount.id = String.from(if (mount.target.view().startsWith("/")) clean.view() else clean.view()[1..])!;
+    }
+    mount.target = containerPath(workdir, mount.target.view());
+    if (mount.target.view() == "/") {
+        variables.fail("--mount", "needs a target other than /");
+    }
+    let canWrite = writes ?? (isCache || isTmpfs);
+    mount.isReadOnly = !canWrite;
+    return mount;
+}
+
+/// The parts of `text` between commas that are not in quotes.
+fn splitFields(text: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
+    var from: usize = 0;
+    var quote: u8 = 0;
+    for (i in 0..text.length) {
+        let b = text[i];
+        if (quote != 0) {
+            if (b == quote) {
+                quote = 0;
+            }
+        } else if (b == '"' || b == '\'') {
+            quote = b;
+        } else if (b == ',') {
+            out.push(String.from(text[from..i])!)!;
+            from = i + 1;
+        }
+    }
+    out.push(String.from(text[from..])!)!;
+    return out;
+}
+
+fn flagValue(text: StringView) -> bool? {
+    let value = lowerCase(text);
+    if (value.view() == "true" || value.view() == "1" || value.view() == "t") {
+        return Some(true);
+    }
+    if (value.view() == "false" || value.view() == "0" || value.view() == "f") {
+        return Some(false);
+    }
+    return null;
+}
+
+fn isOctal(text: StringView) -> bool {
+    for (b in text.bytes()) {
+        if (b < '0' || b > '7') {
+            return false;
+        }
+    }
+    return text.length > 0 && text.length <= 5;
+}
+
+/// Mounts that are ready for one `RUN`. `finish` has to follow it.
+public struct ReadyMounts {
+    public mounts: Vector<MountInfo>;
+    /// Secrets, as `NAME=value`.
+    public env: Vector<String>;
+    /// Copies of files, for mounts that cannot have the files themselves.
+    copies: String;
+    /// The folder with the values of secrets, or "".
+    secrets: String;
+    /// Paths that the image does not have, which the OCI runtime makes in it to mount something there.
+    stubs: Vector<String>;
+    /// Their locks end with them.
+    locks: Vector<File>;
+
+    /// Removes what was made for the `RUN`, and gives its caches back.
+    public fn finish(borrow mut this) {
+        if (this.secrets.length > 0) {
+            let _ = cleanupDir(this.secrets.view());
+        }
+        let _ = cleanupDir(this.copies.view());
+        if (this.stubs.length > 0) {
+            var args = Vector<StringView>.create();
+            args.push("-c")!;
+            // Only what is still empty. The second round is for folders that held another one.
+            args.push(
+                "for n in 1 2; do for p; do if [ -L \"$p\" ]; then :; elif [ -d \"$p\" ]; then rmdir \"$p\" 2>/dev/null; elif [ -f \"$p\" ] && [ ! -s \"$p\" ]; then rm -f \"$p\"; fi; done; done; :",
+            )!;
+            args.push("sh")!;
+            for (stub in this.stubs.view()) {
+                args.push(stub.view())!;
+            }
+            let _ = captureMapped("sh", args);
+        }
+        this.locks = Vector<File>.create();
+    }
+
+    fn add(borrow mut this, source: StringView, target: StringView, kind: StringView, isReadOnly: bool) {
+        this.mounts.push(MountInfo {
+            source: String.from(source)!,
+            destination: String.from(target)!,
+            mountType: String.from(kind)!,
+            readOnly: isReadOnly,
+        })!;
+    }
+
+    /// Notes what the OCI runtime will make under `rootfs` for `target`.
+    fn noteStubs(borrow mut this, rootfs: StringView, target: StringView) {
+        let place = pathInRoot(rootfs, target) ?? { return; };
+        var path = place.view();
+        while (path.length > rootfs.length && File.kind(path).ok() == Some(null)) {
+            this.stubs.push(String.from(path)!)!;
+            path = dirNameOf(path);
+        }
+    }
+}
+
+/// Prepares `mounts` for a container of the image under `rootfs`. `roots` has the file system that each one's `from`
+/// means. `caches` is the folder of the caches, and `scratch` one that does not exist, which this may make.
+public fn prepareMounts(
+    mounts: borrow Vector<RunMount>,
+    roots: borrow Vector<String>,
+    rules: borrow IgnoreRules,
+    secrets: borrow Vector<BuildSecret>,
+    rootfs: StringView,
+    caches: StringView,
+    scratch: StringView,
+    streamOutput: bool,
+) -> Result<ReadyMounts, BackendError> {
+    var ready = ReadyMounts {
+        mounts: Vector<MountInfo>.create(),
+        env: Vector<String>.create(),
+        copies: String.from(scratch)!,
+        secrets: String.create(),
+        stubs: Vector<String>.create(),
+        locks: Vector<File>.create(),
+    };
+    if (mounts.length == 0) {
+        return Ok(ready);
+    }
+    ensureDir(scratch);
+    if (lockCaches(mounts, caches, streamOutput, mut ready.locks) is Err(e)) {
+        ready.finish();
+        return Err(e);
+    }
+    for (i in 0..mounts.length) {
+        let mount = borrow mounts[i];
+        var part = String.create();
+        part.add().number(i as u64).done()!;
+        let copy = joinPath(scratch, part.view());
+        let done = match (mount.kind) {
+            RunMountKind.Bind => prepareBind(mount, roots[i].view(), rules, copy.view(), mut ready),
+            RunMountKind.Cache => prepareCache(mount, roots[i].view(), caches, mut ready),
+            RunMountKind.Secret => prepareSecret(mount, secrets, part.view(), mut ready),
+            RunMountKind.Tmpfs => {
+                ready.add("", mount.target.view(), "tmpfs", mount.isReadOnly);
+                Ok()
+            }
+        };
+        if (done is Err(e)) {
+            ready.finish();
+            return Err(e);
+        }
+        if (mount.target.length > 0) {
+            ready.noteStubs(rootfs, mount.target.view());
+        }
+    }
+    return Ok(ready);
+}
+
+fn prepareBind(
+    mount: borrow RunMount,
+    root: StringView,
+    rules: borrow IgnoreRules,
+    copy: StringView,
+    ready: borrow mut ReadyMounts,
+) -> Result<void, BackendError> {
+    let isContext = mount.from.length == 0;
+    let path = if (mount.source.length > 0) mount.source.view() else ".";
+    let source = pathInRoot(root, path) ?? { return Err(nothingToMount(path)); };
+    let kind = File.kind(source.view()).ok() ?? null;
+    if (kind.isNull()) {
+        return Err(nothingToMount(path));
+    }
+    if (isContext && !isInContext(root, path, rules)?) {
+        return Err(nothingToMount(path));
+    }
+    let isDirectory = kind == Some(PathKind.Directory);
+    if (isContext && isDirectory && copyListed(root, source.view(), rules, copy)?) {
+        ready.add(copy, mount.target.view(), "bind", mount.isReadOnly);
+        return Ok();
+    }
+    if (mount.isReadOnly) {
+        ready.add(source.view(), mount.target.view(), "bind", true);
+        return Ok();
+    }
+    // What the RUN writes must not reach the files themselves.
+    if (isDirectory) {
+        ensureDirMapped(copy);
+    }
+    copyFiles(source.view(), copy, isDirectory, !isContext)?;
+    ready.add(copy, mount.target.view(), "bind", false);
+    return Ok();
+}
+
+fn nothingToMount(path: StringView) -> BackendError {
+    var msg = String.from("There is no file to mount named ")!;
+    msg.append(path)!;
+    return BackendError.of(BackendErrorKind.NotFound, msg.view());
+}
+
+/// The name of the folder for a cache.
+fn cacheName(mount: borrow RunMount) -> String {
+    var key = String.create();
+    key.add().text(mount.id.view()).text("\0").text(mount.from.view()).text("\0").text(mount.source.view()).done()!;
+    let digest = digestText(Sha256.of(key.view().bytes()));
+    return String.from(digest.view()[7..])!;
+}
+
+fn cacheLock(caches: StringView, name: StringView) -> Result<File, BackendError> {
+    var path = joinPath(caches, name);
+    path.append(".lock")!;
+    return match (File.openOrCreate(path.view())) {
+        Ok(file) => Ok(file),
+        Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+    };
+}
+
+/// Locks the caches that several builds can have, each once and in the order of their names, so that two builds never
+/// wait for each other.
+fn lockCaches(
+    mounts: borrow Vector<RunMount>,
+    caches: StringView,
+    streamOutput: bool,
+    locks: borrow mut Vector<File>,
+) -> Result<void, BackendError> {
+    var last = String.create();
+    loop {
+        var next = String.create();
+        var isExclusive = false;
+        for (mount in mounts.view()) {
+            if (mount.kind != RunMountKind.Cache || mount.sharing == CacheSharing.Private) {
+                continue;
+            }
+            let name = cacheName(mount);
+            if (name.view() <= last.view() || next.length > 0 && name.view() > next.view()) {
+                continue;
+            }
+            isExclusive = mount.sharing == CacheSharing.Locked || isExclusive && name.view() == next.view();
+            next = name;
+        }
+        if (next.length == 0) {
+            return Ok();
+        }
+        ensureDir(caches);
+        let file = cacheLock(caches, next.view())?;
+        let kind = if (isExclusive) FileLock.Exclusive else FileLock.Shared;
+        if (file.tryLock(kind, 0, 1).ok() == Some(false)) {
+            if (streamOutput) {
+                Console.writeLine("Waiting for a build that uses the same cache...");
+            }
+            let _ = file.lock(kind, 0, 1);
+        }
+        locks.push(file)!;
+        last = next;
+    }
+}
+
+fn prepareCache(
+    mount: borrow RunMount,
+    root: StringView,
+    caches: StringView,
+    ready: borrow mut ReadyMounts,
+) -> Result<void, BackendError> {
+    ensureDir(caches);
+    var name = cacheName(mount);
+    if (mount.sharing == CacheSharing.Private) {
+        // The first one that no other build has.
+        let shared = String.from(name.view())!;
+        var n: u64 = 0;
+        loop {
+            let file = cacheLock(caches, name.view())?;
+            if (file.tryLock(FileLock.Exclusive, 0, 1).ok() != Some(false)) {
+                ready.locks.push(file)!;
+                break;
+            }
+            n += 1;
+            name = String.from(shared.view())!;
+            name.add().text("-").number(n).done()!;
+        }
+    }
+    let place = joinPath(caches, name.view());
+    if (!fileExists(place.view())) {
+        // Made under another name, so that a build that stops here leaves no half of it.
+        var fresh = String.from(place.view())!;
+        fresh.add().text(".new-").number(Clock.monotonicNanos()).done()!;
+        let made = fillCache(mount, root, fresh.view());
+        if (made is Err(e)) {
+            let _ = cleanupDir(fresh.view());
+            return Err(e);
+        }
+        if (File.rename(fresh.view(), place.view()) is Err(e)) {
+            let _ = cleanupDir(fresh.view());
+            // Another build may just have made it.
+            if (!fileExists(place.view())) {
+                return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+            }
+        }
+    }
+    ready.add(place.view(), mount.target.view(), "bind", mount.isReadOnly);
+    return Ok();
+}
+
+/// Makes the folder `to` for a new cache, with the files that it starts with.
+fn fillCache(mount: borrow RunMount, root: StringView, to: StringView) -> Result<void, BackendError> {
+    ensureDirMapped(to);
+    if (mount.from.length > 0) {
+        let path = if (mount.source.length > 0) mount.source.view() else "/";
+        let source = pathInRoot(root, path) ?? { return Err(nothingToMount(path)); };
+        if (File.kind(source.view()).ok() != Some(Some(PathKind.Directory))) {
+            return Err(nothingToMount(path));
+        }
+        copyFiles(source.view(), to, true, true)?;
+    }
+    if (!containersHaveOnlyRoot()) {
+        let owner = mount.owner();
+        runMapped("chown", [owner.view(), to][..])?;
+    }
+    return runMapped("chmod", [if (mount.mode.length > 0) mount.mode.view() else "0755", to][..]);
+}
+
+fn prepareSecret(
+    mount: borrow RunMount,
+    secrets: borrow Vector<BuildSecret>,
+    part: StringView,
+    ready: borrow mut ReadyMounts,
+) -> Result<void, BackendError> {
+    var found: Vector<u8>? = null;
+    for (secret in secrets.view()) {
+        if (secret.id.view() == mount.id.view()) {
+            found = secret.value()?;
+        }
+    }
+    let value = found ?? {
+        if (!mount.isRequired) {
+            return Ok();
+        }
+        var msg = String.create();
+        msg.add().text("RUN needs the secret ").text(mount.id.view()).text(": build with --secret id=")
+            .text(mount.id.view()).text(",src=FILE").done()!;
+        return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+    };
+    if (mount.variable.length > 0) {
+        let text = StringView.fromUtf8(value.view()) ?? {
+            var msg = String.create();
+            msg.add().text("the secret ").text(
+                mount.id.view(),
+            ).text(" is not text, so it cannot be a variable").done()!;
+            return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+        };
+        var entry = String.from(mount.variable.view())!;
+        entry.add().text("=").text(text).done()!;
+        ready.env.push(entry)!;
+    }
+    if (mount.target.length == 0) {
+        return Ok();
+    }
+    if (ready.secrets.length == 0) {
+        // In memory where there is such a place, so that the value is never on the disk.
+        let isInMemory = File.kind("/dev/shm").ok() == Some(Some(PathKind.Directory));
+        var folder = String.from(if (isInMemory) "/dev/shm" else ready.copies.view())!;
+        folder.add().text("/ceedocker-secrets-").number(Clock.monotonicNanos()).done()!;
+        if (Directory.createWith(folder.view(), 0o700) is Err(e)) {
+            return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+        }
+        ready.secrets = folder;
+    }
+    let path = joinPath(ready.secrets.view(), part);
+    if (writeBytes(path.view(), value.view()) is Err(e)) {
+        return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+    }
+    runMapped("chmod", [if (mount.mode.length > 0) mount.mode.view() else "0400", path.view()][..])?;
+    if (!containersHaveOnlyRoot()) {
+        let owner = mount.owner();
+        runMapped("chown", [owner.view(), path.view()][..])?;
+    }
+    ready.add(path.view(), mount.target.view(), "bind", true);
+    return Ok();
+}
+
+fn writeBytes(path: StringView, bytes: Slice<u8>) -> Result<void, IoError> {
+    var file = File.createNew(path)?;
+    file.write(bytes)?;
+    return Ok();
+}
+
+/// Removes the caches in the folder `caches` that no build has at the moment, and says how many they were.
+public fn pruneCaches(caches: StringView) -> u64 {
+    var count: u64 = 0;
+    let names = Directory.list(caches).ok() ?? { return 0; };
+    for (name in names.view()) {
+        if (name.view().endsWith(".lock")) {
+            continue;
+        }
+        // What a build left half made has the lock of its cache.
+        let base = name.view()[..name.view().indexOf(".") ?? name.length];
+        let file = cacheLock(caches, base).ok() ?? { continue; };
+        if (file.tryLock(FileLock.Exclusive, 0, 1).ok() != Some(true)) {
+            continue;
+        }
+        if (cleanupDir(joinPath(caches, name.view()).view()).ok().isSome()) {
+            count += 1;
+        }
+    }
+    return count;
+}

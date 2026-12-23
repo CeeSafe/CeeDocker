@@ -159,6 +159,10 @@ COPY --chown=33:33 a*.txt folder /copied/
 RUN test "$(stat -c %u /copied/a1.txt /copied/inner.txt | tr '\n' ' ')" = "33 33 "
 COPY . /all/
 RUN test -f /all/folder/inner.txt && test ! -e /all/folder/secret.txt
+RUN --mount=type=cache,target=/smoke-cache,id=ceedocker-smoke echo kept > /smoke-cache/file
+RUN --mount=target=/ctx --mount=type=cache,target=/c,id=ceedocker-smoke --mount=type=secret,id=none \
+    test -f /ctx/a1.txt && test ! -e /ctx/folder/secret.txt && grep -q kept /c/file && ! touch /ctx/new
+RUN test ! -e /ctx && test ! -e /smoke-cache
 CMD ["/bin/sh", "-c", "echo BUILT_API_$SAID"]
 FROM wanted
 RUN exit 3

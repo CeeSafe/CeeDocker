@@ -34,8 +34,8 @@ fn buildOptionsAreRead() -> Result<void, TestFailure> {
     Check.equalU64(2, options.args.length as u64)?;
     Check.equalText("1=2", options.args[0].value.view())?;
     Check.equalText("", options.args[1].value.view())?;
-    Check.isTrue(namesBuildArg(words, "CEEDOCKER_TEST_NOT_SET"), "an argument without a value")?;
-    return Check.isTrue(!namesBuildArg(words, "V"), "an argument with a value");
+    Check.isTrue(namesVariable(words, "CEEDOCKER_TEST_NOT_SET"), "an argument without a value")?;
+    return Check.isTrue(!namesVariable(words, "V"), "an argument with a value");
 }
 
 @test
