@@ -53,6 +53,15 @@ const SHARED_VM_INIT: StringView = """
 /// Whether this process is the engine inside a shared VM.
 public fn isSharedVmGuest() -> bool => (Environment.variable("CEEDOCKER_SHARED_VM_GUEST") ?? "") == "1";
 
+/// Makes the VM ask the Mac about shared files again. For up to a second it goes by what it saw before: a file that changed
+/// is cut to its old length, and a new one is missing. Does nothing outside the VM.
+public fn forgetSharedFiles() {
+    if (isSharedVmGuest()) {
+        // 2 is for what the kernel knows about files, but not for what is in them.
+        let _ = writeFileText("/proc/sys/vm/drop_caches", "2\n");
+    }
+}
+
 /// An answer of the engine's API.
 struct ApiReply {
     status: u16;

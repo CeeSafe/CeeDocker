@@ -31,5 +31,7 @@ fn main() -> i32 {
         }
         return runDesktopUi();
     }
+    // It may be about files that the Mac has just written.
+    forgetSharedFiles();
     return dispatchCli(command);
 }
