@@ -1,0 +1,12 @@
+// The desktop app's memory, which it sets aside once: CeeUI needs more of it from time to time, and the app would not open.
+
+import ceeui;
+import ceeui_desktop;
+
+@test
+fn theDesktopWindowFitsInItsMemory() -> Result<void, TestFailure> {
+    var storage = zeros(DESKTOP_PANE_BYTES);
+    let memory = FixedBufferAllocator.over(mut storage.viewMut());
+    let made = createDesktopPane(memory, WindowSize { width: 1120, height: 720 }).isOk();
+    return Check.isTrue(made, "the pane is made");
+}
