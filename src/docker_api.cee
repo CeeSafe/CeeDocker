@@ -1956,6 +1956,27 @@ public fn routeDockerApi(
         };
     }
 
+    // POST /networks/{id}/connect and /networks/{id}/disconnect
+    for (action in ["/connect", "/disconnect"]) {
+        let given = if (method == "POST") nameBetween(cleanPath, "/networks/", action) else null;
+        let network = given ?? { continue; };
+        let parsed = match (Json.parse(body.bytes())) {
+            Ok(v) => v,
+            Err(_) => { return HttpResponse.badRequest("Invalid JSON body"); }
+        };
+        return match (readConnection(parsed, urlDecode(network).view())) {
+            Ok((container, join)) => {
+                let done = if (action == "/connect") backend.connectNetwork(container.view(), join)
+                    else backend.disconnectNetwork(container.view(), join.name.view());
+                match (done) {
+                    Ok(_) => HttpResponse.empty(200, "OK"),
+                    Err(e) => HttpResponse.error(e),
+                }
+            }
+            Err(problem) => HttpResponse.badRequest(problem.view()),
+        };
+    }
+
     // GET /networks/{id}
     if (cleanPath.startsWith("/networks/") && method == "GET") {
         let netId = urlDecode(cleanPath[10..]);

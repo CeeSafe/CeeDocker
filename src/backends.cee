@@ -320,6 +320,17 @@ public struct ActiveBackend {
             name,
         ) else if (this.isLinux) this.linux.removeNetwork(name) else this.apple.removeNetwork(name);
 
+    /// Puts a container on another network, with the aliases of `join`.
+    public fn connectNetwork(borrow this, id: StringView, join: borrow NetworkJoin) -> Result<void, BackendError> =>
+        if (this.isShared) this.shared.connectNetwork(id, join)
+            else if (this.isLinux) connectContainer(this.linux, id, join)
+            else Err(networksAreFixed());
+
+    public fn disconnectNetwork(borrow this, id: StringView, name: StringView) -> Result<void, BackendError> =>
+        if (this.isShared) this.shared.disconnectNetwork(id, name)
+            else if (this.isLinux) disconnectContainer(this.linux, id, name)
+            else Err(networksAreFixed());
+
     public fn listVolumes(borrow this) -> Result<Vector<VolumeInfo>, BackendError> =>
         if (this.isShared) this.shared.listVolumes()
             else if (this.isLinux) this.linux.listVolumes()
@@ -387,3 +398,9 @@ public struct ActiveBackend {
         return snap;
     }
 }
+
+fn networksAreFixed() -> BackendError =>
+    BackendError.of(
+        BackendErrorKind.Unsupported,
+        "on apple-container, a container keeps the networks it was made with: make it with --network for each",
+    );

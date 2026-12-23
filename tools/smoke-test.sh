@@ -50,6 +50,7 @@ cleanup() {
     "$BIN" volume rm "${PROJECT}_kept" >/dev/null 2>&1
     "$BIN" volume rm "$VOL" >/dev/null 2>&1
     "$BIN" network rm "$NET" >/dev/null 2>&1
+    "$BIN" network rm "$NET-b" >/dev/null 2>&1
     "$BIN" rmi "$IMG_BUILD" >/dev/null 2>&1
     "$BIN" rmi "$IMG_SECRET" >/dev/null 2>&1
     "$BIN" rmi "$IMG_HEALTH" >/dev/null 2>&1
@@ -93,8 +94,22 @@ sleep 1
 "$BIN" ps | grep -q "$(echo "$C_CLI" | cut -c1-12)" || fail "cli ps missing $C_CLI"
 "$BIN" logs "$C_CLI" | grep -q "hello-smoke" || fail "cli logs mismatch"
 "$BIN" exec "$C_CLI" /bin/sh -c "echo EXEC_CLI_OK:\$GREETING" | grep -q "EXEC_CLI_OK:hello-smoke" || fail "cli exec mismatch"
+case "${CEEDOCKER_BACKEND:-}" in
+shared-vm|linux-native)
+    "$BIN" network create "$NET-b" >/dev/null
+    "$BIN" network connect "$NET-b" "$C_CLI" || fail "cli network connect"
+    "$BIN" exec "$C_CLI" ls /sys/class/net | grep -q eth1 || fail "a connected network has an interface"
+    "$BIN" network disconnect "$NET" "$C_CLI" || fail "cli network disconnect"
+    "$BIN" exec "$C_CLI" ls /sys/class/net | grep -q eth0 && fail "a network that was left has no interface"
+    "$BIN" exec "$C_CLI" cat /proc/net/route | grep -q '^eth1[[:space:]]*00000000' || fail "the next network gets the default route"
+    ;;
+*)
+    "$BIN" network connect "$NET" "$C_CLI" 2>&1 | grep -q "keeps the networks it was made with" || fail "network connect says that it cannot"
+    ;;
+esac
 "$BIN" stop "$C_CLI" >/dev/null
 "$BIN" rm -f "$C_CLI" >/dev/null
+"$BIN" network rm "$NET-b" >/dev/null 2>&1 || true
 "$BIN" volume rm "$VOL" >/dev/null
 "$BIN" network rm "$NET" >/dev/null
 "$BIN" tag docker.io/library/ubuntu:latest "$IMG_TAG_CLI" >/dev/null || fail "cli tag"
