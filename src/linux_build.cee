@@ -602,6 +602,25 @@ struct BaseImage {
     rootfs: String;
 }
 
+/// The file system that `--from=NAME` means: that of an earlier stage, or else of an image.
+fn fromRootfs(
+    backend: borrow LinuxNativeBackend,
+    name: StringView,
+    stageNames: borrow Vector<String>,
+    stages: borrow Vector<BuiltStage>,
+    platform: StringView,
+    native: StringView,
+    streamOutput: bool,
+    logOut: borrow mut String,
+) -> Result<String, BackendError> {
+    let index = findStage(stageNames, name) ?? stages.length;
+    if (index < stages.length) {
+        return Ok(String.from(stages[index].rootfs.view())!);
+    }
+    let image = baseImage(backend, name, platform, native, streamOutput, mut logOut)?;
+    return Ok(String.from(image.rootfs.view())!);
+}
+
 /// The image `image` for `platform`, which is pulled if it is not here. Without a platform, it is the one that containers
 /// use, whatever it is for.
 fn baseImage(
@@ -684,6 +703,12 @@ public fn buildLinuxImageFromDockerfile(
     }
 
     checkInstructions(lines)?;
+    if (options.wrongSecret.length > 0) {
+        var msg = String.create();
+        msg.add().text("--secret ").text(options.wrongSecret.view())
+            .text(" is not a secret. Give id=NAME,src=FILE or id=NAME,env=VARIABLE").done()!;
+        return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+    }
 
     let ignoreRules = IgnoreRules.ofBuild(contextDir, dockerfilePath.view())?;
     let stageNames = stageNamesOf(lines);
@@ -716,6 +741,8 @@ public fn buildLinuxImageFromDockerfile(
     var bundleDir = joinPath(workRoot.view(), "bundle");
     var buildRootfs = joinPath(bundleDir.view(), "rootfs");
     ensureDir(workRoot.view());
+    // A RUN's settings can have secrets.
+    let _ = File.setPermissions(workRoot.view(), 0o700);
     ensureDir(bundleDir.view());
     ensureDir(buildRootfs.view());
 
@@ -760,8 +787,15 @@ public fn buildLinuxImageFromDockerfile(
             parseCopy(kw.view(), rawRest, mut variables, cfg.env),
         ) else null;
         applySetting(kw.view(), rawRest, mut variables, mut cfg);
-        if (kw == "RUN" && rest.startsWith("--")) {
-            variables.fail(rest[..rest.indexOf(" ") ?? rest.length], "is not supported");
+        var runMounts = Vector<RunMount>.create();
+        var command = rest;
+        if (kw == "RUN") {
+            let (found, at) = parseRunMounts(rest, cfg.workdir.view(), mut variables, cfg.env);
+            runMounts = found;
+            command = rest[at..];
+            if (at > 0 && command.length == 0) {
+                variables.fail("RUN", "needs a command");
+            }
         }
         if (variables.problem.length > 0) {
             let _ = cleanupDir(workRoot.view());
@@ -875,20 +909,23 @@ public fn buildLinuxImageFromDockerfile(
         } else if (borrow instruction is Some(copy)) {
             var sourceRoot = String.from(contextDir)!;
             if (copy.from.length > 0) {
-                let index = findStage(stageNames, copy.from.view()) ?? stages.length;
-                if (index < stages.length) {
-                    sourceRoot = String.from(stages[index].rootfs.view())!;
-                } else {
-                    let wanted = if (options.platform.length > 0) target.view() else "";
-                    let pulled = baseImage(backend, copy.from.view(), wanted, native.view(), streamOutput, mut logOut);
-                    sourceRoot = match (pulled) {
-                        Ok(found) => found.rootfs,
-                        Err(e) => {
-                            let _ = cleanupDir(workRoot.view());
-                            return Err(e);
-                        }
-                    };
-                }
+                let found = fromRootfs(
+                    backend,
+                    copy.from.view(),
+                    stageNames,
+                    stages,
+                    if (options.platform.length > 0) target.view() else "",
+                    native.view(),
+                    streamOutput,
+                    mut logOut,
+                );
+                sourceRoot = match (found) {
+                    Ok(root) => root,
+                    Err(e) => {
+                        let _ = cleanupDir(workRoot.view());
+                        return Err(e);
+                    }
+                };
             }
             let copied = copyIntoImage(
                 copy,
@@ -908,7 +945,7 @@ public fn buildLinuxImageFromDockerfile(
             var runSpec = CreateSpec.empty(finalTag.view());
             runSpec.workdir = String.from(cfg.workdir.view())!;
             runSpec.env = variables.runEnvironment(cfg.env);
-            runSpec.args = commandOf(rest, cfg.shell);
+            runSpec.args = commandOf(command, cfg.shell);
             let ids = match (imageUserIds(cfg.user.view(), buildRootfs.view(), containersHaveOnlyRoot())) {
                 Ok(v) => v,
                 Err(e) => {
@@ -928,6 +965,63 @@ public fn buildLinuxImageFromDockerfile(
                 processUid: ids.uid,
                 processGid: ids.gid,
             };
+            var roots = Vector<String>.create();
+            for (mount in runMounts.view()) {
+                if (mount.from.length == 0) {
+                    // The OCI runtime would take a relative path from the bundle.
+                    let here = Directory.current().ok() ?? String.create();
+                    roots.push(if (contextDir.startsWith("/")) String.from(contextDir)! else joinPath(
+                        here.view(),
+                        contextDir,
+                    ))!;
+                    continue;
+                }
+                let found = fromRootfs(
+                    backend,
+                    mount.from.view(),
+                    stageNames,
+                    stages,
+                    if (options.platform.length > 0) target.view() else "",
+                    native.view(),
+                    streamOutput,
+                    mut logOut,
+                );
+                match (found) {
+                    Ok(root) => { roots.push(root)!; }
+                    Err(e) => {
+                        let _ = cleanupDir(workRoot.view());
+                        return Err(e);
+                    }
+                }
+            }
+            let prepared = prepareMounts(
+                runMounts,
+                roots,
+                ignoreRules,
+                options.secrets,
+                buildRootfs.view(),
+                backend.paths.buildCachesDir().view(),
+                joinPath(workRoot.view(), "mounts").view(),
+                streamOutput,
+            );
+            var ready = match (prepared) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = cleanupDir(workRoot.view());
+                    return Err(e);
+                }
+            };
+            for (mount in ready.mounts.view()) {
+                runSpec.mounts.push(MountInfo {
+                    source: String.from(mount.source.view())!,
+                    destination: String.from(mount.destination.view())!,
+                    mountType: String.from(mount.mountType.view())!,
+                    readOnly: mount.readOnly,
+                })!;
+            }
+            for (secret in ready.env.view()) {
+                setEnv(mut runSpec.env, secret.view());
+            }
             let ociJson = generateOciConfigJson(runSpec, opts);
             let cfgPath = joinPath(bundleDir.view(), "config.json");
             let _ = writeFileText(cfgPath.view(), ociJson.view());
@@ -939,7 +1033,10 @@ public fn buildLinuxImageFromDockerfile(
             rArgs.push("--bundle")!;
             rArgs.push(bundleDir.view())!;
             rArgs.push(runId.view())!;
-            let res = match (backend.execRuntime(rArgs)) {
+            let ran = backend.execRuntime(rArgs);
+            ready.finish();
+            let _ = File.remove(cfgPath.view());
+            let res = match (ran) {
                 Ok(r) => r,
                 Err(e) => {
                     let _ = cleanupDir(workRoot.view());

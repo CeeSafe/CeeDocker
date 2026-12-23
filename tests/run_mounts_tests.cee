@@ -1,0 +1,202 @@
+// `RUN --mount` of a Dockerfile, and the secrets given to a build.
+
+fn mountsOf(text: StringView) -> String {
+    var variables = BuildVariables.create(Vector<LabelEntry>.create());
+    variables.beginStage(Vector<LabelEntry>.create());
+    var env = Vector<String>.create();
+    env.push(String.from("DIR=my, dir")!)!;
+    let (mounts, at) = parseRunMounts(text, "/app", mut variables, env);
+    if (variables.problem.length > 0) {
+        return variables.problem;
+    }
+    var out = String.create();
+    for (m in mounts.view()) {
+        let kind = match (m.kind) {
+            RunMountKind.Bind => "bind",
+            RunMountKind.Cache => "cache",
+            RunMountKind.Tmpfs => "tmpfs",
+            RunMountKind.Secret => "secret",
+        };
+        out.add().text(kind).text(if (m.isReadOnly) " ro " else " rw ").text(m.from.view()).text(":")
+            .text(m.source.view()).text(" > ").text(m.target.view()).text(" id=").text(m.id.view()).text(" env=")
+            .text(m.variable.view()).text(if (m.isRequired) " required" else "").text(" | ").done()!;
+    }
+    out.append(text[at..])!;
+    return out;
+}
+
+@test
+fn runMountsAreRead() -> Result<void, TestFailure> {
+    Check.equalText("true --x", mountsOf("true --x").view())?;
+    Check.equalText(
+        "bind ro : > /src id= env= | make",
+        mountsOf("--mount=target=/src make").view(),
+    )?;
+    Check.equalText(
+        "bind rw base:/out > /app/in id= env= | cache rw : > /root/.npm id=/root/.npm env= | npm ci",
+        mountsOf("--mount=type=bind,from=base,source=/out,dst=in,rw --mount=type=cache,target=/root/.npm/ npm ci")
+            .view(),
+    )?;
+    Check.equalText(
+        "cache ro : > /app/node_modules id=node_modules env= | [\"a\"]",
+        mountsOf("--mount=TYPE=Cache,target=node_modules,readonly,sharing=locked,uid=5,mode=0700 [\"a\"]").view(),
+    )?;
+    Check.equalText("tmpfs rw : > /t id= env= | x", mountsOf("--mount=type=tmpfs,target=/t,size=64m x").view())?;
+    // A comma in a variable or in quotes is part of the value.
+    return Check.equalText(
+        "bind ro :my, dir > /a,b id= env= | x",
+        mountsOf("--mount=source=$DIR,\"target=/a,b\" x").view(),
+    );
+}
+
+@test
+fn secretMountsAreRead() -> Result<void, TestFailure> {
+    Check.equalText(
+        "secret ro : > /run/secrets/key id=key env= required | x",
+        mountsOf("--mount=type=secret,id=key,required x").view(),
+    )?;
+    Check.equalText(
+        "secret ro : > /root/.npmrc id=.npmrc env= | x",
+        mountsOf("--mount=type=secret,target=/root/.npmrc,required=false x").view(),
+    )?;
+    Check.equalText("secret ro : >  id=T env=TOKEN | x", mountsOf("--mount=type=secret,id=T,env=TOKEN x").view())?;
+    return Check.equalText(
+        "secret ro : > /t id=T env=TOKEN | x",
+        mountsOf("--mount=type=secret,id=T,env=TOKEN,target=/t x").view(),
+    );
+}
+
+@test
+fn wrongRunMountsAreRefused() -> Result<void, TestFailure> {
+    Check.equalText("--network: is not supported", mountsOf("--network=none x").view())?;
+    Check.equalText("--mount: is not supported", mountsOf("--mount type=cache x").view())?;
+    Check.equalText("type=ssh: is not supported in --mount", mountsOf("--mount=type=ssh x").view())?;
+    Check.equalText("--mount: needs a target other than /", mountsOf("--mount=type=cache,target=/ x").view())?;
+    Check.equalText("target: needs a value in --mount", mountsOf("--mount=type=cache,target x").view())?;
+    Check.equalText("colour=red: is not a valid option of --mount", mountsOf("--mount=target=/a,colour=red x").view())?;
+    Check.equalText("mode=9: is not a valid option of --mount", mountsOf("--mount=target=/a,mode=9 x").view())?;
+    Check.equalText("ro=maybe: is neither true nor false", mountsOf("--mount=target=/a,ro=maybe x").view())?;
+    Check.equalText("sharing: is only for --mount=type=cache", mountsOf("--mount=target=/a,sharing=locked x").view())?;
+    Check.equalText("required: is only for --mount=type=secret", mountsOf("--mount=target=/a,required x").view())?;
+    Check.equalText("--mount=type=secret: needs an id or a target", mountsOf("--mount=type=secret x").view())?;
+    return Check.equalText(
+        "from=$DIR: cannot have a variable. Name a stage that is FROM it instead",
+        mountsOf("--mount=target=/a,from=$DIR x").view(),
+    );
+}
+
+fn secretText(text: StringView) -> String {
+    let secret = BuildSecret.of(text) ?? { return String.from("wrong")!; };
+    var out = String.create();
+    out.add().text(secret.id.view()).text(" ").text(secret.path.view()).text(" ").text(secret.variable.view()).done()!;
+    return out;
+}
+
+@test
+fn buildSecretsAreRead() -> Result<void, TestFailure> {
+    Check.equalText("a x/y ", secretText("id=a,src=x/y").view())?;
+    Check.equalText("a  V", secretText("id=a,env=V").view())?;
+    Check.equalText("a a ", secretText("type=file,id=a,source=a").view())?;
+    Check.equalText("a V V", secretText("type=env,id=a,src=V").view())?;
+    Check.equalText("a a ", secretText("type=file,id=a").view())?;
+    Check.equalText("a  ", secretText("id=a").view())?;
+    Check.equalText("wrong", secretText("src=x").view())?;
+    Check.equalText("wrong", secretText("a").view())?;
+    var words = Vector<StringView>.create();
+    for (word in ["--secret", "id=a,env=V", "--secret=id=W", "--secret", "id=b,src=U", "ctx"]) {
+        words.push(word)!;
+    }
+    let options = BuildOptions.of(words);
+    Check.equalText("ctx", options.context.view())?;
+    Check.equalU64(3, options.secrets.length as u64)?;
+    Check.isTrue(namesVariable(words, "V") && namesVariable(words, "W"), "variables with secrets")?;
+    return Check.isTrue(!namesVariable(words, "U") && !namesVariable(words, "a"), "not a variable");
+}
+
+@test
+fn cachesAreLockedAndPruned() -> Result<void, TestFailure> {
+    let caches: StringView = "out/test-build-cache";
+    let _ = cleanupDir(caches);
+    ensureDir("out");
+    ensureDir(caches);
+    ensureDir(joinPath(caches, "abc").view());
+    var held = cacheLock(caches, "abc").ok() ?? { return Check.isTrue(false, "the lock file"); };
+    Check.isTrue(held.tryLock(FileLock.Shared, 0, 1).ok() == Some(true), "a shared lock")?;
+    let second = cacheLock(caches, "abc").ok() ?? { return Check.isTrue(false, "the lock file again"); };
+    Check.isTrue(second.tryLock(FileLock.Shared, 0, 1).ok() == Some(true), "another shared lock")?;
+    second.unlock(0, 1).ok();
+    // The daemon has several builds in one process.
+    Check.isTrue(second.tryLock(FileLock.Exclusive, 0, 1).ok() == Some(false), "no exclusive lock beside it")?;
+    Check.equalU64(0, pruneCaches(caches))?;
+    Check.isTrue(fileExists(joinPath(caches, "abc").view()), "a cache in use stays")?;
+    held.unlock(0, 1).ok();
+    Check.equalU64(1, pruneCaches(caches))?;
+    return Check.isTrue(!fileExists(joinPath(caches, "abc").view()), "the cache is gone");
+}
+
+fn preparedFor(text: StringView, rootfs: StringView) -> ReadyMounts? {
+    var variables = BuildVariables.create(Vector<LabelEntry>.create());
+    let (mounts, _) = parseRunMounts(text, "/", mut variables, Vector<String>.create());
+    var roots = Vector<String>.create();
+    for (_ in mounts.view()) {
+        roots.push(String.create())!;
+    }
+    let rules = IgnoreRules.ofBuild("out/test-stubs", "out/test-stubs/Dockerfile").ok() ?? { return null; };
+    return prepareMounts(
+        mounts,
+        roots,
+        rules,
+        Vector<BuildSecret>.create(),
+        rootfs,
+        "out/test-stubs/caches",
+        "out/test-stubs/scratch",
+        false,
+    ).ok();
+}
+
+@test
+fn onlyMountPointsAreRemoved() -> Result<void, TestFailure> {
+    let _ = cleanupDir("out/test-stubs");
+    for (folder in ["out", "out/test-stubs", "out/test-stubs/rootfs", "out/test-stubs/outside", "out/test-stubs/outside/b"]) {
+        ensureDir(folder);
+    }
+    let rootfs: StringView = "out/test-stubs/rootfs";
+    var ready = preparedFor("--mount=type=tmpfs,target=/a/b x", rootfs) ?? { return Check.isTrue(false, "prepared"); };
+    ensureDir("out/test-stubs/rootfs/a");
+    ensureDir("out/test-stubs/rootfs/a/b");
+    ready.finish();
+    Check.isTrue(!fileExists("out/test-stubs/rootfs/a"), "a mount point and its parent go")?;
+
+    // A RUN can put a link to somewhere else in the place of the folder.
+    var second = preparedFor("--mount=type=tmpfs,target=/a/b x", rootfs) ?? { return Check.isTrue(false, "again"); };
+    var args = Vector<StringView>.create();
+    args.push("-s")!;
+    args.push("../outside")!;
+    args.push("out/test-stubs/rootfs/a")!;
+    let _ = Process.capture("ln", args, null);
+    Check.isTrue(fileExists("out/test-stubs/rootfs/a/b"), "the link leads outside")?;
+    second.finish();
+    Check.isTrue(fileExists("out/test-stubs/outside/b"), "what is outside the image stays")?;
+
+    var third = preparedFor("--mount=type=secret,id=none,target=/made x", rootfs) ?? { return Check.isTrue(false, "secret"); };
+    ensureDir("out/test-stubs/rootfs/made");
+    third.finish();
+    return Check.isTrue(fileExists("out/test-stubs/rootfs/made"), "without a mount, it is from the RUN");
+}
+
+@test
+fn memoryMountsCanBeReadOnly() -> Result<void, TestFailure> {
+    var mount = MountInfo {
+        source: String.create(),
+        destination: String.from("/t")!,
+        mountType: String.from("tmpfs")!,
+        readOnly: true,
+    };
+    var out = String.create();
+    appendUserMount(mut out, mount, false);
+    Check.isTrue(out.view().endsWith(",\"options\":[\"nosuid\",\"strictatime\",\"mode=1777\",\"ro\"]}"), "read-only")?;
+    mount.readOnly = false;
+    out = String.create();
+    appendUserMount(mut out, mount, false);
+    return Check.isTrue(!out.view().contains("\"ro\""), "writable");
+}

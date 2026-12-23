@@ -120,7 +120,8 @@ CeeDocker reads the Dockerfile itself, without BuildKit.
 | Works | Does not work |
 |---|---|
 | `FROM`, with `AS`, `scratch`, an earlier stage and `--platform`; `--target` | |
-| `RUN`, `CMD`, `ENTRYPOINT`, `SHELL` | Options of `RUN`, such as `--mount`: they stop the build |
+| `RUN`, `CMD`, `ENTRYPOINT`, `SHELL` | |
+| `RUN --mount` with `type=bind`, `cache`, `secret` and `tmpfs`; `--secret` | `type=ssh`, `RUN --network` and `RUN --security`: these stop the build. `size` of a `tmpfs` has no effect. |
 | `WORKDIR`, `USER`, `ENV`, `LABEL`, `STOPSIGNAL` | `ONBUILD`: has no effect, and the build says so |
 | `EXPOSE`, `VOLUME`, `HEALTHCHECK` | They are only kept with the image, for a push. A container has no volume of its own for `VOLUME`, and nothing runs the health check. |
 | `ARG` and `--build-arg`; `BUILDPLATFORM`, `TARGETPLATFORM` and their `…OS`, `…ARCH` and `…VARIANT` | Other arguments that BuildKit sets, such as `TARGETSTAGE` |
@@ -135,6 +136,12 @@ repeats `ARG NAME`.
 `RUN` for another platform needs emulation, such as `qemu-user-static`, which the shared VM does not have. Without it, compile in a
 stage `FROM --platform=$BUILDPLATFORM` and `COPY --from` it. An image pulled for another platform is stored beside your own, with
 a name such as `docker.io/library/alpine:3.22@linux/amd64`.
+
+`--secret id=NAME,src=FILE` or `id=NAME,env=VARIABLE` gives a `RUN --mount=type=secret,id=NAME` its value. It is never part of the
+image, unless the command writes it there. Builds over the Docker API and Compose cannot give secrets.
+
+A `RUN --mount=type=cache` keeps its files from one build to the next, in `linux/build-cache/` of the
+[data folder](configuration.md). `docker image prune` empties the caches that no build is using.
 
 There is no layer cache, so each build runs every step. It also builds stages that the target does not use, if they stand before it.
 

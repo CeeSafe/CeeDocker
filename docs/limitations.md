@@ -39,7 +39,7 @@ Version 1.8.0 has none of these problems:
 - **A container started again gets a new IP address.** It keeps its files.
 - **After the machine restarts**, containers show as stopped once the daemon runs. Without it, `ceedocker start` does not find them.
 - **Exit codes:** that of a container without a client attached is not kept, and shows as 0.
-- **`push`** to a registry has not been tested with images you build.
+- **`push`** of images you build has only been tested with a local `registry:2`.
 
 ## `linux-native` without root
 

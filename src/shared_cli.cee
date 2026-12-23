@@ -85,7 +85,7 @@ fn runInSharedVm(backend: borrow SharedVmBackend, command: StringView) -> i32 {
         // Compose files and `--build-arg NAME` read the caller's variables. Given by name alone, their values stay out of
         // the process list.
         for (v in variables) {
-            if (command == "build" && !namesBuildArg(words, v.name)) {
+            if (command == "build" && !namesVariable(words, v.name)) {
                 continue;
             }
             if (isForCompose(v.name)) {
