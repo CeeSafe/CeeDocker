@@ -480,7 +480,7 @@ impl RuntimeBackend for CeeVmBackend {
             ps.add().number(p.hostPort as u64).text(":").number(p.containerPort as u64).done()!;
             args.push(ps)!;
         }
-        if (spec.mounts.length > 0) {
+        if (spec.mounts.length > 0 && spec.mounts[0].source.length > 0) {
             args.push(String.from("--share")!)!;
             let src = spec.mounts[0].source.view();
             if (src.startsWith("/")) {

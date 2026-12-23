@@ -1,0 +1,439 @@
+// The options of `run` and `create`: those of the command line, and what a Docker client asks for that has no effect here.
+
+import json;
+
+/// A mount as `-v` gives it: `SOURCE:TARGET[:OPTIONS]`, or only a folder, which gets a new volume (one without a source).
+/// Null if it is neither.
+public fn parseMountSpec(raw: StringView) -> MountInfo? {
+    let first = raw.indexOf(":") ?? {
+        return if (raw.startsWith("/") && raw.length > 1) Some(newVolumeMount(raw)) else null;
+    };
+    let source = raw[..first];
+    let rest = raw[first + 1..];
+    let end = rest.indexOf(":") ?? rest.length;
+    let destination = rest[..end];
+    if (source.length == 0 || !destination.startsWith("/")) {
+        return null;
+    }
+    var readOnly = false;
+    if (end < rest.length) {
+        for (option in rest[end + 1..].split(",")) {
+            readOnly = readOnly || option == "ro" || option == "readonly";
+        }
+    }
+    return Some(MountInfo {
+        source: String.from(source)!,
+        destination: String.from(destination)!,
+        mountType: String.from("bind")!,
+        readOnly: readOnly,
+    });
+}
+
+/// A mount on `folder` of a volume that is yet to be made.
+public fn newVolumeMount(folder: StringView) -> MountInfo => MountInfo {
+    source: String.create(),
+    destination: String.from(folder)!,
+    mountType: String.from("volume")!,
+    readOnly: false,
+};
+
+/// Whether `mount` asks for a volume of its own, without a name.
+public fn isNewVolume(mount: borrow MountInfo) -> bool =>
+    mount.source.length == 0 && mount.mountType.view() == "volume";
+
+/// Whether `arg` is several of `run`'s one-letter options that take no value, as `-dit`.
+fn isRunFlagGroup(arg: StringView) -> bool {
+    if (arg.length < 3 || arg[0] != '-') {
+        return false;
+    }
+    for (letter in arg[1..].bytes()) {
+        if (letter != 'd' && letter != 'i' && letter != 't') {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn sentence(parts: Slice<StringView>) -> String {
+    var out = String.create();
+    for (part in parts) {
+        out.append(part)!;
+    }
+    return out;
+}
+
+/// What the words after `run` or `create` ask for, or what is wrong with them.
+fn parseRunWords(words: Slice<StringView>) -> Result<CreateSpec, String> {
+    var spec = CreateSpec.empty("");
+    spec.detach = false;
+    var i: usize = 0;
+    while (i < words.length && words[i].startsWith("-")) {
+        let word = words[i];
+        i += 1;
+        if (word == "--") {
+            break;
+        }
+        if (isRunFlagGroup(word)) {
+            for (at in 1..word.length) {
+                let letter = sentence(["-", word[at..at + 1]][..]);
+                let _ = setRunFlag(mut spec, letter.view(), true);
+            }
+            continue;
+        }
+        let equals = if (word.startsWith("--")) word.indexOf("=") else null;
+        let option = if (equals is Some(at)) word[..at] else word;
+        let given = if (equals is Some(at)) word[at + 1..] else "";
+        if (setRunFlag(mut spec, option, given != "false")) {
+            continue;
+        }
+        let value = if (equals.isSome()) given else if (i < words.length) words[i] else "";
+        if (!setRunOption(mut spec, option, value)?) {
+            return Err(sentence(["unknown option ", option, "; `ceedocker help` lists those there are"][..]));
+        }
+        if (equals.isNull()) {
+            if (i >= words.length) {
+                return Err(sentence([option, " needs a value"][..]));
+            }
+            i += 1;
+        }
+    }
+    if (i >= words.length) {
+        return Err(String.from("missing IMAGE")!);
+    }
+    spec.image = String.from(words[i])!;
+    for (word in words[i + 1..]) {
+        spec.args.push(String.from(word)!)!;
+    }
+    return Ok(spec);
+}
+
+/// Sets an option that takes no value. Returns false if there is none of that name.
+fn setRunFlag(spec: borrow mut CreateSpec, option: StringView, on: bool) -> bool {
+    if (option == "-d" || option == "--detach") {
+        spec.detach = on;
+    } else if (option == "-i" || option == "--interactive") {
+        spec.interactive = on;
+    } else if (option == "-t" || option == "--tty") {
+        spec.tty = on;
+    } else if (option == "--rm") {
+        spec.removeAfter = on;
+    } else if (option == "--no-healthcheck") {
+        if (on) {
+            spec.health = HealthSettings.empty();
+            spec.health.test.push(String.from("NONE")!)!;
+        }
+    } else {
+        return false;
+    }
+    return true;
+}
+
+/// Sets an option that takes a value. Returns false if there is none of that name.
+fn setRunOption(spec: borrow mut CreateSpec, option: StringView, value: StringView) -> Result<bool, String> {
+    if (option == "--name") {
+        spec.name = String.from(value)!;
+    } else if (option == "--network" || option == "--net") {
+        spec.network = String.from(value)!;
+    } else if (option == "--platform") {
+        spec.platform = String.from(value)!;
+    } else if (option == "-h" || option == "--hostname") {
+        spec.hostname = String.from(value)!;
+    } else if (option == "-e" || option == "--env") {
+        spec.env.push(String.from(value)!)!;
+    } else if (option == "-w" || option == "--workdir") {
+        spec.workdir = String.from(value)!;
+    } else if (option == "-u" || option == "--user") {
+        spec.user = String.from(value)!;
+    } else if (option == "--entrypoint") {
+        spec.entrypoint = String.from(value)!;
+    } else if (option == "-l" || option == "--label") {
+        let end = value.indexOf("=") ?? value.length;
+        spec.labels.push(LabelEntry {
+            key: String.from(value[..end])!,
+            value: String.from(if (end < value.length) value[end + 1..] else "")!,
+        })!;
+    } else if (option == "--cpus") {
+        let nanos = parseNanoCpus(value) ?? { return Err(notAValue(option, value, "a number of CPUs")); };
+        spec.cpus = wholeCpus(nanos);
+        if (nanos % NANOS_PER_CPU > 0) {
+            warnOption(cpusRounded(value, spec.cpus).view());
+        }
+    } else if (option == "-m" || option == "--memory") {
+        spec.memoryBytes = parseMemoryBytes(value);
+        if (spec.memoryBytes == 0 && value != "0") {
+            return Err(notAValue(option, value, "an amount such as 512m"));
+        }
+    } else if (option == "-p" || option == "--publish") {
+        match (parsePortSpec(value)) {
+            Some(port) => { spec.ports.push(port)!; }
+            null => {
+                warnOption(sentence(["port '", value, "' is not HOST:CONTAINER, so it is not published"][..]).view());
+            }
+        }
+    } else if (option == "-v" || option == "--volume") {
+        let mount = parseMountSpec(value) ?? {
+            return Err(
+                notAValue(option, value, "SOURCE:TARGET[:ro] or a folder, with absolute paths in the container"),
+            );
+        };
+        spec.mounts.push(mount)!;
+    } else if (option.startsWith("--health-")) {
+        if (!setHealthOption(mut spec.health, option, value)) {
+            warnOption(sentence([option, " '", value, "' is not supported, so it has no effect"][..]).view());
+        }
+    } else {
+        return Ok(false);
+    }
+    return Ok(true);
+}
+
+fn warnOption(text: StringView) {
+    Console.writeErrorLine($"ceedocker: warning: {text}");
+}
+
+fn notAValue(option: StringView, value: StringView, wanted: StringView) -> String =>
+    sentence([option, " '", value, "' is not ", wanted][..]);
+
+const NANOS_PER_CPU: u64 = 1000000000;
+
+/// `1.5` as Docker's API gives it, in billionths. Null if it is not a number above 0.
+fn parseNanoCpus(text: StringView) -> u64? {
+    let dot = text.indexOf(".") ?? text.length;
+    let whole = if (dot == 0) 0u32 else text[..dot].parseInt<u32>() ?? { return null; };
+    var nanos = (whole as u64) * NANOS_PER_CPU;
+    if (dot < text.length) {
+        var unit = NANOS_PER_CPU / 10;
+        for (digit in text[dot + 1..].bytes()) {
+            if (digit < '0' || digit > '9') {
+                return null;
+            }
+            nanos += ((digit - '0') as u64) * unit;
+            unit /= 10;
+        }
+    }
+    return if (nanos > 0) Some(nanos) else null;
+}
+
+/// The engines limit whole CPUs. Rounded up, so that a small part is not taken for no limit.
+fn wholeCpus(nanos: u64) -> u32 => saturatingTruncate<u32>((nanos + NANOS_PER_CPU - 1) / NANOS_PER_CPU);
+
+fn cpusRounded(asked: StringView, cpus: u32) -> String {
+    var out = String.create();
+    out.format($"--cpus {asked} is rounded up to {cpus}, as only whole CPUs are supported");
+    return out;
+}
+
+/// The options of `docker run` behind the fields of `HostConfig` that have no effect here.
+const HOST_OPTIONS: StringView = """
+    Annotations --annotation
+    BlkioDeviceReadBps --device-read-bps
+    BlkioDeviceReadIOps --device-read-iops
+    BlkioDeviceWriteBps --device-write-bps
+    BlkioDeviceWriteIOps --device-write-iops
+    BlkioWeight --blkio-weight
+    BlkioWeightDevice --blkio-weight-device
+    CapAdd --cap-add
+    CapDrop --cap-drop
+    CgroupParent --cgroup-parent
+    CgroupnsMode --cgroupns
+    CpuPeriod --cpu-period
+    CpuQuota --cpu-quota
+    CpuRealtimePeriod --cpu-rt-period
+    CpuRealtimeRuntime --cpu-rt-runtime
+    CpuShares --cpu-shares
+    CpusetCpus --cpuset-cpus
+    CpusetMems --cpuset-mems
+    DeviceCgroupRules --device-cgroup-rule
+    DeviceRequests --gpus
+    Devices --device
+    Dns --dns
+    DnsOptions --dns-option
+    DnsSearch --dns-search
+    ExtraHosts --add-host
+    GroupAdd --group-add
+    Init --init
+    IpcMode --ipc
+    Links --link
+    LogConfig --log-driver
+    MemoryReservation --memory-reservation
+    MemorySwap --memory-swap
+    MemorySwappiness --memory-swappiness
+    Mounts --mount
+    OomKillDisable --oom-kill-disable
+    OomScoreAdj --oom-score-adj
+    PidMode --pid
+    PidsLimit --pids-limit
+    Privileged --privileged
+    PublishAllPorts --publish-all
+    ReadonlyRootfs --read-only
+    Runtime --runtime
+    SecurityOpt --security-opt
+    ShmSize --shm-size
+    StorageOpt --storage-opt
+    Sysctls --sysctl
+    Tmpfs --tmpfs
+    UTSMode --uts
+    Ulimits --ulimit
+    UsernsMode --userns
+    VolumeDriver --volume-driver
+    VolumesFrom --volumes-from
+    """;
+
+/// Fields of `HostConfig` that are carried out, are for the client itself, or are for Windows.
+const KNOWN_HOST_FIELDS: StringView =
+    " Binds ContainerIDFile NetworkMode PortBindings RestartPolicy AutoRemove ConsoleSize Memory NanoCpus Isolation MaskedPaths ReadonlyPaths CpuCount CpuPercent IOMaximumIOps IOMaximumBandwidth ";
+
+/// The same for the other settings, which are not in `HostConfig`. Others there only describe the container.
+const CONFIG_OPTIONS: StringView = """
+    Domainname --domainname
+    MacAddress --mac-address
+    NetworkDisabled NetworkDisabled
+    StopSignal --stop-signal
+    StopTimeout --stop-timeout
+    """;
+
+const ENDPOINT_OPTIONS: StringView = """
+    Aliases --network-alias
+    DriverOpts driver options of a network
+    GwPriority a network's gw-priority
+    IPAMConfig --ip
+    Links --link
+    MacAddress --mac-address
+    """;
+
+fn optionOf(table: StringView, field: StringView) -> String? {
+    for (line in table.split("\n")) {
+        let space = line.indexOf(" ") ?? { continue; };
+        if (line[..space] == field) {
+            return Some(String.from(line[space + 1..])!);
+        }
+    }
+    return null;
+}
+
+/// Whether a field says nothing: that is how clients send what nobody asked for.
+fn isUnset(value: borrow JsonValue) -> bool {
+    if (value.asObject() is Some(fields)) {
+        for (member in fields.members()) {
+            if (!isUnset(member.value)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (value.asArray() is Some(items)) {
+        return items.length == 0;
+    }
+    if (value.asStr() is Some(text)) {
+        return text.length == 0;
+    }
+    if (value.asF64() is Some(number)) {
+        return number == 0.0;
+    }
+    return !(value.asBool() ?? false);
+}
+
+/// Whether a field of `HostConfig` asks for what a container has anyway.
+fn isUsual(field: StringView, value: borrow JsonValue) -> bool {
+    let text = value.asStr() ?? "";
+    if (field == "MemorySwappiness" || field == "PidsLimit") {
+        return value.asI64() == Some(-1i64);
+    }
+    if (field == "ShmSize") {
+        return value.asU64() == Some(67108864u64);
+    }
+    if (field == "IpcMode" || field == "CgroupnsMode") {
+        return text == "private";
+    }
+    if (field == "VolumeDriver") {
+        return text == "local";
+    }
+    if (field == "LogConfig") {
+        let kind = jsonStr(value, "Type");
+        let hasOptions = if (value.get("Config") is Some(options)) !isUnset(options) else false;
+        return kind.view() == "json-file" && !hasOptions;
+    }
+    return false;
+}
+
+fn noteIgnored(out: borrow mut Vector<String>, option: StringView) {
+    let text = sentence([option, " is not supported, so it has no effect"][..]);
+    if (!containsName(out, text.view())) {
+        out.push(text)!;
+    }
+}
+
+/// What the request `parsed` to make a container asks for in vain, a sentence for each. `docker` shows them as warnings.
+public fn unsupportedOptions(parsed: borrow JsonValue) -> Vector<String> {
+    var out = Vector<String>.create();
+    if (parsed.asObject() is Some(fields)) {
+        for (member in fields.members()) {
+            if (optionOf(CONFIG_OPTIONS, member.key.view()) is Some(option) && !isUnset(member.value)) {
+                noteIgnored(mut out, option.view());
+            }
+        }
+    }
+    if (parsed.get("HostConfig") is Some(host) && host.asObject() is Some(hostFields)) {
+        for (member in hostFields.members()) {
+            let field = member.key.view();
+            let isKnown = KNOWN_HOST_FIELDS.indexOf(sentence([" ", field, " "][..]).view()).isSome();
+            if (!isKnown && !isUnset(member.value) && !isUsual(field, member.value)) {
+                let option = optionOf(HOST_OPTIONS, field) ?? String.from(field)!;
+                noteIgnored(mut out, option.view());
+            }
+        }
+        noteUnpublished(mut out, host);
+        let nanos = jsonU64(host, "NanoCpus");
+        if (nanos % NANOS_PER_CPU > 0) {
+            var asked = String.create();
+            let thousandths = nanos % NANOS_PER_CPU / 1000000;
+            let whole = nanos / NANOS_PER_CPU;
+            asked.format($"{whole}.{thousandths:03}");
+            out.push(cpusRounded(asked.view(), wholeCpus(nanos)))!;
+        }
+    }
+    noteNetworks(mut out, parsed);
+    return out;
+}
+
+/// Ports without a number on the host: Docker would choose one.
+fn noteUnpublished(out: borrow mut Vector<String>, host: borrow JsonValue) {
+    let bindings = host.get("PortBindings") ?? { return; };
+    let ports = bindings.asObject() ?? { return; };
+    for (member in ports.members()) {
+        let places = member.value.asArray() ?? { continue; };
+        for (place in places.view()) {
+            let port = jsonStr(place, "HostPort");
+            if ((port.view().parseInt<u16>() ?? 0u16) == 0) {
+                out.push(
+                    sentence(
+                        ["port ", member.key.view(), " is not published, as it needs one fixed port of the host"][..],
+                    ),
+                )!;
+            }
+        }
+    }
+}
+
+/// A container joins the network of `NetworkMode` only, without settings of its own there.
+fn noteNetworks(out: borrow mut Vector<String>, parsed: borrow JsonValue) {
+    let networking = parsed.get("NetworkingConfig") ?? { return; };
+    let given = networking.get("EndpointsConfig") ?? { return; };
+    let endpoints = given.asObject() ?? { return; };
+    let joined = if (parsed.get("HostConfig") is Some(host)) jsonStr(host, "NetworkMode") else String.create();
+    for (member in endpoints.members()) {
+        if (endpoints.members().length > 1 && member.key.view() != joined.view()) {
+            out.push(
+                sentence(
+                    ["network ", member.key.view(), " is not joined, as a container is in one network only"][..],
+                ),
+            )!;
+        }
+        let settings = member.value.asObject() ?? { continue; };
+        for (setting in settings.members()) {
+            if (optionOf(ENDPOINT_OPTIONS, setting.key.view()) is Some(option) && !isUnset(setting.value)) {
+                noteIgnored(mut out, option.view());
+            }
+        }
+    }
+}

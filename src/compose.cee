@@ -944,7 +944,9 @@ fn composeUp(
         spec.detach = true;
         spec.workdir = String.from(svc.workdir.view())!;
         spec.user = String.from(svc.user.view())!;
-        spec.hostname = String.from(svc.hostname.view())!;
+        if (backend.canSetHostname()) {
+            spec.hostname = String.from(svc.hostname.view())!;
+        }
         for (i in 0..svc.entrypoint.length) {
             if (i == 0) {
                 spec.entrypoint = String.from(svc.entrypoint[0].view())!;
@@ -991,10 +993,16 @@ fn composeUp(
             match (parseMountSpec(v.view())) {
                 Some(m) => {
                     var resolved = m;
-                    resolved.source = mountSourceName(cf, resolved.source.view());
+                    if (!isNewVolume(resolved)) {
+                        resolved.source = mountSourceName(cf, resolved.source.view());
+                    }
                     spec.mounts.push(resolved)!;
                 }
-                null => {}
+                null => {
+                    Console.writeErrorLine(
+                        $"ceedocker compose: warning: {svc.name}: volume '{v}' is not SOURCE:TARGET, so it is left out",
+                    );
+                }
             }
         }
         var pendingCopies = Vector<PendingFileCopy>.create();
@@ -1059,6 +1067,9 @@ fn composeUp(
             }
         }
 
+        for (text in backend.withoutEffect(spec).view()) {
+            Console.writeErrorLine($"ceedocker compose: warning: {svc.name}: {text}");
+        }
         // Replace stopped/existing container with same name cleanly
         clearContainerStopped(cname.view());
         match (backend.replaceContainer(spec)) {

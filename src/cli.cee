@@ -436,40 +436,11 @@ public fn parsePortSpec(raw: StringView) -> PortMapping? {
     });
 }
 
-fn parseMountSpec(raw: StringView) -> MountInfo? {
-    match (raw.indexOf(":")) {
-        Some(first) => {
-            let src = raw[..first];
-            let rest = raw[first + 1..];
-            match (rest.indexOf(":")) {
-                Some(second) => {
-                    return Some(MountInfo {
-                        source: String.from(src)!,
-                        destination: String.from(rest[..second])!,
-                        mountType: String.from("bind")!,
-                        readOnly: rest[second + 1..] == "ro",
-                    });
-                }
-                null => {
-                    return Some(MountInfo {
-                        source: String.from(src)!,
-                        destination: String.from(rest)!,
-                        mountType: String.from("bind")!,
-                        readOnly: false,
-                    });
-                }
-            }
-        }
-        null => {}
-    }
-    return null;
-}
-
 fn cmdRun(backend: borrow AppleContainerBackend) -> i32 {
-    let spec = parseCreateSpecFromCli(2) ?? {
-        Console.writeErrorLine("ceedocker run: missing IMAGE");
-        return 1;
-    };
+    let spec = parseCreateSpecFromCli() ?? { return 1; };
+    for (text in backend.withoutEffect(spec).view()) {
+        warnOption(text.view());
+    }
     match (backend.runContainer(spec)) {
         Ok(out) => {
             if (out.length > 0) {
@@ -856,19 +827,6 @@ fn parseLabelSpec(raw: StringView) -> LabelEntry? {
     }
 }
 
-/// Whether `arg` is several of `run`'s one-letter options that take no value, as `-dit`.
-fn isRunFlagGroup(arg: StringView) -> bool {
-    if (arg.length < 3 || arg[0] != '-') {
-        return false;
-    }
-    for (letter in arg[1..].bytes()) {
-        if (letter != 'd' && letter != 'i' && letter != 't') {
-            return false;
-        }
-    }
-    return true;
-}
-
 fn cmdOciSpec() -> i32 {
     let n = Process.argumentCount();
     var i: usize = 2;
@@ -964,111 +922,20 @@ fn setHealthOption(health: borrow mut HealthSettings, option: StringView, value:
     return true;
 }
 
-fn parseCreateSpecFromCli(startIdx: usize) -> CreateSpec? {
-    let n = Process.argumentCount();
-    var i = startIdx;
-    var spec = CreateSpec.empty("");
-    spec.detach = false;
-    var imageFound = false;
-
-    while (i < n) {
-        let a = Process.argument(i) ?? "";
-        if (!imageFound && (a == "-d" || a == "--detach")) {
-            spec.detach = true;
-            i += 1;
-        } else if (!imageFound && a == "--rm") {
-            spec.removeAfter = true;
-            i += 1;
-        } else if (!imageFound && a == "-i") {
-            spec.interactive = true;
-            i += 1;
-        } else if (!imageFound && a == "-t") {
-            spec.tty = true;
-            i += 1;
-        } else if (!imageFound && isRunFlagGroup(a)) {
-            for (letter in a[1..].bytes()) {
-                if (letter == 'd') {
-                    spec.detach = true;
-                } else if (letter == 'i') {
-                    spec.interactive = true;
-                } else {
-                    spec.tty = true;
-                }
-            }
-            i += 1;
-        } else if (!imageFound && a == "--name" && i + 1 < n) {
-            spec.name = String.from(Process.argument(i + 1) ?? "")!;
-            i += 2;
-        } else if (!imageFound && a == "--network" && i + 1 < n) {
-            spec.network = String.from(Process.argument(i + 1) ?? "")!;
-            i += 2;
-        } else if (!imageFound && a == "--platform" && i + 1 < n) {
-            spec.platform = String.from(Process.argument(i + 1) ?? "")!;
-            i += 2;
-        } else if (!imageFound && a == "--cpus" && i + 1 < n) {
-            spec.cpus = parseU32(Process.argument(i + 1) ?? "0");
-            i += 2;
-        } else if (!imageFound && (a == "-m" || a == "--memory") && i + 1 < n) {
-            spec.memoryBytes = parseMemoryBytes(Process.argument(i + 1) ?? "");
-            i += 2;
-        } else if (!imageFound && (a == "-e" || a == "--env") && i + 1 < n) {
-            spec.env.push(String.from(Process.argument(i + 1) ?? "")!)!;
-            i += 2;
-        } else if (!imageFound && (a == "-w" || a == "--workdir") && i + 1 < n) {
-            spec.workdir = String.from(Process.argument(i + 1) ?? "")!;
-            i += 2;
-        } else if (!imageFound && (a == "-u" || a == "--user") && i + 1 < n) {
-            spec.user = String.from(Process.argument(i + 1) ?? "")!;
-            i += 2;
-        } else if (!imageFound && a == "--entrypoint" && i + 1 < n) {
-            spec.entrypoint = String.from(Process.argument(i + 1) ?? "")!;
-            i += 2;
-        } else if (!imageFound && a == "--no-healthcheck") {
-            spec.health = HealthSettings.empty();
-            spec.health.test.push(String.from("NONE")!)!;
-            i += 1;
-        } else if (!imageFound && a.startsWith("--health-") && (i + 1 < n || a.indexOf("=").isSome())) {
-            // Also as Docker's documentation writes them: `--health-interval=5s`.
-            let equals = a.indexOf("=");
-            let option = if (equals is Some(at)) a[..at] else a;
-            let given = if (equals is Some(at)) a[at + 1..] else Process.argument(i + 1) ?? "";
-            if (!setHealthOption(mut spec.health, option, given)) {
-                Console.writeErrorLine($"ceedocker: warning: {option} '{given}' is not supported, so it has no effect");
-            }
-            i += if (equals.isSome()) 1 else 2;
-        } else if (!imageFound && (a == "-l" || a == "--label") && i + 1 < n) {
-            match (parseLabelSpec(Process.argument(i + 1) ?? "")) {
-                Some(lb) => { spec.labels.push(lb)!; }
-                null => {}
-            }
-            i += 2;
-        } else if (!imageFound && (a == "-p" || a == "--publish") && i + 1 < n) {
-            let given = Process.argument(i + 1) ?? "";
-            match (parsePortSpec(given)) {
-                Some(p) => { spec.ports.push(p)!; }
-                null => {
-                    Console.writeErrorLine(
-                        $"ceedocker: warning: port '{given}' is not HOST:CONTAINER, so it is not published",
-                    );
-                }
-            }
-            i += 2;
-        } else if (!imageFound && (a == "-v" || a == "--volume") && i + 1 < n) {
-            match (parseMountSpec(Process.argument(i + 1) ?? "")) {
-                Some(m) => { spec.mounts.push(m)!; }
-                null => {}
-            }
-            i += 2;
-        } else if (!imageFound) {
-            spec.image = String.from(a)!;
-            imageFound = true;
-            i += 1;
-        } else {
-            spec.args.push(String.from(a)!)!;
-            i += 1;
-        }
+/// What `ceedocker run` or `create` is asked for. Says what is wrong, if anything is, and returns null.
+fn parseCreateSpecFromCli() -> CreateSpec? {
+    var words = Vector<StringView>.create();
+    for (i in 2..Process.argumentCount()) {
+        words.push(Process.argument(i) ?? "")!;
     }
-    return if (imageFound) Some(spec) else null;
+    return match (parseRunWords(words.view())) {
+        Ok(spec) => Some(spec),
+        Err(message) => {
+            let command = Process.argument(1) ?? "";
+            Console.writeErrorLine($"ceedocker {command}: {message}");
+            null
+        }
+    };
 }
 
 fn dispatchLinuxNative(command: StringView) -> i32 {
@@ -1260,10 +1127,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         return 0;
     }
     if (command == "create") {
-        let spec = parseCreateSpecFromCli(2) ?? {
-            Console.writeErrorLine("ceedocker create: missing IMAGE");
-            return 1;
-        };
+        let spec = parseCreateSpecFromCli() ?? { return 1; };
         if (pullMissingLinuxImage(backend, spec.image.view()) is Err(e)) {
             return dieBackend(e);
         }
@@ -1273,10 +1137,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         };
     }
     if (command == "run") {
-        let spec = parseCreateSpecFromCli(2) ?? {
-            Console.writeErrorLine("ceedocker run: missing IMAGE");
-            return 1;
-        };
+        let spec = parseCreateSpecFromCli() ?? { return 1; };
         if (pullMissingLinuxImage(backend, spec.image.view()) is Err(e)) {
             return dieBackend(e);
         }

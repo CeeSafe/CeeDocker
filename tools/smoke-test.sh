@@ -407,6 +407,11 @@ if "$BIN" doctor --json | grep -Eq '"backend":"(shared-vm|linux-native)"'; then
     "$BIN" stop "$C_VOLUME" >/dev/null && "$BIN" start "$C_VOLUME" >/dev/null
     "$BIN" exec "$C_VOLUME" cat /kept/g | grep -q MINE || fail "a container started again keeps its volume"
     docker -H "unix://$SOCK" rm -f -v "$C_VOLUME" >/dev/null
+    # A volume without a source, and options without effect.
+    SAID=$(docker -H "unix://$SOCK" run -d --name "$C_VOLUME" --privileged -v /etc/apt "$IMG_VOLUME" 2>&1 >/dev/null)
+    [ "$SAID" = "WARNING: --privileged is not supported, so it has no effect" ] || fail "a warning for --privileged: $SAID"
+    [ "$("$BIN" exec "$C_VOLUME" sh -c 'grep -c " /etc/apt " /proc/mounts; ls /etc/apt | grep -c sources' | head -2 | tr '\n' ' ')" != "0 0 " ] || fail "-v FOLDER"
+    docker -H "unix://$SOCK" rm -f -v "$C_VOLUME" >/dev/null
     "$BIN" volume ls | grep -q "^$OWN_VOL$" && fail "docker rm -v leaves the volume"
 fi
 pass "built-in compose, builds of one tag at once, and volumes of images"

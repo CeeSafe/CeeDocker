@@ -1,5 +1,5 @@
-// The volumes of `linux-native` that nobody named: a container gets one for each folder that `VOLUME` in its image names,
-// as in Docker. It begins with what the image has in that folder. `rm` leaves it; `rm -v`, the end of a container made
+// The volumes of `linux-native` that nobody named: a container gets one for each folder that `VOLUME` in its image or
+// `-v FOLDER` names, as in Docker. It begins with what the image has in that folder. `rm` leaves it; `rm -v`, the end of a container made
 // with `--rm`, and `volume prune` remove it. meta.db knows which volumes these are, so that no other is ever removed.
 
 import json;
@@ -32,9 +32,9 @@ public fn lockVolumes(paths: borrow LinuxNativePaths, kind: FileLock) -> Result<
 
 /// Adds a mount of a new volume to `spec` for each of `folders` that it mounts nothing on, and returns the volumes' names.
 /// A mount comes before those in folders of its own, which it would hide otherwise.
-fn addImageVolumes(spec: borrow mut CreateSpec, folders: borrow Vector<String>) -> Vector<String> {
+fn addImageVolumes(spec: borrow mut CreateSpec, folders: Slice<String>) -> Vector<String> {
     var names = Vector<String>.create();
-    for (folder in folders.view()) {
+    for (folder in folders) {
         let path = containerPath("/", folder.view());
         if (path.view() == "/" || !folder.view().startsWith("/")) {
             continue;
@@ -64,6 +64,19 @@ fn addImageVolumes(spec: borrow mut CreateSpec, folders: borrow Vector<String>) 
             },
         )!;
         names.push(name)!;
+    }
+    return names;
+}
+
+/// Gives the volumes that `spec` asks for without a name (`-v FOLDER`) one, and returns the names.
+fn nameNewVolumes(spec: borrow mut CreateSpec) -> Vector<String> {
+    var names = Vector<String>.create();
+    for (i in 0..spec.mounts.length) {
+        if (isNewVolume(spec.mounts[i])) {
+            let name = newVolumeName();
+            spec.mounts[i].source = String.from(name.view())!;
+            names.push(name)!;
+        }
     }
     return names;
 }
@@ -261,25 +274,53 @@ public fn removeVolumeFolder(paths: borrow LinuxNativePaths, name: StringView) {
     }
 }
 
-/// Mounts in `spec`, for a container that replaces `id`, the volumes that `id` has from its image, if the new image names
-/// their folders too. So Compose keeps their data when it makes a container anew. It goes by what was noted about `id`,
-/// which is there even if the last try to make it failed.
-public fn keepImageVolumes(backend: borrow LinuxNativeBackend, id: StringView, spec: borrow mut CreateSpec) {
-    let image = loadLinuxImageConfig(backend.paths, backend.imageName(spec.image.view()).view()) ?? { return; };
-    let old = mountsInMeta(backend.paths.metaJsonPath(id).view()) ?? { return; };
+/// Mounts in `spec`, for a container that replaces `id`, the volumes without a name that `id` has, where it or the new
+/// image asks for one again. So Compose keeps their data when it makes a container anew. It goes by what was noted about
+/// `id`, which is there even if the last try to make it failed. Returns whether there were any.
+public fn keepUnnamedVolumes(
+    backend: borrow LinuxNativeBackend,
+    id: StringView,
+    spec: borrow mut CreateSpec,
+) -> bool {
+    let old = mountsInMeta(backend.paths.metaJsonPath(id).view()) ?? { return false; };
     // Those of a container made with `--rm` go with it.
-    if (!backend.isAutoRemove(id)) {
-        takeVolumes(backend.paths.volumesDir.view(), old, image.volumes, mut spec);
+    if (backend.isAutoRemove(id)) {
+        return false;
     }
+    let image = loadLinuxImageConfig(backend.paths, backend.imageName(spec.image.view()).view());
+    let none = Vector<String>.create();
+    let folders = if (borrow image is Some(config)) config.volumes.view() else none.view();
+    return takeVolumes(backend.paths.volumesDir.view(), old, folders, mut spec);
 }
 
-/// Mounts in `spec` those volumes of `old` whose folders are among `folders`, where it mounts nothing itself.
+/// The volume among `old` that was mounted on `folder` and is still there, or "".
+fn volumeOn(volumesDir: StringView, old: borrow Vector<MountInfo>, folder: StringView) -> String {
+    for (mount in old.view()) {
+        if (mount.mountType.view() == "volume" &&
+            mount.source.length > 0 &&
+            containerPath("/", mount.destination.view()).view() == containerPath("/", folder).view() &&
+            fileExists(joinPath(volumesDir, mount.source.view()).view())) {
+            return String.from(mount.source.view())!;
+        }
+    }
+    return String.create();
+}
+
+/// Mounts in `spec` those volumes of `old` whose folders it asks for without a source, or are among `folders`, where it
+/// mounts nothing itself. Returns whether there were any.
 fn takeVolumes(
     volumesDir: StringView,
     old: borrow Vector<MountInfo>,
-    folders: borrow Vector<String>,
+    folders: Slice<String>,
     spec: borrow mut CreateSpec,
-) {
+) -> bool {
+    var hasTaken = false;
+    for (i in 0..spec.mounts.length) {
+        if (isNewVolume(spec.mounts[i])) {
+            spec.mounts[i].source = volumeOn(volumesDir, old, spec.mounts[i].destination.view());
+            hasTaken = hasTaken || spec.mounts[i].source.length > 0;
+        }
+    }
     // Where new ones would go.
     let names = addImageVolumes(mut spec, folders);
     var i: usize = 0;
@@ -288,19 +329,14 @@ fn takeVolumes(
             i += 1;
             continue;
         }
-        var kept = String.create();
-        for (mount in old.view()) {
-            if (mount.mountType.view() == "volume" &&
-                mount.destination.view() == spec.mounts[i].destination.view() &&
-                fileExists(joinPath(volumesDir, mount.source.view()).view())) {
-                kept = String.from(mount.source.view())!;
-            }
-        }
+        let kept = volumeOn(volumesDir, old, spec.mounts[i].destination.view());
         if (kept.length > 0) {
             spec.mounts[i].source = kept;
+            hasTaken = true;
             i += 1;
         } else {
             let _ = spec.mounts.remove(i);
         }
     }
+    return hasTaken;
 }

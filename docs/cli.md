@@ -36,7 +36,7 @@
 | `create [OPTIONS] IMAGE [CMD...]` | Makes a container. `linux-native` and `shared-vm` only. |
 | `ps [-a]` | Lists running containers, with their [health](configuration.md#health-checks); `-a` lists all |
 | `start\|stop\|kill NAME...` | Starts, stops or kills containers |
-| `rm [-f] [-v] NAME...` | Removes containers; `-f` also running ones, `-v` also the [volumes they have from their image](configuration.md#volumes-of-an-image) |
+| `rm [-f] [-v] NAME...` | Removes containers; `-f` also running ones, `-v` also their [volumes without a name](configuration.md#volumes-without-a-name) |
 | `logs [-n LINES] NAME` | Shows the last lines a container wrote: 200, unless you say |
 | `exec [OPTIONS] NAME CMD...` | Runs a command in a running container |
 | `inspect NAME` | Shows a container's details as JSON |
@@ -51,19 +51,21 @@
 | `--name NAME` | Its name |
 | `-p [IP:]HOST:CONTAINER[/PROTO]` | Publish a port |
 | `-v SOURCE:TARGET[:ro]` | Mount a volume or a folder. Give a folder as an absolute path. |
+| `-v TARGET` | Give the folder a [new volume](configuration.md#volumes-without-a-name) |
+| `-h`, `--hostname NAME` | Its name for itself. Not on `apple-container`, where that is always the container's name. |
 | `-e KEY=VALUE` | Set a variable |
 | `-l KEY=VALUE` | Set a label |
 | `-w FOLDER` | Working directory |
 | `-u USER[:GROUP]` | User to run as |
 | `--entrypoint PROGRAM` | Program to run instead of the image's |
 | `--network NAME` | Network to join |
-| `--cpus N`, `-m MEMORY` | Limits, such as `--cpus 2 -m 512m`. CPUs are whole numbers. |
+| `--cpus N`, `-m MEMORY` | Limits, such as `--cpus 2 -m 512m`. Parts of a CPU are rounded up. |
 | `--platform OS/ARCH` | Platform of the image, such as `linux/amd64` |
 | `-i`, `-t` | Keep input open; give it a terminal |
 | `--health-cmd COMMAND`, `--no-healthcheck` | Another [health check](configuration.md#health-checks) than the image's, or none |
 | `--health-interval`, `--health-timeout`, `--health-start-period`, `--health-start-interval`, `--health-retries` | When it is run and what counts, such as `--health-interval 10s` |
 
-Any other option is taken for the image's name, so check the spelling if an image cannot be found or pulled.
+You can also write `--option=value`. An option that is not here is an error.
 
 An image that you do not have is pulled first.
 
@@ -105,7 +107,7 @@ In a running container, `ceedocker exec -it NAME sh` works. `exec` also takes `-
 | `networks`, `volumes` | Lists them |
 | `network create\|rm NAME` | Makes or removes a network |
 | `volume create\|rm NAME` | Makes or removes a volume |
-| `volume prune` | Removes the [volumes that containers got from their image](configuration.md#volumes-of-an-image) and that none uses. Not on `apple-container`, which has none. |
+| `volume prune` | Removes the [volumes without a name](configuration.md#volumes-without-a-name) that no container uses. Not on `apple-container`, which has none. |
 
 ## Share a port
 

@@ -74,7 +74,7 @@ In a folder named `shop`, this makes the containers `shop-web` and `shop-cache`,
 | `hostname` | Not on `apple-container`, where it is always the container's name |
 | `environment`, `env_file` | A variable without a value gets the one from your shell |
 | `ports` | `"[IP:]HOST:CONTAINER[/PROTO]"`. Other forms, such as ranges, are not published, and `up` says so. |
-| `volumes` | `SOURCE:TARGET[:ro]`, where the source is a folder or a [volume](#volumes). Relative folders start with `./` or `../`. The long form is not supported. |
+| `volumes` | `SOURCE:TARGET[:ro]`, where the source is a folder or a [volume](#volumes), or only a folder of the container for a [volume without a name](configuration.md#volumes-without-a-name). Relative folders start with `./` or `../`. The long form is not supported. |
 | `networks` | A service joins only the first; see [networks](#networks) |
 | `secrets`, `configs` | See below |
 | `restart` | `always`, `unless-stopped`, `on-failure[:N]`. Needs the [daemon](configuration.md#restart-policies). |
@@ -170,8 +170,8 @@ volumes:
 
 Other settings, such as `driver_opts`, have no effect. `down` never removes volumes; `ceedocker volume rm` does.
 
-A service whose image names folders for data gets [volumes for these](configuration.md#volumes-of-an-image) too, except on
-`apple-container`. `up` and `restart` keep them, but after `down` the next `up` makes new ones: name a volume for data that matters.
+A service whose image names folders for data gets [volumes for these](configuration.md#volumes-without-a-name) too, as for
+`- /folder`, except on `apple-container`. `up` and `restart` keep them, but after `down` the next `up` makes new ones: name a volume for data that matters.
 
 ### Volumes from earlier versions
 

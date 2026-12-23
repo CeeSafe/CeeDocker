@@ -56,7 +56,8 @@ flowchart TD
 | `platform.cee` | Names of platforms, such as `linux/arm64` |
 | `dockerfile_lines.cee` | The instructions of a Dockerfile and their `<<EOF` texts |
 | `run_mounts.cee` | `RUN --mount`: caches, secrets and mounted folders, and `--secret` |
-| `volumes.cee` | `linux-native`: the volumes that containers get from their image |
+| `volumes.cee` | `linux-native`: the volumes without a name that containers get |
+| `run_options.cee` | The options of `run` and `create`, and what is said about those without effect |
 | `build_settings.cee` | `SHELL`, `EXPOSE`, `VOLUME`, `STOPSIGNAL` and `HEALTHCHECK` |
 | `build_copy.cee`, `docker_ignore.cee` | `COPY` and `ADD`, paths inside an image, and `.dockerignore` |
 | `build_files.cee` | The folder of a build, and the files of its stages |

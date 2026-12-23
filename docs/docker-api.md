@@ -27,24 +27,26 @@ your home folder.
 These have no support: `pause`, `unpause`, `update`, `commit`, `export`, `diff`, `network connect`, `network disconnect`, and
 `prune` for anything but images, builds and volumes.
 
-**Options of `docker run` that CeeDocker does not know are ignored without a message.** It knows these:
+`docker run` warns about options that have no effect, and starts the container all the same. These work:
 
 | Option | |
 |---|---|
 | `--name`, `--platform`, `--label`, `--rm`, `--restart` | |
 | `-e`, `-u`, `-w`, `--entrypoint`, `-i`, `-t`, `-d` | |
-| `-v` | Use it instead of `--mount`, which is ignored |
-| `-p`, `--network` | One network |
-| `--memory`, `--cpus` | |
+| `--hostname` | Not on `apple-container`, where it is always the container's name |
+| `-v` | Use it instead of `--mount`. [Without a source](configuration.md#volumes-without-a-name), the folder gets a new volume. |
+| `-p`, `--network` | One network. A port needs a fixed number on the host: `-p 8080:80`. |
+| `--memory`, `--cpus` | Parts of a CPU are rounded up |
 | `--health-cmd` and the other `--health-…`, `--no-healthcheck` | See [health checks](configuration.md#health-checks) |
 
-So `--privileged`, `--cap-add`, `--add-host`, `--dns` and `--tmpfs`, among others, have no effect.
+So `--privileged`, `--cap-add`, `--cap-drop`, `--read-only`, `--add-host`, `--dns` and `--tmpfs`, among others, have no effect.
+**A container may have more rights than you asked for**, so look at the warnings.
 
 ## Notes
 
 - **`docker build`:** CeeDocker does not serve BuildKit. If `docker build` uses it, set `DOCKER_BUILDKIT=0`.
 - **`docker builder prune`** removes all that no build is using, and takes only the options `-a` and `-f`.
-- **`docker volume prune`** removes [volumes that containers got from their image](configuration.md#volumes-of-an-image) and that none uses. It does not take `-a` or `--filter`.
+- **`docker volume prune`** removes the [volumes without a name](configuration.md#volumes-without-a-name) that no container uses. It does not take `-a` or `--filter`.
 - **`docker compose`:** not tested. Use [`ceedocker compose`](compose.md).
 - **`docker stats`:** real figures on `linux-native` and `shared-vm`; zeros on `apple-container`.
 - **`docker wait`:** gives the exit code of a container that a client was attached to, else 0.
