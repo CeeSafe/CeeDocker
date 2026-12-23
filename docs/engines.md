@@ -120,7 +120,9 @@ CeeDocker reads the Dockerfile itself, without BuildKit.
 | Works | Does not work |
 |---|---|
 | `FROM`, with `AS`, `scratch`, an earlier stage and `--platform`; `--target` | |
-| `RUN`, `WORKDIR`, `USER`, `ENV`, `LABEL`, `CMD`, `ENTRYPOINT` | `EXPOSE`, `VOLUME`, `HEALTHCHECK`, `SHELL`: skipped without a message |
+| `RUN`, `CMD`, `ENTRYPOINT`, `SHELL` | Options of `RUN`, such as `--mount`: they stop the build |
+| `WORKDIR`, `USER`, `ENV`, `LABEL`, `STOPSIGNAL` | `ONBUILD`: has no effect, and the build says so |
+| `EXPOSE`, `VOLUME`, `HEALTHCHECK` | They are only kept with the image, for a push. A container has no volume of its own for `VOLUME`, and nothing runs the health check. |
 | `ARG` and `--build-arg`; `BUILDPLATFORM`, `TARGETPLATFORM` and their `…OS`, `…ARCH` and `…VARIANT` | Other arguments that BuildKit sets, such as `TARGETSTAGE` |
 | `--platform`, for one platform | Several platforms at once |
 | `COPY` and `ADD`, with `*`, `?` and `[a-z]`, `--chown` and `--chmod`; `COPY --from` a stage or an image; `ADD` of an archive | URLs, `--parents`, `--exclude` and text in the Dockerfile (`<<EOF`): these stop the build |

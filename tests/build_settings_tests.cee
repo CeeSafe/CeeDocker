@@ -1,0 +1,140 @@
+// Dockerfile instructions that change the settings of an image.
+
+import json;
+
+/// The settings after `lines`, as JSON, or the first problem.
+fn settingsOf(lines: Slice<StringView>) -> String {
+    var variables = BuildVariables.create(Vector<LabelEntry>.create());
+    variables.beginStage(Vector<LabelEntry>.create());
+    var cfg = LinuxImageConfig.empty();
+    cfg.env.push(String.from("P=9000")!)!;
+    cfg.env.push(String.from("PORTS=80 443")!)!;
+    for (line in lines) {
+        let (keyword, rest) = splitInstruction(line);
+        applySetting(keyword.view(), rest, mut variables, mut cfg);
+    }
+    if (variables.problem.length > 0) {
+        return variables.problem;
+    }
+    var out = String.create();
+    appendSettings(mut out, cfg);
+    return out;
+}
+
+@test
+fn portsAndVolumesAreCollected() -> Result<void, TestFailure> {
+    Check.equalText(
+        ",\"ExposedPorts\":{\"80/tcp\":{},\"9000/udp\":{},\"8000/tcp\":{},\"8001/tcp\":{},\"443/tcp\":{}}",
+        settingsOf(["EXPOSE 80 $P/UDP 8000-8001 80/tcp", "expose 443/tcp"][..]).view(),
+    )?;
+    // A variable can hold several ports, but only one folder.
+    Check.equalText(
+        ",\"ExposedPorts\":{\"80/tcp\":{},\"443/tcp\":{},\"53/udp\":{}}",
+        settingsOf(["EXPOSE $PORTS 53/udp"][..]).view(),
+    )?;
+    return Check.equalText(
+        ",\"Volumes\":{\"/data\":{},\"/with space\":{},\"/a\":{},\"/v9000\":{}}",
+        settingsOf(["VOLUME [\"/data\", \"/with space\"]", "VOLUME /a /v$P /data"][..]).view(),
+    );
+}
+
+@test
+fn signalsAndHealthChecksAreRead() -> Result<void, TestFailure> {
+    Check.equalText(",\"StopSignal\":\"SIGQUIT\"", settingsOf(["STOPSIGNAL SIGQUIT"][..]).view())?;
+    Check.equalText(",\"StopSignal\":\"SIGRTMIN+3\"", settingsOf(["STOPSIGNAL SIGRTMIN+3"][..]).view())?;
+    Check.equalText(
+        ",\"Healthcheck\":{\"Test\":[\"CMD-SHELL\",\"test -e /x || exit 1\"],\"Interval\":90000000000,\"Timeout\":500000000,\"StartPeriod\":5000000000,\"StartInterval\":2000000000,\"Retries\":4}",
+        settingsOf(
+            [
+                "HEALTHCHECK --interval=1m30s --timeout=500ms --start-period=5s --start-interval=2s --retries=4 CMD test -e /x || exit 1",
+            ][..],
+        ).view(),
+    )?;
+    // The last one counts, with all it says.
+    Check.equalText(
+        ",\"Healthcheck\":{\"Test\":[\"CMD\",\"test\",\"-e\",\"/y\"]}",
+        settingsOf(["HEALTHCHECK --retries=2 CMD a", "HEALTHCHECK cmd [\"test\", \"-e\", \"/y\"]"][..]).view(),
+    )?;
+    return Check.equalText(",\"Healthcheck\":{\"Test\":[\"NONE\"]}", settingsOf(["HEALTHCHECK NONE"][..]).view());
+}
+
+@test
+fn realTimeSignalsBecomeNumbers() -> Result<void, TestFailure> {
+    Check.equalText("37", runtimeSignal("SIGRTMIN+3").view())?;
+    Check.equalText("34", runtimeSignal("RTMIN").view())?;
+    Check.equalText("62", runtimeSignal("SIGRTMAX-2").view())?;
+    Check.equalText("SIGQUIT", runtimeSignal("SIGQUIT").view())?;
+    return Check.equalText("9", runtimeSignal("9").view());
+}
+
+@test
+fn wrongSettingsAreRefused() -> Result<void, TestFailure> {
+    for (line in [
+        "EXPOSE", "EXPOSE abc", "EXPOSE 0", "EXPOSE 70000", "EXPOSE 90-80", "EXPOSE 80/x", "VOLUME", "VOLUME [\"\"]",
+        "SHELL /bin/sh -c", "SHELL []", "SHELL", "STOPSIGNAL", "STOPSIGNAL NOPE", "STOPSIGNAL 0", "STOPSIGNAL 65",
+        "HEALTHCHECK", "HEALTHCHECK foo", "HEALTHCHECK CMD", "HEALTHCHECK NONE x", "HEALTHCHECK --x=1 CMD a",
+        "HEALTHCHECK --interval=5 CMD a", "HEALTHCHECK --retries=many CMD a",
+    ]) {
+        let got = settingsOf([line][..]);
+        Check.isTrue(got.length > 0 && !got.view().startsWith(","), line)?;
+    }
+    return Ok();
+}
+
+fn commandText(text: StringView, shell: Slice<StringView>) -> String {
+    var words = Vector<String>.create();
+    for (word in shell) {
+        words.push(String.from(word)!)!;
+    }
+    return joinedList(commandOf(text, words));
+}
+
+@test
+fn commandsUseTheShell() -> Result<void, TestFailure> {
+    Check.equalText("/bin/sh|-c|echo a b|", commandText("echo a b", [][..]).view())?;
+    Check.equalText("/bin/bash|-ec|echo a|", commandText("echo a", ["/bin/bash", "-ec"][..]).view())?;
+    Check.equalText("echo|a b|", commandText("[\"echo\", \"a b\"]", ["/bin/bash", "-ec"][..]).view())?;
+    // Not JSON, so it is for the shell.
+    return Check.equalText("/bin/sh|-c|[ -e /a ]|", commandText("[ -e /a ]", [][..]).view());
+}
+
+@test
+fn unknownInstructionsStopTheBuild() -> Result<void, TestFailure> {
+    Check.isTrue(checkInstructions(parseDockerfileLines("from a\nrun b\nONBUILD RUN c\nMAINTAINER me")).ok().isSome(), "known")?;
+    let wrong = match (checkInstructions(parseDockerfileLines("FROM a\nRUNN b"))) {
+        Ok(_) => String.create(),
+        Err(e) => e.message,
+    };
+    Check.equalText("unknown instruction: RUNN", wrong.view())?;
+    let inline = match (checkInstructions(parseDockerfileLines("FROM a\nRUN <<EOF\necho b\nEOF"))) {
+        Ok(_) => String.create(),
+        Err(e) => e.message,
+    };
+    return Check.equalText(
+        "unknown instruction: ECHO. Text in the Dockerfile (<<EOF) is not supported",
+        inline.view(),
+    );
+}
+
+@test
+fn settingsSurviveAPushAndAPull() -> Result<void, TestFailure> {
+    var variables = BuildVariables.create(Vector<LabelEntry>.create());
+    var cfg = LinuxImageConfig.empty();
+    for (line in [
+        "SHELL [\"/bin/ash\", \"-c\"]", "EXPOSE 80", "VOLUME /data", "STOPSIGNAL 3", "HEALTHCHECK --timeout=2s CMD x",
+    ]) {
+        let (keyword, rest) = splitInstruction(line);
+        applySetting(keyword.view(), rest, mut variables, mut cfg);
+    }
+    var before = String.create();
+    appendSettings(mut before, cfg);
+    let pulled = parseOciImageConfig(ociImageConfig(cfg, "sha256:1").view()) ?? LinuxImageConfig.empty();
+    var after = String.create();
+    appendSettings(mut after, pulled);
+    Check.equalText(before.view(), after.view())?;
+    writeLinuxImageConfig("out/test-settings.json", cfg);
+    let kept = readLinuxImageConfig("out/test-settings.json") ?? LinuxImageConfig.empty();
+    var stored = String.create();
+    appendSettings(mut stored, kept);
+    return Check.equalText(before.view(), stored.view());
+}
