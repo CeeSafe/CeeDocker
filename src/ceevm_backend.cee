@@ -138,6 +138,8 @@ public struct CeeVmBackend {
             openStdin: false,
             autoRemove: false,
             hostname: String.from(name)!,
+            health: HealthSettings.empty(),
+            run: String.create(),
         };
 
         var inForward = false;

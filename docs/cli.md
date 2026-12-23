@@ -34,7 +34,7 @@
 |---|---|
 | `run [OPTIONS] IMAGE [CMD...]` | Makes and starts a container |
 | `create [OPTIONS] IMAGE [CMD...]` | Makes a container. `linux-native` and `shared-vm` only. |
-| `ps [-a]` | Lists running containers; `-a` lists all |
+| `ps [-a]` | Lists running containers, with their [health](configuration.md#health-checks); `-a` lists all |
 | `start\|stop\|kill NAME...` | Starts, stops or kills containers |
 | `rm [-f] NAME...` | Removes containers; `-f` also running ones |
 | `logs [-n LINES] NAME` | Shows the last lines a container wrote: 200, unless you say |
@@ -60,6 +60,8 @@
 | `--cpus N`, `-m MEMORY` | Limits, such as `--cpus 2 -m 512m`. CPUs are whole numbers. |
 | `--platform OS/ARCH` | Platform of the image, such as `linux/amd64` |
 | `-i`, `-t` | Keep input open; give it a terminal |
+| `--health-cmd COMMAND`, `--no-healthcheck` | Another [health check](configuration.md#health-checks) than the image's, or none |
+| `--health-interval`, `--health-timeout`, `--health-start-period`, `--health-start-interval`, `--health-retries` | When it is run and what counts, such as `--health-interval 10s` |
 
 Any other option is taken for the image's name, so check the spelling if an image cannot be found or pulled.
 

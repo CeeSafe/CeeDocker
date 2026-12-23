@@ -1,0 +1,553 @@
+// Health checks: what a container's is, running it, and how it goes. The daemon runs them while containers run
+// (`watchHealth`), and `compose up` until a service is healthy. Both note the results in `meta.db`.
+// https://docs.docker.com/reference/dockerfile/#healthcheck
+
+import json;
+
+/// What Docker takes where a health check does not say, in milliseconds.
+const DEFAULT_INTERVAL: u64 = 30000;
+const DEFAULT_TIMEOUT: u64 = 30000;
+const DEFAULT_START_INTERVAL: u64 = 5000;
+const DEFAULT_RETRIES: u64 = 3;
+
+/// How many results Docker keeps, and how much of what each wrote.
+const KEPT_PROBES: usize = 5;
+const KEPT_OUTPUT: usize = 4096;
+
+/// How long a check that ran out of time has to end by itself.
+const END_MS: u64 = 2000;
+
+/// The health check of an image or a container, with times in nanoseconds, as in an OCI configuration. 0 stands for
+/// Docker's default.
+public struct HealthSettings {
+    /// Begins with `CMD`, `CMD-SHELL` or `NONE`. Empty if nothing says how.
+    public test: Vector<String>;
+    public interval: u64;
+    public timeout: u64;
+    public startPeriod: u64;
+    public startInterval: u64;
+    public retries: u64;
+    /// What runs a `CMD-SHELL`: the image's `SHELL`, or nothing for `/bin/sh -c`.
+    public shell: Vector<String>;
+
+    public fn empty() -> HealthSettings => HealthSettings {
+        test: Vector<String>.create(),
+        interval: 0,
+        timeout: 0,
+        startPeriod: 0,
+        startInterval: 0,
+        retries: 0,
+        shell: Vector<String>.create(),
+    };
+
+    public fn copy(borrow this) -> HealthSettings => HealthSettings {
+        test: copyWords(this.test),
+        interval: this.interval,
+        timeout: this.timeout,
+        startPeriod: this.startPeriod,
+        startInterval: this.startInterval,
+        retries: this.retries,
+        shell: copyWords(this.shell),
+    };
+
+    /// Whether there is anything to run.
+    public fn isCheck(borrow this) -> bool => this.test.length > 1;
+
+    /// Whether nothing is set, so that an image's own applies.
+    public fn isEmpty(borrow this) -> bool =>
+        this.test.length == 0 && this.interval == 0 && this.timeout == 0 && this.startPeriod == 0 &&
+            this.startInterval == 0 && this.retries == 0;
+
+    /// Takes from the image what is not set here.
+    public fn fillFrom(borrow mut this, image: borrow HealthSettings, shell: borrow Vector<String>) {
+        if (this.test.length == 0) {
+            this.test = copyWords(image.test);
+        }
+        this.interval = if (this.interval > 0) this.interval else image.interval;
+        this.timeout = if (this.timeout > 0) this.timeout else image.timeout;
+        this.startPeriod = if (this.startPeriod > 0) this.startPeriod else image.startPeriod;
+        this.startInterval = if (this.startInterval > 0) this.startInterval else image.startInterval;
+        this.retries = if (this.retries > 0) this.retries else image.retries;
+        this.shell = copyWords(shell);
+    }
+
+    fn intervalMs(borrow this) -> u64 => if (this.interval > 0) this.interval / 1000000 else DEFAULT_INTERVAL;
+
+    fn timeoutMs(borrow this) -> u64 => if (this.timeout > 0) this.timeout / 1000000 else DEFAULT_TIMEOUT;
+
+    fn startPeriodMs(borrow this) -> u64 => this.startPeriod / 1000000;
+
+    fn retryCount(borrow this) -> u64 => if (this.retries > 0) this.retries else DEFAULT_RETRIES;
+
+    /// How long to wait before the next check of a container that has run for `ageMs`.
+    fn waitMs(borrow this, isStarting: bool, ageMs: u64) -> u64 {
+        if (!isStarting || ageMs >= this.startPeriodMs()) {
+            return this.intervalMs();
+        }
+        return if (this.startInterval > 0) this.startInterval / 1000000 else DEFAULT_START_INTERVAL;
+    }
+}
+
+fn copyWords(words: borrow Vector<String>) -> Vector<String> {
+    var out = Vector<String>.create();
+    for (word in words.view()) {
+        out.push(String.from(word.view())!)!;
+    }
+    return out;
+}
+
+/// Adds the object that OCI configurations and the Docker API call `Healthcheck`.
+public fn appendHealthSettings(out: borrow mut String, health: borrow HealthSettings) {
+    out.append("{\"Test\":")!;
+    appendJsonStrArray(mut out, health.test);
+    for (i in 0..5) {
+        let value = if (i == 0) health.interval else if (i == 1) health.timeout else if (i == 2) health.startPeriod
+            else if (i == 3) health.startInterval else health.retries;
+        let name: StringView = if (i == 0) "Interval" else if (i == 1) "Timeout" else if (i == 2) "StartPeriod"
+            else if (i == 3) "StartInterval" else "Retries";
+        if (value > 0) {
+            appendJsonKvU64(mut out, name, value, true);
+        }
+    }
+    out.append("}")!;
+}
+
+/// Reads what `appendHealthSettings` writes.
+public fn readHealthSettings(obj: borrow JsonValue) -> HealthSettings => HealthSettings {
+    test: jsonStrList(obj, "Test"),
+    interval: jsonU64(obj, "Interval"),
+    timeout: jsonU64(obj, "Timeout"),
+    startPeriod: jsonU64(obj, "StartPeriod"),
+    startInterval: jsonU64(obj, "StartInterval"),
+    retries: jsonU64(obj, "Retries"),
+    shell: Vector<String>.create(),
+};
+
+/// What one check gave.
+public struct ProbeResult {
+    /// As RFC 3339 writes times.
+    public start: String;
+    public end: String;
+    /// -1 if it took too long.
+    public code: i64;
+    public output: String;
+}
+
+/// How the checks of one run of a container go.
+public struct HealthState {
+    /// `ContainerInfo.run` of that run.
+    public run: String;
+    /// When the first look at that run was, in milliseconds since 1970.
+    public since: u64;
+    /// `starting`, `healthy` or `unhealthy`.
+    public status: String;
+    /// How many checks in a row have failed.
+    public streak: u64;
+    /// The last results, oldest first.
+    public log: Vector<ProbeResult>;
+
+    public fn fresh(run: StringView, now: u64) -> HealthState => HealthState {
+        run: String.from(run)!,
+        since: now,
+        status: String.from("starting")!,
+        streak: 0,
+        log: Vector<ProbeResult>.create(),
+    };
+
+    fn isStarting(borrow this) -> bool => this.status.view() == "starting";
+
+    /// Counts a result that came `ageMs` after the start.
+    public fn add(borrow mut this, health: borrow HealthSettings, result: ProbeResult, ageMs: u64) {
+        if (result.code == 0) {
+            this.streak = 0;
+            this.status = String.from("healthy")!;
+        } else if (!this.isStarting() || ageMs >= health.startPeriodMs()) {
+            // While it starts, only success counts.
+            this.streak += 1;
+            if (this.streak >= health.retryCount()) {
+                this.status = String.from("unhealthy")!;
+            }
+        }
+        this.log.push(result)!;
+        while (this.log.length > KEPT_PROBES) {
+            let _ = this.log.remove(0);
+        }
+    }
+
+    /// Adds the object that the Docker API calls `Health`, with `status` in place of the noted one.
+    public fn appendTo(borrow this, out: borrow mut String, status: StringView) {
+        out.append("{")!;
+        this.appendMembers(mut out, status);
+        out.append("}")!;
+    }
+
+    fn appendMembers(borrow this, out: borrow mut String, status: StringView) {
+        appendJsonKvString(mut out, "Status", status, false);
+        appendJsonKvU64(mut out, "FailingStreak", this.streak, true);
+        out.append(",\"Log\":[")!;
+        for (i in 0..this.log.length) {
+            let entry = borrow this.log[i];
+            out.append(if (i > 0) ",{" else "{")!;
+            appendJsonKvString(mut out, "Start", entry.start.view(), false);
+            appendJsonKvString(mut out, "End", entry.end.view(), true);
+            out.add().text(",\"ExitCode\":").text(if (entry.code < 0) "-" else "").number(
+                truncate<u64>(if (entry.code < 0) -entry.code else entry.code),
+            ).done()!;
+            appendJsonKvString(mut out, "Output", entry.output.view(), true);
+            out.append("}")!;
+        }
+        out.append("]")!;
+    }
+
+    /// How `meta.db` keeps it.
+    public fn text(borrow this) -> String {
+        var out = String.from("{")!;
+        this.appendMembers(mut out, this.status.view());
+        appendJsonKvString(mut out, "run", this.run.view(), true);
+        appendJsonKvU64(mut out, "since", this.since, true);
+        out.append("}")!;
+        return out;
+    }
+
+    /// Reads what `text` gives.
+    public fn of(text: StringView) -> HealthState? {
+        let parsed = Json.parse(text.bytes()).ok() ?? { return null; };
+        var state = HealthState.fresh(jsonStr(parsed, "run").view(), jsonU64(parsed, "since"));
+        state.status = jsonStr(parsed, "Status");
+        state.streak = jsonU64(parsed, "FailingStreak");
+        if (parsed.get("Log") is Some(log) && log.asArray() is Some(entries)) {
+            for (entry in entries.view()) {
+                state.log.push(ProbeResult {
+                    start: jsonStr(entry, "Start"),
+                    end: jsonStr(entry, "End"),
+                    code: jsonI64(entry, "ExitCode"),
+                    output: jsonStr(entry, "Output"),
+                })!;
+            }
+        }
+        return Some(state);
+    }
+}
+
+/// What to show as the health of a container, and "" for one without a check, or that has never run.
+public fn healthStatus(info: borrow ContainerInfo, state: borrow HealthState?) -> String {
+    if (!info.health.isCheck()) {
+        return String.create();
+    }
+    if (!info.isRunning()) {
+        // As in Docker, one that has ended is not healthy.
+        return String.from(if (state.isSome()) "unhealthy" else "")!;
+    }
+    if (state is Some(noted) && noted.run.view() == info.run.view()) {
+        return String.from(noted.status.view())!;
+    }
+    return String.from("starting")!;
+}
+
+public fn shownHealth(info: borrow ContainerInfo) -> String {
+    let state = if (info.health.isCheck()) lookupHealth(info.id.view()) else null;
+    return healthStatus(info, state);
+}
+
+/// What `ps` shows of a container, such as `running (healthy)`.
+public fn statusWithHealth(info: borrow ContainerInfo) -> String {
+    var out = String.from(info.status.view())!;
+    let health = if (info.isRunning()) shownHealth(info) else String.create();
+    if (health.length > 0) {
+        out.add().text(" (").text(health.view()).text(")").done()!;
+    }
+    return out;
+}
+
+public fn unixMillis() -> u64 {
+    let now = Clock.now().millis();
+    return if (now > 0) truncate<u64>(now) else 0;
+}
+
+fn nowText() -> String {
+    let now = Clock.now();
+    var out = String.create();
+    out.format($"{now}");
+    return out;
+}
+
+/// The command of a check, as the arguments of `exec`.
+fn probeCommand(health: borrow HealthSettings) -> Vector<String> {
+    var out = Vector<String>.create();
+    if (health.test.length > 0 && health.test[0].view() == "CMD-SHELL") {
+        out = copyWords(health.shell);
+        if (out.length == 0) {
+            out.push(String.from("/bin/sh")!)!;
+            out.push(String.from("-c")!)!;
+        }
+    }
+    for (i in 1..health.test.length) {
+        out.push(String.from(health.test[i].view())!)!;
+    }
+    return out;
+}
+
+/// Runs a check once in container `id`. `by` names who asks: each has a file of its own for what a check writes.
+public fn runProbe(
+    backend: borrow ActiveBackend,
+    id: StringView,
+    health: borrow HealthSettings,
+    timeoutMs: u64,
+    by: StringView,
+) -> ProbeResult {
+    let folder = joinPath(CeeDockerPaths.default().root.view(), "health");
+    ensureDir(folder.view());
+    let base = joinPath(folder.view(), id);
+    var said = String.from(base.view())!;
+    said.add().text(".").text(by).done()!;
+    var pidFile = String.from(said.view())!;
+    pidFile.append(".pid")!;
+    let _ = writeFileText(said.view(), "");
+    var result = ProbeResult { start: nowText(), end: String.create(), code: 1, output: String.create() };
+    match (startProbe(backend, id, health, said.view(), pidFile.view())) {
+        Ok(process) => {
+            var child = process;
+            if (waitForChild(mut child, timeoutMs, said.view()) is Some(code)) {
+                result.code = code;
+                result.output = beginningOf(said.view());
+            } else {
+                endProbe(mut child, pidFile.view(), said.view());
+                result.code = -1;
+                result.output.add().text("Health check exceeded timeout (").number(timeoutMs).text(" ms)").done()!;
+            }
+        }
+        Err(e) => { result.output = String.from(e.message.view())!; }
+    }
+    result.end = nowText();
+    let _ = File.remove(said.view());
+    let _ = File.remove(pidFile.view());
+    return result;
+}
+
+fn startProbe(
+    backend: borrow ActiveBackend,
+    id: StringView,
+    health: borrow HealthSettings,
+    said: StringView,
+    pidFile: StringView,
+) -> Result<ChildProcess, BackendError> {
+    let flags = backend.execFlags(id, ExecOptions.none())?;
+    let command = probeCommand(health);
+    var args = Vector<StringView>.create();
+    // Into a file: a process that the check leaves behind would keep a pipe open.
+    args.push("-c")!;
+    args.push("exec \"$@\" </dev/null >>\"$0\" 2>&1")!;
+    args.push(said)!;
+    args.push(backend.binaryPath())!;
+    args.push("exec")!;
+    if (backend.isLinuxNative()) {
+        args.push("--pid-file")!;
+        args.push(pidFile)!;
+    }
+    for (flag in flags.view()) {
+        args.push(flag.view())!;
+    }
+    args.push(id)!;
+    for (word in command.view()) {
+        args.push(word.view())!;
+    }
+    return match (Process.spawn("/bin/sh", args, ChildOptions.quiet())) {
+        Ok(child) => Ok(child),
+        Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+    };
+}
+
+/// The exit code of `child`, or null if it is still running after `limitMs`.
+fn waitForChild(child: borrow mut ChildProcess, limitMs: u64, said: StringView) -> i64? {
+    let started = Clock.monotonicNanos();
+    var naps: u64 = 0;
+    loop {
+        match (child.poll()) {
+            Ok(Some(ChildExit.Status(code))) => { return Some(code as i64); }
+            Ok(Some(ChildExit.Signal(signal))) => { return Some(128 + signal as i64); }
+            Ok(null) => {}
+            Err(_) => { return Some(1); }
+        }
+        if ((Clock.monotonicNanos() - started) / 1000000 >= limitMs) {
+            return null;
+        }
+        naps += 1;
+        if (fileSize(said) > 1048576) {
+            // One that writes without end must not fill the disk.
+            let _ = writeFileText(said, "");
+        }
+        Thread.sleep(if (naps < 50) 10 else 50);
+    }
+}
+
+/// Ends a check that took too long, with its process in the container: `exec` passes TERM on to that, but a KILL would
+/// only end `exec` itself.
+fn endProbe(child: borrow mut ChildProcess, pidFile: StringView, said: StringView) {
+    let _ = child.terminate();
+    if (waitForChild(mut child, END_MS, said).isSome()) {
+        return;
+    }
+    let pid = parseU64Simple((readFileText(pidFile).ok() ?? String.create()).view().trim());
+    if (pid > 1) {
+        var text = String.create();
+        text.add().number(pid).done()!;
+        var args = Vector<StringView>.create();
+        args.push("-KILL")!;
+        args.push(text.view())!;
+        let _ = Process.capture("kill", args, null);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn fileSize(path: StringView) -> u64 => match (File.status(path)) {
+    Ok(status) => status.size,
+    Err(_) => 0,
+};
+
+fn beginningOf(path: StringView) -> String {
+    let text = readFileText(path).ok() ?? String.create();
+    if (text.length <= KEPT_OUTPUT) {
+        return text;
+    }
+    var end = KEPT_OUTPUT;
+    // Not within a character.
+    while (end > 0 && text.view()[end] >= 0x80 && text.view()[end] < 0xC0) {
+        end -= 1;
+    }
+    return String.from(text.view()[..end])!;
+}
+
+/// A container whose health the daemon watches.
+public struct HealthTarget {
+    public id: String;
+    public run: String;
+    public health: HealthSettings;
+
+    fn copy(borrow this) -> HealthTarget => HealthTarget {
+        id: String.from(this.id.view())!,
+        run: String.from(this.run.view())!,
+        health: this.health.copy(),
+    };
+}
+
+public enum HealthNews {
+    /// All that run and have a check.
+    Running(Vector<HealthTarget>),
+    /// The check of a container has ended, and it is still the same run.
+    Probed(String, String),
+}
+
+struct HealthMonitor {
+    target: HealthTarget;
+    /// When to run the next check, on the monotonic clock.
+    due: u64;
+    isProbing: bool;
+}
+
+/// The running containers of `all` that have a check.
+public fn healthTargets(all: borrow Vector<ContainerInfo>) -> Vector<HealthTarget> {
+    var out = Vector<HealthTarget>.create();
+    for (c in all.view()) {
+        if (c.isRunning() && c.health.isCheck()) {
+            out.push(HealthTarget {
+                id: String.from(c.id.view())!,
+                run: String.from(c.run.view())!,
+                health: c.health.copy(),
+            })!;
+        }
+    }
+    return out;
+}
+
+/// Runs the checks of the containers that `news` names, each in a thread of its own, until `news` is closed.
+public fn watchHealth(news: Channel<HealthNews>) {
+    var monitors = Vector<HealthMonitor>.create();
+    loop {
+        let wait = waitForNext(monitors);
+        let got = if (wait is Some(ms)) news.recvTimeout(ms).ok() else Some(news.recv());
+        if (got is Some(null)) {
+            return;
+        }
+        if (got is Some(Some(item))) {
+            match (item) {
+                HealthNews.Running(targets) => { monitors = nextMonitors(monitors, targets); }
+                HealthNews.Probed(id, run) => {
+                    for (i in 0..monitors.length) {
+                        if (monitors[i].target.id.view() == id.view() && monitors[i].target.run.view() == run.view()) {
+                            monitors[i].isProbing = false;
+                            monitors[i].due = dueTime(monitors[i].target);
+                        }
+                    }
+                }
+            }
+        }
+        let now = Clock.monotonicNanos();
+        for (i in 0..monitors.length) {
+            if (monitors[i].isProbing || monitors[i].due > now) {
+                continue;
+            }
+            monitors[i].isProbing = true;
+            let target = monitors[i].target.copy();
+            let answer = news.clone();
+            let started = Thread.service("health", move () => {
+                let backend = ActiveBackend.configured();
+                let result = runProbe(
+                    backend,
+                    target.id.view(),
+                    target.health,
+                    target.health.timeoutMs(),
+                    "daemon",
+                );
+                noteProbe(target.id.view(), target.run.view(), target.health, result);
+                let _ = answer.send(HealthNews.Probed(target.id, target.run));
+            });
+            if (started.isErr()) {
+                monitors[i].isProbing = false;
+                monitors[i].due = now + 1000000000;
+            }
+        }
+    }
+}
+
+/// The milliseconds until a check is due, or null if none is.
+fn waitForNext(monitors: borrow Vector<HealthMonitor>) -> u64? {
+    let now = Clock.monotonicNanos();
+    var wait: u64? = null;
+    for (monitor in monitors.view()) {
+        if (monitor.isProbing) {
+            continue;
+        }
+        let left = if (monitor.due > now) (monitor.due - now) / 1000000 + 1 else 0;
+        wait = Some(if (wait is Some(least) && least < left) least else left);
+    }
+    return wait;
+}
+
+/// Keeps the monitors of `before` whose container still runs, and adds those that are new.
+fn nextMonitors(before: borrow Vector<HealthMonitor>, targets: borrow Vector<HealthTarget>) -> Vector<HealthMonitor> {
+    var out = Vector<HealthMonitor>.create();
+    for (target in targets.view()) {
+        var due: u64? = null;
+        var isProbing = false;
+        for (old in before.view()) {
+            if (old.target.id.view() == target.id.view() && old.target.run.view() == target.run.view()) {
+                due = Some(old.due);
+                isProbing = old.isProbing;
+            }
+        }
+        if (due.isNull()) {
+            beginHealth(target.id.view(), target.run.view());
+        }
+        let time = due ?? dueTime(target);
+        out.push(HealthMonitor { target: target.copy(), due: time, isProbing: isProbing })!;
+    }
+    return out;
+}
+
+fn dueTime(target: borrow HealthTarget) -> u64 {
+    let state = lookupHealth(target.id.view()) ?? HealthState.fresh("", unixMillis());
+    let now = unixMillis();
+    let age = if (now > state.since) now - state.since else 0;
+    return Clock.monotonicNanos() + target.health.waitMs(state.isStarting(), age) * 1000000;
+}

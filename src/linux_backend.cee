@@ -161,6 +161,8 @@ public fn parseOciRuntimeListJson(rawJson: StringView, all: bool) -> Result<Vect
                         image = String.from(l.value.view())!;
                     }
                 }
+                var run = String.create();
+                run.add().number(jsonU64(item, "pid")).done()!;
                 list.push(ContainerInfo {
                     id: String.from(id.view())!,
                     name: id,
@@ -186,6 +188,8 @@ public fn parseOciRuntimeListJson(rawJson: StringView, all: bool) -> Result<Vect
                     openStdin: false,
                     autoRemove: false,
                     hostname: String.create(),
+                    health: HealthSettings.empty(),
+                    run: run,
                 })!;
             }
         }
@@ -315,6 +319,7 @@ public fn specOfContainer(info: borrow ContainerInfo) -> CreateSpec {
     spec.openStdin = info.openStdin;
     spec.cpus = info.cpus;
     spec.memoryBytes = info.memoryBytes;
+    spec.health = info.health.copy();
     if (info.platformOs.length > 0 && info.platformArch.length > 0) {
         var plat = String.create();
         plat.append(info.platformOs.view())!;
@@ -603,6 +608,10 @@ public struct LinuxNativeBackend {
         appendJsonKvBool(mut b, "openStdin", spec.interactive || spec.openStdin, true);
         appendJsonKvBool(mut b, "autoRemove", spec.removeAfter, true);
         appendJsonKvString(mut b, "entrypoint", spec.entrypoint.view(), true);
+        if (!spec.health.isEmpty()) {
+            b.append(",\"health\":")!;
+            appendHealthSettings(mut b, spec.health);
+        }
         b.append(",\"args\":[")!;
         for (i in 0..spec.args.length) {
             if (i > 0) {
@@ -654,6 +663,10 @@ public struct LinuxNativeBackend {
         }
     }
 
+    /// The settings of the image that container `id` was made from.
+    fn imageConfigPath(borrow this, id: StringView) -> String =>
+        joinPath(this.paths.containerDir(id).view(), "image.json");
+
     fn enrichFromMeta(borrow this, info: borrow mut ContainerInfo) {
         let meta = readFileText(this.paths.metaJsonPath(info.id.view()).view()).ok() ?? { return; };
         let parsed = Json.parse(meta.view().bytes()).ok() ?? { return; };
@@ -679,6 +692,14 @@ public struct LinuxNativeBackend {
         info.openStdin = jsonBool(parsed, "openStdin");
         info.autoRemove = jsonBool(parsed, "autoRemove");
         info.initExecutable = jsonStr(parsed, "entrypoint");
+        // Beside its process: a container is made anew for each start, and a process ID may come again.
+        info.run.add().text(" ").number(jsonU64(parsed, "created")).done()!;
+        if (parsed.get("health") is Some(health)) {
+            info.health = readHealthSettings(health);
+        }
+        if (readLinuxImageConfig(this.imageConfigPath(info.id.view()).view()) is Some(image)) {
+            info.health.fillFrom(image.health, image.shell);
+        }
         match (parsed.get("args")) {
             Some(av) => {
                 match (av.asArray()) {
@@ -1801,7 +1822,7 @@ public struct LinuxNativeBackend {
             let _ = this.mountSource(m)?;
         }
         // A container keeps the settings of the image it was made from, as it does the files.
-        let configPath = joinPath(cdir.view(), "image.json");
+        let configPath = this.imageConfigPath(id);
         let keptConfig: LinuxImageConfig? = if (isRemade) readLinuxImageConfig(configPath.view()) else null;
         let imageConfig = keptConfig ?? loadLinuxImageConfig(this.paths, this.imageName(spec.image.view()).view());
         if (borrow imageConfig is Some(cfg)) {

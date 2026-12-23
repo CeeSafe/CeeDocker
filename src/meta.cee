@@ -35,6 +35,12 @@ const META_UPGRADE_3: StringView = """
     PRAGMA user_version = 3;
     """;
 
+/// Version 4 keeps how the health checks of containers go, as `HealthState.text` writes it.
+const META_UPGRADE_4: StringView = """
+    CREATE TABLE container_health(id TEXT PRIMARY KEY, state TEXT NOT NULL);
+    PRAGMA user_version = 4;
+    """;
+
 public fn metaNowUnixSeconds() -> u64 {
     let t = Clock.now().seconds;
     return if (t > 0) truncate<u64>(t) else 0;
@@ -68,6 +74,9 @@ public struct MetaStore {
         }
         if (store.schemaVersion()? == 2) {
             store.upgrade(2, META_UPGRADE_3)?;
+        }
+        if (store.schemaVersion()? == 3) {
+            store.upgrade(3, META_UPGRADE_4)?;
         }
         return Ok(store);
     }
@@ -172,7 +181,58 @@ public struct MetaStore {
     public fn removeCreated(borrow mut this, id: StringView) -> Result<void, SqliteError> {
         let params = idParams(id)?;
         let _ = this.connection.execute("DELETE FROM container_created WHERE id = ?", borrow params)?;
+        let _ = this.connection.execute("DELETE FROM container_health WHERE id = ?", borrow params)?;
         return Ok();
+    }
+
+    public fn health(borrow mut this, id: StringView) -> Result<HealthState?, SqliteError> {
+        let params = idParams(id)?;
+        return match (this.connection.scalar("SELECT state FROM container_health WHERE id = ?", borrow params)?) {
+            Some(SqliteValue.Text(text)) => match (StringView.fromUtf8(text.view().bytes())) {
+                Some(json) => Ok(HealthState.of(json)),
+                null => Ok(null),
+            },
+            _ => Ok(null),
+        };
+    }
+
+    fn setHealth(borrow mut this, id: StringView, state: borrow HealthState) -> Result<void, SqliteError> {
+        var params = idParams(id)?;
+        params.add(SqliteValue.text(state.text().view())?)?;
+        let _ = this.connection.execute("INSERT OR REPLACE INTO container_health VALUES (?, ?)", borrow params)?;
+        return Ok();
+    }
+
+    /// Begins to note the health of `run` of container `id`, unless that has begun.
+    public fn beginHealth(borrow mut this, id: StringView, run: StringView) -> Result<void, SqliteError> {
+        this.connection.executeScript("BEGIN IMMEDIATE")?;
+        let noted = this.health(id)?;
+        let isSame = match (borrow noted) {
+            Some(state) => state.run.view() == run,
+            null => false,
+        };
+        if (!isSame) {
+            this.setHealth(id, HealthState.fresh(run, unixMillis()))?;
+        }
+        return this.connection.commit();
+    }
+
+    /// Adds a result, unless container `id` is in another run by now.
+    public fn addProbe(
+        borrow mut this,
+        id: StringView,
+        run: StringView,
+        health: borrow HealthSettings,
+        result: ProbeResult,
+    ) -> Result<void, SqliteError> {
+        this.connection.executeScript("BEGIN IMMEDIATE")?;
+        if (this.health(id)? is Some(noted) && noted.run.view() == run) {
+            var state = noted;
+            let now = unixMillis();
+            state.add(health, result, if (now > state.since) now - state.since else 0);
+            this.setHealth(id, state)?;
+        }
+        return this.connection.commit();
     }
 
     public fn setStopped(borrow mut this, id: StringView) -> Result<void, SqliteError> {
@@ -300,6 +360,47 @@ public fn lookupContainerCreated(id: StringView) -> u64 {
 fn tryRemoveCreated(id: StringView) -> Result<void, SqliteError> {
     var store = openMetaStore()?;
     return store.removeCreated(id);
+}
+
+fn tryLookupHealth(id: StringView) -> Result<HealthState?, SqliteError> {
+    var store = openMetaStore()?;
+    return store.health(id);
+}
+
+/// How the health checks of container `id` go, or null if none was noted.
+public fn lookupHealth(id: StringView) -> HealthState? => match (tryLookupHealth(id)) {
+    Ok(state) => state,
+    Err(e) => {
+        warnMeta("reading a container's health", borrow e);
+        null
+    }
+};
+
+fn tryBeginHealth(id: StringView, run: StringView) -> Result<void, SqliteError> {
+    var store = openMetaStore()?;
+    return store.beginHealth(id, run);
+}
+
+public fn beginHealth(id: StringView, run: StringView) {
+    if (tryBeginHealth(id, run) is Err(e)) {
+        warnMeta("noting a container's health", borrow e);
+    }
+}
+
+fn tryNoteProbe(
+    id: StringView,
+    run: StringView,
+    health: borrow HealthSettings,
+    result: ProbeResult,
+) -> Result<void, SqliteError> {
+    var store = openMetaStore()?;
+    return store.addProbe(id, run, health, result);
+}
+
+public fn noteProbe(id: StringView, run: StringView, health: borrow HealthSettings, result: ProbeResult) {
+    if (tryNoteProbe(id, run, health, result) is Err(e)) {
+        warnMeta("noting a container's health", borrow e);
+    }
 }
 
 /// Remove stored metadata for container `id` when deleted.

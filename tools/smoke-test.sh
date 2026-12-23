@@ -19,8 +19,10 @@ C_CLI="smoke-cli-$TAG"
 C_OLD="smoke-old-$TAG"
 C_NEW="smoke-new-$TAG"
 C_FG="smoke-fg-$TAG"
+C_HEALTH="smoke-health-$TAG"
 IMG_BUILD="ceedocker-smoke-build:$TAG"
 IMG_SECRET="ceedocker-smoke-secret:$TAG"
+IMG_HEALTH="ceedocker-smoke-health:$TAG"
 IMG_TAG_CLI="ceedocker-smoke-tag:$TAG"
 IMG_TAG_API="ceedocker-smoke-api:$TAG"
 IMG_LOADED_API="ceedocker-smoke-loaded:$TAG"
@@ -40,12 +42,14 @@ cleanup() {
     "$BIN" stop "$C_CLI" "$C_NEW" "$C_OLD" >/dev/null 2>&1
     "$BIN" rm -f "$C_CLI" "$C_NEW" "$C_OLD" >/dev/null 2>&1
     "$BIN" rm -f "$C_FG" >/dev/null 2>&1
+    "$BIN" rm -f "$C_HEALTH" >/dev/null 2>&1
     "$BIN" compose -f "$TMP/$PROJECT/compose.yml" down >/dev/null 2>&1
     "$BIN" volume rm "${PROJECT}_kept" >/dev/null 2>&1
     "$BIN" volume rm "$VOL" >/dev/null 2>&1
     "$BIN" network rm "$NET" >/dev/null 2>&1
     "$BIN" rmi "$IMG_BUILD" >/dev/null 2>&1
     "$BIN" rmi "$IMG_SECRET" >/dev/null 2>&1
+    "$BIN" rmi "$IMG_HEALTH" >/dev/null 2>&1
     "$BIN" rmi "$IMG_TAG_CLI" >/dev/null 2>&1
     "$BIN" rmi "$IMG_TAG_API" >/dev/null 2>&1
     "$BIN" rmi "$IMG_LOADED_API" >/dev/null 2>&1
@@ -224,7 +228,40 @@ docker -H "unix://$SOCK" ps -a | grep -q "$C_FG" && fail "docker run --rm left i
 echo "FG_STDIN_OK" | docker -H "unix://$SOCK" run --rm -i --name "$C_FG" docker.io/library/ubuntu:latest cat |
     grep -q "FG_STDIN_OK" || fail "docker run -i stdin"
 docker -H "unix://$SOCK" rm -f "$C_NEW" >/dev/null
-pass "Docker Engine API socket (filters, platform, rename, logs, exec -i, stderr, top, stats, events, cp, POST /build, image tag/get/load)"
+
+# The daemon runs the health check of an image, with what `docker run` changes.
+mkdir -p "$TMP/health"
+cat > "$TMP/health/Dockerfile" <<'DOCKERFILE'
+FROM docker.io/library/ubuntu:latest
+HEALTHCHECK --interval=1s --retries=2 CMD echo HEALTH_OUT; test -e /tmp/well
+CMD ["sleep", "120"]
+DOCKERFILE
+"$BIN" build -t "$IMG_HEALTH" "$TMP/health" >"$TMP/health/build.log" 2>&1 || fail "build with HEALTHCHECK: $(tail -5 "$TMP/health/build.log")"
+health() { docker -H "unix://$SOCK" inspect -f '{{.State.Health.Status}}' "$1" 2>/dev/null || true; }
+becomes() {
+    for _ in $(seq 40); do
+        [ "$(health "$1")" = "$2" ] && return
+        sleep 0.5
+    done
+    fail "health of $1: $(health "$1"), not $2"
+}
+docker -H "unix://$SOCK" run -d --name "$C_HEALTH" "$IMG_HEALTH" >/dev/null || fail "run an image with HEALTHCHECK"
+[ "$(health "$C_HEALTH")" = starting ] || fail "health after the start"
+becomes "$C_HEALTH" unhealthy
+docker -H "unix://$SOCK" inspect "$C_HEALTH" | grep -q "HEALTH_OUT" || fail "docker inspect shows what a health check wrote"
+"$BIN" exec "$C_HEALTH" touch /tmp/well
+becomes "$C_HEALTH" healthy
+docker -H "unix://$SOCK" ps --filter health=healthy | grep "$C_HEALTH" | grep -q "(healthy)" || fail "docker ps shows health"
+# It shows the first 12 characters of a name.
+"$BIN" ps | grep "^smoke-health " | grep -q "(healthy)" || fail "ps shows health"
+docker -H "unix://$SOCK" rm -f "$C_HEALTH" >/dev/null
+docker -H "unix://$SOCK" run -d --name "$C_HEALTH" --health-cmd "false" --health-retries 1 "$IMG_HEALTH" >/dev/null
+becomes "$C_HEALTH" unhealthy
+docker -H "unix://$SOCK" rm -f "$C_HEALTH" >/dev/null
+docker -H "unix://$SOCK" run -d --name "$C_HEALTH" --no-healthcheck "$IMG_HEALTH" >/dev/null
+docker -H "unix://$SOCK" inspect "$C_HEALTH" | grep -q '"Health"' && fail "docker run --no-healthcheck"
+docker -H "unix://$SOCK" rm -f "$C_HEALTH" >/dev/null
+pass "Docker Engine API socket (health checks, filters, platform, rename, logs, exec -i, stderr, top, stats, events, cp, POST /build, image tag/get/load)"
 
 echo "==> 4. Built-in compose (depends_on, variables, networks, env_file, mem_limit, bind mount, secrets, configs, restart, build.secrets)"
 echo "MOUNT_SMOKE_OK" > "$TMP/$PROJECT/data/m.txt"
