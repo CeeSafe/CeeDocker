@@ -100,6 +100,7 @@ It works both ways, and root and your own user have separate images and containe
 | | As root | Without root |
 |---|---|---|
 | Container files | OverlayFS: starts at once, stores only changes | A full copy of the image for each container |
+| Files of a build | OverlayFS for each stage; a full copy only for the image | A full copy for each stage |
 | Network | A bridge for each network, with CNI plugins | `pasta`, or `slirp4netns` |
 | Containers find each other by name | Yes, on the same network | No |
 | Root in the container is | Root | Your own user |

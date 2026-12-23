@@ -1,13 +1,14 @@
 # Design: a layer cache for the Linux builder
 
-Status: proposal, nothing is built yet. It is about `shared-vm` and `linux-native`; `apple-container` uses BuildKit, which has a cache.
+Status: the first of the [three parts](#in-three-pull-requests) is done. It is about `shared-vm` and `linux-native`;
+`apple-container` uses BuildKit, which has a cache.
 
 ## Goal
 
 A build runs only the steps that changed and those after them, by the rules people know from Docker. A wrong hit is worse than a
 slow build: when in doubt, a step runs.
 
-## Where the time goes today
+## Where the time went before
 
 Measured in a shared VM with `node:22` (1152 MB, 33,527 files), on a busy Mac:
 
@@ -60,8 +61,8 @@ old one are no longer found, and cannot end up on different files.
 
 ## In three pull requests
 
-1. **Overlay instead of copies**, without reuse. A build then makes one full copy instead of two. The builder's main function, about
-   470 lines, is split into steps first.
+1. **Overlay instead of copies**, without reuse: done. Each stage is one mount, and a build makes one full copy instead of one for each
+   stage and one more. The builder's main function, about 470 lines, is split into steps.
 2. **Keys and reuse**, with `--no-cache` and Docker's `nocache`. Both are ignored today. Reused steps are marked `(cached)`.
 3. **Size limit and removal**: after a build, the layers not used for longest go until the rest is below the limit.
 
@@ -78,9 +79,9 @@ at a time, to see that exactly the right steps run again; two builds at once; a 
 - `--cache-from`, `--cache-to`, and a cache shared between computers.
 - Skipping stages that the target does not need, and running stages side by side.
 
-## To decide
+## Decided
 
-1. **On by default?** Recommended: yes, as in Docker.
-2. **Size limit?** Recommended: 10 GB, with a variable to change it.
-3. **How to empty it?** Recommended: `docker builder prune`, which is not supported yet. `docker image prune` would then leave
-   the build caches alone, as in Docker. Today it empties those of `RUN --mount=type=cache`.
+1. The cache is on by default, as in Docker.
+2. Its limit is 10 GB, with a variable to change it.
+3. `docker builder prune` empties it. `docker image prune` will then leave the build caches alone, as in Docker. Until the third part
+   is done, it empties those of `RUN --mount=type=cache`.

@@ -58,6 +58,7 @@ flowchart TD
 | `run_mounts.cee` | `RUN --mount`: caches, secrets and mounted folders, and `--secret` |
 | `build_settings.cee` | `SHELL`, `EXPOSE`, `VOLUME`, `STOPSIGNAL` and `HEALTHCHECK` |
 | `build_copy.cee`, `docker_ignore.cee` | `COPY` and `ADD`, paths inside an image, and `.dockerignore` |
+| `build_files.cee` | The folder of a build, and the files of its stages |
 | `linux_net.cee`, `linux_build.cee`, `oci_spec.cee`, `rootless.cee` | Its networks, image builder, OCI configuration and user IDs |
 | `ceevm_backend.cee` | `ceevm` |
 | `daemon.cee`, `docker_api.cee`, `http_body.cee` | The daemon, the Docker API, and request bodies |

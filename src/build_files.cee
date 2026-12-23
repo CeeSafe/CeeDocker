@@ -1,0 +1,198 @@
+// The folder of a build, and the files of its stages: an OverlayFS mount on what is there already, or a copy of that.
+
+/// Linux cuts the options of a mount at 4096 bytes without an error, and the last layers would be missing.
+const MAX_MOUNT_OPTIONS: usize = 4000;
+
+/// A folder that only this build uses. Another build removes it if this one is stopped before `remove`.
+public struct BuildFolder {
+    public path: String;
+    /// Its lock ends with it.
+    lock: File;
+    lockPath: String;
+
+    /// Makes a folder in `builds`, and removes those of builds that were stopped.
+    public fn create(builds: StringView) -> Result<BuildFolder, BackendError> {
+        ensureDir(builds);
+        // Until the new folder has its lock, it looks like one of a stopped build.
+        let all = lockedFile(joinPath(builds, "all.lock").view())?;
+        removeStopped(builds);
+        var name = String.create();
+        name.add().number(Clock.monotonicNanos()).done()!;
+        let path = joinPath(builds, name.view());
+        var lockPath = String.from(path.view())!;
+        lockPath.append(".lock")!;
+        let lock = lockedFile(lockPath.view())?;
+        ensureDir(path.view());
+        // A RUN's settings can have secrets.
+        let _ = File.setPermissions(path.view(), 0o700);
+        let _ = all.unlock(0, 1);
+        return Ok(BuildFolder { path: path, lock: lock, lockPath: lockPath });
+    }
+
+    public fn remove(borrow this) {
+        removeBuildFiles(this.path.view());
+        let _ = File.remove(this.lockPath.view());
+    }
+}
+
+fn lockedFile(path: StringView) -> Result<File, BackendError> {
+    let file = match (File.openOrCreate(path)) {
+        Ok(opened) => opened,
+        Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+    };
+    if (file.lock(FileLock.Exclusive, 0, 1) is Err(e)) {
+        return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+    }
+    return Ok(file);
+}
+
+fn removeStopped(builds: StringView) {
+    let names = Directory.list(builds).ok() ?? { return; };
+    for (name in names.view()) {
+        if (!name.view().endsWith(".lock") || name.view() == "all.lock") {
+            continue;
+        }
+        let lockPath = joinPath(builds, name.view());
+        let file = File.openOrCreate(lockPath.view()).ok() ?? { continue; };
+        if (file.tryLock(FileLock.Exclusive, 0, 1).ok() != Some(true)) {
+            continue;
+        }
+        removeBuildFiles(lockPath.view()[..lockPath.length - 5]);
+        let _ = File.remove(lockPath.view());
+    }
+}
+
+fn removeBuildFiles(folder: StringView) {
+    let names = Directory.list(folder).ok() ?? Vector<String>.create();
+    for (name in names.view()) {
+        let stage = joinPath(folder, name.view());
+        if (fileExists(joinPath(stage.view(), "work").view())) {
+            unmountFolder(joinPath(stage.view(), "rootfs").view());
+        }
+    }
+    let _ = cleanupDir(folder);
+}
+
+/// The files of a stage.
+public struct StageFiles {
+    /// Also the OCI bundle of its `RUN`s.
+    public folder: String;
+    public rootfs: String;
+    /// The folders that `rootfs` is a mount of, the topmost first. Empty if it is not a mount.
+    lowers: Vector<String>;
+
+    /// A stage without files.
+    public fn empty(folder: StringView) -> StageFiles {
+        let rootfs = joinPath(folder, "rootfs");
+        ensureDir(folder);
+        ensureDir(rootfs.view());
+        return StageFiles { folder: String.from(folder)!, rootfs: rootfs, lowers: Vector<String>.create() };
+    }
+
+    /// A stage with the files of the folder `base`. What it changes stays out of them.
+    public fn onFolder(folder: StringView, base: StringView, canMount: bool) -> Result<StageFiles, BackendError> {
+        var lowers = Vector<String>.create();
+        lowers.push(String.from(base)!)!;
+        return onLayers(folder, lowers, base, canMount);
+    }
+
+    /// A stage with the files of the stage `base`, which is done.
+    public fn onStage(folder: StringView, base: borrow StageFiles, canMount: bool) -> Result<StageFiles, BackendError> {
+        var lowers = Vector<String>.create();
+        if (base.lowers.length == 0) {
+            lowers.push(String.from(base.rootfs.view())!)!;
+        }
+        for (lower in base.lowers.view()) {
+            lowers.push(String.from(lower.view())!)!;
+        }
+        return onLayers(folder, lowers, base.rootfs.view(), canMount);
+    }
+
+    /// Ends the changes, so that other stages can use the files.
+    public fn finish(borrow mut this) -> Result<void, BackendError> {
+        if (this.lowers.length == 0) {
+            return Ok();
+        }
+        // The folder with the changes must not belong to a mount that can write when it is below another.
+        unmountFolder(this.rootfs.view());
+        var layers = Vector<String>.create();
+        layers.push(joinPath(this.folder.view(), "upper"))!;
+        for (lower in this.lowers.view()) {
+            layers.push(String.from(lower.view())!)!;
+        }
+        let options = overlayOptions(layers, "") ?? { return Err(cannotMount(this.rootfs.view())); };
+        if (!mountOverlay(options.view(), this.rootfs.view())) {
+            return Err(cannotMount(this.rootfs.view()));
+        }
+        this.lowers = layers;
+        return Ok();
+    }
+
+    /// Puts the files into `target`, an empty folder. The stage may have none afterwards.
+    public fn moveTo(borrow this, target: StringView) -> Result<void, BackendError> {
+        if (this.lowers.length > 0) {
+            return copyDirContents(this.rootfs.view(), target);
+        }
+        // `mv` would put them into the folder, not in its place.
+        cleanupDir(target)?;
+        return moveDir(this.rootfs.view(), target);
+    }
+}
+
+fn onLayers(
+    folder: StringView,
+    lowers: Vector<String>,
+    files: StringView,
+    canMount: bool,
+) -> Result<StageFiles, BackendError> {
+    var stage = StageFiles.empty(folder);
+    if (canMount && overlayOptions(lowers, folder) is Some(options)) {
+        ensureDir(joinPath(folder, "upper").view());
+        ensureDir(joinPath(folder, "work").view());
+        if (mountOverlay(options.view(), stage.rootfs.view())) {
+            stage.lowers = lowers;
+            return Ok(stage);
+        }
+    }
+    copyDirContents(files, stage.rootfs.view())?;
+    return Ok(stage);
+}
+
+/// The options to mount `layers`, the topmost first, with the changes in `folder`, or read-only if that is "". Null if
+/// Linux would misread them.
+fn overlayOptions(layers: borrow Vector<String>, folder: StringView) -> String? {
+    // A renamed folder or a new owner is then stored in full, so that a layer can be below others.
+    var options = String.from("index=off,redirect_dir=off,metacopy=off,lowerdir=")!;
+    for (i in 0..layers.length) {
+        options.append(if (i > 0) ":" else "")!;
+        options.append(layers[i].view())!;
+        if (hasMountSign(layers[i].view())) {
+            return null;
+        }
+    }
+    if (folder.length > 0) {
+        options.add().text(",upperdir=").text(folder).text("/upper,workdir=").text(folder).text("/work").done()!;
+    }
+    // The mount that `finish` makes has shorter ones.
+    return if (options.length > MAX_MOUNT_OPTIONS || hasMountSign(folder)) null else Some(options);
+}
+
+/// Whether `path` has a character that means something in the options of a mount.
+fn hasMountSign(path: StringView) -> bool => path.contains(":") || path.contains(",") || path.contains("\\");
+
+fn mountOverlay(options: StringView, place: StringView) -> bool {
+    var args = Vector<StringView>.create();
+    for (word in ["-t", "overlay", "overlay", "-o", options, place]) {
+        args.push(word)!;
+    }
+    return match (Process.capture("mount", args, null)) {
+        Ok(o) => o.status == 0,
+        Err(_) => false,
+    };
+}
+
+fn cannotMount(path: StringView) -> BackendError {
+    var msg = String.from("the files of a stage cannot be mounted at ")!;
+    msg.append(path)!;
+    return BackendError.of(BackendErrorKind.CommandFailed, msg.view());
+}
