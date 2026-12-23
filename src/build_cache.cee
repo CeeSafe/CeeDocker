@@ -306,12 +306,9 @@ public fn layersLimit(setting: StringView) -> u64? {
         digits += 1;
     }
     let unit = text[digits..].trim();
-    var isUnit = unit.length == 0;
-    for (known in ["b", "k", "kb", "kib", "m", "mb", "mib", "g", "gb", "gib"]) {
-        isUnit = isUnit || unit.length == known.length && startsWithIgnoreCase(unit, known);
-    }
+    let isKnown = unit.length == 0 || isUnit(unit, ["b", "k", "kb", "kib", "m", "mb", "mib", "g", "gb", "gib"][..]);
     // More digits would not fit when multiplied.
-    return if (digits == 0 || digits > 9 && unit.length > 0 || digits > 18 || !isUnit) null else Some(
+    return if (digits == 0 || digits > 9 && unit.length > 0 || digits > 18 || !isKnown) null else Some(
         parseMemoryBytes(text),
     );
 }

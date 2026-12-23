@@ -218,6 +218,11 @@ fn oldestLayersGoFirst() -> Result<void, TestFailure> {
 fn limitsAreSizes() -> Result<void, TestFailure> {
     Check.isTrue(layersLimit("") == Some(10737418240u64), "the default")?;
     Check.isTrue(layersLimit("2g") == Some(2147483648u64) && layersLimit(" 500 MB ") == Some(524288000u64), "units")?;
+    for (gibibyte in ["1g", "1G", "1gb", "1Gb", "1gB", "1GB", "1gib", "1GiB", "1GIB", "1024Mb", "1048576KIB"]) {
+        Check.isTrue(layersLimit(gibibyte) == Some(1073741824u64), gibibyte)?;
+        Check.equalU64(1073741824, parseMemoryBytes(gibibyte))?;
+    }
+    Check.isTrue(layersLimit("7B") == Some(7u64), "bytes")?;
     Check.isTrue(layersLimit("0") == Some(0u64), "nothing")?;
     for (wrong in ["x", "10x", "-1", "g", "1.5g", "99999999999g"]) {
         Check.isTrue(layersLimit(wrong).isNull(), wrong)?;

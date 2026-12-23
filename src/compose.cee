@@ -133,19 +133,26 @@ fn parseMemoryBytes(raw: StringView) -> u64 {
         i += 1;
     }
     let suffix = t[i..].trim();
-    if (suffix.length == 0 || suffix == "b" || suffix == "B") {
-        return num;
-    }
-    if (suffix == "k" || suffix == "K" || suffix == "kb" || suffix == "KB" || suffix == "kib" || suffix == "KiB") {
+    if (isUnit(suffix, ["k", "kb", "kib"][..])) {
         return num * 1024;
     }
-    if (suffix == "m" || suffix == "M" || suffix == "mb" || suffix == "MB" || suffix == "mib" || suffix == "MiB") {
+    if (isUnit(suffix, ["m", "mb", "mib"][..])) {
         return num * 1024 * 1024;
     }
-    if (suffix == "g" || suffix == "G" || suffix == "gb" || suffix == "GB" || suffix == "gib" || suffix == "GiB") {
+    if (isUnit(suffix, ["g", "gb", "gib"][..])) {
         return num * 1024 * 1024 * 1024;
     }
     return num;
+}
+
+/// Whether `text` is one of `units`, in upper or lower case.
+fn isUnit(text: StringView, units: Slice<StringView>) -> bool {
+    for (unit in units) {
+        if (text.length == unit.length && startsWithIgnoreCase(text, unit)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn resolveBindMountSource(baseDir: StringView, src: StringView) -> String {
