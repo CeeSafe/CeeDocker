@@ -161,6 +161,9 @@ As root and in the shared VM, a build reuses what earlier builds did, up to the 
 - Another value of a secret, other files in a `type=cache` and other proxy variables do not count.
 - A new version of the base image runs everything again.
 
+Also as in Docker, each step works on top of the files of the one before. If a `RUN` changes a file that an earlier step gave two names with
+`ln`, only the name it uses changes.
+
 If two builds need the same step, the second waits for the first. The results are in `linux/build-layers/` of the
 [data folder](configuration.md), which only root can read, as a command may have written a secret into a file. They have no size limit
 yet: `docker image prune` removes them all, unless a build is running. Images do not need them.
