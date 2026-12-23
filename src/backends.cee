@@ -155,6 +155,13 @@ public struct ActiveBackend {
             force,
         ) else if (this.isLinux) this.linux.removeContainer(id, force) else this.apple.removeContainer(id, force);
 
+    /// Removes the container and the volumes it has from its image. On Apple's `container` it has none.
+    public fn removeWithVolumes(borrow this, id: StringView, force: bool) -> Result<void, BackendError> =>
+        if (this.isShared) this.shared.removeWithVolumes(
+            id,
+            force,
+        ) else if (this.isLinux) this.linux.removeWithVolumes(id, force) else this.apple.removeContainer(id, force);
+
     public fn containerLogs(borrow this, id: StringView, tail: u32) -> Result<String, BackendError> =>
         if (this.isShared) this.shared.containerLogs(
             id,
@@ -313,6 +320,22 @@ public struct ActiveBackend {
         if (this.isShared) this.shared.removeVolume(
             name,
         ) else if (this.isLinux) this.linux.removeVolume(name) else this.apple.removeVolume(name);
+
+    /// Removes the volumes that nobody named and no container uses.
+    public fn pruneVolumes(borrow this) -> Result<VolumePrune, BackendError> {
+        if (this.isShared) {
+            return this.shared.pruneVolumes();
+        }
+        if (this.isLinux) {
+            return this.linux.pruneVolumes();
+        }
+        return Err(
+            BackendError.of(
+                BackendErrorKind.Unsupported,
+                "CeeDocker makes no volumes without a name on Apple's `container`; remove others with `ceedocker volume rm`",
+            ),
+        );
+    }
 
     public fn snapshot(borrow this) -> RuntimeSnapshot {
         var snap = RuntimeSnapshot.empty();

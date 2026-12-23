@@ -170,6 +170,9 @@ volumes:
 
 Other settings, such as `driver_opts`, have no effect. `down` never removes volumes; `ceedocker volume rm` does.
 
+A service whose image names folders for data gets [volumes for these](configuration.md#volumes-of-an-image) too, except on
+`apple-container`. `up` and `restart` keep them, but after `down` the next `up` makes new ones: name a volume for data that matters.
+
 ### Volumes from earlier versions
 
 Earlier versions used the volume `data` itself, for all projects. **After the update, a project starts with an empty

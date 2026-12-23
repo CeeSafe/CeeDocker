@@ -22,7 +22,7 @@ fn printUsage() {
                ceedocker ps [-a|--all]         list containers
                ceedocker inspect ID            inspect a container (JSON)
                ceedocker run [-d] [--rm] [--name N] [-p H:C] [-v S:D] [-e K=V] [--network NET] [--health-cmd CMD] IMAGE [CMD...]
-               ceedocker start|stop|kill|rm [-f] ID
+               ceedocker start|stop|kill|rm [-f] [-v] ID
                ceedocker logs [-n N] ID        fetch container logs
                ceedocker exec ID CMD...        run a command in a running container
                ceedocker images                list images
@@ -37,6 +37,7 @@ fn printUsage() {
                ceedocker network create|rm NAME
                ceedocker volumes               list volumes
                ceedocker volume create|rm NAME
+               ceedocker volume prune          remove unused volumes that have no name
         """,
     );
 }
@@ -268,13 +269,13 @@ fn cmdSetup() -> i32 {
 
 /// The names a command such as `rm` was given, from argument `from` on. Null, once it has said why, if there are none
 /// or there is an option it does not know.
-fn namesFromCli(from: usize, allowForce: bool) -> Vector<String>? {
+fn namesFromCli(from: usize, isRemoval: bool) -> Vector<String>? {
     var names = Vector<String>.create();
     for (i in from..Process.argumentCount()) {
         let a = Process.argument(i) ?? "";
         if (!a.startsWith("-")) {
             names.push(String.from(a)!)!;
-        } else if (!(allowForce && (a == "-f" || a == "--force"))) {
+        } else if (!(isRemoval && (a == "-f" || a == "--force" || a == "-v" || a == "--volumes"))) {
             Console.writeErrorLine($"ceedocker: unknown option '{a}'");
             return null;
         }
@@ -1340,7 +1341,10 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         for (name in names.view()) {
             let id = name.view();
             clearContainerStopped(id);
-            match (backend.removeContainer(id, hasFlag("-f") || hasFlag("--force"))) {
+            let force = hasFlag("-f") || hasFlag("--force");
+            let removed = if (hasFlag("-v") || hasFlag("--volumes")) backend.removeWithVolumes(id, force)
+                else backend.removeContainer(id, force);
+            match (removed) {
                 Ok(_) => { Console.writeLine(id); }
                 Err(e) => { code = dieBackend(e); }
             }
@@ -1633,6 +1637,9 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             }
             return 0;
         }
+        if (sub == "prune") {
+            return cmdVolumePrune(ActiveBackend.configured());
+        }
         let name = Process.argument(3) ?? { printUsage(); return 1; };
         if (sub == "create") {
             return match (backend.createVolume(name, 0)) {
@@ -1664,6 +1671,24 @@ fn cmdDaemon() -> i32 {
         }
     }
     return runDaemon(sock.view());
+}
+
+fn cmdVolumePrune(backend: borrow ActiveBackend) -> i32 {
+    if (Process.argumentCount() > 3) {
+        Console.writeErrorLine("usage: ceedocker volume prune");
+        return 1;
+    }
+    return match (backend.pruneVolumes()) {
+        Ok(pruned) => {
+            for (name in pruned.names.view()) {
+                Console.writeLine(name.view());
+            }
+            let size = formatBytes(pruned.bytes);
+            Console.writeLine($"Total reclaimed space: {size}");
+            0
+        }
+        Err(e) => dieBackend(e),
+    };
 }
 
 fn cmdBuilder(backend: borrow ActiveBackend) -> i32 {
@@ -2082,6 +2107,9 @@ public fn dispatchCli(command: StringView) -> i32 {
         let sub = Process.argument(2) ?? "list";
         if (sub == "list" || sub == "ls") {
             return cmdVolumes(backend);
+        }
+        if (sub == "prune") {
+            return cmdVolumePrune(ActiveBackend.configured());
         }
         let name = Process.argument(3) ?? { printUsage(); return 1; };
         if (sub == "create") {

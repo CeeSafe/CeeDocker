@@ -1059,6 +1059,15 @@ fn composeUp(
             }
         }
 
+        // Until the new container has them, nothing uses the volumes of the old one.
+        var using: File? = null;
+        if (backend.isLinuxNative()) {
+            using = lockVolumes(backend.linux.paths, FileLock.Shared).ok();
+            if (backend.linux.inspectContainer(cname.view()) is Ok(old) && !old.autoRemove) {
+                keepImageVolumes(backend.linux, old, mut spec);
+            }
+        }
+
         // Replace stopped/existing container with same name cleanly
         clearContainerStopped(cname.view());
         let _ = backend.stopContainer(cname.view());

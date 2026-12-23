@@ -290,6 +290,11 @@ fn appendContainerSummaryJson(out: borrow mut String, c: borrow ContainerInfo) {
     }
     out.append("}}")!;
 
+    appendMounts(mut out, c);
+    out.append("}")!;
+}
+
+fn appendMounts(out: borrow mut String, c: borrow ContainerInfo) {
     out.append(",\"Mounts\":[")!;
     for (i in 0..c.mounts.length) {
         if (i > 0) {
@@ -298,12 +303,15 @@ fn appendContainerSummaryJson(out: borrow mut String, c: borrow ContainerInfo) {
         let m = borrow c.mounts[i];
         out.append("{")!;
         appendJsonKvString(mut out, "Type", m.mountType.view(), false);
+        if (m.mountType.view() == "volume" && !m.source.view().startsWith("/")) {
+            appendJsonKvString(mut out, "Name", m.source.view(), true);
+        }
         appendJsonKvString(mut out, "Source", m.source.view(), true);
         appendJsonKvString(mut out, "Destination", m.destination.view(), true);
         appendJsonKvBool(mut out, "RW", !m.readOnly, true);
         out.append("}")!;
     }
-    out.append("]}")!;
+    out.append("]")!;
 }
 
 fn stripCidr(ip: StringView) -> StringView => match (ip.indexOf("/")) {
@@ -367,10 +375,16 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
     appendJsonKvU64(mut out, "Memory", c.memoryBytes, false);
     appendJsonKvU64(mut out, "NanoCpus", (c.cpus as u64) * 1000000000, true);
     out.append(",\"Binds\":[")!;
+    var hasBind = false;
     for (i in 0..c.mounts.length) {
-        if (i > 0) {
+        if (c.mounts[i].mountType.view() == "volume" && !c.mounts[i].source.view().startsWith("/")) {
+            // Its image's, and not asked for.
+            continue;
+        }
+        if (hasBind) {
             out.append(",")!;
         }
+        hasBind = true;
         var bind = String.create();
         bind.append(c.mounts[i].source.view())!;
         bind.append(":")!;
@@ -393,7 +407,9 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
         appendJsonKvString(mut out, "IPAddress", stripCidr(c.ipAddress.view()), false);
         out.append("}")!;
     }
-    out.append("}}}")!;
+    out.append("}}")!;
+    appendMounts(mut out, c);
+    out.append("}")!;
 }
 
 fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, String> {
@@ -759,6 +775,19 @@ fn networkMatchesFilters(n: borrow NetworkInfo, filtersJson: StringView) -> bool
         return false;
     }
     return matchesLabelFilters(parsed, n.labels);
+}
+
+fn appendVolumeJson(out: borrow mut String, v: borrow VolumeInfo) {
+    out.append("{")!;
+    appendJsonKvString(mut out, "Name", v.name.view(), false);
+    appendJsonKvString(mut out, "Driver", v.driver.view(), true);
+    appendJsonKvString(mut out, "Mountpoint", v.mountpoint.view(), true);
+    appendJsonKvString(mut out, "Scope", "local", true);
+    out.append(",\"Labels\":{")!;
+    for (i in 0..v.labels.length) {
+        appendJsonKvString(mut out, v.labels[i].key.view(), v.labels[i].value.view(), i > 0);
+    }
+    out.append("}}")!;
 }
 
 fn volumeMatchesFilters(v: borrow VolumeInfo, filtersJson: StringView) -> bool {
@@ -1615,7 +1644,9 @@ public fn routeDockerApi(
             clearContainerStopped(id.view());
             forgetAttachedRuns(id.view());
             let force = isTruthy(queryParam(query, "force").view());
-            return match (backend.removeContainer(id.view(), force)) {
+            let removed = if (isTruthy(queryParam(query, "v").view())) backend.removeWithVolumes(id.view(), force)
+                else backend.removeContainer(id.view(), force);
+            return match (removed) {
                 Ok(_) => HttpResponse.empty(204, "No Content"),
                 Err(e) => HttpResponse.error(e),
             };
@@ -1976,11 +2007,7 @@ public fn routeDockerApi(
             if (wrote) {
                 b.append(",")!;
             }
-            b.append("{")!;
-            appendJsonKvString(mut b, "Name", v.name.view(), false);
-            appendJsonKvString(mut b, "Driver", v.driver.view(), true);
-            appendJsonKvString(mut b, "Mountpoint", v.mountpoint.view(), true);
-            b.append("}")!;
+            appendVolumeJson(mut b, v);
             wrote = true;
         }
         b.append("],\"Warnings\":[]}")!;
@@ -2010,6 +2037,27 @@ public fn routeDockerApi(
         };
     }
 
+    // POST /volumes/prune
+    if (cleanPath == "/volumes/prune" && method == "POST") {
+        let filters = urlDecode(queryParam(query, "filters").view());
+        if (filters.length > 0 && filters.view() != "{}") {
+            return HttpResponse.badRequest(
+                "volume prune removes the volumes that nobody named and no container uses, and does not support -a or filters",
+            );
+        }
+        let pruned = match (backend.pruneVolumes()) {
+            Ok(p) => p,
+            Err(e) => { return HttpResponse.error(e); }
+        };
+        var out = String.from("{\"VolumesDeleted\":[")!;
+        for (i in 0..pruned.names.length) {
+            out.append(if (i > 0) "," else "")!;
+            appendJsonString(mut out, pruned.names[i].view());
+        }
+        out.add().text("],\"SpaceReclaimed\":").number(pruned.bytes).text("}").done()!;
+        return HttpResponse.json(200, "OK", out);
+    }
+
     // GET /volumes/{name}
     if (cleanPath.startsWith("/volumes/") && method == "GET") {
         let vname = urlDecode(cleanPath[9..]);
@@ -2020,11 +2068,7 @@ public fn routeDockerApi(
         for (v in vols.view()) {
             if (v.name.view() == vname.view()) {
                 var b = String.create();
-                b.append("{")!;
-                appendJsonKvString(mut b, "Name", v.name.view(), false);
-                appendJsonKvString(mut b, "Driver", v.driver.view(), true);
-                appendJsonKvString(mut b, "Mountpoint", v.mountpoint.view(), true);
-                b.append("}")!;
+                appendVolumeJson(mut b, v);
                 return HttpResponse.json(200, "OK", b);
             }
         }

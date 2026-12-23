@@ -1,5 +1,6 @@
 // Local metadata CeeDocker keeps itself in ~/.ceedocker/meta.db: container creation times (Apple `container` 0.5.0
-// does not report them), and containers the user stopped (the restart supervisor skips them).
+// does not report them), containers the user stopped (the restart supervisor skips them),
+// how their health checks go, and which volumes nobody named.
 // The database is the CeeSafe SQLite engine's (../sqlite). The CLI, the daemon and the desktop app all write it at
 // once; SQLite's file locks and transactions keep one process's change from losing another's.
 
@@ -41,6 +42,12 @@ const META_UPGRADE_4: StringView = """
     PRAGMA user_version = 4;
     """;
 
+/// Version 5 keeps which volumes of `linux-native` nobody named, so that they may be removed (volumes.cee).
+const META_UPGRADE_5: StringView = """
+    CREATE TABLE anonymous_volume(name TEXT PRIMARY KEY);
+    PRAGMA user_version = 5;
+    """;
+
 public fn metaNowUnixSeconds() -> u64 {
     let t = Clock.now().seconds;
     return if (t > 0) truncate<u64>(t) else 0;
@@ -77,6 +84,9 @@ public struct MetaStore {
         }
         if (store.schemaVersion()? == 3) {
             store.upgrade(3, META_UPGRADE_4)?;
+        }
+        if (store.schemaVersion()? == 4) {
+            store.upgrade(4, META_UPGRADE_5)?;
         }
         return Ok(store);
     }
@@ -233,6 +243,32 @@ public struct MetaStore {
             this.setHealth(id, state)?;
         }
         return this.connection.commit();
+    }
+
+    public fn addAnonymousVolume(borrow mut this, name: StringView) -> Result<void, SqliteError> {
+        let params = idParams(name)?;
+        let _ = this.connection.execute("INSERT OR IGNORE INTO anonymous_volume VALUES (?)", borrow params)?;
+        return Ok();
+    }
+
+    public fn removeAnonymousVolume(borrow mut this, name: StringView) -> Result<void, SqliteError> {
+        let params = idParams(name)?;
+        let _ = this.connection.execute("DELETE FROM anonymous_volume WHERE name = ?", borrow params)?;
+        return Ok();
+    }
+
+    public fn anonymousVolumes(borrow mut this) -> Result<Vector<String>, SqliteError> {
+        let none = Params.create();
+        var names = Vector<String>.create();
+        // The name of a volume has no comma.
+        let all = this.connection.scalar("SELECT GROUP_CONCAT(name, ',') FROM anonymous_volume", borrow none)?;
+        if (all is Some(SqliteValue.Text(text))) {
+            let joined = bytesToString(text.view().bytes());
+            for (name in joined.view().split(",")) {
+                names.push(String.from(name)!)!;
+            }
+        }
+        return Ok(names);
     }
 
     public fn setStopped(borrow mut this, id: StringView) -> Result<void, SqliteError> {
@@ -402,6 +438,37 @@ public fn noteProbe(id: StringView, run: StringView, health: borrow HealthSettin
         warnMeta("noting a container's health", borrow e);
     }
 }
+
+fn tryChangeAnonymousVolume(name: StringView, isThere: bool) -> Result<void, SqliteError> {
+    var store = openMetaStore()?;
+    return if (isThere) store.addAnonymousVolume(name) else store.removeAnonymousVolume(name);
+}
+
+public fn noteAnonymousVolume(name: StringView) {
+    if (tryChangeAnonymousVolume(name, true) is Err(e)) {
+        warnMeta("noting a volume", borrow e);
+    }
+}
+
+public fn forgetAnonymousVolume(name: StringView) {
+    if (tryChangeAnonymousVolume(name, false) is Err(e)) {
+        warnMeta("forgetting a volume", borrow e);
+    }
+}
+
+fn tryAnonymousVolumes() -> Result<Vector<String>, SqliteError> {
+    var store = openMetaStore()?;
+    return store.anonymousVolumes();
+}
+
+/// The volumes that nobody named. None if that cannot be read, as those are the ones that may be removed.
+public fn anonymousVolumes() -> Vector<String> => match (tryAnonymousVolumes()) {
+    Ok(names) => names,
+    Err(e) => {
+        warnMeta("reading which volumes have no name", borrow e);
+        Vector<String>.create()
+    }
+};
 
 /// Remove stored metadata for container `id` when deleted.
 public fn removeContainerCreated(id: StringView) {

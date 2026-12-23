@@ -62,13 +62,31 @@ A container has the health check of its image, from `HEALTHCHECK` in its Dockerf
 - `ceedocker ps`, `docker ps` and `docker inspect` show `starting`, `healthy` or `unhealthy`. `docker inspect` also has the last 5 results, and `docker events` tells of changes.
 - **An unhealthy container goes on running**, as in Docker. A restart policy does not look at health.
 
+## Volumes of an image
+
+An image can name folders with `VOLUME`, as databases do for their data. On `linux-native` and `shared-vm`, a container gets a new
+volume for each of them, unless you mount something there yourself. As in Docker, the volume begins with what the image has in the
+folder, has a long random name, and **outlives the container**:
+
+| Command | What happens to these volumes |
+|---|---|
+| `rm`, `compose down` | They stay. |
+| `rm -v`, or the end of a container made with `--rm` | They are removed, unless another container uses them. |
+| `rename`, `compose up`, `compose restart` | The new container goes on with them. |
+| `volume prune` | Those that no container uses are removed. Volumes that you named never are. |
+
+To find the data again easily, give the folder a named volume: `-v data:/var/lib/postgresql/data`.
+
+On `apple-container`, these folders stay in the container's own files, and are deleted with it. Volumes of Apple's `container` begin
+empty but for a `lost+found` folder, belong to root, and serve one container at a time, so many images would not start with them.
+
 ## Files
 
 Everything is under `~/.ceedocker`:
 
 | Path | What it is |
 |---|---|
-| `meta.db` | SQLite: when containers were made, which ones you stopped, the chosen engine |
+| `meta.db` | SQLite: when containers were made, which ones you stopped, their health, which volumes have no name of yours, the chosen engine |
 | `run/` | `docker.sock`, and the process IDs of the daemon and proxies |
 | `logs/` | Logs of background programs |
 | `certs/` | Certificates and keys for local domains. Keep `ca.key` to yourself. |

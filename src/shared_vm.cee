@@ -393,6 +393,9 @@ public struct SharedVmBackend {
     public fn removeContainer(borrow this, id: StringView, force: bool) -> Result<void, BackendError> =>
         this.change("DELETE", "/containers/", id, if (force) "?force=1" else "");
 
+    public fn removeWithVolumes(borrow this, id: StringView, force: bool) -> Result<void, BackendError> =>
+        this.change("DELETE", "/containers/", id, if (force) "?v=1&force=1" else "?v=1");
+
     public fn containerLogs(borrow this, id: StringView, tail: u32) -> Result<String, BackendError> {
         var count = String.create();
         count.add().number(tail as u64).done()!;
@@ -603,12 +606,21 @@ public struct SharedVmBackend {
         if (parsed.get("Volumes") is Some(volumes)) {
             if (volumes.asArray() is Some(items)) {
                 for (item in items.view()) {
+                    var labels = Vector<LabelEntry>.create();
+                    if (item.get("Labels") is Some(given) && given.asObject() is Some(members)) {
+                        for (member in members.members()) {
+                            labels.push(LabelEntry {
+                                key: String.from(member.key.view())!,
+                                value: String.from(member.value.asStr() ?? "")!,
+                            })!;
+                        }
+                    }
                     list.push(VolumeInfo {
                         name: jsonStr(item, "Name"),
                         driver: jsonStr(item, "Driver"),
                         mountpoint: jsonStr(item, "Mountpoint"),
                         sizeBytes: 0,
-                        labels: Vector<LabelEntry>.create(),
+                        labels: labels,
                     })!;
                 }
             }
@@ -621,6 +633,15 @@ public struct SharedVmBackend {
 
     public fn removeVolume(borrow this, name: StringView) -> Result<void, BackendError> =>
         this.change("DELETE", "/volumes/", name, "");
+
+    public fn pruneVolumes(borrow this) -> Result<VolumePrune, BackendError> {
+        let raw = this.call("POST", "/volumes/prune", "")?;
+        let parsed = parseApi(raw.view())?;
+        var pruned = VolumePrune.create();
+        pruned.names = jsonStrList(parsed, "VolumesDeleted");
+        pruned.bytes = jsonU64(parsed, "SpaceReclaimed");
+        return Ok(pruned);
+    }
 }
 
 public fn sharedVmNotRunning() -> BackendError => BackendError.of(

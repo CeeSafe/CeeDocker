@@ -36,7 +36,7 @@
 | `create [OPTIONS] IMAGE [CMD...]` | Makes a container. `linux-native` and `shared-vm` only. |
 | `ps [-a]` | Lists running containers, with their [health](configuration.md#health-checks); `-a` lists all |
 | `start\|stop\|kill NAME...` | Starts, stops or kills containers |
-| `rm [-f] NAME...` | Removes containers; `-f` also running ones |
+| `rm [-f] [-v] NAME...` | Removes containers; `-f` also running ones, `-v` also the [volumes they have from their image](configuration.md#volumes-of-an-image) |
 | `logs [-n LINES] NAME` | Shows the last lines a container wrote: 200, unless you say |
 | `exec [OPTIONS] NAME CMD...` | Runs a command in a running container |
 | `inspect NAME` | Shows a container's details as JSON |
@@ -105,6 +105,7 @@ In a running container, `ceedocker exec -it NAME sh` works. `exec` also takes `-
 | `networks`, `volumes` | Lists them |
 | `network create\|rm NAME` | Makes or removes a network |
 | `volume create\|rm NAME` | Makes or removes a volume |
+| `volume prune` | Removes the [volumes that containers got from their image](configuration.md#volumes-of-an-image) and that none uses. Not on `apple-container`, which has none. |
 
 ## Share a port
 
