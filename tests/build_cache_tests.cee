@@ -105,6 +105,9 @@ fn mountsOfTheContextCount() -> Result<void, TestFailure> {
     let _ = File.remove(c.view());
     let _ = Process.capture("cp", wordsOf(["-p", b.view(), c.view()][..]), null);
     let copied = mountDigest(root.view(), ["b", "c"][..], "");
+    let _ = Process.capture("ln", wordsOf([b.view(), joinPath(root.view(), "d").view()][..]), null);
+    let counted = mountDigest(root.view(), ["b", "c"][..], "");
+    Check.isTrue(copied.view() != counted.view(), "how many names a file has")?;
     Check.isTrue(linked.length > 0 && linked.view() != copied.view(), "hard links between mounts")?;
 
     // Targets of links that are no UTF-8.

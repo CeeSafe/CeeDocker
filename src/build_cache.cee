@@ -56,7 +56,7 @@ public struct ContextFiles {
     /// Sizes and times, which tell whether a file changed after it was read.
     state: Sha256;
     readsContent: bool;
-    /// A mounted file keeps its owner, a copied one does not.
+    /// A mounted file keeps its owner and its other names, a copied one does not.
     isMount: bool;
     /// Files that have other names too: a copy keeps such links.
     linked: Vector<LinkedFile>;
@@ -121,6 +121,9 @@ public struct ContextFiles {
         mode.add().number(status.permissions as u64).done()!;
         if (this.isMount) {
             mode.add().text(" ").number(status.user as u64).text(":").number(status.group as u64).done()!;
+            if (status.kind == FileKind.File) {
+                mode.add().text(" ").number(status.links as u64).done()!;
+            }
         }
         this.addText(name, mode.view());
         if (status.kind == FileKind.Directory) {
