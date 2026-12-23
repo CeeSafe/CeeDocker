@@ -1,0 +1,49 @@
+// The settings of an image that is pushed, and the JSON they are written in.
+
+import json;
+
+@test
+fn jsonKeepsAllCharacters() -> Result<void, TestFailure> {
+    var out = String.create();
+    appendJsonString(mut out, "é ☺ \"q\" \\ \n\t\u{1b}[1m😀");
+    Check.equalText("\"é ☺ \\\"q\\\" \\\\ \\n\\t\\u001b[1m😀\"", out.view())?;
+    let parsed = Json.parse(out.view().bytes()).ok() ?? { return Check.equalText("JSON", "none"); };
+    return Check.equalText("é ☺ \"q\" \\ \n\t\u{1b}[1m😀", parsed.asStr() ?? "none");
+}
+
+@test
+fn settingsArePushedWithAnImage() -> Result<void, TestFailure> {
+    var cfg = LinuxImageConfig.empty();
+    cfg.platform = String.from("linux/arm/v7")!;
+    cfg.workdir = String.from("/srv")!;
+    cfg.user = String.from("1000:1000")!;
+    for (word in ["/bin/echo", "-n"]) {
+        cfg.entrypoint.push(String.from(word)!)!;
+    }
+    for (word in ["a, b", "", "", "é"]) {
+        cfg.cmd.push(String.from(word)!)!;
+    }
+    cfg.env.push(String.from("EMPTY=")!)!;
+    for (value in ["old", "me = you"]) {
+        cfg.labels.push(LabelEntry { key: String.from("who")!, value: String.from(value)! })!;
+    }
+    Check.equalText(
+        "{\"os\":\"linux\",\"architecture\":\"arm\",\"variant\":\"v7\",\"config\":{\"Env\":[\"EMPTY=\"],\"Entrypoint\":[\"/bin/echo\",\"-n\"],\"Cmd\":[\"a, b\",\"\",\"\",\"é\"],\"WorkingDir\":\"/srv\",\"User\":\"1000:1000\",\"Labels\":{\"who\":\"me = you\"}},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[]}}",
+        ociImageConfig(cfg).view(),
+    )?;
+    // The layout leads to these settings again.
+    let dir: StringView = "out/test-layout";
+    Check.isTrue(writeOciLayout(dir, cfg).ok().isSome(), "written")?;
+    let index = readFileText(joinPath(dir, "index.json").view()).ok() ?? String.create();
+    let manifestPath = ociBlobPath(dir, ociLayoutDigest(index.view()).view()) ?? String.create();
+    let manifest = readFileText(manifestPath.view()).ok() ?? String.create();
+    let parsed = Json.parse(manifest.view().bytes()).ok() ?? { return Check.equalText("a manifest", "none"); };
+    let config = parsed.get("config") ?? { return Check.equalText("a config", "none"); };
+    let configPath = ociBlobPath(dir, jsonStr(config, "digest").view()) ?? String.create();
+    let text = readFileText(configPath.view()).ok() ?? String.create();
+    Check.equalText(ociImageConfig(cfg).view(), text.view())?;
+    Check.equalU64(text.length as u64, jsonU64(config, "size"))?;
+    let read = parseOciImageConfig(text.view()) ?? LinuxImageConfig.empty();
+    Check.equalText("linux/arm/v7", read.platform.view())?;
+    return Check.equalU64(4, read.cmd.length as u64);
+}
