@@ -1129,6 +1129,15 @@ public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
     };
 }
 
+fn createDesktopPane<region r>(
+    memory: borrow(r) FixedBufferAllocator,
+    size: WindowSize,
+) -> Result<Pane<r>, AllocError> =>
+    Pane.create(memory, 1, 4096, 16384, MAX_PIXELS_WIDTH * MAX_PIXELS_HEIGHT, size);
+
+/// What CeeUI says that the window's `Pane` needs. That grows with CeeUI, so it is not a number of our own.
+const DESKTOP_PANE_BYTES: usize = PANE_BYTES;
+
 public fn runDesktopUi() -> i32 {
     var window = match (Window.open("CeeDocker", 1120, 720)) {
         Ok(w) => w,
@@ -1141,12 +1150,24 @@ public fn runDesktopUi() -> i32 {
     rasterCap.layerPixels = MAX_PIXELS_WIDTH * MAX_PIXELS_HEIGHT;
     rasterCap.imagePixels = 262144;
     rasterCap.fontBytes = 41943040;
-    var storage = zeros(33554432);
+    var storage = zeros(DESKTOP_PANE_BYTES);
     var pixels = zeros(rasterCap.bytes());
     let arena = FixedBufferAllocator.over(mut storage.viewMut());
     let rasterArena = FixedBufferAllocator.over(mut pixels.viewMut());
-    var pane = Pane.create(arena, 1, 4096, 16384, MAX_PIXELS_WIDTH * MAX_PIXELS_HEIGHT, window.size())!;
-    var raster = Raster.create(rasterArena, rasterCap)!;
+    var pane = match (createDesktopPane(arena, window.size())) {
+        Ok(made) => made,
+        Err(_) => {
+            Console.writeErrorLine("ceedocker: not enough memory for the desktop app's window");
+            return 1;
+        }
+    };
+    var raster = match (Raster.create(rasterArena, rasterCap)) {
+        Ok(made) => made,
+        Err(_) => {
+            Console.writeErrorLine("ceedocker: not enough memory to draw the desktop app");
+            return 1;
+        }
+    };
     if (!loadSystemFonts(mut raster)) {
         Console.writeErrorLine("ceedocker: cannot load system fonts");
         return 1;
