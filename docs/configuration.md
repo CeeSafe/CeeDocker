@@ -94,7 +94,7 @@ Everything is under `~/.ceedocker`:
 | `hosts/` | `apple-container`: the `/etc/hosts` of each Compose container |
 | `compose/` | Copies of secrets and configs, while a project is up |
 | `k8s/` | The local cluster's `kubeconfig.yaml` |
-| `linux/` | `linux-native`: images, containers, volumes, networks, build caches, reusable build steps and the folders of running builds |
+| `linux/` | `linux-native`: images, containers, volumes, networks, build caches, layers of images and builds, and the folders of running builds |
 | `shared-vm/` | `shared-vm`: its socket, program and image files |
 | `ceevm/volumes/` | `ceevm`: volumes |
 

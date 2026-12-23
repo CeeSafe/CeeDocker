@@ -410,6 +410,12 @@ if "$BIN" doctor --json | grep -Eq '"backend":"(shared-vm|linux-native)"'; then
     "$BIN" builder prune | grep -q "Total reclaimed space" || fail "builder prune"
     [ "$(cached)" = 0 ] || fail "builder prune removes the steps"
     docker -H "unix://$SOCK" run --rm "$IMG_SECRET" cat /g | grep -q TWO || fail "the image after builder prune"
+    # Images share their files, and each keeps those it needs.
+    "$BIN" tag "$IMG_SECRET" "$IMG_TAG_CLI" >/dev/null || fail "tag an image that was built"
+    "$BIN" rmi "$IMG_SECRET" >/dev/null || fail "rmi an image that has another tag"
+    "$BIN" builder prune >/dev/null || fail "builder prune with images"
+    docker -H "unix://$SOCK" run --rm "$IMG_TAG_CLI" cat /g | grep -q TWO || fail "a tag after its source is removed"
+    "$BIN" rmi "$IMG_TAG_CLI" >/dev/null || fail "rmi the last tag of an image"
     # The volumes that an image asks for. `volume prune` is left out, as it would remove others than ours.
     mkdir -p "$TMP/volume"
     printf 'FROM docker.io/library/ubuntu:latest\nRUN mkdir /kept && echo FROM_IMAGE >/kept/f && chown 5:6 /kept\nVOLUME /kept\nCMD ["sleep","120"]\n' >"$TMP/volume/Dockerfile"

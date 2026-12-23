@@ -385,9 +385,9 @@ fn useOfLayer(folder: StringView, id: StringView) -> LayerUse {
 
 fn microseconds(time: UnixTime) -> u64 => truncate<u64>(time.seconds) * 1000000 + (time.nanoseconds as u64) / 1000;
 
-/// Removes the layers in the store `folder` that were not used for longest, until the rest has at most `limit` bytes. Null
-/// if a build is running, which may be using them.
-public fn trimLayers(folder: StringView, limit: u64) -> BuildPrune? {
+/// Removes the layers in the store `folder` that were not used for longest, until the rest has at most `limit` bytes. Those
+/// of the images in `imagesDir` stay, and do not count. Null if a build is running, which may be using them.
+public fn trimLayers(folder: StringView, limit: u64, imagesDir: StringView) -> BuildPrune? {
     var pruned = BuildPrune.create();
     if (!fileExists(folder)) {
         return Some(pruned);
@@ -398,11 +398,12 @@ public fn trimLayers(folder: StringView, limit: u64) -> BuildPrune? {
         if (lock.tryLock(FileLock.Exclusive, 0, 1).ok() != Some(true)) {
             return null;
         }
+        let used = layersInUse(imagesDir) ?? { return Some(pruned); };
         var layers = Vector<LayerUse>.create();
         for (name in (Directory.list(folder).ok() ?? Vector<String>.create()).view()) {
             if (name.view().startsWith(GONE)) {
                 gone.push(joinPath(folder, name.view()))!;
-            } else if (name.length == ID_LENGTH) {
+            } else if (name.length == ID_LENGTH && !containsName(used, joinPath(name.view(), "f").view())) {
                 layers.push(useOfLayer(folder, name.view()))!;
             }
         }

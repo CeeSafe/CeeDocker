@@ -1,0 +1,547 @@
+// Images that share their files, on `linux-native` with OverlayFS: docs/image-layers-design.md.
+//
+// linux/images/<name>/<version>/layers   the layers of an image, the topmost first, as paths from linux/build-layers
+// linux/images/<name>/<version>/rootfs   where the files of the image are mounted, read-only, once somebody reads them
+// linux/l/<key>/f                        the files of a layer that was pulled or loaded, with marks for deleted ones
+// linux/l/<key>/whole                    is there when the files are surely on the disk
+// linux/l/<key>/size                     the size of the files
+// linux/l/lock                           see `LayerLock`
+//
+// An image without `layers` has all its files in `rootfs`: it is of an older version, or was made without OverlayFS.
+
+import json;
+
+/// What a place of `linux/l/lock` keeps others from.
+public enum LayerLock {
+    /// Shared: layers are read or made that no image may name yet. Exclusive: layers that no image names are removed.
+    Layers,
+    /// Exclusive: a pull unpacks layers.
+    Unpacking,
+    /// Shared: a container is being made, which does not show yet what image it uses, an image gets another name, or the
+    /// layers of builds are trimmed. Exclusive: an image is removed.
+    Images,
+}
+
+const KEY_LENGTH: usize = 24;
+const DELETED: StringView = ".wh.";
+const ALL_DELETED: StringView = ".wh..wh..opq";
+/// As many paths as one command surely takes.
+const PATHS_AT_ONCE: usize = 500;
+
+fn placeOf(what: LayerLock) -> u64 => match (what) {
+    LayerLock.Layers => 0,
+    LayerLock.Unpacking => 1,
+    LayerLock.Images => 2,
+};
+
+fn layerLockFile(paths: borrow LinuxNativePaths) -> Result<File, BackendError> {
+    paths.ensureDirs();
+    let folder = paths.layersDir();
+    ensureDir(folder.view());
+    // The files are those of all users of all images.
+    let _ = File.setPermissions(folder.view(), 0o700);
+    return match (File.openOrCreate(joinPath(folder.view(), "lock").view())) {
+        Ok(file) => Ok(file),
+        Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+    };
+}
+
+/// Waits for the lock, which lasts as long as the file.
+public fn lockLayers(
+    paths: borrow LinuxNativePaths,
+    what: LayerLock,
+    kind: FileLock,
+) -> Result<File, BackendError> {
+    let file = layerLockFile(paths)?;
+    if (file.lock(kind, placeOf(what), 1) is Err(e)) {
+        return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+    }
+    return Ok(file);
+}
+
+/// Whether images can be made of layers here.
+public fn canShareLayers(paths: borrow LinuxNativePaths, rootless: bool) -> bool =>
+    !rootless && !hasMountSign(paths.root.view());
+
+/// The layers of the image version whose files are at `rootfs`. Null if it has all its files there.
+public fn layersOfImage(rootfs: StringView) -> Vector<String>? {
+    let text = readFileText(joinPath(dirNameOf(rootfs), "layers").view()).ok() ?? { return null; };
+    var layers = Vector<String>.create();
+    for (line in text.view().split("\n")) {
+        if (line.length > 0) {
+            layers.push(String.from(line)!)!;
+        }
+    }
+    return if (layers.length > 0) Some(layers) else null;
+}
+
+/// Notes the layers of a new image version.
+public fn writeLayers(rootfs: StringView, layers: borrow Vector<String>) -> Result<void, BackendError> {
+    var text = joinWords(layers, "\n");
+    text.append("\n")!;
+    let path = joinPath(dirNameOf(rootfs), "layers");
+    let fresh = joinPath(dirNameOf(rootfs), "layers.new");
+    let written = match (writeFileText(fresh.view(), text.view())) {
+        Ok(_) => File.rename(fresh.view(), path.view()),
+        Err(e) => Err(e),
+    };
+    return match (written) {
+        Ok(_) => Ok(),
+        Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+    };
+}
+
+/// Mounts `layers` at `place`: read-only, or with `upper` and `work` for what is written.
+public fn mountLayers(
+    paths: borrow LinuxNativePaths,
+    layers: borrow Vector<String>,
+    upper: StringView,
+    work: StringView,
+    place: StringView,
+) -> bool {
+    let store = paths.buildLayersDir();
+    ensureDir(store.view());
+    var options = String.from("index=off,redirect_dir=off,metacopy=off,lowerdir=")!;
+    options.append(joinWords(layers, ":").view())!;
+    if (upper.length > 0) {
+        options.add().text(",upperdir=").text(upper).text(",workdir=").text(work).done()!;
+    } else if (layers.length == 1) {
+        // A read-only mount needs two layers.
+        let nothing = joinPath(paths.layersDir().view(), "none");
+        ensureDir(nothing.view());
+        options.append(":../l/none")!;
+    }
+    if (options.length > MAX_MOUNT_OPTIONS || hasMountSign(upper) || hasMountSign(work)) {
+        return false;
+    }
+    let script = "cd \"$1\" && exec mount -t overlay overlay -o \"$2\" \"$3\"";
+    return runMapped("sh", ["-c", script, "sh", store.view(), options.view(), place][..]).isOk();
+}
+
+/// Makes the files of an image readable at its `rootfs`.
+public fn showImage(paths: borrow LinuxNativePaths, rootfs: StringView) -> Result<void, BackendError> {
+    let layers = layersOfImage(rootfs) ?? { return Ok(); };
+    if (isMountPoint(rootfs)) {
+        return Ok();
+    }
+    let lock = lockedFile(joinPath(dirNameOf(rootfs), "show.lock").view(), 0)?;
+    // Another may have done it.
+    if (isMountPoint(rootfs) || mountLayers(paths, layers, "", "", rootfs)) {
+        return Ok();
+    }
+    let message = sentence(["the files of an image cannot be mounted at ", rootfs][..]);
+    return Err(BackendError.of(BackendErrorKind.CommandFailed, message));
+}
+
+/// The opposite of `showImage`. An image that has its files in `rootfs` stays as it is.
+public fn hideImage(rootfs: StringView) {
+    if (layersOfImage(rootfs).isSome() && isMountPoint(rootfs)) {
+        unmountFolder(rootfs);
+    }
+}
+
+fn isMountPoint(path: StringView) -> bool {
+    let mounts = readFileText("/proc/self/mountinfo").ok() ?? { return false; };
+    return mounts.view().contains(sentence([" ", path, " "][..]).view());
+}
+
+/// The size of an image: that of its layers together.
+public fn sizeOfLayers(paths: borrow LinuxNativePaths, layers: borrow Vector<String>) -> u64 {
+    var total: u64 = 0;
+    for (layer in layers.view()) {
+        let files = joinPath(paths.buildLayersDir().view(), layer.view());
+        let noted = readFileText(joinPath(dirNameOf(files.view()), "size").view());
+        total += match (noted) {
+            Ok(text) => parseU64Simple(text.view()),
+            Err(_) => dirSizeBytes(files.view()),
+        };
+    }
+    return total;
+}
+
+/// All layers that images name. Null if that cannot be found out.
+public fn layersInUse(imagesDir: StringView) -> Vector<String>? {
+    var used = Vector<String>.create();
+    if (!fileExists(imagesDir)) {
+        return Some(used);
+    }
+    for (name in (Directory.list(imagesDir).ok() ?? { return null; }).view()) {
+        let image = joinPath(imagesDir, name.view());
+        if (File.kind(image.view()).ok() != Some(Some(PathKind.Directory))) {
+            continue;
+        }
+        for (version in (Directory.list(image.view()).ok() ?? { return null; }).view()) {
+            let rootfs = joinPath(joinPath(image.view(), version.view()).view(), "rootfs");
+            if (layersOfImage(rootfs.view()) is Some(layers)) {
+                for (layer in layers.view()) {
+                    used.push(String.from(layer.view())!)!;
+                }
+            }
+        }
+    }
+    return Some(used);
+}
+
+/// Removes the pulled and loaded layers that no image has any more. If a pull or a build is running, the next removal does.
+public fn removeUnusedLayers(paths: borrow LinuxNativePaths) {
+    let folder = paths.layersDir();
+    if (!fileExists(folder.view())) {
+        return;
+    }
+    let lock = layerLockFile(paths).ok() ?? { return; };
+    if (lock.tryLock(FileLock.Exclusive, placeOf(LayerLock.Layers), 1).ok() != Some(true)) {
+        return;
+    }
+    let used = layersInUse(paths.imagesDir.view()) ?? { return; };
+    for (name in (Directory.list(folder.view()).ok() ?? Vector<String>.create()).view()) {
+        let isLayer = name.view() != "lock" && name.view() != "none";
+        if (isLayer && !containsName(used, storedLayer(name.view()).view())) {
+            let _ = cleanupDir(joinPath(folder.view(), name.view()).view());
+        }
+    }
+}
+
+/// How `layers` names the layer `key` of `linux/l`. It is short, as a mount has to name many of them.
+fn storedLayer(key: StringView) -> String => sentence(["../l/", key, "/f"][..]);
+
+/// Makes the folder `files` a layer of its own, which no other image has yet, and gives its name.
+public fn storeFolder(paths: borrow LinuxNativePaths, files: StringView) -> Result<String, BackendError> {
+    let key = newLayerId(files);
+    let folder = joinPath(paths.layersDir().view(), key.view());
+    ensureDir(folder.view());
+    moveDir(files, joinPath(folder.view(), "f").view())?;
+    noteSize(folder.view());
+    var made = Vector<String>.create();
+    made.push(folder)!;
+    finishLayers(made)?;
+    return Ok(storedLayer(key.view()));
+}
+
+fn noteSize(folder: StringView) {
+    let size = dirSizeBytes(joinPath(folder, "f").view());
+    var text = String.create();
+    text.format($"{size}");
+    let _ = writeFileText(joinPath(folder, "size").view(), text.view());
+}
+
+/// Notes that the files of new layers are complete, once they are on the disk.
+fn finishLayers(folders: borrow Vector<String>) -> Result<void, BackendError> {
+    if (folders.length == 0) {
+        return Ok();
+    }
+    runMapped("sync", ["-f", folders[0].view()][..])?;
+    for (folder in folders.view()) {
+        if (writeFileText(joinPath(folder.view(), "whole").view(), "") is Err(e)) {
+            return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+        }
+    }
+    return Ok();
+}
+
+/// Unpacks what is missing of the image in the OCI layout at `ociDir`, and gives its layers. An error for what this cannot
+/// unpack just as `umoci` does. The caller has the shared lock of `LayerLock.Layers`.
+public fn unpackLayers(paths: borrow LinuxNativePaths, ociDir: StringView) -> Result<Vector<String>, BackendError> {
+    let blobs = blobsOfLayout(ociDir) ?? { return Err(cannotUnpack("its manifest")); };
+    let alone = lockLayers(paths, LayerLock.Unpacking, FileLock.Exclusive)?;
+    var layers = Vector<String>.create();
+    var made = Vector<String>.create();
+    var parent = String.create();
+    for (digest in blobs.view()) {
+        let blob = ociBlobPath(ociDir, digest.view()) ?? { return Err(cannotUnpack("a layer's digest")); };
+        // By the digest of the blob, which was checked when it was downloaded, and not by the IDs that an image claims for
+        // its layers: with those it could put its own files in the place of another image's. The layers below count, as
+        // the marks for deleted files depend on them.
+        let key = keyOfLayer(parent.view(), digest.view());
+        let folder = joinPath(paths.layersDir().view(), key.view());
+        if (!fileExists(joinPath(folder.view(), "whole").view())) {
+            cleanupDir(folder.view())?;
+            if (unpackLayer(paths, blob.view(), folder.view(), layers) is Err(e)) {
+                unmountFolder(joinPath(folder.view(), "below").view());
+                let _ = cleanupDir(folder.view());
+                return Err(e);
+            }
+            made.push(folder)!;
+        }
+        layers.insert(0, storedLayer(key.view()))!;
+        parent = key;
+    }
+    // Once for all, as it takes long.
+    finishLayers(made)?;
+    return Ok(layers);
+}
+
+fn keyOfLayer(parent: StringView, digest: StringView) -> String {
+    let hash = digestText(Sha256.of(sentence([parent, "\n", digest][..]).view().bytes()));
+    return String.from(hash.view()[7..7 + KEY_LENGTH])!;
+}
+
+/// The digests of the layers in an OCI layout, the lowest first.
+fn blobsOfLayout(ociDir: StringView) -> Vector<String>? {
+    let index = readFileText(joinPath(ociDir, "index.json").view()).ok() ?? { return null; };
+    let path = ociBlobPath(ociDir, ociLayoutDigest(index.view()).view()) ?? { return null; };
+    let manifest = readFileText(path.view()).ok() ?? { return null; };
+    let parsed = Json.parse(manifest.view().bytes()).ok() ?? { return null; };
+    let given = parsed.get("layers") ?? { return null; };
+    let items = given.asArray() ?? { return null; };
+    var out = Vector<String>.create();
+    for (item in items.view()) {
+        out.push(jsonStr(item, "digest"))!;
+    }
+    return if (out.length > 0) Some(out) else null;
+}
+
+fn cannotUnpack(what: StringView) -> BackendError =>
+    BackendError.of(BackendErrorKind.Unsupported, sentence(["cannot unpack ", what][..]));
+
+/// Unpacks the archive `blob` to `folder`/f, as the layer above `below`.
+fn unpackLayer(
+    paths: borrow LinuxNativePaths,
+    blob: StringView,
+    folder: StringView,
+    below: borrow Vector<String>,
+) -> Result<void, BackendError> {
+    let files = joinPath(folder, "f");
+    ensureDir(folder);
+    ensureDir(files.view());
+    // Into an empty folder, so that no link of another layer leads out of it. OverlayFS has attributes of its own, which an
+    // image has no business to set.
+    let listed = commandText("tar", [
+        "-xpvf", blob, "-C", files.view(), "--numeric-owner", "--quoting-style=literal", "--xattrs",
+        "--xattrs-include=security.capability", "--xattrs-include=user.*",
+    ][..])?;
+    var fixes = LayerFixes {
+        files: files,
+        below: String.create(),
+        deleted: Vector<String>.create(),
+        times: Vector<FolderTime>.create(),
+    };
+    let marks = pathsIn(fixes.files.view(), ["-name", ".wh.*"][..])?;
+    if (below.length > 0) {
+        fixes.below = joinPath(folder, "below");
+        ensureDir(fixes.below.view());
+        if (!mountLayers(paths, below, "", "", fixes.below.view())) {
+            return Err(cannotUnpack("so many layers"));
+        }
+        fixes.takeUnlisted(listed.view())?;
+    }
+    fixes.applyMarks(marks)?;
+    if (below.length > 0) {
+        unmountFolder(fixes.below.view());
+        let _ = Directory.remove(fixes.below.view());
+    }
+    noteSize(folder);
+    return Ok();
+}
+
+fn commandText(program: StringView, words: Slice<StringView>) -> Result<String, BackendError> {
+    let out = match (captureMapped(program, commandWords(words))) {
+        Ok(o) => o,
+        Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+    };
+    if (out.status != 0) {
+        return Err(
+            BackendError.of(BackendErrorKind.CommandFailed, bytesToString(out.stderr.view()).view().trim()),
+        );
+    }
+    let text = StringView.fromUtf8(out.stdout.view()) ?? { return Err(cannotUnpack("names that are not UTF-8")); };
+    return Ok(String.from(text)!);
+}
+
+/// The paths under `root`, from there, that `find` finds by `test`, in the order of their bytes.
+fn pathsIn(root: StringView, test: Slice<StringView>) -> Result<Vector<String>, BackendError> {
+    var words = Vector<StringView>.create();
+    for (word in [root, "-mindepth", "1"]) {
+        words.push(word)!;
+    }
+    for (word in test) {
+        words.push(word)!;
+    }
+    words.push("-printf")!;
+    words.push("%P\\0")!;
+    let text = commandText("find", words.view())?;
+    var out = Vector<String>.create();
+    for (path in text.view().split("\0")) {
+        if (path.length > 0) {
+            out.push(String.from(path)!)!;
+        }
+    }
+    out.sortBy((a, b) => a.view().compare(b.view()));
+    return Ok(out);
+}
+
+struct FolderTime {
+    path: String;
+    /// As `touch -d` takes it.
+    time: String;
+}
+
+/// What `tar` leaves to do for a layer.
+struct LayerFixes {
+    files: String;
+    /// Where the files of the layers below are, or "" for none.
+    below: String;
+    /// Files of the layers below that this one takes away.
+    deleted: Vector<String>;
+    /// Folders whose time the marks change.
+    times: Vector<FolderTime>;
+
+    /// Gives the folders that the archive has files in, but does not list, the owner and permissions they have below.
+    fn takeUnlisted(borrow this, listed: StringView) -> Result<void, BackendError> {
+        var named = Vector<String>.create();
+        for (line in listed.split("\n")) {
+            if (line.endsWith("/")) {
+                named.push(plainPath(line))!;
+            }
+        }
+        named.sortBy((a, b) => a.view().compare(b.view()));
+        var folders = pathsIn(this.files.view(), ["-type", "d"][..])?;
+        // The root too.
+        folders.insert(0, String.create())!;
+        var at: usize = 0;
+        for (folder in folders.view()) {
+            while (at < named.length && named[at].view().compare(folder.view()) < 0) {
+                at += 1;
+            }
+            if (at < named.length && named[at].view() == folder.view()) {
+                continue;
+            }
+            match (kindUnder(this.below.view(), folder.view())) {
+                FoundKind.Folder => {
+                    let old = joinPath(this.below.view(), folder.view());
+                    let new = joinPath(this.files.view(), folder.view());
+                    let script =
+                        "chown --reference=\"$1\" \"$2\" && chmod --reference=\"$1\" \"$2\" && touch -r \"$1\" \"$2\"";
+                    runMapped("sh", ["-c", script, "sh", old.view(), new.view()][..])?;
+                }
+                // The files belong where the link leads, and OverlayFS would put a folder in its place.
+                FoundKind.Link => { return Err(cannotUnpack("files in a folder that is a link")); }
+                _ => {}
+            }
+        }
+        return Ok();
+    }
+
+    /// Turns the archive's marks for deleted files into those of OverlayFS.
+    fn applyMarks(borrow mut this, marks: borrow Vector<String>) -> Result<void, BackendError> {
+        for (mark in marks.view()) {
+            let slash = mark.view().lastIndexOf("/");
+            let folder = if (slash is Some(at)) mark.view()[..at] else "";
+            let name = if (slash is Some(at)) mark.view()[at + 1..] else mark.view();
+            this.keepTime(folder)?;
+            cleanupDir(joinPath(this.files.view(), mark.view()).view())?;
+            if (name == ALL_DELETED) {
+                this.deleteBelow(folder)?;
+            } else if (!name.startsWith(".wh..wh.")) {
+                let target = joinPath(folder, name[DELETED.length..]);
+                match (kindUnder(this.files.view(), target.view())) {
+                    FoundKind.Nothing => { this.delete(target.view()); }
+                    // It took the place of the one below.
+                    FoundKind.Folder => { this.deleteBelow(target.view())?; }
+                    _ => {}
+                }
+            }
+        }
+        var at: usize = 0;
+        while (at < this.deleted.length) {
+            let end = if (at + PATHS_AT_ONCE < this.deleted.length) at + PATHS_AT_ONCE else this.deleted.length;
+            var words = commandWords(["-c", "for p; do mknod \"$p\" c 0 0 || exit 1; done", "sh"][..]);
+            for (path in this.deleted.view()[at..end]) {
+                words.push(path.view())!;
+            }
+            runMapped("sh", words.view())?;
+            at = end;
+        }
+        for (one in this.times.view()) {
+            runMapped("touch", ["-d", one.time.view(), one.path.view()][..])?;
+        }
+        return Ok();
+    }
+
+    fn delete(borrow mut this, path: StringView) {
+        if (this.below.length > 0) {
+            match (kindUnder(this.below.view(), path)) {
+                FoundKind.Nothing => {}
+                _ => { this.deleted.push(joinPath(this.files.view(), path))!; }
+            }
+        }
+    }
+
+    /// Hides what the layers below have in `folder`, so that it has only what this layer puts there.
+    fn deleteBelow(borrow mut this, folder: StringView) -> Result<void, BackendError> {
+        if (this.below.length == 0) {
+            return Ok();
+        }
+        match (kindUnder(this.below.view(), folder)) {
+            FoundKind.Folder => {}
+            _ => { return Ok(); }
+        }
+        this.keepTime(folder)?;
+        for (name in namesIn(joinPath(this.below.view(), folder).view())?.view()) {
+            let path = joinPath(folder, name.view());
+            match (kindUnder(this.files.view(), path.view())) {
+                FoundKind.Nothing => { this.deleted.push(joinPath(this.files.view(), path.view()))!; }
+                FoundKind.Folder => { this.deleteBelow(path.view())?; }
+                _ => {}
+            }
+        }
+        return Ok();
+    }
+
+    fn keepTime(borrow mut this, folder: StringView) -> Result<void, BackendError> {
+        let path = joinPath(this.files.view(), folder);
+        for (one in this.times.view()) {
+            if (one.path.view() == path.view()) {
+                return Ok();
+            }
+        }
+        let time = commandText("stat", ["-c", "%y", path.view()][..])?;
+        this.times.push(FolderTime { path: path, time: String.from(time.view().trim())! })!;
+        return Ok();
+    }
+}
+
+fn namesIn(path: StringView) -> Result<Vector<String>, BackendError> => match (Directory.list(path)) {
+    Ok(names) => Ok(names),
+    Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+};
+
+/// The path of an entry in an archive, without `./` before and `/` after it.
+fn plainPath(entry: StringView) -> String {
+    var parts = Vector<String>.create();
+    for (part in entry.split("/")) {
+        if (part.length > 0 && part != ".") {
+            parts.push(String.from(part)!)!;
+        }
+    }
+    return joinWords(parts, "/");
+}
+
+enum FoundKind {
+    Nothing,
+    Folder,
+    Link,
+    Else,
+}
+
+/// What is at `path` under `root`, without following any link, which could lead out of `root`. For a path through a link, that
+/// is the link.
+fn kindUnder(root: StringView, path: StringView) -> FoundKind {
+    var here = String.from(root)!;
+    for (part in path.split("/")) {
+        if (part.length == 0) {
+            continue;
+        }
+        if (File.kind(here.view()).ok() != Some(Some(PathKind.Directory))) {
+            return FoundKind.Nothing;
+        }
+        here = joinPath(here.view(), part);
+        if (File.readSymbolicLink(here.view()).isOk()) {
+            return FoundKind.Link;
+        }
+    }
+    return match (File.kind(here.view())) {
+        Ok(Some(PathKind.Directory)) => FoundKind.Folder,
+        Ok(Some(_)) => FoundKind.Else,
+        _ => FoundKind.Nothing,
+    };
+}

@@ -21,7 +21,7 @@ fn onlyStoppedBuildsAreRemoved() -> Result<void, TestFailure> {
 fn aStageLeavesItsBaseAlone() -> Result<void, TestFailure> {
     let base = tree("stage-base", ["a", "b"][..]);
     let work = tree("stage-work", ["x"][..]);
-    var first = StageFiles.onFolder(joinPath(work.view(), "stage-0").view(), base.view(), "", false).ok() ?? {
+    var first = StageFiles.onFolder(joinPath(work.view(), "stage-0").view(), base.view(), Vector<String>.create(), "", false).ok() ?? {
         return Check.isTrue(false, "a stage on a folder");
     };
     let _ = writeFileText(joinPath(first.rootfs.view(), "a").view(), "changed");

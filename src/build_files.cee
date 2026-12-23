@@ -1,7 +1,7 @@
 // The folder of a build, and the files of its stages: an OverlayFS mount of layers, or a copy of all files.
 
 /// Linux cuts the options of a mount at 4096 bytes without an error, and the last layers would be missing.
-const MAX_MOUNT_OPTIONS: usize = 4000;
+public const MAX_MOUNT_OPTIONS: usize = 4000;
 
 /// A folder that only this build uses. Another build removes it if this one is stopped before `remove`.
 public struct BuildFolder {
@@ -114,10 +114,11 @@ public struct StageFiles {
         return stage;
     }
 
-    /// With the files of the folder `base`, which stays as it is.
+    /// With the files of the folder `base`, which stays as it is. If it is an image of layers, they are `layers`.
     public fn onFolder(
         folder: StringView,
         base: StringView,
+        layers: borrow Vector<String>,
         store: StringView,
         canMount: bool,
     ) -> Result<StageFiles, BackendError> {
@@ -125,7 +126,12 @@ public struct StageFiles {
         if (stage.layers.length > 0) {
             stage.hide();
             stage.layers.clear();
-            stage.layers.push(String.from(base)!)!;
+            for (layer in layers.view()) {
+                stage.layers.push(String.from(layer.view())!)!;
+            }
+            if (layers.length == 0) {
+                stage.layers.push(String.from(base)!)!;
+            }
             // As long as this mount is there, the image's files are not removed.
             let pin = joinPath(folder, "pin");
             ensureDir(pin.view());
@@ -278,6 +284,31 @@ public struct StageFiles {
         return Ok();
     }
 
+    /// The layers for an image, after moving those that only this build has to the images' store. Null if the files are not all
+    /// in layers that images share.
+    public fn layersForImage(
+        borrow mut this,
+        paths: borrow LinuxNativePaths,
+        buildFolder: StringView,
+    ) -> Result<Vector<String>?, BackendError> {
+        var out = Vector<String>.create();
+        for (layer in this.layers.view()) {
+            if (layer.view().startsWith("/") && !layer.view().startsWith(joinPath(buildFolder, "").view())) {
+                return Ok(null);
+            }
+        }
+        this.hide();
+        for (layer in this.layers.view()) {
+            if (!layer.view().startsWith("/")) {
+                out.push(String.from(layer.view())!)!;
+            } else if (this.layers.length == 1 || !layer.view().endsWith("/empty")) {
+                out.push(storeFolder(paths, layer.view())?)!;
+            }
+        }
+        this.layers.clear();
+        return if (out.length > 0) Ok(Some(out)) else Ok(null);
+    }
+
     /// Puts the files into `target`, an empty folder. The stage may have none afterwards.
     public fn moveTo(borrow mut this, target: StringView) -> Result<void, BackendError> {
         if (this.layers.length > 0) {
@@ -291,7 +322,7 @@ public struct StageFiles {
 }
 
 /// Whether `path` has a character that means something in the options of a mount.
-fn hasMountSign(path: StringView) -> bool => path.contains(":") || path.contains(",") || path.contains("\\");
+public fn hasMountSign(path: StringView) -> bool => path.contains(":") || path.contains(",") || path.contains("\\");
 
 fn cannotMount(path: StringView) -> BackendError {
     var msg = String.from("the files of a stage cannot be mounted at ")!;

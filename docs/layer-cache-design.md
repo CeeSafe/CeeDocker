@@ -27,9 +27,9 @@ So the copies cost more than many steps do. Keeping a full copy for each step wo
 the layers before. What the step wrote is moved to `linux/build-layers/<id>/f`, with a small file beside it that has its key.
 `linux/build-layers/keys/<key>` has the ID, so that `--no-cache` can replace a layer that other builds are using. `ENV`, `CMD`, `LABEL` and the like only change settings. They are always applied again, which costs nothing.
 
-**At the end** the mount is copied into the image's folder, as now. Images stay independent of the cache, so containers, `push` and
-`save` do not change, and emptying the cache cannot break an image. If the last layer is the one that the image
-already has, its files are left alone.
+**At the end** the image gets the list of its layers, as [images share them](image-layers-design.md). Layers that an image has are
+neither removed from the cache nor counted for its limit. If the last layer is the one that the image already has, its files are
+left alone. (At first the mount was copied into the image's folder.)
 
 **A step is reused if its key is the same.** The key is the SHA-256 of the ID of the layer before and:
 
@@ -83,8 +83,7 @@ at a time, to see that exactly the right steps run again; two builds at once; a 
 
 ## Not part of this
 
-- Images that share their layers. It would save the last copy and much disk space, but changes containers, `push`, `save` and
-  `load`. The layers made here are a base for it.
+- Images that share their layers. That came later: see [its design](image-layers-design.md).
 - `--cache-from`, `--cache-to`, and a cache shared between computers.
 - Skipping stages that the target does not need, and running stages side by side.
 
