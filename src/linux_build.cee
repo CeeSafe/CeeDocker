@@ -147,8 +147,8 @@ public fn parseOciImageConfig(raw: StringView) -> LinuxImageConfig? {
     return Some(read);
 }
 
-/// An OCI image configuration with the settings of an image, and without layers.
-public fn ociImageConfig(cfg: borrow LinuxImageConfig) -> String {
+/// An OCI image configuration with the settings of an image, whose only layer is the tar archive with `layerDigest`.
+public fn ociImageConfig(cfg: borrow LinuxImageConfig, layerDigest: StringView) -> String {
     let platform = if (cfg.platform.length > 0) String.from(cfg.platform.view())! else nativePlatform();
     var out = String.from("{\"os\":\"linux\"")!;
     appendJsonKvString(mut out, "architecture", platformArchitecture(platform.view()), true);
@@ -196,22 +196,34 @@ public fn ociImageConfig(cfg: borrow LinuxImageConfig) -> String {
         out.append("}")!;
     }
     appendSettings(mut out, cfg);
-    out.append("},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[]}}")!;
+    out.append("},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"")!;
+    out.append(layerDigest)!;
+    out.append("\"]}}")!;
     return out;
 }
 
-/// Makes the OCI layout `dir` with one image, `latest`, that has the settings `cfg` and no layers yet.
-public fn writeOciLayout(dir: StringView, cfg: borrow LinuxImageConfig) -> Result<void, BackendError> {
-    ensureDir(dir);
-    ensureDir(joinPath(dir, "blobs").view());
-    ensureDir(joinPath(dir, "blobs/sha256").view());
+/// Makes the OCI layout `dir` with one image, `latest`: the settings `cfg` and the files of the tar archive `layer`, which
+/// is moved there. `umoci` is not used, as it drops settings that only Docker has, such as SHELL.
+public fn writeOciLayout(
+    dir: StringView,
+    cfg: borrow LinuxImageConfig,
+    layer: StringView,
+) -> Result<void, BackendError> {
+    let blobs = joinPath(dir, "blobs/sha256");
+    ensureDir(blobs.view());
+    let (layerDigest, layerSize) = match (digestOfFile(layer)) {
+        Ok(found) => found,
+        Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+    };
+    moveDir(layer, joinPath(blobs.view(), layerDigest.view()[7..]).view())?;
     var manifest = String.from(
         "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":",
     )!;
-    manifest.append(
-        writeOciBlob(dir, "application/vnd.oci.image.config.v1+json", ociImageConfig(cfg).view())?.view(),
-    )!;
-    manifest.append(",\"layers\":[]}")!;
+    let config = ociImageConfig(cfg, layerDigest.view());
+    manifest.append(writeOciBlob(dir, "application/vnd.oci.image.config.v1+json", config.view())?.view())!;
+    manifest.append(",\"layers\":[")!;
+    manifest.append(ociDescriptor("application/vnd.oci.image.layer.v1.tar", layerDigest.view(), layerSize).view())!;
+    manifest.append("]}")!;
     let descriptor = writeOciBlob(dir, "application/vnd.oci.image.manifest.v1+json", manifest.view())?;
     var index = String.from("{\"schemaVersion\":2,\"manifests\":[")!;
     index.append(descriptor.view()[..descriptor.length - 1])!;
@@ -220,22 +232,49 @@ public fn writeOciLayout(dir: StringView, cfg: borrow LinuxImageConfig) -> Resul
     return writeLayoutFile(joinPath(dir, "oci-layout").view(), "{\"imageLayoutVersion\":\"1.0.0\"}");
 }
 
-/// Stores `text` in the OCI layout `dir`, and gives the JSON object that describes it.
-fn writeOciBlob(dir: StringView, mediaType: StringView, text: StringView) -> Result<String, BackendError> {
+/// The digest and the size of a file.
+fn digestOfFile(path: StringView) -> Result<(String, u64), IoError> {
+    var file = File.open(path)?;
+    var hash = Sha256.create();
+    var size: u64 = 0;
+    var buffer = [0u8; 65536];
+    loop {
+        let n = file.read(mut buffer[..])?;
+        if (n == 0) {
+            break;
+        }
+        hash.update(buffer[..n]);
+        size += n as u64;
+    }
+    return Ok((digestText(hash.finish()), size));
+}
+
+fn digestText(hash: [u8; 32]) -> String {
     let digits: StringView = "0123456789abcdef";
-    var digest = String.create();
-    for (b in Sha256.of(text.bytes())) {
+    var digest = String.from("sha256:")!;
+    for (b in hash) {
         let high = (b / 16) as usize;
         let low = (b % 16) as usize;
         digest.append(digits[high..high + 1])!;
         digest.append(digits[low..low + 1])!;
     }
-    let blobs = joinPath(dir, "blobs/sha256");
-    writeLayoutFile(joinPath(blobs.view(), digest.view()).view(), text)?;
+    return digest;
+}
+
+/// The JSON object that describes a blob of an OCI layout.
+fn ociDescriptor(mediaType: StringView, digest: StringView, size: u64) -> String {
     var out = String.create();
-    out.add().text("{\"mediaType\":\"").text(mediaType).text("\",\"digest\":\"sha256:").text(digest.view())
-        .text("\",\"size\":").number(text.length as u64).text("}").done()!;
-    return Ok(out);
+    out.add().text("{\"mediaType\":\"").text(mediaType).text("\",\"digest\":\"").text(digest).text("\",\"size\":")
+        .number(size).text("}").done()!;
+    return out;
+}
+
+/// Stores `text` in the OCI layout `dir`, and gives the JSON object that describes it.
+fn writeOciBlob(dir: StringView, mediaType: StringView, text: StringView) -> Result<String, BackendError> {
+    let digest = digestText(Sha256.of(text.bytes()));
+    let blobs = joinPath(dir, "blobs/sha256");
+    writeLayoutFile(joinPath(blobs.view(), digest.view()[7..]).view(), text)?;
+    return Ok(ociDescriptor(mediaType, digest.view(), text.length as u64));
 }
 
 fn writeLayoutFile(path: StringView, text: StringView) -> Result<void, BackendError> {

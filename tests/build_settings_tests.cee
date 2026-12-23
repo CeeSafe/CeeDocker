@@ -8,6 +8,7 @@ fn settingsOf(lines: Slice<StringView>) -> String {
     variables.beginStage(Vector<LabelEntry>.create());
     var cfg = LinuxImageConfig.empty();
     cfg.env.push(String.from("P=9000")!)!;
+    cfg.env.push(String.from("PORTS=80 443")!)!;
     for (line in lines) {
         let (keyword, rest) = splitInstruction(line);
         applySetting(keyword.view(), rest, mut variables, mut cfg);
@@ -25,6 +26,11 @@ fn portsAndVolumesAreCollected() -> Result<void, TestFailure> {
     Check.equalText(
         ",\"ExposedPorts\":{\"80/tcp\":{},\"9000/udp\":{},\"8000/tcp\":{},\"8001/tcp\":{},\"443/tcp\":{}}",
         settingsOf(["EXPOSE 80 $P/UDP 8000-8001 80/tcp", "expose 443/tcp"][..]).view(),
+    )?;
+    // A variable can hold several ports, but only one folder.
+    Check.equalText(
+        ",\"ExposedPorts\":{\"80/tcp\":{},\"443/tcp\":{},\"53/udp\":{}}",
+        settingsOf(["EXPOSE $PORTS 53/udp"][..]).view(),
     )?;
     return Check.equalText(
         ",\"Volumes\":{\"/data\":{},\"/with space\":{},\"/a\":{},\"/v9000\":{}}",
@@ -50,6 +56,15 @@ fn signalsAndHealthChecksAreRead() -> Result<void, TestFailure> {
         settingsOf(["HEALTHCHECK --retries=2 CMD a", "HEALTHCHECK cmd [\"test\", \"-e\", \"/y\"]"][..]).view(),
     )?;
     return Check.equalText(",\"Healthcheck\":{\"Test\":[\"NONE\"]}", settingsOf(["HEALTHCHECK NONE"][..]).view());
+}
+
+@test
+fn realTimeSignalsBecomeNumbers() -> Result<void, TestFailure> {
+    Check.equalText("37", runtimeSignal("SIGRTMIN+3").view())?;
+    Check.equalText("34", runtimeSignal("RTMIN").view())?;
+    Check.equalText("62", runtimeSignal("SIGRTMAX-2").view())?;
+    Check.equalText("SIGQUIT", runtimeSignal("SIGQUIT").view())?;
+    return Check.equalText("9", runtimeSignal("9").view());
 }
 
 @test
@@ -113,7 +128,7 @@ fn settingsSurviveAPushAndAPull() -> Result<void, TestFailure> {
     }
     var before = String.create();
     appendSettings(mut before, cfg);
-    let pulled = parseOciImageConfig(ociImageConfig(cfg).view()) ?? LinuxImageConfig.empty();
+    let pulled = parseOciImageConfig(ociImageConfig(cfg, "sha256:1").view()) ?? LinuxImageConfig.empty();
     var after = String.create();
     appendSettings(mut after, pulled);
     Check.equalText(before.view(), after.view())?;

@@ -82,7 +82,9 @@ public fn applySetting(
         }
         cfg.shell = words;
     } else if (keyword == "EXPOSE") {
-        let words = filledWords(text, mut variables, cfg.env);
+        // A variable can hold several ports.
+        let filled = variables.fill(text, cfg.env);
+        let words = filledWords(filled.view(), mut variables, cfg.env);
         if (words.length == 0) {
             variables.fail(keyword, "needs a port");
         }
@@ -176,6 +178,22 @@ fn isSignal(text: StringView) -> bool {
     }
     let isRealTime = name.startsWith("RTMIN+") || name.startsWith("RTMAX-");
     return isRealTime && (name[6..].parseInt<u8>() ?? 255) <= 30;
+}
+
+/// `signal` as crun and runc both take it: runc has no names for real-time signals.
+public fn runtimeSignal(signal: StringView) -> String {
+    let name = if (signal.startsWith("SIG")) signal[3..] else signal;
+    let isFromFirst = name.startsWith("RTMIN");
+    if (!isFromFirst && !name.startsWith("RTMAX")) {
+        return String.from(signal)!;
+    }
+    let offset: u8 = if (name.length > 6) name[6..].parseInt<u8>() ?? 31 else 0;
+    if (offset > 30 || name.length > 5 && name[5] != (if (isFromFirst) '+' else '-')) {
+        return String.from(signal)!;
+    }
+    var out = String.create();
+    out.add().number((if (isFromFirst) 34 + offset else 64 - offset) as u64).done()!;
+    return out;
 }
 
 fn healthOf(text: StringView, variables: borrow mut BuildVariables) -> HealthSettings {
