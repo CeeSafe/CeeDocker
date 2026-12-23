@@ -1665,6 +1665,11 @@ public struct LinuxNativeBackend {
         var whole = spec.copy();
         keepImageVolumes(this, id, mut whole);
         let _ = this.removeOnly(id, true);
+        if (whole.mounts.length > spec.mounts.length && !fileExists(this.paths.metaJsonPath(id).view())) {
+            // Noted before anything can fail, so that the next try finds these volumes, and `volume prune` leaves them.
+            ensureDir(this.paths.containerDir(id).view());
+            this.writeMetaJson(id, whole, "", "", "", "");
+        }
         return this.runContainer(whole);
     }
 
