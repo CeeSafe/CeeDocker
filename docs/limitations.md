@@ -33,6 +33,9 @@ Version 1.8.0 has none of these problems:
 
 - **`ping` does not work** in containers: they do not get `NET_RAW`.
 - **Files changed on the Mac (`shared-vm`):** for up to a second, a container that is already running may see a file as it was when it last looked: cut to its old length, or missing. Builds, Compose and new containers see it as it is.
+- **Connections that break (`shared-vm`):** when the Mac is busy, Apple's `container` 1.8.0 now and then closes a connection to the VM that is in use
+  ([apple/containerization#911](https://github.com/apple/containerization/pull/911)). `docker save` and `docker cp` from a container go on where they stopped.
+  Other commands, such as `docker load`, `docker build` and `docker logs -f`, end with an error or too early: run them again.
 - **`docker run` without `-d` needs the daemon to stay up**, as the container belongs to it. Containers with `-d` do not.
 - **`docker attach` can send input** only to a container started with `-dt`.
 - **`--rm` with `-d`** is carried out by the daemon a few seconds after the container ends. Without a daemon, the container stays.

@@ -83,3 +83,31 @@ fn answersAreReadByTheirStatus() -> Result<void, TestFailure> {
     Check.equalU64(0, replyStatus("SSH-2.0-OpenSSH_9.9".bytes()) as u64)?;
     return Check.equalU64(0, replyStatus("".bytes()) as u64);
 }
+
+@test
+fn downloadsGoOnAfterACut() -> Result<void, TestFailure> {
+    Check.isTrue(isDownload("GET", "/images/get") && isDownload("GET", "/images/a/b:1/get"), "images")?;
+    Check.isTrue(isDownload("GET", "/containers/web/archive"), "files of a container")?;
+    Check.isTrue(!isDownload("PUT", "/containers/web/archive") && !isDownload("GET", "/events"), "others")?;
+
+    let answer: StringView = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n0123456789";
+    let bytes = answer.bytes();
+    Check.isTrue(replyLength(bytes) == Some(bytes.length as u64), "its length")?;
+    Check.isTrue(replyLength("HTTP/1.1 200 OK\r\n\r\n".bytes()).isNull(), "an answer without a length")?;
+    var download = Download.create();
+    Check.isTrue(!download.isWhole(), "nothing yet")?;
+    Check.isTrue(download.take(bytes[..20]) == Some(0usize), "the beginning")?;
+    Check.isTrue(download.take(bytes[20..43]) == Some(0usize) && !download.isWhole(), "cut")?;
+    download.startAgain();
+    // Cut again, before the place of the first cut.
+    Check.isTrue(download.take(bytes[..30]) == Some(30usize) && !download.isWhole(), "cut earlier")?;
+    download.startAgain();
+    Check.isTrue(download.take(bytes[..30]) == Some(30usize), "the client has it")?;
+    Check.isTrue(download.take(bytes[30..]) == Some(13usize) && download.isWhole(), "the rest")?;
+
+    var changed = Download.create();
+    let _ = changed.take(bytes[..45]);
+    changed.startAgain();
+    let other: StringView = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n01X3456789";
+    return Check.isTrue(changed.take(other.bytes()).isNull(), "the files changed meanwhile");
+}
