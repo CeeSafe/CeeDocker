@@ -54,7 +54,11 @@ fn mountedVolumesAreFoundOrNothingIsUnused() -> Result<void, TestFailure> {
     )!;
     writeFileText(paths.metaJsonPath("b").view(), "{\"mounts\":[]}")!;
     var used = mountedSources(paths).ok()!;
-    Check.isTrue(used.length == 2 && containsName(used, "v1") && containsName(used, "mine"), "both are used")?;
+    Check.isTrue(used.length == 2 && used[0].source.view() == "v1" && used[1].source.view() == "mine", "both are used")?;
+    Check.equalText("a", joinWords(usersOfVolume(paths, "mine").ok()!, " ").view())?;
+    writeFileText(paths.notMadePath("a").view(), "")!;
+    Check.isTrue(usersOfVolume(paths, "mine").ok()!.length == 0, "a container that could not be made has none")?;
+    Check.isTrue(mountedSources(paths).ok()!.length == 2, "but its volumes are not unused")?;
     let own = imageVolumesOf(paths, "a");
     Check.isTrue(own.length == 1 && own[0].view() == "v1", "one is from the image")?;
     writeFileText(paths.metaJsonPath("b").view(), "{\"mounts\":[")!;
@@ -116,7 +120,7 @@ fn filledFrom(root: StringView, folder: StringView) -> String {
         "sh",
         commandWords(
             [
-                "-c", "rm -rf \"$2\"; mkdir \"$2\"; sh -c \"$3\" \"$0/image\" \"$1\" \"$2\" 2>&1; cd \"$2\" && ls | tr '\\n' ' '",
+                "-c", "rm -rf \"$2\"; mkdir \"$2\"; sh -c \"$3\" \"$0/image\" \"$1\" \"$2\" \"$0/new\" 2>&1; cd \"$2\" && ls | tr '\\n' ' '",
                 root, folder, volume.view(), FILL_VOLUME_SCRIPT,
             ][..],
         ),
@@ -143,6 +147,37 @@ fn volumesAreFilledFromWhereLinksLeadInTheImage() -> Result<void, TestFailure> {
     Check.equalText("", filledFrom(at, "/none").view())?;
     Check.equalText("", filledFrom(at, "/a file").view())?;
     return Check.equalText("too many links on the way to /loop\n", filledFrom(at, "/loop").view());
+}
+
+@test
+fn onlyAnEmptyVolumeIsFilledAndWhole() -> Result<void, TestFailure> {
+    let root = tree("volumes-empty", ["image/data/f", "image/data/s/g", "has/mine", "empty/", "failed/", "new/old"][..]);
+    let script = """
+        cd "$0"; at=$(pwd); chmod 750 image/data; chmod 700 image/data/s; mode() { ls -ld "$1" | cut -c1-10; }
+        for v in has empty; do sh -c "$1" "$at/image" /data "$at/$v" "$at/new" || echo error; done
+        ls has; ls empty empty/s; mode empty; mode empty/s; ls -d new 2>/dev/null
+        mkdir bin; printf '#!/bin/sh\nmkdir -p "$3"; echo half > "$3/half"; exit 1\n' > bin/cp; chmod +x bin/cp
+        PATH=$at/bin:$PATH sh -c "$1" "$at/image" /data "$at/failed" "$at/new" && echo "no error"
+        ls failed; ls -d new 2>/dev/null
+        """;
+    let out = Process.capture("sh", commandWords(["-c", script, root.view(), FILL_VOLUME_SCRIPT][..]), null)!;
+    return Check.equalText("mine\nempty:\nf\ns\n\nempty/s:\ng\ndrwxr-x---\ndrwx------\n", bytesToString(out.stdout.view()).view());
+}
+
+@test
+fn aVolumeInUseIsNotRemoved() -> Result<void, TestFailure> {
+    let root = tree("volumes-remove", ["containers/a/", "containers/b/", "volumes/data/f", "volumes/free/f"][..]);
+    let paths = volumePaths(root.view());
+    for (id in ["a", "b"]) {
+        writeFileText(paths.metaJsonPath(id).view(), "{\"mounts\":[{\"source\":\"data\",\"destination\":\"/y\",\"type\":\"bind\"}]}")!;
+    }
+    let refused = removeNamedVolume(paths, "data").err()!;
+    Check.isTrue(refused.kind == BackendErrorKind.Conflict && refused.httpStatus() == 409, "a conflict")?;
+    Check.equalText("volume data is in use by a, b; remove that first", refused.message.view())?;
+    Check.isTrue(fileExists(joinPath(root.view(), "volumes/data/f").view()), "its files stay")?;
+    Check.isTrue(removeNamedVolume(paths, "none").err()!.kind == BackendErrorKind.NotFound, "one that is not there")?;
+    writeFileText(paths.metaJsonPath("b").view(), "{\"mounts\":[")!;
+    return Check.isTrue(removeNamedVolume(paths, "free").isErr(), "not while a container cannot be read");
 }
 
 @test

@@ -1241,6 +1241,7 @@ fn runCommand(
             destination: String.from(mount.destination.view())!,
             mountType: String.from(mount.mountType.view())!,
             readOnly: mount.readOnly,
+            noCopy: false,
         })!;
     }
     if (script is Some(text)) {
@@ -1256,6 +1257,7 @@ fn runCommand(
             destination: String.from("/dev/pipes")!,
             mountType: String.from("bind")!,
             readOnly: true,
+            noCopy: false,
         })!;
     }
     for (secret in ready.env.view()) {

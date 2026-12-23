@@ -34,7 +34,7 @@ These have no support: `pause`, `unpause`, `update`, `commit`, `export`, `diff`,
 | `--name`, `--platform`, `--label`, `--rm`, `--restart` | |
 | `-e`, `-u`, `-w`, `--entrypoint`, `-i`, `-t`, `-d` | |
 | `--hostname` | Not on `apple-container`, where it is always the container's name |
-| `-v`, `--mount`, `--tmpfs` | Of `--mount`, the types `bind`, `volume` and `tmpfs`, without options for propagation, drivers and `volume-nocopy`. `-v` [without a source](configuration.md#volumes-without-a-name), gives the folder a new volume. |
+| `-v`, `--mount`, `--tmpfs` | Of `--mount`, the types `bind`, `volume` and `tmpfs`, without options for propagation and drivers. `-v` [without a source](configuration.md#volumes-without-a-name), gives the folder a new volume. |
 | `--read-only`, `--cap-add`, `--cap-drop`, `--add-host` | See [`run`](cli.md#options-of-run-and-create) |
 | `-p` | A port needs a fixed number on the host: `-p 8080:80` |
 | `--network`, `--network-alias` | Several networks too, but only when the container is made. The first has the ports and the way to the internet. On `apple-container`, only the containers of Compose find others by name. |

@@ -16,7 +16,7 @@ A version of an image is a folder with a list of its layers, the topmost first. 
 | Folder | Layers of | Removed |
 |---|---|---|
 | `l/<key>/f` | Images that were pulled or loaded | With the last image that has them |
-| `build-layers/<id>/f` | [Builds](layer-cache-design.md) | By the limit of the build cache or `docker builder prune`, but not while an image has them |
+| `build-layers/<id>/f` | [Builds](layer-cache-design.md) | By the limit of the build cache or `docker builder prune`. While an image has them they stay, but after `prune` no build uses them again |
 
 A container is an OverlayFS mount of the layers and a folder for what it writes. What only reads an image, such as `push`, gets a read-only
 mount of it. A list with `<image>/<version>/rootfs` for all files is still read, so images of older versions work as before. They share their

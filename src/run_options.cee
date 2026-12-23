@@ -16,9 +16,11 @@ public fn parseMountSpec(raw: StringView) -> MountInfo? {
         return null;
     }
     var readOnly = false;
+    var noCopy = false;
     if (end < rest.length) {
         for (option in rest[end + 1..].split(",")) {
             readOnly = readOnly || option == "ro" || option == "readonly";
+            noCopy = noCopy || option == "nocopy";
         }
     }
     return Some(MountInfo {
@@ -26,6 +28,7 @@ public fn parseMountSpec(raw: StringView) -> MountInfo? {
         destination: String.from(destination)!,
         mountType: String.from("bind")!,
         readOnly: readOnly,
+        noCopy: noCopy,
     });
 }
 
@@ -35,6 +38,7 @@ public fn newVolumeMount(folder: StringView) -> MountInfo => MountInfo {
     destination: String.from(folder)!,
     mountType: String.from("volume")!,
     readOnly: false,
+    noCopy: false,
 };
 
 /// Whether `mount` asks for a volume of its own, without a name.
@@ -283,6 +287,7 @@ public fn tmpfsMount(folder: StringView, options: StringView) -> Result<MountInf
         destination: String.from(folder)!,
         mountType: String.from("tmpfs")!,
         readOnly: readOnly,
+        noCopy: false,
     });
 }
 
@@ -325,6 +330,7 @@ fn parseMountOption(text: StringView) -> Result<MountInfo, String> {
     var source: StringView = "";
     var folder: StringView = "";
     var readOnly = false;
+    var noCopy = false;
     var options = String.create();
     for (part in text.split(",")) {
         let at = part.indexOf("=") ?? part.length;
@@ -338,6 +344,8 @@ fn parseMountOption(text: StringView) -> Result<MountInfo, String> {
             folder = value;
         } else if (key == "readonly" || key == "ro") {
             readOnly = value != "false" && value != "0";
+        } else if (key == "volume-nocopy") {
+            noCopy = value != "false" && value != "0";
         } else if (key == "tmpfs-size" || key == "tmpfs-mode") {
             options.append(sentence([",", key[6..], "=", value][..]).view())!;
         } else {
@@ -352,7 +360,12 @@ fn parseMountOption(text: StringView) -> Result<MountInfo, String> {
     if (options.length > 0) {
         return Err(String.from("tmpfs-size and tmpfs-mode are for type=tmpfs")!);
     }
-    return mountOfKind(kind, source, folder, readOnly);
+    if (noCopy && kind == "bind") {
+        return Err(String.from("volume-nocopy is for type=volume")!);
+    }
+    var volume = mountOfKind(kind, source, folder, readOnly)?;
+    volume.noCopy = noCopy;
+    return Ok(volume);
 }
 
 fn octal(value: u64) -> String {
@@ -390,7 +403,11 @@ public fn readHostSettings(host: borrow JsonValue, spec: borrow mut CreateSpec) 
         let folder = jsonStr(one, "Target");
         let readOnly = jsonBool(one, "ReadOnly");
         if (kind.view() != "tmpfs") {
-            spec.mounts.push(mountOfKind(kind.view(), jsonStr(one, "Source").view(), folder.view(), readOnly)?)!;
+            var mount = mountOfKind(kind.view(), jsonStr(one, "Source").view(), folder.view(), readOnly)?;
+            if (one.get("VolumeOptions") is Some(wanted)) {
+                mount.noCopy = jsonBool(wanted, "NoCopy");
+            }
+            spec.mounts.push(mount)!;
             continue;
         }
         var options = String.create();
@@ -619,13 +636,24 @@ public fn unsupportedOptions(parsed: borrow JsonValue) -> Vector<String> {
     return out;
 }
 
+/// Whether the object `options` sets anything but `known`.
+fn hasOtherThan(options: borrow JsonValue, known: StringView) -> bool {
+    let fields = options.asObject() ?? { return false; };
+    for (member in fields.members()) {
+        if (member.key.view() != known && !isUnset(member.value)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// What `--mount` says beyond the kind, the places and `readonly`.
 fn noteMountOptions(out: borrow mut Vector<String>, host: borrow JsonValue) {
     let given = host.get("Mounts") ?? { return; };
     let mounts = given.asArray() ?? { return; };
     for (one in mounts.view()) {
         for (field in ["BindOptions", "VolumeOptions"]) {
-            if (one.get(field) is Some(options) && !isUnset(options)) {
+            if (one.get(field) is Some(options) && hasOtherThan(options, "NoCopy")) {
                 noteIgnored(
                     mut out,
                     if (field == "BindOptions") "a bind-… option of --mount" else "a volume-… option of --mount",

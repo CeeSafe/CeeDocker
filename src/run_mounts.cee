@@ -385,6 +385,7 @@ public struct ReadyMounts {
             destination: String.from(target)!,
             mountType: String.from(kind)!,
             readOnly: isReadOnly,
+            noCopy: false,
         })!;
     }
 

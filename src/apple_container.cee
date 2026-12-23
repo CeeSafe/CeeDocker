@@ -434,6 +434,7 @@ public struct AppleContainerBackend {
                 destination: String.from(m.destination.view())!,
                 mountType: String.from(m.mountType.view())!,
                 readOnly: m.readOnly,
+                noCopy: m.noCopy,
             })!;
         }
         for (l in info.labels.view()) {
@@ -1281,6 +1282,7 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
                                     destination: jsonStr(m, "destination"),
                                     mountType: mtype,
                                     readOnly: ro,
+                                    noCopy: false,
                                 })!;
                             }
                         }

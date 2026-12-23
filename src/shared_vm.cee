@@ -289,6 +289,7 @@ public struct SharedVmBackend {
         let kind = match (reply.status) {
             404 => BackendErrorKind.NotFound,
             400 => BackendErrorKind.InvalidInput,
+            409 => BackendErrorKind.Conflict,
             501 => BackendErrorKind.Unsupported,
             503 => BackendErrorKind.NotRunning,
             _ => BackendErrorKind.CommandFailed,
@@ -356,6 +357,7 @@ public struct SharedVmBackend {
     fn runNew(borrow this, command: StringView, spec: borrow CreateSpec) -> Result<String, BackendError> {
         var args = this.apple.buildContainerArgs(command, spec);
         nameNetworkAliases(mut args, spec);
+        nameEmptyVolumes(mut args, spec);
         var words = Vector<StringView>.create();
         for (arg in args.view()) {
             words.push(arg.view())!;
@@ -905,11 +907,27 @@ fn parseApiContainer(obj: borrow JsonValue) -> ContainerInfo {
                     destination: jsonStr(m, "Destination"),
                     mountType: jsonStr(m, "Type"),
                     readOnly: !jsonBool(m, "RW"),
+                    noCopy: false,
                 })!;
             }
         }
     }
     return info;
+}
+
+/// Says in `args` which volumes of `spec` stay empty, which Apple's `container` does not know.
+fn nameEmptyVolumes(args: borrow mut Vector<String>, spec: borrow CreateSpec) {
+    for (m in spec.mounts.view()) {
+        if (!m.noCopy || m.mountType.view() == "tmpfs") {
+            continue;
+        }
+        let given = sentence([m.source.view(), ":", m.destination.view(), if (m.readOnly) ":ro" else ""][..]);
+        for (i in 1..args.length) {
+            if (args[i - 1].view() == "--volume" && args[i].view() == given.view()) {
+                args[i].append(if (m.readOnly) ",nocopy" else ":nocopy")!;
+            }
+        }
+    }
 }
 
 /// Adds the aliases of `spec` to the networks in `args`, which Apple's `container` takes in another form.
