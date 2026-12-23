@@ -163,6 +163,18 @@ RUN --mount=type=cache,target=/smoke-cache,id=ceedocker-smoke echo kept > /smoke
 RUN --mount=target=/ctx --mount=type=cache,target=/c,id=ceedocker-smoke --mount=type=secret,id=none \
     test -f /ctx/a1.txt && test ! -e /ctx/folder/secret.txt && grep -q kept /c/file && ! touch /ctx/new
 RUN test ! -e /ctx && test ! -e /smoke-cache
+COPY <<EOT <<'RAW' /texts/
+said $SAID
+EOT
+said $SAID
+RAW
+RUN <<EOT
+set -e
+grep -qx "said OK" /texts/EOT
+grep -qx 'said $SAID' /texts/RAW
+echo ran > /texts/ran
+EOT
+RUN grep -q ran /texts/ran
 CMD ["/bin/sh", "-c", "echo BUILT_API_$SAID"]
 FROM wanted
 RUN exit 3

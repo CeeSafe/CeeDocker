@@ -56,6 +56,11 @@ public fn commandOf(text: StringView, shell: borrow Vector<String>) -> Vector<St
     if (jsonWords(text) is Some(words)) {
         return words;
     }
+    return shellCommand(text.trim(), shell);
+}
+
+/// `text` run by `shell`, or by `/bin/sh -c` if there is none.
+public fn shellCommand(text: StringView, shell: borrow Vector<String>) -> Vector<String> {
     var out = Vector<String>.create();
     for (word in shell.view()) {
         out.push(String.from(word.view())!)!;
@@ -64,7 +69,7 @@ public fn commandOf(text: StringView, shell: borrow Vector<String>) -> Vector<St
         out.push(String.from("/bin/sh")!)!;
         out.push(String.from("-c")!)!;
     }
-    out.push(String.from(text.trim())!)!;
+    out.push(String.from(text)!)!;
     return out;
 }
 

@@ -83,10 +83,7 @@ fn argumentsBelongToTheirStage() -> Result<void, TestFailure> {
 
 @test
 fn stagesAreFoundByNameOrNumber() -> Result<void, TestFailure> {
-    var lines = Vector<String>.create();
-    for (line in ["ARG V=1", "FROM alpine:$V AS base", "RUN x", "from scratch", "FROM base as Dev"]) {
-        lines.push(String.from(line)!)!;
-    }
+    let lines = linesOf("ARG V=1\nFROM alpine:$V AS base\nRUN x\nfrom scratch\nFROM base as Dev");
     let names = stageNamesOf(lines);
     Check.equalText("base||Dev|", joinedList(names).view())?;
     Check.isTrue(findStage(names, "dev") == Some(2), "by name")?;
@@ -132,10 +129,4 @@ fn oneLineSetsSeveralVariables() -> Result<void, TestFailure> {
     Check.equalText("A=B=1 and more|", pairsOf("A B=1 and more").view())?;
     Check.equalText("B: is not NAME=VALUE", pairsOf("A=1 B").view())?;
     return Check.equalText("A: has no value", pairsOf("A").view());
-}
-
-@test
-fn commentsDoNotEndAnInstruction() -> Result<void, TestFailure> {
-    let lines = parseDockerfileLines("# first\nENV A=1 \\\n  # why\n\n    B=2 \\\n    C=3\nRUN x # y\n");
-    return Check.equalText("ENV A=1 B=2 C=3|RUN x # y|", joinedList(lines).view());
 }

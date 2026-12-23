@@ -1,0 +1,105 @@
+// The lines of a Dockerfile, and the text that `<<EOF` puts into it.
+
+fn linesOf(raw: StringView) -> Vector<DockerfileLine> => parseDockerfileLines(raw).ok() ?? Vector<DockerfileLine>.create();
+
+fn shownLines(raw: StringView) -> String {
+    let lines = match (parseDockerfileLines(raw)) {
+        Ok(v) => v,
+        Err(e) => { return e.message; }
+    };
+    var out = String.create();
+    for (line in lines.view()) {
+        out.append(line.text.view())!;
+        for (t in line.inlineTexts.view()) {
+            out.add().text(" {").text(t.name.view()).text(if (t.hasVariables) "$" else "").text(if (t.dropsTabs) "-" else "")
+                .text(":").text(t.text.view()).text("}").done()!;
+        }
+        out.append("|")!;
+    }
+    return out;
+}
+
+@test
+fn linesAreJoined() -> Result<void, TestFailure> {
+    Check.equalText(
+        "ENV A=1   B=2 C=3|RUN x # y|",
+        shownLines("# first\nENV A=1 \\\n  # why\n\n  B=2 \\  \nC=3\n\nRUN x # y\n").view(),
+    )?;
+    Check.equalText("RUN echo joined \"a  b\"|", shownLines("RUN echo joi\\\nned \"a\\\n  b\"").view())?;
+    Check.equalText("RUN a\\\\|RUN b|", shownLines("RUN a\\\\\r\nRUN b\\\n").view())?;
+    return Check.equalText("RUN a|", shownLines("RUN a \\\n# last").view());
+}
+
+@test
+fn inlineTextsAreRead() -> Result<void, TestFailure> {
+    Check.equalText(
+        "RUN <<EOF {EOF$:a \\\n# b\n\n EOF\n}|RUN c|",
+        shownLines("RUN <<EOF\na \\\n# b\n\n EOF\nEOF\nRUN c").view(),
+    )?;
+    Check.equalText(
+        "COPY <<-A <<\"B\" /x/ {A$-:\t1\n} {B:2\n\tB\n}|",
+        shownLines("COPY <<-A <<\"B\" /x/\n\t1\n\tA\n2\n\tB\nB").view(),
+    )?;
+    Check.equalText("RUN cat << 'E' > /f {E:x\n}|", shownLines("RUN cat << 'E' > /f\nx\nE\n").view())?;
+    Check.equalText("ONBUILD RUN 3<<E x {E$:y\n}|", shownLines("ONBUILD RUN 3<<E x\ny\nE").view())?;
+    // None of these begins a text.
+    Check.equalText("RUN echo $((1<<2)) \"<<A\"|RUN b|", shownLines("RUN echo $((1<<2)) \"<<A\"\nRUN b").view())?;
+    Check.equalText("RUN echo $((1 << 2))|RUN b|", shownLines("RUN echo $((1 << 2))\nRUN b").view())?;
+    Check.equalText("RUN cat <<<x|ENV A=<<B|RUN b|", shownLines("RUN cat <<<x\nENV A=<<B\nRUN b").view())?;
+    return Check.equalText(
+        "the text after <<EOF needs a line with only EOF at its end",
+        shownLines("RUN <<EOF\necho x\n").view(),
+    );
+}
+
+fn commandFor(raw: StringView) -> String {
+    let lines = linesOf(raw);
+    if (lines.length == 0) {
+        return String.create();
+    }
+    let (_, rest) = splitInstruction(lines[0].text.view());
+    let (text, isText) = commandWithTexts(rest, lines[0].inlineTexts);
+    var out = String.from(if (isText) "text:" else "command:")!;
+    out.append(text.view())!;
+    return out;
+}
+
+@test
+fn runTakesInlineTexts() -> Result<void, TestFailure> {
+    Check.equalText("text:a\n b\t\n", commandFor("RUN <<-EOF\n\ta\n\t\t b\t\n\tEOF").view())?;
+    Check.equalText("text:x\n", commandFor("RUN << EOF\nx\nEOF").view())?;
+    return Check.equalText(
+        "command:<<A cat > f && <<-B sh\n1\nA\n\t2\nB",
+        commandFor("RUN <<A cat > f && <<-B sh\n1\nA\n\t2\n\tB").view(),
+    );
+}
+
+fn copiedTexts(raw: StringView) -> String {
+    let lines = linesOf(raw);
+    var variables = BuildVariables.create(Vector<LabelEntry>.create());
+    variables.beginStage(Vector<LabelEntry>.create());
+    var env = Vector<String>.create();
+    env.push(String.from("FOO=bar")!)!;
+    let (keyword, rest) = splitInstruction(lines[0].text.view());
+    let copy = parseCopy(keyword.view(), rest, lines[0].inlineTexts, mut variables, env);
+    if (variables.problem.length > 0) {
+        return variables.problem;
+    }
+    var out = joinedList(copy.sources);
+    for (text in copy.texts.view()) {
+        out.add().text(text.key.view()).text("=").text(text.value.view()).text("|").done()!;
+    }
+    out.append(copy.target.view())!;
+    return out;
+}
+
+@test
+fn copyTakesInlineTexts() -> Result<void, TestFailure> {
+    Check.equalText("EOF=it's bar \"bar\" x []\n|/a", copiedTexts("COPY <<EOF /a\nit's $FOO \"${FOO}\" ${NO:-x} [$NO]\nEOF").view())?;
+    // A backslash goes away, whatever it stands before.
+    Check.equalText("EOF=$FOO \\ n\nz\n|/a", copiedTexts("COPY <<EOF /a\n\\$FOO \\\\ \\n\\\nz\nEOF").view())?;
+    Check.equalText("E=$FOO \\n\n|/a", copiedTexts("COPY <<'E' /a\n$FOO \\n\nE").view())?;
+    Check.equalText("f|A=1\n|B=|/d/", copiedTexts("COPY <<A f <<B /d/\n1\nA\nB").view())?;
+    Check.equalText("<<E: cannot be the target", copiedTexts("COPY f <<E\nE").view())?;
+    return Check.equalText("FOO%%y: is not supported in '${…}'", copiedTexts("COPY <<E /a\n${FOO%%y}\nE").view());
+}

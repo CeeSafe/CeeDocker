@@ -100,20 +100,13 @@ fn commandsUseTheShell() -> Result<void, TestFailure> {
 
 @test
 fn unknownInstructionsStopTheBuild() -> Result<void, TestFailure> {
-    Check.isTrue(checkInstructions(parseDockerfileLines("from a\nrun b\nONBUILD RUN c\nMAINTAINER me")).ok().isSome(), "known")?;
-    let wrong = match (checkInstructions(parseDockerfileLines("FROM a\nRUNN b"))) {
+    let known = linesOf("from a\nrun b\nONBUILD RUN c\nMAINTAINER me");
+    Check.isTrue(checkInstructions(known).ok().isSome(), "known")?;
+    let wrong = match (checkInstructions(linesOf("FROM a\nRUNN b"))) {
         Ok(_) => String.create(),
         Err(e) => e.message,
     };
-    Check.equalText("unknown instruction: RUNN", wrong.view())?;
-    let inline = match (checkInstructions(parseDockerfileLines("FROM a\nRUN <<EOF\necho b\nEOF"))) {
-        Ok(_) => String.create(),
-        Err(e) => e.message,
-    };
-    return Check.equalText(
-        "unknown instruction: ECHO. Text in the Dockerfile (<<EOF) is not supported",
-        inline.view(),
-    );
+    return Check.equalText("unknown instruction: RUNN", wrong.view());
 }
 
 @test

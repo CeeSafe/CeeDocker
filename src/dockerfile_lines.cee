@@ -1,0 +1,208 @@
+// The instructions of a Dockerfile, with the text that `<<EOF` puts into it:
+// https://docs.docker.com/reference/dockerfile/#here-documents
+
+/// The lines between `<<NAME` and `NAME`.
+public struct InlineText {
+    public name: String;
+    /// As it is in the Dockerfile.
+    public text: String;
+    /// `<<-`: tabs at the start of its lines do not count.
+    public dropsTabs: bool;
+    /// No quotes around `NAME`: `COPY` fills in variables.
+    public hasVariables: bool;
+
+    /// The text for whoever reads it.
+    public fn content(borrow this) -> String {
+        if (!this.dropsTabs) {
+            return String.from(this.text.view())!;
+        }
+        var out = String.create();
+        var isStart = true;
+        var from: usize = 0;
+        for (i in 0..this.text.length) {
+            let b = this.text.view()[i];
+            if (isStart && b == '\t') {
+                from = i + 1;
+                continue;
+            }
+            isStart = b == '\n';
+            if (isStart) {
+                out.append(this.text.view()[from..i + 1])!;
+                from = i + 1;
+            }
+        }
+        out.append(this.text.view()[from..])!;
+        return out;
+    }
+}
+
+/// An instruction with its arguments, on one line.
+public struct DockerfileLine {
+    public text: String;
+    public inlineTexts: Vector<InlineText>;
+}
+
+/// The instructions of the Dockerfile `raw`. Comments and empty lines do not end one that goes on.
+public fn parseDockerfileLines(raw: StringView) -> Result<Vector<DockerfileLine>, BackendError> {
+    var out = Vector<DockerfileLine>.create();
+    var lines = Vector<StringView>.create();
+    for (line in raw.split("\n")) {
+        lines.push(line)!;
+    }
+    var pending = String.create();
+    var i: usize = 0;
+    while (i < lines.length) {
+        let line = lines[i].trimEnd();
+        i += 1;
+        let start = line.trimStart();
+        if (start.length > 0 && !start.startsWith("#")) {
+            // Two backslashes are one that does not continue the line.
+            let goesOn = line.endsWith("\\") && !line.endsWith("\\\\");
+            pending.append(if (goesOn) line[..line.length - 1] else line)!;
+            if (goesOn && i < lines.length) {
+                continue;
+            }
+        } else if (pending.length == 0 || i < lines.length) {
+            continue;
+        }
+        if (pending.view().trim().length == 0) {
+            pending = String.create();
+            continue;
+        }
+        var instruction = DockerfileLine {
+            text: String.from(pending.view().trim())!,
+            inlineTexts: Vector<InlineText>.create(),
+        };
+        pending = String.create();
+        i = readInlineTexts(lines, i, mut instruction)?;
+        out.push(instruction)!;
+    }
+    return Ok(out);
+}
+
+/// Takes the texts of `instruction` from `lines`, which go on at `at`, and gives the place after them.
+fn readInlineTexts(
+    lines: borrow Vector<StringView>,
+    at: usize,
+    instruction: borrow mut DockerfileLine,
+) -> Result<usize, BackendError> {
+    let (outer, rest) = splitInstruction(instruction.text.view());
+    let (inner, _) = splitInstruction(rest);
+    let keyword = if (outer.view() == "ONBUILD") inner.view() else outer.view();
+    if (keyword != "RUN" && keyword != "COPY" && keyword != "ADD") {
+        return Ok(at);
+    }
+    var next = at;
+    let words = wordsWithInlineNames(rest);
+    for (word in words.view()) {
+        var inlineText = inlineTextOf(word.view()) ?? { continue; };
+        var i = next;
+        var isDone = false;
+        while (i < lines.length && !isDone) {
+            var end = lines[i];
+            while (end.endsWith("\r")) {
+                end = end[..end.length - 1];
+            }
+            while (inlineText.dropsTabs && end.startsWith("\t")) {
+                end = end[1..];
+            }
+            isDone = end == inlineText.name.view();
+            if (!isDone) {
+                inlineText.text.append(lines[i])!;
+                inlineText.text.append("\n")!;
+            }
+            i += 1;
+        }
+        if (isDone) {
+            next = i;
+            instruction.inlineTexts.push(inlineText)!;
+        } else if (!word.view().contains(" ")) {
+            var msg = String.create();
+            msg.add().text("the text after <<").text(inlineText.name.view()).text(" needs a line with only ")
+                .text(inlineText.name.view()).text(" at its end").done()!;
+            return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+        }
+        // With a space it can be something else, such as `$((1 << 2))`.
+    }
+    return Ok(next);
+}
+
+/// The words of `text`, where `<< NAME` is one.
+public fn wordsWithInlineNames(text: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
+    var isOpen = false;
+    let words = splitWords(text);
+    for (word in words.view()) {
+        if (isOpen) {
+            if (out.pop() is Some(start)) {
+                var whole = String.from(start.view())!;
+                whole.add().text(" ").text(word.view()).done()!;
+                out.push(whole)!;
+            }
+            isOpen = false;
+            continue;
+        }
+        let mark = afterDigits(word.view());
+        isOpen = mark == "<<" || mark == "<<-";
+        out.push(String.from(word.view())!)!;
+    }
+    return out;
+}
+
+fn afterDigits(text: StringView) -> StringView {
+    var from: usize = 0;
+    while (from < text.length && text[from] >= '0' && text[from] <= '9') {
+        from += 1;
+    }
+    return text[from..];
+}
+
+/// What the word `<<NAME` begins, still without its text. Null if `word` is another one.
+public fn inlineTextOf(word: StringView) -> InlineText? {
+    let mark = afterDigits(word);
+    if (!mark.startsWith("<<")) {
+        return null;
+    }
+    let dropsTabs = mark.startsWith("<<-");
+    let written = mark[if (dropsTabs) 3 else 2..].trim();
+    if (written.length == 0 || written.contains("<")) {
+        return null;
+    }
+    var name = String.create();
+    var hasQuotes = false;
+    var i: usize = 0;
+    while (i < written.length) {
+        let b = written[i];
+        if (b == '"' || b == '\'') {
+            hasQuotes = true;
+        } else {
+            if (b == '\\' && i + 1 < written.length) {
+                i += 1;
+            }
+            let length = charLength(written[i..]);
+            name.append(written[i..i + length])!;
+            i += length;
+            continue;
+        }
+        i += 1;
+    }
+    if (name.length == 0) {
+        return null;
+    }
+    return Some(InlineText { name: name, text: String.create(), dropsTabs: dropsTabs, hasVariables: !hasQuotes });
+}
+
+/// The command of a `RUN` with the text of its `<<NAME`s. One that is nothing but `<<NAME` stands for that text, which
+/// `isText` says.
+public fn commandWithTexts(command: StringView, texts: borrow Vector<InlineText>) -> (String, bool) {
+    let words = wordsWithInlineNames(command);
+    if (words.length == 1 && texts.length == 1 && inlineTextOf(words[0].view()).isSome()) {
+        return (texts[0].content(), true);
+    }
+    // The shell reads it.
+    var out = String.from(command)!;
+    for (inlineText in texts.view()) {
+        out.add().text("\n").text(inlineText.text.view()).text(inlineText.name.view()).done()!;
+    }
+    return (out, false);
+}

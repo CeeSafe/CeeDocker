@@ -458,38 +458,6 @@ public fn imageUserIds(user: StringView, rootfs: StringView, onlyRoot: bool) -> 
     return Ok(ids);
 }
 
-fn parseDockerfileLines(raw: StringView) -> Vector<String> {
-    var out = Vector<String>.create();
-    var pending = String.create();
-    for (rawLine in raw.split("\n")) {
-        let trimmed = rawLine.trim();
-        // Also in the middle of an instruction, where they do not end it.
-        if (trimmed.length == 0 || trimmed.startsWith("#")) {
-            continue;
-        }
-        if (trimmed.endsWith("\\")) {
-            let chunk = trimmed[..trimmed.length - 1].trim();
-            if (pending.length > 0 && chunk.length > 0) {
-                pending.append(" ")!;
-            }
-            pending.append(chunk)!;
-        } else {
-            if (pending.length > 0 && trimmed.length > 0) {
-                pending.append(" ")!;
-            }
-            pending.append(trimmed)!;
-            if (pending.view().trim().length > 0) {
-                out.push(String.from(pending.view().trim())!)!;
-            }
-            pending = String.create();
-        }
-    }
-    if (pending.view().trim().length > 0) {
-        out.push(String.from(pending.view().trim())!)!;
-    }
-    return out;
-}
-
 fn splitInstruction(line: StringView) -> (String, StringView) {
     var spaceIdx: usize = line.length;
     let bytes = line.bytes();
@@ -567,10 +535,10 @@ struct BuiltStage {
 }
 
 /// The names of the Dockerfile's stages, with "" for one without a name.
-fn stageNamesOf(lines: borrow Vector<String>) -> Vector<String> {
+fn stageNamesOf(lines: borrow Vector<DockerfileLine>) -> Vector<String> {
     var names = Vector<String>.create();
     for (line in lines.view()) {
-        let (kw, rest) = splitInstruction(line.view());
+        let (kw, rest) = splitInstruction(line.text.view());
         if (kw == "FROM") {
             let (_, name) = parseFromStage(rest);
             names.push(String.from(name)!)!;
@@ -580,17 +548,14 @@ fn stageNamesOf(lines: borrow Vector<String>) -> Vector<String> {
 }
 
 /// An error if a line does not begin with an instruction. Without it, the build would go on without that line.
-fn checkInstructions(lines: borrow Vector<String>) -> Result<void, BackendError> {
-    var hasInlineText = false;
+fn checkInstructions(lines: borrow Vector<DockerfileLine>) -> Result<void, BackendError> {
     for (line in lines.view()) {
-        let (keyword, rest) = splitInstruction(line.view());
+        let (keyword, _) = splitInstruction(line.text.view());
         if (!isInstruction(keyword.view())) {
             var msg = String.create();
-            msg.add().text("unknown instruction: ").text(keyword.view())
-                .text(if (hasInlineText) ". Text in the Dockerfile (<<EOF) is not supported" else "").done()!;
+            msg.add().text("unknown instruction: ").text(keyword.view()).done()!;
             return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
         }
-        hasInlineText = hasInlineText || rest.contains("<<");
     }
     return Ok();
 }
@@ -697,7 +662,7 @@ public fn buildLinuxImageFromDockerfile(
         Ok(s) => s,
         Err(e) => { return Err(BackendError.of(BackendErrorKind.NotFound, e.message())); }
     };
-    let lines = parseDockerfileLines(dfText.view());
+    let lines = parseDockerfileLines(dfText.view())?;
     if (lines.length == 0) {
         return Err(BackendError.of(BackendErrorKind.InvalidInput, "Dockerfile is empty"));
     }
@@ -758,7 +723,7 @@ public fn buildLinuxImageFromDockerfile(
 
     for (line in lines.view()) {
         step += 1;
-        let (kw, rawRest) = splitInstruction(line.view());
+        let (kw, rawRest) = splitInstruction(line.text.view());
         if (kw == "FROM" && hasBase && stages.length == lastStage) {
             break;
         }
@@ -770,7 +735,7 @@ public fn buildLinuxImageFromDockerfile(
         let filled = if (hasVariables) variables.fill(rawRest, cfg.env) else String.from(rawRest)!;
         let rest = filled.view();
         var hdr = String.create();
-        hdr.add().text("Step ").number(step).text(" : ").text(line.view()).text("\n").done()!;
+        hdr.add().text("Step ").number(step).text(" : ").text(line.text.view()).text("\n").done()!;
         logOut.append(hdr.view())!;
         if (streamOutput) {
             Console.write(hdr.view());
@@ -784,7 +749,7 @@ public fn buildLinuxImageFromDockerfile(
             cfg.env,
         ) else Vector<LabelEntry>.create();
         let instruction = if (kw == "COPY" || kw == "ADD") Some(
-            parseCopy(kw.view(), rawRest, mut variables, cfg.env),
+            parseCopy(kw.view(), rawRest, line.inlineTexts, mut variables, cfg.env),
         ) else null;
         applySetting(kw.view(), rawRest, mut variables, mut cfg);
         var runMounts = Vector<RunMount>.create();
@@ -945,7 +910,20 @@ public fn buildLinuxImageFromDockerfile(
             var runSpec = CreateSpec.empty(finalTag.view());
             runSpec.workdir = String.from(cfg.workdir.view())!;
             runSpec.env = variables.runEnvironment(cfg.env);
-            runSpec.args = commandOf(command, cfg.shell);
+            var script: String? = null;
+            if (line.inlineTexts.length == 0) {
+                runSpec.args = commandOf(command, cfg.shell);
+            } else {
+                let (text, isText) = commandWithTexts(command, line.inlineTexts);
+                if (isText && text.view().startsWith("#!")) {
+                    // Its first line names the program that runs it.
+                    let path = joinPath("/dev/pipes", baseNameOf(line.inlineTexts[0].name.view()));
+                    runSpec.args = shellCommand(path.view(), cfg.shell);
+                    script = Some(text);
+                } else {
+                    runSpec.args = shellCommand(text.view(), cfg.shell);
+                }
+            }
             let ids = match (imageUserIds(cfg.user.view(), buildRootfs.view(), containersHaveOnlyRoot())) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1017,6 +995,21 @@ public fn buildLinuxImageFromDockerfile(
                     destination: String.from(mount.destination.view())!,
                     mountType: String.from(mount.mountType.view())!,
                     readOnly: mount.readOnly,
+                })!;
+            }
+            if (script is Some(text)) {
+                let folder = joinPath(workRoot.view(), "script");
+                let path = joinPath(folder.view(), baseNameOf(line.inlineTexts[0].name.view()));
+                let _ = cleanupDir(folder.view());
+                ensureDir(folder.view());
+                let _ = File.setPermissions(folder.view(), 0o755);
+                let _ = writeFileText(path.view(), text.view());
+                let _ = File.setPermissions(path.view(), 0o755);
+                runSpec.mounts.push(MountInfo {
+                    source: folder,
+                    destination: String.from("/dev/pipes")!,
+                    mountType: String.from("bind")!,
+                    readOnly: true,
                 })!;
             }
             for (secret in ready.env.view()) {

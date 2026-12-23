@@ -80,9 +80,7 @@ fn fromTakesAPlatform() -> Result<void, TestFailure> {
     }
     Check.equalText("linux/amd64", BuildOptions.of(words).platform.view())?;
     // The name of a stage comes after it.
-    var lines = Vector<String>.create();
-    lines.push(String.from("FROM --platform=$BUILDPLATFORM alpine AS base")!)!;
-    lines.push(String.from("FROM base")!)!;
+    let lines = linesOf("FROM --platform=$BUILDPLATFORM alpine AS base\nFROM base");
     return Check.isTrue(findStage(stageNamesOf(lines), "base") == Some(0), "the stage's name");
 }
 
