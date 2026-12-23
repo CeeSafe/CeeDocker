@@ -1516,21 +1516,8 @@ fn splitTargetQuery(target: StringView) -> TargetParts => match (target.indexOf(
     null => TargetParts { path: String.from(target)!, query: String.create() },
 };
 
-fn isStreamingEventsRequest(method: StringView, target: StringView) -> bool {
-    if (method != "GET") {
-        return false;
-    }
-    let parts = splitTargetQuery(target);
-    let cleanPath = stripApiVersion(parts.path.view());
-    if (cleanPath != "/events" || parts.query.length == 0) {
-        return false;
-    }
-    let s = queryParam(parts.query.view(), "stream");
-    let f = queryParam(parts.query.view(), "follow");
-    let u = queryParam(parts.query.view(), "until");
-    let si = queryParam(parts.query.view(), "since");
-    return s == "1" || s == "true" || f == "1" || f == "true" || u.length > 0 || si.length > 0;
-}
+fn isEventsRequest(method: StringView, target: StringView) -> bool =>
+    method == "GET" && stripApiVersion(splitTargetQuery(target).path.view()) == "/events";
 
 struct EventSnapItem {
     id: String;
@@ -1554,10 +1541,13 @@ fn findEventSnap(items: borrow Vector<EventSnapItem>, id: StringView) -> usize? 
     return null;
 }
 
+/// The events since the last look, `prev`. On the first look, which has none to compare with, those that run already count as
+/// just started if `tellsRunning`.
 fn pollEventTransitions(
     prev: borrow mut Vector<EventSnapItem>,
     filtersJson: StringView,
     isFirst: bool,
+    tellsRunning: bool,
 ) -> Vector<String> {
     var lines = Vector<String>.create();
     let backend = ActiveBackend.configured();
@@ -1569,7 +1559,8 @@ fn pollEventTransitions(
         let running = c.isRunning();
         let health = if (running) shownHealth(c) else String.create();
         if (isFirst) {
-            if (running && eventMatchesFilterRaw(filtersJson, c.fullId(), c.name.view(), "start")) {
+            if (tellsRunning && running &&
+                eventMatchesFilterRaw(filtersJson, c.fullId(), c.name.view(), "start")) {
                 lines.push(formatContainerEventLine(c.fullId(), c.name.view(), c.image.view(), "start", nowSec))!;
             }
         } else {
@@ -1637,11 +1628,14 @@ fn pollEventTransitions(
     return lines;
 }
 
+/// Sends events until the client leaves or the time it gave with `until` has come. As with Docker, only a client that asks for a
+/// time, with `since` or `until`, hears of what was before.
 async fn handleEventsStream(stream: AsyncUnixStream, target: StringView) -> Result<void, AsyncError> {
     let parts = splitTargetQuery(target);
     let filtersJson = queryParam(parts.query.view(), "filters");
     let untilStr = queryParam(parts.query.view(), "until");
     let untilSec = parseU64Simple(untilStr.view());
+    let tellsRunning = untilStr.length > 0 || queryParam(parts.query.view(), "since").length > 0;
 
     let hdr =
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nApi-Version: 1.45\r\nConnection: close\r\n\r\n";
@@ -1655,7 +1649,7 @@ async fn handleEventsStream(stream: AsyncUnixStream, target: StringView) -> Resu
         let wasFirst = first;
         let res = await Async.blocking(move () => {
             var p = prevCopy;
-            let lines = pollEventTransitions(mut p, fj.view(), wasFirst);
+            let lines = pollEventTransitions(mut p, fj.view(), wasFirst, tellsRunning);
             return EventPollResult { prev: p, lines: lines };
         });
         prev = res.prev;
@@ -1673,11 +1667,20 @@ async fn handleEventsStream(stream: AsyncUnixStream, target: StringView) -> Resu
             let _ = stream.shutdownWrite();
             return Ok();
         }
-        await Async.blocking(() => {
-            Thread.sleep(500);
-        });
+        let next: Result<Raced<bool>, AsyncError> = await Async.race(
+            async () => await clientLeft(stream),
+            async () => await pauseEvents(),
+        );
+        if ((next?).value) {
+            return Ok();
+        }
     }
     return Ok();
+}
+
+async fn pauseEvents() -> Result<bool, AsyncError> {
+    await Timer.sleep(500)?;
+    return Ok(false);
 }
 
 struct RestartTracker {
@@ -1921,7 +1924,7 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
             }
         }
     }
-    if (isStreamingEventsRequest(req.method.view(), req.target.view())) {
+    if (isEventsRequest(req.method.view(), req.target.view())) {
         return await handleEventsStream(stream, req.target.view());
     }
     let refusal: HttpResponse? = match (req.problem) {

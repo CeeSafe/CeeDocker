@@ -154,7 +154,20 @@ docker -H "unix://$SOCK" exec "$C_NEW" cat /tmp/detached | grep -q DETACHED || f
 docker -H "unix://$SOCK" exec -d "$C_NEW" /no/such/command >/dev/null 2>&1 && fail "docker exec -d of a missing command"
 docker -H "unix://$SOCK" top "$C_NEW" | grep -q "sleep 600" || fail "docker top"
 docker -H "unix://$SOCK" stats --no-stream "$C_NEW" >/dev/null || fail "docker stats"
-curl -sf --max-time 3 --unix-socket "$SOCK" http://localhost/events | grep -q "$C_NEW" || fail "GET /events snapshot"
+# Without a time, events go on until the client leaves, and tell only what is new.
+docker -H "unix://$SOCK" events >"$TMP/events" 2>&1 &
+EVENTS=$!
+sleep 1
+docker -H "unix://$SOCK" run -d --name "$C_FG" docker.io/library/ubuntu:latest sleep 30 >/dev/null
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    grep -q "container start.*$C_FG" "$TMP/events" && break
+    sleep 0.5
+done
+kill "$EVENTS" 2>/dev/null || fail "docker events ended by itself"
+wait "$EVENTS" 2>/dev/null || true
+grep -q "container start.*$C_FG" "$TMP/events" || fail "docker events"
+grep -q "$C_NEW" "$TMP/events" && fail "docker events told of a container that ran already"
+docker -H "unix://$SOCK" rm -f "$C_FG" >/dev/null
 NOW_TS=$(date +%s)
 UNTIL_TS=$((NOW_TS + 2))
 curl -sf --max-time 5 --unix-socket "$SOCK" "http://localhost/events?until=$UNTIL_TS" | grep -q "$C_NEW" || fail "GET /events streaming ?until="

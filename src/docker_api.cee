@@ -1824,21 +1824,6 @@ public fn routeDockerApi(
         }
     }
 
-    if (cleanPath == "/events" && method == "GET") {
-        let running = backend.listContainers(false).ok() ?? Vector<ContainerInfo>.create();
-        let filtersJson = queryParam(query, "filters");
-        let nowSec = metaNowUnixSeconds();
-        var b = String.create();
-        for (c in running.view()) {
-            if (!eventMatchesFilterRaw(filtersJson.view(), c.fullId(), c.name.view(), "start")) {
-                continue;
-            }
-            let line = formatContainerEventLine(c.fullId(), c.name.view(), c.image.view(), "start", nowSec);
-            b.append(line.view())!;
-        }
-        return HttpResponse.json(200, "OK", b);
-    }
-
     // POST /images/{name}/tag?repo=...&tag=...
     if (method == "POST" && nameBetween(cleanPath, "/images/", "/tag") is Some(name)) {
         let srcRef = urlDecode(name);
