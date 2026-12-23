@@ -746,15 +746,14 @@ public fn buildLinuxImageFromDockerfile(
         cfg: LinuxImageConfig.empty(),
         hasCmd: false,
     };
-    let oldRootfs = backend.lookupImageRootfs(state.tag.view()) ?? String.create();
     let saved = match (runSteps(backend, options, lines, lastStage, mut state)) {
         Ok(_) => saveBuiltImage(backend, mut state),
         Err(e) => Err(e),
     };
     folder.remove();
-    let rootfs = saved?;
+    let image = saved?;
     // Not before: a mount of this build may be on them.
-    backend.retireRootfs(oldRootfs.view(), rootfs.view());
+    backend.retireRootfs(image.oldRootfs.view(), image.rootfs.view());
     return Ok(state.log.text);
 }
 
@@ -1076,14 +1075,27 @@ fn runCommand(
     return Ok();
 }
 
-/// Puts the last stage into ~/.ceedocker/linux/images/<name>/<version>/rootfs, and gives that path.
-fn saveBuiltImage(backend: borrow LinuxNativeBackend, state: borrow mut BuildState) -> Result<String, BackendError> {
+struct SavedImage {
+    rootfs: String;
+    /// The files that the image had before, or "".
+    oldRootfs: String;
+    /// Of the image, until the old files are gone too. It ends with this.
+    lock: File;
+}
+
+/// Puts the last stage into ~/.ceedocker/linux/images/<name>/<version>/rootfs.
+fn saveBuiltImage(
+    backend: borrow LinuxNativeBackend,
+    state: borrow mut BuildState,
+) -> Result<SavedImage, BackendError> {
     if (state.stages.length == 0) {
         return Err(BackendError.of(BackendErrorKind.InvalidInput, "Dockerfile must begin with FROM"));
     }
     let finalName = backend.imageName(state.tag.view());
     let safeName = safeImageDirName(finalName.view());
     let imgDir = joinPath(backend.paths.imagesDir.view(), safeName.view());
+    let lock = backend.lockImage(finalName.view())?;
+    let oldRootfs = backend.lookupImageRootfs(finalName.view()) ?? String.create();
     let finalRootfs = backend.newImageRootfs(finalName.view());
     if (state.stages[state.stages.length - 1].files.moveTo(finalRootfs.view()) is Err(e)) {
         backend.retireRootfs(finalRootfs.view(), "");
@@ -1097,7 +1109,7 @@ fn saveBuiltImage(backend: borrow LinuxNativeBackend, state: borrow mut BuildSta
     var doneLine = String.create();
     doneLine.add().text("Successfully built ").text(state.tag.view()).text("\n").done()!;
     state.log.add(doneLine.view());
-    return Ok(finalRootfs);
+    return Ok(SavedImage { rootfs: finalRootfs, oldRootfs: oldRootfs, lock: lock });
 }
 
 public fn moveDir(from: StringView, to: StringView) -> Result<void, BackendError> {

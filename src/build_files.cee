@@ -14,14 +14,14 @@ public struct BuildFolder {
     public fn create(builds: StringView) -> Result<BuildFolder, BackendError> {
         ensureDir(builds);
         // Until the new folder has its lock, it looks like one of a stopped build.
-        let all = lockedFile(joinPath(builds, "all.lock").view())?;
+        let all = lockedFile(joinPath(builds, "all.lock").view(), 0)?;
         removeStopped(builds);
         var name = String.create();
         name.add().number(Clock.monotonicNanos()).done()!;
         let path = joinPath(builds, name.view());
         var lockPath = String.from(path.view())!;
         lockPath.append(".lock")!;
-        let lock = lockedFile(lockPath.view())?;
+        let lock = lockedFile(lockPath.view(), 0)?;
         ensureDir(path.view());
         // A RUN's settings can have secrets.
         let _ = File.setPermissions(path.view(), 0o700);
@@ -35,12 +35,13 @@ public struct BuildFolder {
     }
 }
 
-fn lockedFile(path: StringView) -> Result<File, BackendError> {
+/// The file `path`, after waiting until nobody else has the lock number `place` in it. The lock ends with the file.
+public fn lockedFile(path: StringView, place: u64) -> Result<File, BackendError> {
     let file = match (File.openOrCreate(path)) {
         Ok(opened) => opened,
         Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
     };
-    if (file.lock(FileLock.Exclusive, 0, 1) is Err(e)) {
+    if (file.lock(FileLock.Exclusive, place, 1) is Err(e)) {
         return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
     }
     return Ok(file);
