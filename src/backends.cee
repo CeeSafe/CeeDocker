@@ -123,6 +123,10 @@ public struct ActiveBackend {
             id,
         ) else if (this.isLinux) this.linux.inspectContainer(id) else this.apple.inspectContainer(id);
 
+    /// What `spec` asks for that this engine cannot do, a sentence for each.
+    public fn withoutEffect(borrow this, spec: borrow CreateSpec) -> Vector<String> =>
+        if (this.isShared || this.isLinux) Vector<String>.create() else this.apple.withoutEffect(spec);
+
     public fn createContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> =>
         if (this.isShared) this.shared.createContainer(
             spec,

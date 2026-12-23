@@ -132,6 +132,27 @@ public struct AppleContainerBackend {
         return root;
     }
 
+    /// What `spec` asks for that Apple's `container` cannot do, a sentence for each.
+    public fn withoutEffect(borrow this, spec: borrow CreateSpec) -> Vector<String> {
+        var out = Vector<String>.create();
+        if (spec.hostname.length > 0) {
+            out.push(String.from("--hostname has no effect on apple-container, where it is the container's name")!)!;
+        }
+        for (mount in spec.mounts.view()) {
+            if (isNewVolume(mount)) {
+                out.push(
+                    sentence(
+                        [
+                            mount.destination.view(),
+                            " gets no volume of its own on apple-container: it stays in the container's files",
+                        ][..],
+                    ),
+                )!;
+            }
+        }
+        return out;
+    }
+
     fn buildContainerArgs(borrow this, subcmd: StringView, spec: borrow CreateSpec) -> Vector<String> {
         var args = Vector<String>.create();
         args.push(String.from(subcmd)!)!;

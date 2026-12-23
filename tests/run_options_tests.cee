@@ -1,0 +1,129 @@
+// The options of `run` and `create`, and what is said about those without effect.
+
+import json;
+
+fn runWords(line: StringView) -> Result<CreateSpec, String> {
+    var words = Vector<StringView>.create();
+    for (word in line.split(" ")) {
+        words.push(word)!;
+    }
+    return parseRunWords(words.view());
+}
+
+fn runMistake(line: StringView) -> String => match (runWords(line)) {
+    Ok(_) => String.from("(none)")!,
+    Err(message) => message,
+};
+
+@test
+fn runOptionsAreRead() -> Result<void, TestFailure> {
+    let spec = runWords("-dit --rm --name=web -p 80:8080 -v /data -v v:/x:Z,ro -h box -l a=b=c -l d --cpus 0.5 -m 1g img -x --rm").ok()!;
+    Check.isTrue(spec.detach && spec.interactive && spec.tty && spec.removeAfter, "flags")?;
+    Check.equalText("web", spec.name.view())?;
+    Check.equalText("box", spec.hostname.view())?;
+    Check.equalText("img", spec.image.view())?;
+    Check.isTrue(isNewVolume(spec.mounts[0]), "a folder alone")?;
+    Check.equalText("/data", spec.mounts[0].destination.view())?;
+    Check.isTrue(spec.mounts[1].readOnly, "ro among other options")?;
+    Check.equalText("b=c", spec.labels[0].value.view())?;
+    Check.equalText("", spec.labels[1].value.view())?;
+    Check.equalU64(1, spec.cpus as u64)?;
+    Check.equalU64(1073741824, spec.memoryBytes)?;
+    // What follows the image is the command's.
+    Check.equalU64(2, spec.args.length as u64)?;
+    return Check.equalText("--rm", spec.args[1].view());
+}
+
+@test
+fn runTellsWhatItDoesNotKnow() -> Result<void, TestFailure> {
+    Check.equalText("unknown option --privileged; `ceedocker help` lists those there are", runMistake("--privileged img").view())?;
+    Check.equalText("unknown option --dns; `ceedocker help` lists those there are", runMistake("--dns=1.1.1.1 img").view())?;
+    Check.equalText("--name needs a value", runMistake("--name").view())?;
+    Check.equalText("missing IMAGE", runMistake("-d").view())?;
+    Check.equalText("--cpus 'x' is not a number of CPUs", runMistake("--cpus x img").view())?;
+    Check.isTrue(runWords("-v data img").isErr() && runWords("-v a:b img").isErr() && runWords("-v :/a img").isErr(), "-v")?;
+    return Check.isTrue(runWords("--rm=false img").ok()!.removeAfter == false, "a flag can be turned off");
+}
+
+@test
+fn partsOfCpusAreRoundedUp() -> Result<void, TestFailure> {
+    Check.isTrue(parseNanoCpus("1.5") == Some(1500000000u64) && parseNanoCpus(".25") == Some(250000000u64), "read")?;
+    Check.isTrue(parseNanoCpus("0").isNull() && parseNanoCpus("-1").isNull() && parseNanoCpus("1.x").isNull(), "refused")?;
+    return Check.isTrue(wholeCpus(0) == 0 && wholeCpus(1) == 1 && wholeCpus(2000000000) == 2, "whole ones");
+}
+
+fn unsupportedIn(request: StringView) -> String {
+    let parsed = Json.parse(request.bytes()).ok()!;
+    let found = unsupportedOptions(parsed);
+    var out = String.create();
+    for (text in found.view()) {
+        out.append(text.view())!;
+        out.append("\n")!;
+    }
+    return out;
+}
+
+@test
+fn aClientsDefaultsGiveNoWarning() -> Result<void, TestFailure> {
+    // As `docker create alpine` (29.9.2) sends them, in part.
+    return Check.equalText("", unsupportedIn("""
+        {"Hostname":"","Domainname":"","AttachStdout":true,"Volumes":{},"HostConfig":{"Binds":null,"ContainerIDFile":"x",
+         "LogConfig":{"Type":"","Config":{}},"NetworkMode":"default","ConsoleSize":[40,120],"CapAdd":null,"DnsOptions":[],
+         "Privileged":false,"ShmSize":0,"MemorySwappiness":-1,"OomKillDisable":false,"Init":null,"MaskedPaths":null},
+         "NetworkingConfig":{"EndpointsConfig":{"default":{"IPAMConfig":null,"Aliases":null,"GwPriority":0,"IPAddress":""}}}}
+        """).view());
+}
+
+@test
+fn aClientIsToldWhatHasNoEffect() -> Result<void, TestFailure> {
+    Check.equalText("""
+        --stop-signal is not supported, so it has no effect
+        --privileged is not supported, so it has no effect
+        --dns is not supported, so it has no effect
+        Unheard is not supported, so it has no effect
+        port 80/tcp is not published, as it needs one fixed port of the host
+        --cpus 1.500 is rounded up to 2, as only whole CPUs are supported
+
+        """, unsupportedIn("""
+        {"StopSignal":"INT","HostConfig":{"Privileged":true,"Dns":["1.1.1.1"],"Unheard":5,"NanoCpus":1500000000,
+         "PortBindings":{"80/tcp":[{"HostIp":"","HostPort":""}],"81/tcp":[{"HostPort":"8081"}]}}}
+        """).view())?;
+    return Check.equalText("""
+        network b is not joined, as a container is in one network only
+        --ip is not supported, so it has no effect
+
+        """, unsupportedIn("""
+        {"HostConfig":{"NetworkMode":"a"},"NetworkingConfig":{"EndpointsConfig":{"b":{"Aliases":null},
+         "a":{"IPAMConfig":{"IPv4Address":"10.0.0.9"}}}}}
+        """).view());
+}
+
+@test
+fn aClientsVolumesAreRead() -> Result<void, TestFailure> {
+    let spec = parseCreateSpec("n", """
+        {"Image":"i","Hostname":"box","Volumes":{"/data":{}},"HostConfig":{"Binds":["v:/x:ro,z"],"NanoCpus":500000000}}
+        """).ok()!;
+    Check.isTrue(isNewVolume(spec.mounts[0]) && spec.mounts[1].readOnly && spec.cpus == 1, "mounts and cpus")?;
+    Check.equalText("box", spec.hostname.view())?;
+    Check.isTrue(parseCreateSpec("n", "{\"Image\":\"i\",\"Volumes\":{\"x:y\":{}}}").isErr(), "no folder")?;
+    return Check.isTrue(parseCreateSpec("n", "{\"Image\":\"i\",\"HostConfig\":{\"Binds\":[\"x:y\"]}}").isErr(), "not absolute");
+}
+
+@test
+fn aNewContainerGoesOnWithVolumesWithoutAName() -> Result<void, TestFailure> {
+    let root = tree("volumes-unnamed", ["v1/"][..]);
+    var old = Vector<MountInfo>.create();
+    old.push(MountInfo {
+        source: String.from("v1")!,
+        destination: String.from("/data")!,
+        mountType: String.from("volume")!,
+        readOnly: false,
+    })!;
+    var spec = runWords("-v /data/ -v /new img").ok()!;
+    let folders = Vector<String>.create();
+    Check.isTrue(takeVolumes(root.view(), old, folders.view(), mut spec), "one is taken")?;
+    Check.equalText("v1", spec.mounts[0].source.view())?;
+    Check.isTrue(isNewVolume(spec.mounts[1]), "the other is new")?;
+    Check.equalU64(1, nameNewVolumes(mut spec).length as u64)?;
+    return Check.equalU64(64, spec.mounts[1].source.length as u64);
+}

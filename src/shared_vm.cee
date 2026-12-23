@@ -359,6 +359,17 @@ public struct SharedVmBackend {
         for (arg in args.view()) {
             words.push(arg.view())!;
         }
+        // What Apple's `container` has no option for.
+        for (mount in spec.mounts.view()) {
+            if (isNewVolume(mount)) {
+                words.insert(1, mount.destination.view())!;
+                words.insert(1, "-v")!;
+            }
+        }
+        if (spec.hostname.length > 0) {
+            words.insert(1, spec.hostname.view())!;
+            words.insert(1, "--hostname")!;
+        }
         let said = this.capture(words)?;
         return Ok(String.from(said.view().trim())!);
     }

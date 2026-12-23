@@ -1663,9 +1663,9 @@ public struct LinuxNativeBackend {
         // From here until the new container has them, nothing uses the volumes of the old one.
         let using = lockVolumes(this.paths, FileLock.Shared)?;
         var whole = spec.copy();
-        keepImageVolumes(this, id, mut whole);
+        let hasKept = keepUnnamedVolumes(this, id, mut whole);
         let _ = this.removeOnly(id, true);
-        if (whole.mounts.length > spec.mounts.length && !fileExists(this.paths.metaJsonPath(id).view())) {
+        if (hasKept && !fileExists(this.paths.metaJsonPath(id).view())) {
             // Noted before anything can fail, so that the next try finds these volumes, and `volume prune` leaves them.
             ensureDir(this.paths.containerDir(id).view());
             this.writeMetaJson(id, whole, "", "", "", "");
@@ -2375,9 +2375,12 @@ impl RuntimeBackend for LinuxNativeBackend {
         }
         let using = lockVolumes(this.paths, FileLock.Shared)?;
         var whole = spec.copy();
-        var volumes = Vector<String>.create();
+        var volumes = nameNewVolumes(mut whole);
         if (loadLinuxImageConfig(this.paths, this.imageName(spec.image.view()).view()) is Some(image)) {
-            volumes = addImageVolumes(mut whole, image.volumes);
+            let ofImage = addImageVolumes(mut whole, image.volumes.view());
+            for (name in ofImage.view()) {
+                volumes.push(String.from(name.view())!)!;
+            }
         }
         let made = match (this.lookupImageRootfs(spec.image.view())) {
             Some(rootfs) => makeImageVolumes(this.paths, whole, volumes, rootfs.view()),

@@ -9,7 +9,7 @@ fn mountsWith(mounts: Slice<StringView>, folders: Slice<StringView>) -> String {
     for (folder in folders) {
         wanted.push(String.from(folder)!)!;
     }
-    let names = addImageVolumes(mut spec, wanted);
+    let names = addImageVolumes(mut spec, wanted.view());
     var out = String.create();
     for (m in spec.mounts.view()) {
         let isNew = containsName(names, m.source.view());
@@ -88,7 +88,7 @@ fn takenFrom(root: StringView, old: Slice<StringView>, folders: Slice<StringView
     }
     var spec = CreateSpec.empty("i");
     spec.mounts.push(parseMountSpec("mine:/m/sub")!)!;
-    takeVolumes(root, mounts, wanted, mut spec);
+    let _ = takeVolumes(root, mounts, wanted.view(), mut spec);
     var out = String.create();
     for (m in spec.mounts.view()) {
         out.append(if (out.length > 0) " " else "")!;

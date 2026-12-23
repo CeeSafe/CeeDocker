@@ -425,6 +425,7 @@ fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, Str
     spec.name = String.from(name)!;
     spec.workdir = jsonStr(parsed, "WorkingDir");
     spec.user = jsonStr(parsed, "User");
+    spec.hostname = jsonStr(parsed, "Hostname");
     spec.tty = jsonBool(parsed, "Tty");
     spec.interactive = jsonBool(parsed, "OpenStdin");
     spec.detach = true;
@@ -504,14 +505,22 @@ fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, Str
         spec.health = readHealthSettings(health);
     }
 
+    // `-v FOLDER`, without a source.
+    if (parsed.get("Volumes") is Some(volumes) && volumes.asObject() is Some(folders)) {
+        for (folder in folders.members()) {
+            // `docker` also sends here what it can make nothing of.
+            let mount = parseMountSpec(folder.key.view()) ?? {
+                return Err(sentence(["invalid volume: ", folder.key.view()][..]));
+            };
+            spec.mounts.push(mount)!;
+        }
+    }
+
     match (parsed.get("HostConfig")) {
         Some(hc) => {
             spec.removeAfter = jsonBool(hc, "AutoRemove");
             spec.memoryBytes = jsonU64(hc, "Memory");
-            let nanoCpus = jsonU64(hc, "NanoCpus");
-            if (nanoCpus >= 1000000000) {
-                spec.cpus = truncate<u32>(nanoCpus / 1000000000);
-            }
+            spec.cpus = wholeCpus(jsonU64(hc, "NanoCpus"));
             let netMode = jsonStr(hc, "NetworkMode");
             if (netMode.length > 0 && netMode.view() != "default") {
                 spec.network = netMode;
@@ -538,34 +547,11 @@ fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, Str
                     match (bindsVal.asArray()) {
                         Some(arr) => {
                             for (b in arr.view()) {
-                                let s = b.asStr() ?? "";
-                                match (s.indexOf(":")) {
-                                    Some(first) => {
-                                        let src = s[..first];
-                                        let rest = s[first + 1..];
-                                        match (rest.indexOf(":")) {
-                                            Some(second) => {
-                                                let dst = rest[..second];
-                                                let mode = rest[second + 1..];
-                                                spec.mounts.push(MountInfo {
-                                                    source: String.from(src)!,
-                                                    destination: String.from(dst)!,
-                                                    mountType: String.from("bind")!,
-                                                    readOnly: mode == "ro",
-                                                })!;
-                                            }
-                                            null => {
-                                                spec.mounts.push(MountInfo {
-                                                    source: String.from(src)!,
-                                                    destination: String.from(rest)!,
-                                                    mountType: String.from("bind")!,
-                                                    readOnly: false,
-                                                })!;
-                                            }
-                                        }
-                                    }
-                                    null => {}
-                                }
+                                let given = b.asStr() ?? "";
+                                let mount = parseMountSpec(given) ?? {
+                                    return Err(sentence(["invalid volume: ", given][..]));
+                                };
+                                spec.mounts.push(mount)!;
                             }
                         }
                         null => {}
@@ -1395,13 +1381,22 @@ public fn routeDockerApi(
             Err(e) => { return HttpResponse.error(e); }
         };
         let given = if (id.length > 0) id.view() else spec.name.view();
-        if (Json.parse(body.bytes()).ok() is Some(parsed) && parsed.get("HostConfig") is Some(hostConfig)) {
-            noteConsoleSize(given, hostConfig);
+        var warnings = backend.withoutEffect(spec);
+        if (Json.parse(body.bytes()).ok() is Some(parsed)) {
+            if (parsed.get("HostConfig") is Some(hostConfig)) {
+                noteConsoleSize(given, hostConfig);
+            }
+            let unsupported = unsupportedOptions(parsed);
+            for (text in unsupported.view()) {
+                warnings.push(String.from(text.view())!)!;
+            }
         }
         var b = String.create();
         b.append("{")!;
         appendJsonKvString(mut b, "Id", given, false);
-        b.append(",\"Warnings\":[]}")!;
+        b.append(",\"Warnings\":")!;
+        appendJsonStrArray(mut b, warnings);
+        b.append("}")!;
         return HttpResponse.json(201, "Created", b);
     }
 
