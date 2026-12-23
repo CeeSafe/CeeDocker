@@ -57,6 +57,16 @@ fn contentOfTheContextCounts() -> Result<void, TestFailure> {
     let _ = File.rename(a.view(), joinPath(root.view(), "src/c").view());
     let (renamed, _) = contextDigests(root.view(), "src", "*.log\n**/*.log");
     Check.isTrue(written.view() != renamed.view(), "a name")?;
+
+    // Two names of one file, and then two files with the same content.
+    let twin = joinPath(root.view(), "src/twin");
+    let c = joinPath(root.view(), "src/c");
+    let _ = Process.capture("ln", wordsOf([c.view(), twin.view()][..]), null);
+    let (linked, _) = contextDigests(root.view(), "src", "");
+    let _ = File.remove(twin.view());
+    let _ = Process.capture("cp", wordsOf(["-p", c.view(), twin.view()][..]), null);
+    let (copied, _) = contextDigests(root.view(), "src", "");
+    Check.isTrue(linked.length > 0 && linked.view() != copied.view(), "hard links")?;
     let (missing, _) = contextDigests(root.view(), "link", "");
     return Check.equalText("", missing.view());
 }

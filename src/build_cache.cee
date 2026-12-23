@@ -43,6 +43,12 @@ public struct StepKey {
     }
 }
 
+struct LinkedFile {
+    device: u64;
+    inode: u64;
+    name: String;
+}
+
 /// Files that a step takes from the build context.
 public struct ContextFiles {
     /// Their names, content and permissions. It has no times, as in Docker.
@@ -52,12 +58,15 @@ public struct ContextFiles {
     readsContent: bool;
     /// A mounted file keeps its owner, a copied one does not.
     isMount: bool;
+    /// Files that have other names too: a copy keeps such links.
+    linked: Vector<LinkedFile>;
 
     public fn create(readsContent: bool, isMount: bool) -> ContextFiles => ContextFiles {
         content: Sha256.create(),
         state: Sha256.create(),
         readsContent: readsContent,
         isMount: isMount,
+        linked: Vector<LinkedFile>.create(),
     };
 
     /// Adds the file or folder `path` under `root`, without what `rules` leave out. False if it cannot be read.
@@ -117,8 +126,23 @@ public struct ContextFiles {
         } else if (this.readsContent) {
             let (digest, _) = digestOfFile(path).ok() ?? { return false; };
             this.content.update(digest.view().bytes());
+            if (status.links > 1) {
+                this.addLink(status.device, status.inode, name);
+            }
         }
         return true;
+    }
+
+    /// Adds the first name of a file that has several. Of its other names, those outside the folder do not count.
+    fn addLink(borrow mut this, device: u64, inode: u64, name: StringView) {
+        for (i in 0..this.linked.length) {
+            if (this.linked[i].inode == inode && this.linked[i].device == device) {
+                let first = String.from(this.linked[i].name.view())!;
+                this.addText("same file as", first.view());
+                return;
+            }
+        }
+        this.linked.push(LinkedFile { device: device, inode: inode, name: String.from(name)! })!;
     }
 
     /// The digests of the content and of the state.
