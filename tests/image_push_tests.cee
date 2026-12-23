@@ -1,0 +1,74 @@
+// Pushing an image by its layers: the marks for deleted files, and the archives of pulled images.
+
+@test
+fn whatALayerDeletesIsMarked() -> Result<void, TestFailure> {
+    // The layer has a new `kept/new`, no `gone` any more, and a `fresh` that hides all of the one below.
+    let root = tree("push-marks", [
+        "below/gone", "below/same", "below/kept/a", "below/kept/old", "below/fresh/a", "below/fresh/sub/b",
+        "below/fresh/deep/c", "below/untouched/d", "with/same", "with/kept/a", "with/kept/new", "with/fresh/sub/mine",
+        "with/untouched/d", "with/added/x", "marks/",
+    ][..]);
+    let at = (name: StringView) => joinPath(root.view(), name);
+    let folders = someLayers(["", "added", "fresh", "fresh/sub", "kept"][..]);
+    markDeleted(folders, at("with").view(), at("below").view(), at("marks").view())!;
+    var made = String.create();
+    for (folder in ["", "added", "fresh", "fresh/sub", "kept"]) {
+        var names = namesIn(joinPath(at("marks").view(), folder).view()).ok() ?? Vector<String>.create();
+        names.sortBy((a, b) => a.view().compare(b.view()));
+        made.append(sentence([folder, "(", joinWords(names, " ").view(), ") "][..]).view())!;
+    }
+    return Check.equalText(
+        "(.wh.gone fresh kept) added() fresh(.wh.a .wh.deep sub) fresh/sub(.wh.b) kept(.wh.old) ",
+        made.view(),
+    );
+}
+
+fn addLayout(root: StringView, image: StringView, blobs: Slice<StringView>, diffIds: Slice<StringView>) {
+    let oci = sentence([root, "/images/", image, "/oci"][..]);
+    ensureDir(joinPath(oci.view(), "blobs/sha256").view());
+    var described = Vector<String>.create();
+    for (blob in blobs) {
+        described.push(writeOciBlob(oci.view(), "application/vnd.oci.image.layer.v1.tar+gzip", blob)!)!;
+    }
+    writeLayoutTexts(oci.view(), ociImageConfig(LinuxImageConfig.empty(), someLayers(diffIds)).view(), described)!;
+}
+
+fn nameOfLayers(blobs: Slice<StringView>) -> String {
+    var parent = String.create();
+    for (blob in blobs) {
+        parent = keyOfLayer(parent.view(), digestText(Sha256.of(blob.bytes())).view());
+    }
+    return storedLayer(parent.view());
+}
+
+@test
+fn pulledLayersArePushedAsTheyCame() -> Result<void, TestFailure> {
+    let root = tree("push-known", ["images/index.tsv", "images/built/one/rootfs/"][..]);
+    addLayout(root.view(), "a", ["one", "two"][..], ["sha256:1", "sha256:2"][..]);
+    let images = joinPath(root.view(), "images");
+    let known = knownArchives(images.view());
+    let lower = known.find(nameOfLayers(["one"][..]).view()) ?? 99;
+    let upper = known.find(nameOfLayers(["one", "two"][..]).view()) ?? 99;
+    Check.isTrue(lower == 0 && upper == 1, "both are found")?;
+    Check.equalText("sha256:2", known.archives[upper].diffId.view())?;
+    Check.equalText("application/vnd.oci.image.layer.v1.tar+gzip", known.archives[upper].mediaType.view())?;
+    Check.equalU64(3, known.archives[upper].size)?;
+    Check.equalText("two", (readFileText(known.archives[upper].path.view()).ok() ?? String.create()).view())?;
+    // On other layers it is another one.
+    return Check.isTrue(known.find(nameOfLayers(["two"][..]).view()).isNull(), "another place");
+}
+
+@test
+fn anArchiveThatImagesDisagreeOnIsNotUsed() -> Result<void, TestFailure> {
+    let root = tree("push-claims", ["images/index.tsv"][..]);
+    addLayout(root.view(), "a", ["one", "two"][..], ["sha256:1", "sha256:2"][..]);
+    addLayout(root.view(), "b", ["one", "three"][..], ["sha256:9", "sha256:3"][..]);
+    // Without a claim for each layer.
+    addLayout(root.view(), "c", ["four"][..], [][..]);
+    let known = knownArchives(joinPath(root.view(), "images").view());
+    let one = known.find(nameOfLayers(["one"][..]).view()) ?? 0;
+    let two = known.find(nameOfLayers(["one", "two"][..]).view()) ?? 0;
+    Check.equalText("", known.archives[one].path.view())?;
+    Check.isTrue(known.archives[two].path.length > 0, "the other layer")?;
+    return Check.isTrue(known.find(nameOfLayers(["four"][..]).view()).isNull(), "an image without claims");
+}

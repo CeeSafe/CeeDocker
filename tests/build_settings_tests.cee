@@ -121,7 +121,7 @@ fn settingsSurviveAPushAndAPull() -> Result<void, TestFailure> {
     }
     var before = String.create();
     appendSettings(mut before, cfg);
-    let pulled = parseOciImageConfig(ociImageConfig(cfg, "sha256:1").view()) ?? LinuxImageConfig.empty();
+    let pulled = parseOciImageConfig(ociImageConfig(cfg, someLayers(["sha256:1"][..])).view()) ?? LinuxImageConfig.empty();
     var after = String.create();
     appendSettings(mut after, pulled);
     Check.equalText(before.view(), after.view())?;

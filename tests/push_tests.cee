@@ -29,7 +29,7 @@ fn settingsArePushedWithAnImage() -> Result<void, TestFailure> {
     }
     Check.equalText(
         "{\"os\":\"linux\",\"architecture\":\"arm\",\"variant\":\"v7\",\"config\":{\"Env\":[\"EMPTY=\"],\"Entrypoint\":[\"/bin/echo\",\"-n\"],\"Cmd\":[\"a, b\",\"\",\"\",\"é\"],\"WorkingDir\":\"/srv\",\"User\":\"1000:1000\",\"Labels\":{\"who\":\"me = you\"}},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"sha256:1\"]}}",
-        ociImageConfig(cfg, "sha256:1").view(),
+        ociImageConfig(cfg, someLayers(["sha256:1"][..])).view(),
     )?;
     // The layout leads to these settings again.
     let dir: StringView = "out/test-layout";
@@ -46,7 +46,7 @@ fn settingsArePushedWithAnImage() -> Result<void, TestFailure> {
     let config = parsed.get("config") ?? { return Check.equalText("a config", "none"); };
     let configPath = ociBlobPath(dir, jsonStr(config, "digest").view()) ?? String.create();
     let text = readFileText(configPath.view()).ok() ?? String.create();
-    Check.equalText(ociImageConfig(cfg, layerDigest).view(), text.view())?;
+    Check.equalText(ociImageConfig(cfg, someLayers([layerDigest][..])).view(), text.view())?;
     Check.isTrue(manifest.view().contains(layerDigest), "the layer")?;
     Check.equalU64(text.length as u64, jsonU64(config, "size"))?;
     let read = parseOciImageConfig(text.view()) ?? LinuxImageConfig.empty();

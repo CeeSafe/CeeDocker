@@ -65,6 +65,7 @@ flowchart TD
 | `build_files.cee` | The folder of a build, and the files of its stages |
 | `build_cache.cee` | The steps that builds reuse: [the design](layer-cache-design.md) |
 | `image_layers.cee` | The layers that images share: [the design](image-layers-design.md) |
+| `image_push.cee` | The archives of layers for `push` |
 | `network_changes.cee` | `network connect` and `disconnect` there |
 | `linux_net.cee`, `linux_build.cee`, `oci_spec.cee`, `rootless.cee` | Its networks, image builder, OCI configuration and user IDs |
 | `ceevm_backend.cee` | `ceevm` |
