@@ -37,6 +37,8 @@ struct ComposeService {
     buildTarget: String;
     /// As `KEY=value`.
     buildArgs: Vector<String>;
+    /// With a `target`, that is the secret's `id` in the Dockerfile.
+    buildSecrets: Vector<ComposeMountRef>;
     containerName: String;
     platform: String;
     memoryBytes: u64;
@@ -60,7 +62,7 @@ struct ComposeService {
     networks: Vector<String>;
     secrets: Vector<ComposeMountRef>;
     configs: Vector<ComposeMountRef>;
-    /// Its settings that have no effect, such as `build.secrets`.
+    /// Its settings that have no effect, such as `build.cache_from`.
     ignored: Vector<String>;
 }
 
@@ -83,6 +85,7 @@ fn emptyService(name: StringView) -> ComposeService => ComposeService {
     buildDockerfile: String.create(),
     buildTarget: String.create(),
     buildArgs: Vector<String>.create(),
+    buildSecrets: Vector<ComposeMountRef>.create(),
     containerName: String.create(),
     platform: String.create(),
     memoryBytes: 0,
@@ -261,6 +264,8 @@ fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut Compose
                     svc.buildTarget = readText("build.target", value.items[k], mut ignored, mut vars);
                 } else if (part == "args") {
                     svc.buildArgs = readEnvironment("build.args", value.items[k], mut ignored, mut vars);
+                } else if (part == "secrets") {
+                    svc.buildSecrets = readMountRefs("build.secrets", value.items[k], mut ignored, mut vars);
                 } else {
                     ignore(mut ignored, key, part, "");
                 }

@@ -66,7 +66,7 @@ In a folder named `shop`, this makes the containers `shop-web` and `shop-cache`,
 | Key | Notes |
 |---|---|
 | `image` | |
-| `build` | A folder, or `context`, `dockerfile`, `target` and `args`. An argument without a value gets the one from your shell. |
+| `build` | A folder, or `context`, `dockerfile`, `target`, `args` and [`secrets`](#secrets-for-a-build). An argument without a value gets the one from your shell. |
 | `command`, `entrypoint` | Text or a list |
 | `container_name` | |
 | `depends_on` | Sets the order. With `condition: service_healthy`, `up` waits for the [health check](#health-checks). `service_completed_successfully` is not supported. |
@@ -91,7 +91,7 @@ anchors with `&`, `*` and `<<`. If it is not valid, `up` names the line.
 `up` warns about settings that it does not support, in one line for each service that it starts and one for the rest of the file:
 
 ```text
-ceedocker compose: warning: web: not supported, so without effect: build.secrets, tmpfs
+ceedocker compose: warning: web: not supported, so without effect: build.cache_from, tmpfs
 ```
 
 The services start all the same, so check whether yours can do without them. There is no warning for `version`, `expose` and names that begin
@@ -185,7 +185,7 @@ Earlier versions used the volume `data` itself, for all projects. **After the up
 
 ## Secrets and configs
 
-Both take a `file` or a variable of your shell with `environment`:
+Both take a `file`, which may start with `~/`, or a variable of your shell with `environment`:
 
 ```yaml
 services:
@@ -209,3 +209,33 @@ They are mounted read-only at `/run/secrets/<name>` and `/run/configs/<name>`. A
 on `apple-container` the file is copied there just after the start, so a program that reads it at once may miss it.
 
 Copies are kept in `~/.ceedocker/compose` until `down`.
+
+### Secrets for a build
+
+List them under `build` for a `RUN --mount=type=secret` in the Dockerfile:
+
+```yaml
+services:
+  app:
+    build:
+      context: .
+      secrets:
+        - npm_token
+        - source: npm_settings
+          target: npmrc
+
+secrets:
+  npm_token:
+    environment: NPM_TOKEN
+  npm_settings:
+    file: ~/.npmrc
+```
+
+The `id` in the Dockerfile is the secret's name, or its `target`:
+
+```dockerfile
+RUN --mount=type=secret,id=npm_token,env=NPM_TOKEN --mount=type=secret,id=npmrc,target=/root/.npmrc npm ci
+```
+
+The secrets are not part of the image, unless the command writes them there. `uid`, `gid` and `mode` have no effect here: set them in
+the Dockerfile. A secret that is not defined, or whose file or variable does not exist, stops the build.

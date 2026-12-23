@@ -484,12 +484,12 @@ fn composeStartOrder(cf: borrow ComposeFile) -> Vector<usize> {
 
 fn buildComposeService(
     backend: borrow ActiveBackend,
-    project: StringView,
-    baseDir: StringView,
+    cf: borrow ComposeFile,
     svc: borrow ComposeService,
     imageTag: StringView,
 ) -> Result<void, BackendError> {
-    let ctx = resolveRelativePath(baseDir, svc.buildContext.view());
+    let ctx = resolveRelativePath(cf.baseDir.view(), svc.buildContext.view());
+    let secrets = buildSecretOptions(cf, svc)?;
     var bArgs = Vector<StringView>.create();
     bArgs.push("-t")!;
     bArgs.push(imageTag)!;
@@ -512,6 +512,10 @@ fn buildComposeService(
     for (arg in svc.buildArgs.view()) {
         bArgs.push("--build-arg")!;
         bArgs.push(arg.view())!;
+    }
+    for (secret in secrets.view()) {
+        bArgs.push("--secret")!;
+        bArgs.push(secret.view())!;
     }
     bArgs.push(ctx.view())!;
     Console.writeLine($"[+] Building {imageTag} from {ctx}");
@@ -665,6 +669,73 @@ fn findFileRef(refs: borrow Vector<ComposeFileRef>, name: StringView) -> usize? 
     return null;
 }
 
+/// The entry `name` of the file's `secrets` or `configs`, as `kind` says.
+fn definedRef(
+    kind: StringView,
+    defs: borrow Vector<ComposeFileRef>,
+    name: StringView,
+) -> Result<usize, BackendError> {
+    let found = findFileRef(defs, name) ?? {
+        var msg = String.create();
+        msg.add().text("undefined ").text(kind).text(" entry '").text(name).text("'").done()!;
+        return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+    };
+    return Ok(found);
+}
+
+/// The path of an entry's `file`, which has to exist. `~/` is the caller's home folder.
+fn refPath(kind: StringView, baseDir: StringView, def: borrow ComposeFileRef) -> Result<String, BackendError> {
+    var path = resolveRelativePath(baseDir, def.file.view());
+    if (def.file.view().startsWith("~/") && callerVariable("HOME") is Some(home)) {
+        path = joinPath(home.view(), def.file.view()[2..]);
+    }
+    if (!fileExists(path.view())) {
+        var msg = String.create();
+        msg.add().text(kind).text(" file not found: ").text(path.view()).done()!;
+        return Err(BackendError.of(BackendErrorKind.NotFound, msg.view()));
+    }
+    return Ok(path);
+}
+
+/// The value of an entry's `environment`, for an entry without a `file`.
+fn refValue(kind: StringView, def: borrow ComposeFileRef) -> Result<String, BackendError> {
+    var msg = String.create();
+    if (def.envVar.length == 0) {
+        msg.add().text(kind).text(" '").text(def.name.view()).text("' requires 'file' or 'environment'").done()!;
+        return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+    }
+    let value = callerVariable(def.envVar.view()) ?? {
+        msg.add().text(kind).text(" environment variable not set: ").text(def.envVar.view()).done()!;
+        return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+    };
+    return Ok(value);
+}
+
+/// What `--secret` takes for each of the service's `build.secrets`. It names variables, and never has their values.
+fn buildSecretOptions(cf: borrow ComposeFile, svc: borrow ComposeService) -> Result<Vector<String>, BackendError> {
+    var out = Vector<String>.create();
+    for (ref in svc.buildSecrets.view()) {
+        let def = borrow cf.secrets[definedRef("secrets", cf.secrets, ref.source.view())?];
+        let id = if (ref.target.length > 0) ref.target.view() else ref.source.view();
+        var path = String.create();
+        if (def.file.length > 0) {
+            path = refPath("secrets", cf.baseDir.view(), def)?;
+        } else {
+            let _ = refValue("secrets", def)?;
+        }
+        if (id.contains(",") || path.view().contains(",")) {
+            var msg = String.create();
+            msg.add().text("a secret for a build cannot have a comma in its name or path: ").text(id).done()!;
+            return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+        }
+        var option = String.from("id=")!;
+        option.add().text(id).text(if (path.length > 0) ",src=" else ",env=")
+            .text(if (path.length > 0) path.view() else def.envVar.view()).done()!;
+        out.push(option)!;
+    }
+    return Ok(out);
+}
+
 fn baseFileName(p: StringView) -> StringView {
     var last: usize? = null;
     for (i in 0..p.length) {
@@ -765,11 +836,7 @@ fn stageComposeMounts(
 
     var needDirMount = false;
     for (req in reqs.view()) {
-        let defIdx = findFileRef(defs, req.source.view()) ?? {
-            var msg = String.create();
-            msg.add().text("undefined ").text(kind).text(" entry '").text(req.source.view()).text("'").done()!;
-            return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
-        };
+        let defIdx = definedRef(kind, defs, req.source.view())?;
         let def = borrow defs[defIdx];
         let destName = if (req.target.length > 0 && !req.target.view().startsWith("/")) {
             req.target.view()
@@ -780,12 +847,7 @@ fn stageComposeMounts(
         };
         let stagedFile = joinPath(stageDir.view(), destName);
         if (def.file.length > 0) {
-            let srcPath = resolveRelativePath(cf.baseDir.view(), def.file.view());
-            if (!fileExists(srcPath.view())) {
-                var msg = String.create();
-                msg.add().text(kind).text(" file not found: ").text(srcPath.view()).done()!;
-                return Err(BackendError.of(BackendErrorKind.NotFound, msg.view()));
-            }
+            let srcPath = refPath(kind, cf.baseDir.view(), def)?;
             var cpArgs = Vector<StringView>.create();
             cpArgs.push("-f")!;
             cpArgs.push(srcPath.view())!;
@@ -798,20 +860,12 @@ fn stageComposeMounts(
                 }
                 Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
             }
-        } else if (def.envVar.length > 0) {
-            let ev = Environment.variable(def.envVar.view()) ?? {
-                var msg = String.create();
-                msg.add().text(kind).text(" environment variable not set: ").text(def.envVar.view()).done()!;
-                return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
-            };
-            match (writeFileText(stagedFile.view(), ev)) {
+        } else {
+            let value = refValue(kind, def)?;
+            match (writeFileText(stagedFile.view(), value.view())) {
                 Ok(_) => {}
                 Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
             }
-        } else {
-            var msg = String.create();
-            msg.add().text(kind).text(" '").text(def.name.view()).text("' requires 'file' or 'environment'").done()!;
-            return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
         }
         if (isSecret) {
             var chFile = Vector<StringView>.create();
@@ -1146,7 +1200,7 @@ fn composeBuild(backend: borrow ActiveBackend, cf: borrow ComposeFile, profile: 
             continue;
         }
         let image = imageOf(cf, svc);
-        if (buildComposeService(backend, cf.project.view(), cf.baseDir.view(), svc, image.view()) is Err(e)) {
+        if (buildComposeService(backend, cf, svc, image.view()) is Err(e)) {
             Console.writeErrorLine($"ceedocker compose: build failed for {svc.name}: {e.message}");
             return 1;
         }

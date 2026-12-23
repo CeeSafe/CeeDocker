@@ -527,7 +527,7 @@ fn buildSettingsAreRead() -> Result<void, TestFailure> {
             build:
               target: dev
               args: { VERSION: 1.20, EMPTY: "", CEEDOCKER_TEST_NOT_SET: }
-              secrets: [s]
+              cache_from: [x]
           api:
             build:
               context: ./api
@@ -540,6 +540,53 @@ fn buildSettingsAreRead() -> Result<void, TestFailure> {
     Check.equalText(".", web.buildContext.view())?;
     Check.equalText("dev", web.buildTarget.view())?;
     Check.equalText("VERSION=1.20|EMPTY=|", joinedList(web.buildArgs).view())?;
-    Check.equalText("build.secrets|", joinedList(web.ignored).view())?;
+    Check.equalText("build.cache_from|", joinedList(web.ignored).view())?;
     return Check.equalText("MODE=a b|", joinedList(cf.services[1].buildArgs).view());
+}
+
+/// What the build of a file's first service gets with `--secret`, or what is wrong.
+fn secretOptions(yaml: StringView) -> String =>
+    match (buildSecretOptions(read(yaml), read(yaml).services[0])) {
+        Ok(options) => joinedList(options),
+        Err(e) => e.message,
+    };
+
+@test
+fn buildsGetTheirSecrets() -> Result<void, TestFailure> {
+    let secrets = """
+
+        secrets:
+          file: { file: ./ceesafe.toml }
+          path: { environment: PATH }
+          none: { environment: CEEDOCKER_TEST_NOT_SET }
+          gone: { file: ./not-here }
+          home: { file: ~/not-here }
+          bare: {}
+        """;
+    var yaml = String.from("services: { a: { build: { secrets: [file, { source: path, target: token, mode: 0400 }] } } }")!;
+    yaml.append(secrets)!;
+    Check.equalText("id=file,src=./ceesafe.toml|id=token,env=PATH|", secretOptions(yaml.view()).view())?;
+    Check.equalText("build.secrets.mode|", joinedList(read(yaml.view()).services[0].ignored).view())?;
+    var home = callerVariable("HOME") ?? String.create();
+    home.append("/not-here")!;
+    for (name in ["other", "none", "gone", "home", "bare", "{ source: file, target: 'a,b' }"]) {
+        var one = String.from("services: { a: { build: { secrets: [")!;
+        one.add().text(name).text("] } } }").text(secrets).done()!;
+        var expected = String.create();
+        if (name == "other") {
+            expected.append("undefined secrets entry 'other'")!;
+        } else if (name == "none") {
+            expected.append("secrets environment variable not set: CEEDOCKER_TEST_NOT_SET")!;
+        } else if (name == "gone") {
+            expected.append("secrets file not found: ./not-here")!;
+        } else if (name == "home") {
+            expected.add().text("secrets file not found: ").text(home.view()).done()!;
+        } else if (name == "bare") {
+            expected.append("secrets 'bare' requires 'file' or 'environment'")!;
+        } else {
+            expected.append("a secret for a build cannot have a comma in its name or path: a,b")!;
+        }
+        Check.equalText(expected.view(), secretOptions(one.view()).view())?;
+    }
+    return Ok();
 }

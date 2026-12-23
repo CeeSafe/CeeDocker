@@ -20,6 +20,7 @@ C_OLD="smoke-old-$TAG"
 C_NEW="smoke-new-$TAG"
 C_FG="smoke-fg-$TAG"
 IMG_BUILD="ceedocker-smoke-build:$TAG"
+IMG_SECRET="ceedocker-smoke-secret:$TAG"
 IMG_TAG_CLI="ceedocker-smoke-tag:$TAG"
 IMG_TAG_API="ceedocker-smoke-api:$TAG"
 IMG_LOADED_API="ceedocker-smoke-loaded:$TAG"
@@ -44,6 +45,7 @@ cleanup() {
     "$BIN" volume rm "$VOL" >/dev/null 2>&1
     "$BIN" network rm "$NET" >/dev/null 2>&1
     "$BIN" rmi "$IMG_BUILD" >/dev/null 2>&1
+    "$BIN" rmi "$IMG_SECRET" >/dev/null 2>&1
     "$BIN" rmi "$IMG_TAG_CLI" >/dev/null 2>&1
     "$BIN" rmi "$IMG_TAG_API" >/dev/null 2>&1
     "$BIN" rmi "$IMG_LOADED_API" >/dev/null 2>&1
@@ -224,7 +226,7 @@ echo "FG_STDIN_OK" | docker -H "unix://$SOCK" run --rm -i --name "$C_FG" docker.
 docker -H "unix://$SOCK" rm -f "$C_NEW" >/dev/null
 pass "Docker Engine API socket (filters, platform, rename, logs, exec -i, stderr, top, stats, events, cp, POST /build, image tag/get/load)"
 
-echo "==> 4. Built-in compose (depends_on, variables, networks, env_file, mem_limit, bind mount, secrets, configs, restart)"
+echo "==> 4. Built-in compose (depends_on, variables, networks, env_file, mem_limit, bind mount, secrets, configs, restart, build.secrets)"
 echo "MOUNT_SMOKE_OK" > "$TMP/$PROJECT/data/m.txt"
 printf "SECRET_SMOKE_OK" > "$TMP/$PROJECT/db_pass.txt"
 printf "CONFIG_SMOKE_OK" > "$TMP/$PROJECT/app.conf"
@@ -303,6 +305,27 @@ echo "$CLOGS" | grep -q "^[0-9][0-9.]* .*$PROJECT-db" || fail "compose services 
 "$BIN" compose -f "$TMP/$PROJECT/compose.yml" down >/dev/null
 "$BIN" networks | grep -q "${PROJECT}_inner" && fail "compose down removes the file's networks"
 "$BIN" volume rm "${PROJECT}_kept" >/dev/null || fail "compose down keeps volumes"
+mkdir -p "$TMP/secret"
+printf "FILE_SECRET_OK" > "$TMP/secret/key.txt"
+cat > "$TMP/secret/Dockerfile" <<'DOCKERFILE'
+FROM docker.io/library/ubuntu:latest
+RUN --mount=type=secret,id=key --mount=type=secret,id=token cat /run/secrets/key /run/secrets/token > /both
+DOCKERFILE
+cat > "$TMP/secret/compose.yml" <<YAML
+services:
+  app:
+    image: $IMG_SECRET
+    build:
+      context: .
+      secrets: [key, { source: smoke_token, target: token }]
+secrets:
+  key: { file: ./key.txt }
+  smoke_token: { environment: SMOKE_TOKEN }
+YAML
+SMOKE_TOKEN=-ENV_SECRET_OK "$BIN" compose -f "$TMP/secret/compose.yml" build >"$TMP/secret/build.log" 2>&1 ||
+    fail "compose build with secrets: $(tail -5 "$TMP/secret/build.log")"
+docker -H "unix://$SOCK" run --rm "$IMG_SECRET" cat /both | grep -q "FILE_SECRET_OK-ENV_SECRET_OK" || fail "compose build.secrets"
+"$BIN" compose -f "$TMP/secret/compose.yml" build 2>&1 | grep -q "not set: SMOKE_TOKEN" || fail "compose build without a secret's variable"
 pass "built-in compose"
 
 echo "==> 5. HTTP & HTTPS local domain proxies"
