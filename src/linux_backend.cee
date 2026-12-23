@@ -45,6 +45,9 @@ public struct LinuxNativePaths {
     /// The layers that builds keep.
     public fn buildLayersDir(borrow this) -> String => joinPath(this.root.view(), "build-layers");
 
+    /// The layers of pulled and loaded images.
+    public fn layersDir(borrow this) -> String => joinPath(this.root.view(), "l");
+
     /// The file with the locks of the images and of their index.
     public fn imageLocks(borrow this) -> String => joinPath(this.imagesDir.view(), "images.lock");
 
@@ -487,10 +490,21 @@ public struct LinuxNativeBackend {
         null => String.from(reference)!,
     };
 
-    public fn lookupImageRootfs(borrow this, reference: StringView) -> String? => match (this.findImage(reference)) {
+    /// Where the files of image `reference` are, once `showImage` has made them readable.
+    public fn imageFolder(borrow this, reference: StringView) -> String? => match (this.findImage(reference)) {
         Some(img) => Some(img.rootfs),
         null => null,
     };
+
+    /// The files of image `reference`, to read them.
+    public fn lookupImageRootfs(borrow this, reference: StringView) -> String? {
+        let rootfs = this.imageFolder(reference) ?? { return null; };
+        if (showImage(this.paths, rootfs.view()) is Err(e)) {
+            Console.writeErrorLine($"ceedocker: {e.message}");
+            return null;
+        }
+        return Some(rootfs);
+    }
 
     /// Waits until nobody else saves or removes the image `name`. That lasts as long as the file.
     public fn lockImage(borrow this, name: StringView) -> Result<File, BackendError> {
@@ -570,18 +584,14 @@ public struct LinuxNativeBackend {
         if (!old.startsWith(this.paths.imagesDir.view()) || old.length == this.paths.imagesDir.length) {
             return;
         }
+        let alone = lockLayers(this.paths, LayerLock.Images, FileLock.Exclusive).ok() ?? { return; };
+        if (this.hasContainerOn(old)) {
+            return;
+        }
+        hideImage(old);
         let mounts = readFileText("/proc/self/mountinfo").ok() ?? { return; };
         if (mounts.view().indexOf(old).isSome()) {
             return;
-        }
-        // Nor of a container that is not mounted since the machine started, and may be started again.
-        let containers = Directory.entries(this.paths.containersDir.view()).ok() ?? { return; };
-        for (ent in containers.view()) {
-            let bundle = this.paths.bundleDir(bytesToString(ent.name.bytes()).view());
-            let lower = readFileText(joinPath(bundle.view(), "overlay.flag").view()).ok() ?? String.create();
-            if (lower.view().startsWith(old)) {
-                return;
-            }
         }
         // An image's root is `<image>/<version>/rootfs`, and the version goes with it. Older ones may be `<image>/rootfs`.
         var slashes: usize = 0;
@@ -592,7 +602,26 @@ public struct LinuxNativeBackend {
         }
         let dir = if (slashes == 2 && old.endsWith("/rootfs")) old[..old.length - 7] else old;
         let _ = cleanupDir(dir);
+        removeUnusedLayers(this.paths);
     }
+
+    /// Whether a container has the files of an image at a path that begins with `prefix`. It may not be mounted since the
+    /// machine started, and be started again.
+    fn hasContainerOn(borrow this, prefix: StringView) -> bool {
+        let containers = Directory.entries(this.paths.containersDir.view()).ok() ?? { return true; };
+        for (ent in containers.view()) {
+            let bundle = this.paths.bundleDir(bytesToString(ent.name.bytes()).view());
+            let lower = readFileText(joinPath(bundle.view(), "overlay.flag").view()).ok() ?? String.create();
+            if (lower.view().startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The size to show for the image with its files at `rootfs`.
+    public fn imageSize(borrow this, rootfs: StringView) -> u64 =>
+        if (layersOfImage(rootfs) is Some(layers)) sizeOfLayers(this.paths, layers) else dirSizeBytes(rootfs);
 
     public fn recordImage(borrow this, reference: StringView, digest: StringView, sizeBytes: u64, rootfs: StringView) {
         var line = String.create();
@@ -1477,6 +1506,14 @@ public struct LinuxNativeBackend {
         let work = joinPath(cdir, "work");
         ensureDir(upper.view());
         ensureDir(work.view());
+        let flag = joinPath(bdir, "overlay.flag");
+        if (layersOfImage(lowerdir) is Some(layers)) {
+            if (!mountLayers(this.paths, layers, upper.view(), work.view(), merged)) {
+                return false;
+            }
+            let _ = writeFileText(flag.view(), lowerdir);
+            return true;
+        }
         var opts = String.create();
         opts.append("lowerdir=")!;
         opts.append(lowerdir)!;
@@ -1494,7 +1531,6 @@ public struct LinuxNativeBackend {
         match (Process.capture("mount", mArgs, null)) {
             Ok(o) => {
                 if (o.status == 0) {
-                    let flag = joinPath(bdir, "overlay.flag");
                     let _ = writeFileText(flag.view(), lowerdir);
                     return true;
                 }
@@ -1993,7 +2029,9 @@ public struct LinuxNativeBackend {
 
     /// Tag an existing local image reference under a new repository:tag.
     public fn tagImage(borrow this, srcRef: StringView, dstRef: StringView) -> Result<void, BackendError> {
-        let srcRootfs = this.lookupImageRootfs(srcRef) ?? {
+        // Neither the source nor its layers go before the new image has them too.
+        let using = lockLayers(this.paths, LayerLock.Images, FileLock.Shared)?;
+        let srcRootfs = this.imageFolder(srcRef) ?? {
             return Err(BackendError.of(BackendErrorKind.NotFound, "Source image not found"));
         };
         let srcName = this.imageName(srcRef);
@@ -2002,12 +2040,14 @@ public struct LinuxNativeBackend {
             return Ok();
         }
         let lock = this.lockImage(dstName.view())?;
-        let dstOld = this.lookupImageRootfs(dstRef) ?? String.create();
+        let dstOld = this.imageFolder(dstRef) ?? String.create();
         let dstSafe = safeImageDirName(dstName.view());
         let dstImgDir = joinPath(this.paths.imagesDir.view(), dstSafe.view());
         let dstRootfs = this.newImageRootfs(dstName.view());
-        if (copyDirContents(srcRootfs.view(), dstRootfs.view()) is Err(e)) {
-            this.retireRootfs(dstRootfs.view(), "");
+        let copied = if (layersOfImage(srcRootfs.view()) is Some(layers)) writeLayers(dstRootfs.view(), layers)
+            else copyDirContents(srcRootfs.view(), dstRootfs.view());
+        if (copied is Err(e)) {
+            let _ = cleanupDir(dirNameOf(dstRootfs.view()));
             return Err(e);
         }
         match (loadLinuxImageConfig(this.paths, srcName.view())) {
@@ -2015,7 +2055,8 @@ public struct LinuxNativeBackend {
             null => { let _ = File.remove(linuxImageConfigPath(this.paths, dstName.view()).view()); }
         }
         let _ = cleanupDir(joinPath(dstImgDir.view(), "oci").view());
-        this.recordImage(dstName.view(), "local-tag", dirSizeBytes(dstRootfs.view()), dstRootfs.view());
+        this.recordImage(dstName.view(), "local-tag", this.imageSize(dstRootfs.view()), dstRootfs.view());
+        let _ = using.unlock(2, 1);
         this.retireRootfs(dstOld.view(), dstRootfs.view());
         return Ok();
     }
@@ -2123,7 +2164,9 @@ public struct LinuxNativeBackend {
 
     /// Removes what builds keep for each other.
     public fn pruneBuilds(borrow this) -> Result<BuildPrune, BackendError> {
-        var pruned = trimLayers(this.paths.buildLayersDir().view(), 0) ?? {
+        // A tag takes over the layers of its source, which has to stay until the tag is there.
+        let using = lockLayers(this.paths, LayerLock.Images, FileLock.Shared)?;
+        var pruned = trimLayers(this.paths.buildLayersDir().view(), 0, this.paths.imagesDir.view()) ?? {
             return Err(
                 BackendError.of(BackendErrorKind.InvalidInput, "a build is running: prune when it has ended"),
             );
@@ -2158,9 +2201,11 @@ public struct LinuxNativeBackend {
         ensureDir(bdir.view());
         ensureDir(rootfsDst.view());
 
+        // Until the container notes which image it uses.
+        let using = lockLayers(this.paths, LayerLock.Images, FileLock.Shared)?;
         // The name may stand for another image by now.
         let kept: String? = if (lower.length > 0 && fileExists(lower)) Some(String.from(lower)!) else null;
-        let imgRootfs = kept ?? this.lookupImageRootfs(spec.image.view()) ?? {
+        let imgRootfs = kept ?? this.imageFolder(spec.image.view()) ?? {
             return Err(
                 BackendError.of(
                     BackendErrorKind.NotFound,
@@ -2168,6 +2213,8 @@ public struct LinuxNativeBackend {
                 ),
             );
         };
+
+        showImage(this.paths, imgRootfs.view())?;
 
         // Before anything is mounted that an error here would leave behind.
         for (m in spec.mounts.view()) {
@@ -2324,8 +2371,9 @@ public struct LinuxNativeBackend {
 
     fn pullFromTarball(borrow this, tarPath: StringView, reference: StringView) -> Result<String, BackendError> {
         let lock = this.lockImage(reference)?;
-        let old = this.lookupImageRootfs(reference) ?? String.create();
+        let old = this.imageFolder(reference) ?? String.create();
         let rootfs = this.newImageRootfs(reference);
+        let making = lockLayers(this.paths, LayerLock.Layers, FileLock.Shared)?;
 
         var xArgs = Vector<StringView>.create();
         xArgs.push("-xpf")!;
@@ -2343,7 +2391,12 @@ public struct LinuxNativeBackend {
             }
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
         }
-        this.recordImage(reference, "local-tar", dirSizeBytes(rootfs.view()), rootfs.view());
+        if (canShareLayers(this.paths, this.rootless) && this.makeLayered(rootfs.view()) is Err(e)) {
+            let _ = cleanupDir(dirNameOf(rootfs.view()));
+            return Err(e);
+        }
+        this.recordImage(reference, "local-tar", this.imageSize(rootfs.view()), rootfs.view());
+        let _ = making.unlock(0, 1);
         this.retireRootfs(old.view(), rootfs.view());
         return Ok(rootfs);
     }
@@ -2388,6 +2441,8 @@ public struct LinuxNativeBackend {
         let bundleDir = joinPath(imgDir.view(), bundleName.view());
         let rootfs = joinPath(bundleDir.view(), "rootfs");
         ensureDir(imgDir.view());
+        // Layers that another image has need no download.
+        let hasOthers = linkBlobs(this.paths.imagesDir.view(), ociDir.view());
 
         var src = String.from("docker://")!;
         src.append(reference)!;
@@ -2412,12 +2467,22 @@ public struct LinuxNativeBackend {
         match (Process.capture(skopeo.view(), sArgs, null)) {
             Ok(o) => {
                 if (o.status != 0) {
+                    if (old.isNull()) {
+                        let _ = cleanupDir(ociDir.view());
+                        // Only if there is nothing else.
+                        let _ = Directory.remove(imgDir.view());
+                    } else if (hasOthers) {
+                        removeOldBlobs(umoci.view(), ociDir.view());
+                    }
                     return Err(
                         BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
                     );
                 }
             }
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+        }
+        if (hasOthers) {
+            removeOldBlobs(umoci.view(), ociDir.view());
         }
 
         let layoutIndex = readFileText(joinPath(ociDir.view(), "index.json").view()).ok() ?? String.create();
@@ -2437,41 +2502,47 @@ public struct LinuxNativeBackend {
             null => {}
         }
 
-        var imageArg = String.from(ociDir.view())!;
-        imageArg.append(":latest")!;
-        var uArgs = Vector<StringView>.create();
-        uArgs.push("unpack")!;
-        if (onlyRoot) {
-            uArgs.push("--rootless")!;
-        }
-        uArgs.push("--image")!;
-        uArgs.push(imageArg.view())!;
-        uArgs.push(bundleDir.view())!;
-        match (captureMapped(umoci.view(), uArgs)) {
-            Ok(o) => {
-                if (o.status != 0) {
-                    let _ = cleanupDir(bundleDir.view());
-                    return Err(
-                        BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
-                    );
-                }
-            }
-            Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+        let making = lockLayers(this.paths, LayerLock.Layers, FileLock.Shared)?;
+        // What that cannot do goes the older way, to a folder with all files.
+        if (!canShareLayers(this.paths, this.rootless) || this.unpackShared(ociDir.view(), rootfs.view()).isErr()) {
+            hideImage(rootfs.view());
+            let _ = cleanupDir(bundleDir.view());
+            unpackWhole(umoci.view(), ociDir.view(), bundleDir.view(), onlyRoot)?;
         }
 
         // What a local build under the same name left.
         let _ = File.remove(linuxImageConfigPath(this.paths, name).view());
         let shownDigest = if (digest.length > 0) digest.view() else "oci-unpacked";
-        this.recordImage(name, shownDigest, dirSizeBytes(rootfs.view()), rootfs.view());
+        this.recordImage(name, shownDigest, this.imageSize(rootfs.view()), rootfs.view());
+        let _ = making.unlock(0, 1);
         if (oldRootfs.length > 0) {
             this.retireRootfs(oldRootfs.view(), rootfs.view());
-            var gcArgs = Vector<StringView>.create();
-            gcArgs.push("gc")!;
-            gcArgs.push("--layout")!;
-            gcArgs.push(ociDir.view())!;
-            let _ = Process.capture(umoci.view(), gcArgs, null);
+            removeOldBlobs(umoci.view(), ociDir.view());
         }
         return Ok(String.from(rootfs.view())!);
+    }
+
+    /// Makes the image in the OCI layout `ociDir` the one of the new version `rootfs`, by layers.
+    fn unpackShared(borrow this, ociDir: StringView, rootfs: StringView) -> Result<void, BackendError> {
+        let layers = unpackLayers(this.paths, ociDir)?;
+        ensureDir(rootfs);
+        writeLayers(rootfs, layers)?;
+        return showImage(this.paths, rootfs);
+    }
+
+    /// Makes all files at `rootfs`, of a new version, one layer. Where that cannot be mounted, they stay as they are.
+    public fn makeLayered(borrow this, rootfs: StringView) -> Result<void, BackendError> {
+        let layer = storeFolder(this.paths, rootfs)?;
+        ensureDir(rootfs);
+        var layers = Vector<String>.create();
+        layers.push(String.from(layer.view())!)!;
+        writeLayers(rootfs, layers)?;
+        if (showImage(this.paths, rootfs).isErr()) {
+            let _ = File.remove(joinPath(dirNameOf(rootfs), "layers").view());
+            let _ = Directory.remove(rootfs);
+            return moveDir(joinPath(this.paths.buildLayersDir().view(), layer.view()).view(), rootfs);
+        }
+        return Ok();
     }
 }
 
@@ -2757,8 +2828,16 @@ impl RuntimeBackend for LinuxNativeBackend {
         let lock = this.lockImage(stored.name.view())?;
         let safeName = safeImageDirName(stored.name.view());
         let imgDir = joinPath(this.paths.imagesDir.view(), safeName.view());
+        let alone = lockLayers(this.paths, LayerLock.Images, FileLock.Exclusive)?;
+        let isUsed = this.hasContainerOn(joinPath(imgDir.view(), "").view());
+        if (!isUsed) {
+            for (version in (Directory.list(imgDir.view()).ok() ?? Vector<String>.create()).view()) {
+                hideImage(joinPath(joinPath(imgDir.view(), version.view()).view(), "rootfs").view());
+            }
+        }
         let mounts = readFileText("/proc/self/mountinfo").ok() ?? String.create();
-        if (isMountedFrom(mounts.view(), joinPath(imgDir.view(), "").view(), this.paths.removingDir().view())) {
+        if (isUsed ||
+            isMountedFrom(mounts.view(), joinPath(imgDir.view(), "").view(), this.paths.removingDir().view())) {
             var msg = String.create();
             msg.add().text("a container or a running build uses the image ").text(stored.name.view()).done()!;
             return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
@@ -2767,7 +2846,9 @@ impl RuntimeBackend for LinuxNativeBackend {
         rmArgs.push("-rf")!;
         rmArgs.push(imgDir.view())!;
         let _ = captureMapped("rm", rmArgs);
-        return this.changeIndex(stored.name.view(), "");
+        this.changeIndex(stored.name.view(), "")?;
+        removeUnusedLayers(this.paths);
+        return Ok();
     }
 
     fn pruneImages(borrow this) -> Result<String, BackendError> {
@@ -2963,7 +3044,7 @@ public fn pullMissingLinuxImage(
     backend: borrow LinuxNativeBackend,
     reference: StringView,
 ) -> Result<void, BackendError> {
-    if (backend.lookupImageRootfs(reference).isSome()) {
+    if (backend.imageFolder(reference).isSome()) {
         return Ok();
     }
     Console.writeErrorLine($"[+] Pulling {reference}");
@@ -3050,6 +3131,55 @@ fn isMountedFrom(mounts: StringView, folder: StringView, removing: StringView) -
         }
     }
     return false;
+}
+
+/// Gives the OCI layout at `ociDir` the blobs that other images have, and says whether there are any.
+fn linkBlobs(imagesDir: StringView, ociDir: StringView) -> bool {
+    let own = joinPath(ociDir, "blobs/sha256");
+    var hasAny = false;
+    for (image in (Directory.list(imagesDir).ok() ?? { return false; }).view()) {
+        let blobs = joinPath(joinPath(imagesDir, image.view()).view(), "oci/blobs/sha256");
+        if (blobs.view() == own.view()) {
+            continue;
+        }
+        for (blob in (Directory.list(blobs.view()).ok() ?? { continue; }).view()) {
+            ensureDir(own.view());
+            // A blob is never changed, only replaced or removed.
+            let linked = File.link(
+                joinPath(blobs.view(), blob.view()).view(),
+                joinPath(own.view(), blob.view()).view(),
+            );
+            hasAny = hasAny || linked.isOk();
+        }
+    }
+    return hasAny;
+}
+
+/// Removes the blobs of an OCI layout that its image does not need.
+fn removeOldBlobs(umoci: StringView, ociDir: StringView) {
+    let _ = Process.capture(umoci, commandWords(["gc", "--layout", ociDir][..]), null);
+}
+
+/// Unpacks all files of the image in the OCI layout `ociDir` to `bundle`/rootfs.
+fn unpackWhole(
+    umoci: StringView,
+    ociDir: StringView,
+    bundle: StringView,
+    onlyRoot: bool,
+) -> Result<void, BackendError> {
+    let image = sentence([ociDir, ":latest"][..]);
+    var words = commandWords(["unpack"][..]);
+    if (onlyRoot) {
+        words.push("--rootless")!;
+    }
+    for (word in ["--image", image.view(), bundle]) {
+        words.push(word)!;
+    }
+    if (runMapped(umoci, words.view()) is Err(e)) {
+        let _ = cleanupDir(bundle);
+        return Err(e);
+    }
+    return Ok();
 }
 
 /// Unmount the overlay of bundle directory `bdir`, if it has one.

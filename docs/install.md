@@ -32,6 +32,7 @@ Works on `x86_64` and `arm64`, and in WSL2 on Windows 11.
 |---|---|
 | `crun`, or `runc` | Running containers. Required; `crun` is used if you have both. |
 | `skopeo` and `umoci` | Pulling images from a registry |
+| GNU `tar` and `findutils` | Images that [share their layers](image-layers-design.md), as root. Without them, each is a full copy. |
 | `containernetworking-plugins` and `iptables` | Networks and published ports, as root |
 | `passt` (for `pasta`), or `slirp4netns` | Networks and published ports, without root |
 | `uidmap` | Users other than root in containers, without root |

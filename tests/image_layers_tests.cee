@@ -1,0 +1,70 @@
+// The layers that images share: where they are noted, which are in use, and what an archive's paths lead to.
+
+fn someLayers(names: Slice<StringView>) -> Vector<String> {
+    var out = Vector<String>.create();
+    for (name in names) {
+        out.push(String.from(name)!)!;
+    }
+    return out;
+}
+
+fn kindName(kind: FoundKind) -> StringView<static> => match (kind) {
+    FoundKind.Nothing => "nothing",
+    FoundKind.Folder => "folder",
+    FoundKind.Link => "link",
+    FoundKind.Else => "else",
+};
+
+@test
+fn anImageVersionNotesItsLayers() -> Result<void, TestFailure> {
+    let root = tree("image-notes", ["images/a/one/rootfs/", "images/a/old/rootfs/x", "images/b/two/rootfs/", "images/index.tsv"][..]);
+    let images = joinPath(root.view(), "images");
+    writeLayers(joinPath(images.view(), "a/one/rootfs").view(), someLayers(["id1/f", "../l/k1/f"][..]))!;
+    writeLayers(joinPath(images.view(), "b/two/rootfs").view(), someLayers(["../l/k2/f"][..]))!;
+    let known = layersOfImage(joinPath(images.view(), "a/one/rootfs").view()) ?? Vector<String>.create();
+    Check.equalText("id1/f ../l/k1/f", joinWords(known, " ").view())?;
+    Check.isTrue(layersOfImage(joinPath(images.view(), "a/old/rootfs").view()).isNull(), "all files in one folder")?;
+    let used = layersInUse(images.view()) ?? Vector<String>.create();
+    return Check.equalText("id1/f ../l/k1/f ../l/k2/f", joinWords(used, " ").view());
+}
+
+@test
+fn trimmingLeavesTheLayersOfImages() -> Result<void, TestFailure> {
+    let root = tree("image-trim", [
+        "images/a/one/rootfs/", "store/keys/", "store/aaaaaaaaaaaaaaaaaaaa/f/x", "store/bbbbbbbbbbbbbbbbbbbb/f/x",
+    ][..]);
+    let images = joinPath(root.view(), "images");
+    writeLayers(joinPath(images.view(), "a/one/rootfs").view(), someLayers(["aaaaaaaaaaaaaaaaaaaa/f"][..]))!;
+    let pruned = trimLayers(joinPath(root.view(), "store").view(), 0, images.view()) ?? BuildPrune.create();
+    Check.equalText("bbbbbbbbbbbbbbbbbbbb", joinWords(pruned.ids, " ").view())?;
+    return Check.isTrue(fileExists(joinPath(root.view(), "store/aaaaaaaaaaaaaaaaaaaa/f/x").view()), "the image's layer");
+}
+
+@test
+fn aLayersKeyDependsOnThoseBelow() -> Result<void, TestFailure> {
+    let digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    let lowest = keyOfLayer("", digest);
+    Check.equalU64(24, lowest.length as u64)?;
+    Check.equalText(lowest.view(), keyOfLayer("", digest).view())?;
+    return Check.isTrue(lowest.view() != keyOfLayer(lowest.view(), digest).view(), "another layer below");
+}
+
+@test
+fn linksInALayerAreNotFollowed() -> Result<void, TestFailure> {
+    let root = tree("layer-links", ["a/b/file", "to -> a", "out -> /etc", "gone -> nowhere"][..]);
+    Check.equalText("folder", kindName(kindUnder(root.view(), "")))?;
+    Check.equalText("folder", kindName(kindUnder(root.view(), "a/b")))?;
+    Check.equalText("else", kindName(kindUnder(root.view(), "a/b/file")))?;
+    Check.equalText("nothing", kindName(kindUnder(root.view(), "a/b/file/below")))?;
+    Check.equalText("nothing", kindName(kindUnder(root.view(), "a/c/d")))?;
+    Check.equalText("link", kindName(kindUnder(root.view(), "to")))?;
+    Check.equalText("link", kindName(kindUnder(root.view(), "to/b")))?;
+    Check.equalText("link", kindName(kindUnder(root.view(), "out/passwd")))?;
+    return Check.equalText("link", kindName(kindUnder(root.view(), "gone")));
+}
+
+@test
+fn pathsInAnArchiveAreMadePlain() -> Result<void, TestFailure> {
+    Check.equalText("a/b", plainPath("./a//b/").view())?;
+    return Check.equalText("", plainPath("./").view());
+}

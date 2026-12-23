@@ -154,12 +154,12 @@ fn layersAreFoundByTheirKey() -> Result<void, TestFailure> {
         Check.isTrue(store.find(key.view()).isNull(), "a layer of another boot")?;
         let _ = writeFileText(joinPath(joinPath(folder.view(), id.view()).view(), "synced").view(), "");
         Check.isTrue(store.find(key.view()).isSome(), "a layer that is on the disk")?;
-        Check.isTrue(trimLayers(folder.view(), 0).isNull(), "a build is running")?;
+        Check.isTrue(trimLayers(folder.view(), 0, "").isNull(), "a build is running")?;
     }
-    let pruned = trimLayers(folder.view(), 0) ?? { return Check.isTrue(false, "no build is running"); };
+    let pruned = trimLayers(folder.view(), 0, "") ?? { return Check.isTrue(false, "no build is running"); };
     Check.isTrue(pruned.ids.length == 1 && pruned.bytes > 0, "one layer")?;
     Check.equalText("", joinedList(Directory.list(joinPath(folder.view(), "keys").view()).ok()!).view())?;
-    return Check.isTrue((trimLayers(joinPath(root.view(), "none").view(), 0) ?? pruned).ids.length == 0, "no store");
+    return Check.isTrue((trimLayers(joinPath(root.view(), "none").view(), 0, "") ?? pruned).ids.length == 0, "no store");
 }
 
 /// Keeps a layer of 1000 bytes and a bit in `folder`, used at `time`, and gives its key.
@@ -197,20 +197,20 @@ fn oldestLayersGoFirst() -> Result<void, TestFailure> {
     keys.push(keptLayer(folder.view(), "two", "100"))!;
     keys.push(keptLayer(folder.view(), "three", "400"))!;
     keys.push(keptLayer(folder.view(), "four", "200"))!;
-    let none = trimLayers(folder.view(), 4000) ?? BuildPrune.create();
+    let none = trimLayers(folder.view(), 4000, "") ?? BuildPrune.create();
     Check.isTrue(none.ids.length == 0 && keptOf(folder.view(), keys).view() == "xxxx", "the limit itself is allowed")?;
-    let two = trimLayers(folder.view(), 2999) ?? BuildPrune.create();
+    let two = trimLayers(folder.view(), 2999, "") ?? BuildPrune.create();
     Check.isTrue(two.ids.length == 2 && two.bytes == 2000, "two too many")?;
     Check.equalText("x-x-", keptOf(folder.view(), keys).view())?;
 
     // `--no-cache` made the layer again: no key leads to the old one.
     let _ = keptLayer(folder.view(), "one", "500");
-    let replaced = trimLayers(folder.view(), 100000) ?? BuildPrune.create();
+    let replaced = trimLayers(folder.view(), 100000, "") ?? BuildPrune.create();
     Check.isTrue(replaced.ids.length == 1 && keptOf(folder.view(), keys).view() == "x-x-", "the replaced one")?;
 
     // What a stopped process left is removed, whatever the limit.
     ensureDir(joinPath(folder.view(), "gone-x/f").view());
-    let _ = trimLayers(folder.view(), 100000);
+    let _ = trimLayers(folder.view(), 100000, "");
     return Check.isTrue(!fileExists(joinPath(folder.view(), "gone-x").view()), "half removed");
 }
 

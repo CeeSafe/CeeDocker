@@ -588,6 +588,8 @@ struct BuildState {
     /// Null if steps cannot be kept.
     store: LayerStore?;
     noCache: bool;
+    /// Keeps the layers of images that this build uses.
+    layerLock: File?;
     /// Keeps other builds from doing the same step.
     stepLock: File?;
 
@@ -645,12 +647,17 @@ fn fromRootfs(
         });
     }
     let image = baseImage(backend, name, state.platform.view(), state.native.view(), mut state.log)?;
+    showImage(backend.paths, image.rootfs.view())?;
     let id = imageFilesId(image.rootfs.view());
     return Ok(SourceFiles { rootfs: image.rootfs, id: id });
 }
 
 /// An ID for the files of an image. Each version of an image has its own folder.
 fn imageFilesId(rootfs: StringView) -> String {
+    // Of the same layers, all images have the same files.
+    if (layersOfImage(rootfs) is Some(layers)) {
+        return digestText(Sha256.of(joinWords(layers, "\n").view().bytes()));
+    }
     let status = File.status(rootfs).ok() ?? { return newLayerId(rootfs); };
     var id = String.from(rootfs)!;
     id.add().text(" ").number(status.inode).text(" ").text(timeText(status.changed).view()).done()!;
@@ -683,14 +690,14 @@ fn baseImage(
             name.append(platform)!;
         }
     }
-    var rootfs = backend.lookupImageRootfs(name.view());
+    var rootfs = backend.imageFolder(name.view());
     if (rootfs.isNull()) {
         var msg = String.create();
         msg.add().text("Pulling base image ").text(image).text(if (isOther) " for " else "")
             .text(if (isOther) platform else "").text("...\n").done()!;
         log.add(msg.view());
         let _ = if (isOther) backend.pullForPlatform(image, name.view(), platform)? else backend.pullImage(image)?;
-        rootfs = backend.lookupImageRootfs(name.view());
+        rootfs = backend.imageFolder(name.view());
     }
     let found = rootfs ?? {
         return Err(BackendError.of(BackendErrorKind.NotFound, "Base image rootfs not found after pull"));
@@ -783,6 +790,7 @@ public fn buildLinuxImageFromDockerfile(
         hasCmd: false,
         store: if (backend.rootless) null else LayerStore.open(backend.paths.buildLayersDir().view()),
         noCache: options.noCache,
+        layerLock: lockLayers(backend.paths, LayerLock.Layers, FileLock.Shared).ok(),
         stepLock: null,
     };
     let done = runSteps(backend, options, lines, lastStage, mut state);
@@ -797,6 +805,7 @@ public fn buildLinuxImageFromDockerfile(
     folder.remove();
     // Now nothing of this build needs the layers.
     state.store = null;
+    state.layerLock = null;
     trimLayersAfterBuild(backend, mut state.log);
     let image = saved?;
     // Not before: a mount of this build may be on them.
@@ -813,7 +822,9 @@ fn trimLayersAfterBuild(backend: borrow LinuxNativeBackend, log: borrow mut Buil
         DEFAULT_LIMIT
     };
     // If another build is running, it does this when it ends.
-    let _ = trimLayers(backend.paths.buildLayersDir().view(), limit);
+    // A tag takes over the layers of its source, which has to stay until the tag is there.
+    let using = lockLayers(backend.paths, LayerLock.Images, FileLock.Shared).ok() ?? { return; };
+    let _ = trimLayers(backend.paths.buildLayersDir().view(), limit, backend.paths.imagesDir.view());
 }
 
 fn runSteps(
@@ -932,7 +943,10 @@ fn startStage(
             msg.add().text("the image ").text(baseImg).text(" was just removed or replaced: build again").done()!;
             return Err(BackendError.of(BackendErrorKind.NotFound, msg.view()));
         }
-        files = StageFiles.onFolder(folder.view(), base.rootfs.view(), storeFolder.view(), !backend.rootless)?;
+        showImage(backend.paths, base.rootfs.view())?;
+        let known = if (storeFolder.length > 0) layersOfImage(base.rootfs.view()) else null;
+        let layers = known ?? Vector<String>.create();
+        files = StageFiles.onFolder(folder.view(), base.rootfs.view(), layers, storeFolder.view(), !backend.rootless)?;
         layer = imageFilesId(base.rootfs.view());
         if (loadLinuxImageConfig(backend.paths, base.name.view()) is Some(baseCfg)) {
             state.cfg = baseCfg;
@@ -1353,7 +1367,7 @@ fn saveBuiltImage(
     let safeName = safeImageDirName(finalName.view());
     let imgDir = joinPath(backend.paths.imagesDir.view(), safeName.view());
     let lock = backend.lockImage(finalName.view())?;
-    let oldRootfs = backend.lookupImageRootfs(finalName.view()) ?? String.create();
+    let oldRootfs = backend.imageFolder(finalName.view()) ?? String.create();
     let last = state.stages.length - 1;
     // The last layer of the image, beside its files.
     let oldLayer = readFileText(joinPath(dirNameOf(oldRootfs.view()), "layer").view()).ok() ?? String.create();
@@ -1361,8 +1375,8 @@ fn saveBuiltImage(
         oldRootfs.view(),
     );
     let finalRootfs = if (isSame) String.from(oldRootfs.view())! else backend.newImageRootfs(finalName.view());
-    if (!isSame && state.stages[last].files.moveTo(finalRootfs.view()) is Err(e)) {
-        backend.retireRootfs(finalRootfs.view(), "");
+    if (!isSame && putFiles(backend, mut state.stages[last].files, state.folder.view(), finalRootfs.view()) is Err(e)) {
+        let _ = cleanupDir(dirNameOf(finalRootfs.view()));
         return Err(e);
     }
     saveLinuxImageConfig(backend.paths, finalName.view(), state.cfg);
@@ -1373,13 +1387,30 @@ fn saveBuiltImage(
             joinPath(dirNameOf(finalRootfs.view()), "layer").view(),
             state.stages[last].layer.view(),
         );
-        backend.recordImage(finalName.view(), "local-build", dirSizeBytes(finalRootfs.view()), finalRootfs.view());
+        backend.recordImage(finalName.view(), "local-build", backend.imageSize(finalRootfs.view()), finalRootfs.view());
     }
 
     var doneLine = String.create();
     doneLine.add().text("Successfully built ").text(state.tag.view()).text("\n").done()!;
     state.log.add(doneLine.view());
     return Ok(SavedImage { rootfs: finalRootfs, oldRootfs: oldRootfs, lock: lock });
+}
+
+/// Gives the new image version at `rootfs` the files of a stage: its layers, or a copy.
+fn putFiles(
+    backend: borrow LinuxNativeBackend,
+    files: borrow mut StageFiles,
+    buildFolder: StringView,
+    rootfs: StringView,
+) -> Result<void, BackendError> {
+    let isLayered = files.hasLayers() && canShareLayers(backend.paths, backend.rootless);
+    if (isLayered && files.layersForImage(backend.paths, buildFolder)? is Some(layers)) {
+        writeLayers(rootfs, layers)?;
+        return showImage(backend.paths, rootfs);
+    }
+    files.moveTo(rootfs)?;
+    // The next image on this one can then share it.
+    return if (isLayered) backend.makeLayered(rootfs) else Ok();
 }
 
 public fn moveDir(from: StringView, to: StringView) -> Result<void, BackendError> {

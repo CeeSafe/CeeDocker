@@ -100,7 +100,8 @@ It works both ways, and root and your own user have separate images and containe
 | | As root | Without root |
 |---|---|---|
 | Container files | OverlayFS: starts at once, stores only changes | A full copy of the image for each container |
-| Files of a build | OverlayFS for each step; a full copy only for the image | A full copy for each stage |
+| Images | [Share their layers](image-layers-design.md): each is stored once | A full copy of its files for each image and tag |
+| Files of a build | OverlayFS for each step | A full copy for each stage |
 | Unchanged steps of a build | [Reused](#steps-that-are-reused) | Run every time |
 | Network | A bridge for each network, with CNI plugins | `pasta`, or `slirp4netns` |
 | Containers find each other by name | Yes, on the same network | No |
@@ -169,7 +170,7 @@ Also as in Docker, each step works on top of the files of the one before. If a `
 If two builds need the same step, the second waits for the first. The results are in `linux/build-layers/` of the
 [data folder](configuration.md), which only root can read, as a command may have written a secret into a file. After a build, those that were not used for longest
 are removed until the rest is below 10 GB; [`CEEDOCKER_BUILD_CACHE_SIZE`](configuration.md#environment-variables) changes that, and
-`0` keeps none. `ceedocker builder prune` removes them all, unless a build is running. Images do not need them.
+`0` keeps none. `ceedocker builder prune` removes them all, unless a build is running. Those that an image has always stay, and do not count.
 
 ### Security
 
