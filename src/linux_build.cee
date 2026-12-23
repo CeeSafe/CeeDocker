@@ -1146,16 +1146,12 @@ fn runCommand(
     step.add("platform", state.cfg.platform.view());
     var isKnown = true;
     var before = String.create();
+    var readsContext = false;
     var roots = Vector<String>.create();
     for (mount in runMounts.view()) {
         addMount(mut step, mount);
         if (mount.from.length == 0) {
-            if (mount.kind == RunMountKind.Bind && state.keepsSteps()) {
-                let (content, files) = mountedContext(mount, contextDir, state.rules, true);
-                isKnown = isKnown && content.length > 0;
-                step.add("content", content.view());
-                before.append(files.view())!;
-            }
+            readsContext = readsContext || mount.kind == RunMountKind.Bind && state.keepsSteps();
             // The OCI runtime would take a relative path from the bundle.
             let here = Directory.current().ok() ?? String.create();
             roots.push(if (contextDir.startsWith("/")) String.from(contextDir)! else joinPath(
@@ -1167,6 +1163,12 @@ fn runCommand(
         let source = fromRootfs(backend, mount.from.view(), mut state)?;
         step.add("from", source.id.view());
         roots.push(source.rootfs)!;
+    }
+    if (readsContext) {
+        let (content, files) = mountedContext(runMounts, contextDir, state.rules, true);
+        isKnown = content.length > 0;
+        step.add("content", content.view());
+        before = files;
     }
     let key = if (isKnown) step.finish() else String.create();
     if (takeOrBeginStep(mut state, key.view())?) {
@@ -1261,13 +1263,7 @@ fn runCommand(
     }
     if (before.length > 0) {
         forgetSharedFiles();
-        var after = String.create();
-        for (mount in runMounts.view()) {
-            if (mount.kind == RunMountKind.Bind && mount.from.length == 0) {
-                let (_, files) = mountedContext(mount, contextDir, state.rules, false);
-                after.append(files.view())!;
-            }
-        }
+        let (_, after) = mountedContext(runMounts, contextDir, state.rules, false);
         isKnown = after.view() == before.view();
     }
     return endStep(mut state, if (isKnown) key.view() else "");
@@ -1294,19 +1290,24 @@ fn addMount(step: borrow mut StepKey, mount: borrow RunMount) {
     step.add("required", if (mount.isRequired) "yes" else "no");
 }
 
-/// As `contextOf`, for a `--mount=type=bind` of the build context. Also "" for what `rules` leave out.
+/// As `contextOf`, for all `--mount=type=bind` of the build context together. Also "" if `rules` leave one out.
 fn mountedContext(
-    mount: borrow RunMount,
+    mounts: borrow Vector<RunMount>,
     root: StringView,
     rules: borrow IgnoreRules,
     readsContent: bool,
 ) -> (String, String) {
     var files = ContextFiles.create(readsContent, true);
-    let path = if (mount.source.length > 0) mount.source.view() else ".";
-    if (isInContext(root, path, rules).ok() == Some(true) && files.add(root, path, rules)) {
-        return files.finish();
+    for (mount in mounts.view()) {
+        if (mount.kind != RunMountKind.Bind || mount.from.length > 0) {
+            continue;
+        }
+        let path = if (mount.source.length > 0) mount.source.view() else ".";
+        if (isInContext(root, path, rules).ok() != Some(true) || !files.add(root, path, rules)) {
+            return (String.create(), String.create());
+        }
     }
-    return (String.create(), String.create());
+    return files.finish();
 }
 
 struct SavedImage {

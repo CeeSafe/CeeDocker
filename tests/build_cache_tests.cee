@@ -75,21 +75,37 @@ fn contentOfTheContextCounts() -> Result<void, TestFailure> {
     return Check.equalText("", missing.view());
 }
 
+fn mountDigest(root: StringView, sources: Slice<StringView>, rules: StringView) -> String {
+    var mounts = Vector<RunMount>.create();
+    for (source in sources) {
+        var mount = RunMount.create();
+        mount.source = String.from(source)!;
+        mounts.push(mount)!;
+    }
+    let (content, _) = mountedContext(mounts, root, IgnoreRules.of(rules), true);
+    return content;
+}
+
 @test
 fn mountsOfTheContextCount() -> Result<void, TestFailure> {
     let root = tree("mounted", ["src/a", "b"][..]);
-    var mount = RunMount.create();
-    mount.source = String.from("b")!;
-    let (file, _) = mountedContext(mount, root.view(), IgnoreRules.of(""), true);
+    let file = mountDigest(root.view(), ["b"][..], "");
     Check.isTrue(file.length > 0, "a file")?;
-    let (out, _) = mountedContext(mount, root.view(), IgnoreRules.of("b"), true);
-    Check.equalText("", out.view())?;
-
-    mount.source = String.from("src")!;
-    let (whole, _) = mountedContext(mount, root.view(), IgnoreRules.of("src/x"), true);
+    Check.equalText("", mountDigest(root.view(), ["b"][..], "b").view())?;
+    let whole = mountDigest(root.view(), ["src"][..], "src/x");
     let _ = writeFileText(joinPath(root.view(), "src/x").view(), "");
-    let (part, _) = mountedContext(mount, root.view(), IgnoreRules.of("src/x"), true);
+    let part = mountDigest(root.view(), ["src"][..], "src/x");
     Check.isTrue(whole.length > 0 && whole.view() != part.view(), "a folder of which something is left out")?;
+
+    // One file in two mounts, and then two with the same content.
+    let b = joinPath(root.view(), "b");
+    let c = joinPath(root.view(), "c");
+    let _ = Process.capture("ln", wordsOf([b.view(), c.view()][..]), null);
+    let linked = mountDigest(root.view(), ["b", "c"][..], "");
+    let _ = File.remove(c.view());
+    let _ = Process.capture("cp", wordsOf(["-p", b.view(), c.view()][..]), null);
+    let copied = mountDigest(root.view(), ["b", "c"][..], "");
+    Check.isTrue(linked.length > 0 && linked.view() != copied.view(), "hard links between mounts")?;
 
     // Targets of links that are no UTF-8.
     let link = joinPath(root.view(), "src/link");

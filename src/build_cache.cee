@@ -60,6 +60,8 @@ public struct ContextFiles {
     isMount: bool;
     /// Files that have other names too: a copy keeps such links.
     linked: Vector<LinkedFile>;
+    /// What `add` is at.
+    path: String;
 
     public fn create(readsContent: bool, isMount: bool) -> ContextFiles => ContextFiles {
         content: Sha256.create(),
@@ -67,11 +69,13 @@ public struct ContextFiles {
         readsContent: readsContent,
         isMount: isMount,
         linked: Vector<LinkedFile>.create(),
+        path: String.create(),
     };
 
     /// Adds the file or folder `path` under `root`, without what `rules` leave out. False if it cannot be read.
     public fn add(borrow mut this, root: StringView, path: StringView, rules: borrow IgnoreRules) -> bool {
         let place = pathInRoot(root, path) ?? { return false; };
+        this.path = String.from(path)!;
         let isFolder = File.kind(place.view()).ok() == Some(Some(PathKind.Directory));
         this.addText(path, if (isFolder) "folder" else "file");
         if (!isFolder) {
@@ -139,8 +143,9 @@ public struct ContextFiles {
         return true;
     }
 
-    /// Adds the first name of a file that has several. Of its other names, those outside the folder do not count.
-    fn addLink(borrow mut this, device: u64, inode: u64, name: StringView) {
+    /// Adds the first name of a file that has several. Names that the step does not take do not count.
+    fn addLink(borrow mut this, device: u64, inode: u64, leaf: StringView) {
+        let name = joinPath(this.path.view(), leaf);
         for (i in 0..this.linked.length) {
             if (this.linked[i].inode == inode && this.linked[i].device == device) {
                 let first = String.from(this.linked[i].name.view())!;
@@ -148,7 +153,7 @@ public struct ContextFiles {
                 return;
             }
         }
-        this.linked.push(LinkedFile { device: device, inode: inode, name: String.from(name)! })!;
+        this.linked.push(LinkedFile { device: device, inode: inode, name: name })!;
     }
 
     /// The digests of the content and of the state.
