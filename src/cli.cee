@@ -16,7 +16,7 @@ fn printUsage() {
         ceedocker machine [list|show|start|stop|kill|rm NAME]  manage CeeVM virtual machines
         ceedocker oci-spec [--rootless] [--no-net] [--name N] [--cpus N] [--memory MEM] [-e K=V] [-v S:D] [-w DIR] [-t] IMAGE [CMD...]
                ceedocker build [OPTIONS] [CONTEXT]  build an image via Apple container build
-        ceedocker compose [-f FILE] up|stop|restart|down|ps|logs  built-in Compose runner
+        ceedocker compose [-f FILE] [-p NAME] up|stop|restart|down|ps|logs  built-in Compose runner
         ceedocker domains [routes|start|stop|status|start-https|stop-https|status-https|serve|serve-https|ca|dns-hint]
         ceedocker setup [--use]         register docker context 'ceedocker'
                ceedocker ps [-a|--all]         list containers
