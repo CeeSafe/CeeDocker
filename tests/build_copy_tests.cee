@@ -5,7 +5,7 @@ fn parsed(text: StringView, keyword: StringView) -> String {
     variables.beginStage(Vector<LabelEntry>.create());
     var env = Vector<String>.create();
     env.push(String.from("DIR=my dir")!)!;
-    let copy = parseCopy(keyword, text, mut variables, env);
+    let copy = parseCopy(keyword, text, Vector<InlineText>.create(), mut variables, env);
     if (variables.problem.length > 0) {
         return variables.problem;
     }
@@ -107,7 +107,7 @@ fn linksStayInTheImage() -> Result<void, TestFailure> {
 /// Copies from the tree `from` into the tree `to`, and says what is then at `look`, a file.
 fn copied(from: StringView, to: StringView, text: StringView, look: StringView) -> String {
     var variables = BuildVariables.create(Vector<LabelEntry>.create());
-    let copy = parseCopy("COPY", text, mut variables, Vector<String>.create());
+    let copy = parseCopy("COPY", text, Vector<InlineText>.create(), mut variables, Vector<String>.create());
     let rules = IgnoreRules.of("*.log\n**/secret*\n!src/sub/secret.ok\nhidden\n!hidden/shown\n");
     var scratch = String.from(to)!;
     scratch.append("-scratch")!;

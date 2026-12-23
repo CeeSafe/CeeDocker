@@ -16,6 +16,8 @@ public struct CopyInstruction {
     /// The mode for `chmod`, or "".
     public mode: String;
     public sources: Vector<String>;
+    /// Files whose text is in the Dockerfile, with their names.
+    public texts: Vector<LabelEntry>;
     public target: String;
 
     /// Whether `target` is a directory by how it is written.
@@ -29,6 +31,7 @@ public struct CopyInstruction {
 public fn parseCopy(
     keyword: StringView,
     text: StringView,
+    inlineTexts: borrow Vector<InlineText>,
     variables: borrow mut BuildVariables,
     env: borrow Vector<String>,
 ) -> CopyInstruction {
@@ -37,6 +40,7 @@ public fn parseCopy(
         owner: String.create(),
         mode: String.create(),
         sources: Vector<String>.create(),
+        texts: Vector<LabelEntry>.create(),
         target: String.create(),
     };
     var rest = text.trim();
@@ -67,12 +71,20 @@ public fn parseCopy(
             }
         }
     } else {
-        let words = splitWords(rest);
-        for (word in words.view()) {
+        let words = wordsWithInlineNames(rest);
+        for (i in 0..words.length) {
+            let word = borrow words[i];
+            if (inlineTexts.length > 0 && inlineTextOf(word.view()) is Some(inlineText)) {
+                if (i + 1 == words.length) {
+                    variables.fail(word.view(), "cannot be the target");
+                }
+                addText(inlineText.name.view(), inlineTexts, mut variables, env, mut copy.texts);
+                continue;
+            }
             paths.push(variables.plain(word.view(), env))!;
         }
     }
-    if (paths.length < 2 || paths[paths.length - 1].length == 0) {
+    if (paths.length + copy.texts.length < 2 || paths.length == 0 || paths[paths.length - 1].length == 0) {
         variables.fail(keyword, "needs a source and a target");
         return copy;
     }
@@ -90,6 +102,26 @@ public fn parseCopy(
         variables.fail(copy.target.view(), "must end with a / to take more than one file");
     }
     return copy;
+}
+
+/// Adds the file that `<<name` stands for. Of two with the same name, the last counts.
+fn addText(
+    name: StringView,
+    inlineTexts: borrow Vector<InlineText>,
+    variables: borrow mut BuildVariables,
+    env: borrow Vector<String>,
+    texts: borrow mut Vector<LabelEntry>,
+) {
+    var text = String.create();
+    for (inlineText in inlineTexts.view()) {
+        if (inlineText.name.view() == name) {
+            text = inlineText.content();
+            if (inlineText.hasVariables) {
+                text = variables.fillText(text.view(), env);
+            }
+        }
+    }
+    texts.push(LabelEntry { key: String.from(name)!, value: text })!;
 }
 
 /// `path` as an absolute path, from the directory `workdir`, without `.` and `..`.
@@ -314,12 +346,7 @@ public fn copyIntoImage(
             return Err(noSuchSource(source.view()));
         }
         if (isPattern && paths.length > 1 && !copy.namesDirectory()) {
-            return Err(
-                BackendError.of(
-                    BackendErrorKind.InvalidInput,
-                    "The target must end with a / to take more than one file",
-                ),
-            );
+            return Err(needsDirectory());
         }
     }
 
@@ -330,16 +357,38 @@ public fn copyIntoImage(
     }
 
     let target = containerPath(workdir, copy.target.view());
-    for (path in paths.view()) {
-        let source = pathInRoot(sourceRoot, path.view()) ?? { return Err(noSuchSource(path.view())); };
+    if (paths.length + copy.texts.length > 1 && !copy.namesDirectory()) {
+        // Each would replace the one before.
+        let place = pathInRoot(rootfs, target.view()) ?? { return Err(noSuchSource(target.view())); };
+        if (File.kind(place.view()).ok() != Some(Some(PathKind.Directory))) {
+            return Err(needsDirectory());
+        }
+    }
+    var textFolder = String.from(scratch)!;
+    textFolder.append("-texts")!;
+    for (i in 0..paths.length + copy.texts.length) {
+        let isText = i >= paths.length;
+        var path = String.create();
+        var source = String.create();
+        if (isText) {
+            let text = borrow copy.texts[i - paths.length];
+            path = joinPath(textFolder.view(), baseNameOf(text.key.view()));
+            source = String.from(path.view())!;
+            if (writeTextFile(textFolder.view(), path.view(), text.value.view()) is Err(e)) {
+                return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+            }
+        } else {
+            path = String.from(paths[i].view())!;
+            source = pathInRoot(sourceRoot, path.view()) ?? { return Err(noSuchSource(path.view())); };
+        }
         let kind = File.kind(source.view()).ok() ?? null;
         if (kind.isNull()) {
             return Err(noSuchSource(path.view()));
         }
         var from = String.from(source.view())!;
         var isDirectory = kind == Some(PathKind.Directory);
-        var keeps = keepsOwners;
-        if (unpacks && !isDirectory && isArchive(source.view())) {
+        var keeps = keepsOwners && !isText;
+        if (unpacks && !isText && !isDirectory && isArchive(source.view())) {
             ensureDirMapped(scratch);
             runMapped("tar", ["-xpf", source.view(), "-C", scratch][..])?;
             from = String.from(scratch)!;
@@ -375,7 +424,16 @@ public fn copyIntoImage(
         copyFiles(from.view(), to.view(), isDirectory, keeps)?;
         cleanupDir(scratch)?;
     }
+    if (copy.texts.length > 0) {
+        cleanupDir(textFolder.view())?;
+    }
     return Ok();
+}
+
+fn writeTextFile(folder: StringView, path: StringView, text: StringView) -> Result<void, IoError> {
+    ensureDir(folder);
+    writeFileText(path, text)?;
+    return File.setPermissions(path, 0o644);
 }
 
 /// The owner of `--chown`, where a number without a group is the group too.
@@ -448,6 +506,9 @@ fn copyListed(
     )?;
     return Ok(true);
 }
+
+fn needsDirectory() -> BackendError =>
+    BackendError.of(BackendErrorKind.InvalidInput, "The target must end with a / to take more than one file");
 
 fn noSuchSource(path: StringView) -> BackendError {
     var msg = String.from("There is no file to copy named ")!;

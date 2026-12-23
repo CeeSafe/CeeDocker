@@ -126,7 +126,8 @@ CeeDocker reads the Dockerfile itself, without BuildKit.
 | `EXPOSE`, `VOLUME`, `HEALTHCHECK` | They are only kept with the image, for a push. A container has no volume of its own for `VOLUME`, and nothing runs the health check. |
 | `ARG` and `--build-arg`; `BUILDPLATFORM`, `TARGETPLATFORM` and their `…OS`, `…ARCH` and `…VARIANT` | Other arguments that BuildKit sets, such as `TARGETSTAGE` |
 | `--platform`, for one platform | Several platforms at once |
-| `COPY` and `ADD`, with `*`, `?` and `[a-z]`, `--chown` and `--chmod`; `COPY --from` a stage or an image; `ADD` of an archive | URLs, `--parents`, `--exclude` and text in the Dockerfile (`<<EOF`): these stop the build |
+| `COPY` and `ADD`, with `*`, `?` and `[a-z]`, `--chown` and `--chmod`; `COPY --from` a stage or an image; `ADD` of an archive | URLs, `--parents` and `--exclude`: these stop the build |
+| Text in the Dockerfile (`<<EOF`) for `RUN`, `COPY` and `ADD` | |
 | `.dockerignore`, and `NAME.dockerignore` beside a Dockerfile called `NAME` | |
 
 `$NAME`, `${NAME}` and `${NAME:-default}` work as in Docker, also with `-`, `+` and `?`. Other forms stop the build. An `ARG`
