@@ -1,0 +1,101 @@
+// `network connect` and `network disconnect`: what asks for them, and what is noted about them.
+
+import json;
+
+fn connectionText(container: StringView, join: borrow NetworkJoin) -> String =>
+    sentence([container, " ", join.name.view(), "[", joinWords(join.aliases, " ").view(), "]"][..]);
+
+fn connectionOfWords(words: Slice<StringView>, isConnecting: bool) -> String =>
+    match (parseConnection(words, isConnecting)) {
+        Ok((container, join)) => connectionText(container.view(), join),
+        Err(problem) => problem,
+    };
+
+fn connectionOfBody(body: StringView) -> String => match (readConnection(Json.parse(body.bytes())!, "n")) {
+    Ok((container, join)) => connectionText(container.view(), join),
+    Err(problem) => problem,
+};
+
+@test
+fn theCommandLineTakesANetworkAndAContainer() -> Result<void, TestFailure> {
+    Check.equalText("c n[]", connectionOfWords(["n", "c"][..], true).view())?;
+    Check.equalText("c n[x y]", connectionOfWords(["--alias", "x", "n", "--alias=y", "c"][..], true).view())?;
+    Check.equalText("c n[]", connectionOfWords(["-f", "n", "c"][..], false).view())?;
+    Check.equalText("unknown option --alias", connectionOfWords(["--alias", "x", "n", "c"][..], false).view())?;
+    Check.equalText("unknown option --ip", connectionOfWords(["--ip", "1.2.3.4", "n", "c"][..], true).view())?;
+    Check.equalText("unknown option d", connectionOfWords(["n", "c", "d"][..], true).view())?;
+    Check.equalText("invalid network alias: x/y", connectionOfWords(["--alias=x/y", "n", "c"][..], true).view())?;
+    let short = connectionOfWords(["n"][..], false);
+    return Check.equalText("usage: ceedocker network disconnect NETWORK CONTAINER", short.view());
+}
+
+@test
+fn theApiTakesAContainerAndItsAliases() -> Result<void, TestFailure> {
+    Check.equalText("c n[]", connectionOfBody("""
+        {"Container":"c","EndpointConfig":null}
+        """).view())?;
+    // As Docker's command line sends it.
+    Check.equalText("c n[x y]", connectionOfBody("""
+        {"Container":"c","EndpointConfig":{"IPAMConfig":{},"Links":null,"Aliases":["x","y"],"DriverOpts":{},"MacAddress":""}}
+        """).view())?;
+    Check.equalText("network connect does not support --ip", connectionOfBody("""
+        {"Container":"c","EndpointConfig":{"IPAMConfig":{"IPv4Address":"10.1.2.3"}}}
+        """).view())?;
+    return Check.equalText("Missing Container field", connectionOfBody("{}").view());
+}
+
+fn joinWithDevice(name: StringView, ip: StringView, device: StringView) -> NetworkJoin {
+    var join = NetworkJoin.named(name);
+    join.ip = String.from(ip)!;
+    join.device = String.from(device)!;
+    return join;
+}
+
+@test
+fn aNewNetworkGetsAnInterfaceThatIsFree() -> Result<void, TestFailure> {
+    var networks = Vector<NetworkJoin>.create();
+    Check.equalText("eth0", freeDevice(networks).view())?;
+    networks.push(joinWithDevice("b", "", "eth1"))!;
+    Check.equalText("eth0", freeDevice(networks).view())?;
+    networks.push(joinWithDevice("a", "", "eth0"))!;
+    return Check.equalText("eth2", freeDevice(networks).view());
+}
+
+@test
+fn theOtherSettingsOfAContainerStay() -> Result<void, TestFailure> {
+    let old = """
+        {"id":"c","env":["A=,\"networks\":["],"networks":[{"name":"a","ip":"10.0.0.2","aliases":[]}],"netns":"","cniId":"","bootId":"b","args":["x"]}
+        """;
+    let before = networksInMeta(Json.parse(old.bytes())!);
+    // One written by an older version does not name its interface.
+    Check.equalText("eth0", before[0].device.view())?;
+    var networks = Vector<NetworkJoin>.create();
+    networks.push(joinWithDevice("n", "10.0.1.2", "eth1"))!;
+    networks[0].aliases.push(String.from("x")!)!;
+    let new = withNetworks(old, networks, "/proc/7/ns/net", "c-1") ?? String.create();
+    Check.equalText("""
+        {"id":"c","env":["A=,\"networks\":["],"networks":[{"name":"n","ip":"10.0.1.2","device":"eth1","aliases":["x"]}],"netns":"/proc/7/ns/net","cniId":"c-1","bootId":"b","args":["x"]}
+        """, new.view())?;
+    let after = networksInMeta(Json.parse(new.view().bytes())!);
+    Check.equalText("eth1", after[0].device.view())?;
+    return Check.isTrue(withNetworks("{}", networks, "", "").isNull(), "a file of another form is left alone");
+}
+
+@test
+fn hostsFilesKeepWhatIsNotTheEngines() -> Result<void, TestFailure> {
+    let old = "127.0.0.1\tlocalhost\n# ceedocker:p\n10.0.0.3\tp\n10.0.0.2\tbox\n1.2.3.4\town\n";
+    let without = withPeerLines(old, "p", "");
+    Check.equalText("127.0.0.1\tlocalhost\n10.0.0.2\tbox\n1.2.3.4\town\n", without.view())?;
+    let moved = withHostname(without.view(), "10.0.0.2", "10.0.1.2", "box");
+    Check.equalText("127.0.0.1\tlocalhost\n1.2.3.4\town\n10.0.1.2\tbox\n", moved.view())?;
+    let gone = withHostname(moved.view(), "10.0.1.2", "", "box");
+    return Check.equalText("127.0.0.1\tlocalhost\n1.2.3.4\town\n", gone.view());
+}
+
+@test
+fn thePortsLearnTheAddressOfANetworkThatIsThere() -> Result<void, TestFailure> {
+    let text = networkResult(joinWithDevice("n", "10.0.1.2", "eth1"), "10.0.1.0/24", "/run/x");
+    return Check.equalText("""
+        {"cniVersion":"0.4.0","interfaces":[{"name":"eth1","sandbox":"/run/x"}],"ips":[{"version":"4","interface":0,"address":"10.0.1.2/24"}]}
+        """, text.view());
+}

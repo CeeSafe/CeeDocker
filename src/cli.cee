@@ -35,6 +35,8 @@ fn printUsage() {
                ceedocker builder prune         remove what builds keep for each other
                ceedocker networks              list networks
                ceedocker network create|rm NAME
+               ceedocker network connect [--alias ALIAS] NETWORK CONTAINER
+               ceedocker network disconnect NETWORK CONTAINER
                ceedocker volumes               list volumes
                ceedocker volume create|rm NAME
                ceedocker volume prune          remove unused volumes that have no name
@@ -1463,6 +1465,9 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             }
             return 0;
         }
+        if (sub == "connect" || sub == "disconnect") {
+            return cmdNetworkChange(ActiveBackend.configured(), sub == "connect");
+        }
         let name = Process.argument(3) ?? { printUsage(); return 1; };
         if (sub == "create") {
             return match (backend.createNetwork(name)) {
@@ -1539,6 +1544,24 @@ fn cmdDaemon() -> i32 {
         }
     }
     return runDaemon(sock.view());
+}
+
+fn cmdNetworkChange(backend: borrow ActiveBackend, isConnecting: bool) -> i32 {
+    var words = Vector<StringView>.create();
+    for (i in 3..Process.argumentCount()) {
+        words.push(Process.argument(i) ?? "")!;
+    }
+    return match (parseConnection(words.view(), isConnecting)) {
+        Ok((container, join)) => {
+            let done = if (isConnecting) backend.connectNetwork(container.view(), join)
+                else backend.disconnectNetwork(container.view(), join.name.view());
+            match (done) {
+                Ok(_) => 0,
+                Err(e) => dieBackend(e),
+            }
+        }
+        Err(problem) => { Console.writeErrorLine($"ceedocker: {problem}"); 1 }
+    };
 }
 
 fn cmdVolumePrune(backend: borrow ActiveBackend) -> i32 {
@@ -1954,6 +1977,9 @@ public fn dispatchCli(command: StringView) -> i32 {
         let sub = Process.argument(2) ?? "list";
         if (sub == "list" || sub == "ls") {
             return cmdNetworks(backend);
+        }
+        if (sub == "connect" || sub == "disconnect") {
+            return cmdNetworkChange(ActiveBackend.configured(), sub == "connect");
         }
         let name = Process.argument(3) ?? { printUsage(); return 1; };
         if (sub == "create") {

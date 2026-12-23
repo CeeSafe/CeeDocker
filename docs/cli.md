@@ -112,8 +112,15 @@ In a running container, `ceedocker exec -it NAME sh` works. `exec` also takes `-
 |---|---|
 | `networks`, `volumes` | Lists them |
 | `network create\|rm NAME` | Makes or removes a network |
+| `network connect [--alias ALIAS] NETWORK CONTAINER` | Puts a container on another network, where the others find it by its name and aliases |
+| `network disconnect NETWORK CONTAINER` | Takes it off a network |
 | `volume create\|rm NAME` | Makes or removes a [volume](configuration.md#volumes-with-a-name). One that a container has is not removed. |
 | `volume prune` | Removes the [volumes without a name](configuration.md#volumes-without-a-name) that no container uses. Not on `apple-container`, which has none. |
+
+- `network connect` and `disconnect` work on `linux-native` as root, and on `shared-vm`. The container may be running or stopped, and
+  keeps its networks when it starts again.
+- **The first network has the published ports and the way to the internet.** If a container leaves it, the next one gets both.
+- A container with `--network none` can join a network. One with `--network host` cannot. `connect` has no `--ip` or `--link`.
 
 ## Share a port
 

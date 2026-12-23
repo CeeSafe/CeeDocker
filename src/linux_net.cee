@@ -401,26 +401,90 @@ public fn cniSetupContainer(
     let _ = runCniPlugin(cniDir.view(), "loopback", "ADD", cniId, netns, "lo", loCfg.view())?;
 
     for (i in 0..networks.length) {
-        let spec = loadLinuxNetworkSpec(paths, networks[i].name.view());
-        let brCfg = cniBridgeConfigJson(spec, false, i == 0);
-        let device = networkDevice(i);
-        let brResult = runCniPlugin(cniDir.view(), "bridge", "ADD", cniId, netns, device.view(), brCfg.view())?;
-        networks[i].ip = parseCniResultIp(brResult.view());
-        ensureNetworkMasquerade(spec);
-
-        if (i == 0 && ports.length > 0) {
-            let pmBin = joinPath(cniDir.view(), "portmap");
-            if (fileExists(pmBin.view())) {
-                let pmCfg = cniPortmapConfigJson(spec, ports, brResult.view().trim());
-                let _ = runCniPlugin(cniDir.view(), "portmap", "ADD", cniId, netns, "eth0", pmCfg.view())?;
-            }
-        }
+        networks[i].device = networkDevice(i);
+        attachNetwork(paths, cniId, mut networks[i], netns, i == 0, ports)?;
     }
     return Ok();
 }
 
-/// The name of the interface to the network at `index` in a container's list.
-fn networkDevice(index: usize) -> String {
+/// Gives a container the interface `join.device` to a network, and notes its address. The first one gets the default route and
+/// the published `ports`.
+public fn attachNetwork(
+    paths: borrow LinuxNativePaths,
+    cniId: StringView,
+    join: borrow mut NetworkJoin,
+    netns: StringView,
+    isFirst: bool,
+    ports: borrow Vector<PortMapping>,
+) -> Result<void, BackendError> {
+    let cniDir = cniPluginsDir() ?? { return Ok(); };
+    let spec = loadLinuxNetworkSpec(paths, join.name.view());
+    let config = cniBridgeConfigJson(spec, false, isFirst);
+    let result = runCniPlugin(cniDir.view(), "bridge", "ADD", cniId, netns, join.device.view(), config.view())?;
+    join.ip = parseCniResultIp(result.view());
+    ensureNetworkMasquerade(spec);
+    return if (isFirst) publishPorts(cniDir.view(), spec, cniId, netns, join.device.view(), ports, result.view().trim())
+        else Ok();
+}
+
+fn publishPorts(
+    cniDir: StringView,
+    spec: borrow LinuxNetworkSpec,
+    cniId: StringView,
+    netns: StringView,
+    device: StringView,
+    ports: borrow Vector<PortMapping>,
+    result: StringView,
+) -> Result<void, BackendError> {
+    if (ports.length > 0 && fileExists(joinPath(cniDir, "portmap").view())) {
+        let config = cniPortmapConfigJson(spec, ports, result);
+        let _ = runCniPlugin(cniDir, "portmap", "ADD", cniId, netns, device, config.view())?;
+    }
+    return Ok();
+}
+
+/// Gives a network that a container is on already the default route and the published `ports`.
+public fn makeNetworkFirst(
+    paths: borrow LinuxNativePaths,
+    cniId: StringView,
+    join: borrow NetworkJoin,
+    netns: StringView,
+    ports: borrow Vector<PortMapping>,
+) -> Result<void, BackendError> {
+    let cniDir = cniPluginsDir() ?? { return Ok(); };
+    let spec = loadLinuxNetworkSpec(paths, join.name.view());
+    let place = sentence(["--net=", netns][..]);
+    runMapped(
+        "nsenter",
+        [
+            place.view(), "ip", "route", "replace", "default", "via", spec.gateway.view(), "dev", join.device.view(),
+        ][..],
+    )?;
+    let result = networkResult(join, spec.subnet.view(), netns);
+    return publishPorts(cniDir.view(), spec, cniId, netns, join.device.view(), ports, result.view());
+}
+
+/// What the bridge plugin said when it made the interface of `join`, as far as the ports need it.
+fn networkResult(join: borrow NetworkJoin, subnet: StringView, netns: StringView) -> String {
+    var out = String.from("{\"cniVersion\":\"0.4.0\",\"interfaces\":[{")!;
+    appendJsonKvString(mut out, "name", join.device.view(), false);
+    appendJsonKvString(mut out, "sandbox", netns, true);
+    out.append("}],\"ips\":[{\"version\":\"4\",\"interface\":0")!;
+    let bits = subnet[subnet.indexOf("/") ?? subnet.length..];
+    appendJsonKvString(mut out, "address", sentence([join.ip.view(), bits][..]).view(), true);
+    out.append("}]}")!;
+    return out;
+}
+
+/// A new ID for container `id` with the network plugins.
+public fn newCniId(id: StringView) -> String {
+    var out = String.create();
+    out.add().text(id).text("-").number(Clock.monotonicNanos()).done()!;
+    return out;
+}
+
+/// The name of the interface to the network at `index` in the list of a container that is made.
+public fn networkDevice(index: usize) -> String {
     var out = String.create();
     out.format($"eth{index}");
     return out;
@@ -441,7 +505,7 @@ public fn cniTeardownPorts(
     let cniDir = cniPluginsDir() ?? { return; };
     let spec = loadLinuxNetworkSpec(paths, networks[0].name.view());
     let pmCfg = cniPortmapConfigJson(spec, ports, "");
-    let _ = runCniPlugin(cniDir.view(), "portmap", "DEL", cniId, netns, "eth0", pmCfg.view());
+    let _ = runCniPlugin(cniDir.view(), "portmap", "DEL", cniId, netns, networks[0].device.view(), pmCfg.view());
 }
 
 /// Whether a container in `networks` has an interface on a bridge, and not the machine's network or none.
@@ -464,7 +528,7 @@ public fn cniTeardownInterfaces(
     for (i in 0..networks.length) {
         let spec = loadLinuxNetworkSpec(paths, networks[i].name.view());
         let brCfg = cniBridgeConfigJson(spec, perContainerMasq, i == 0);
-        let _ = runCniPlugin(cniDir.view(), "bridge", "DEL", cniId, netns, networkDevice(i).view(), brCfg.view());
+        let _ = runCniPlugin(cniDir.view(), "bridge", "DEL", cniId, netns, networks[i].device.view(), brCfg.view());
     }
 }
 
@@ -783,12 +847,19 @@ public fn appendHostsLine(out: borrow mut String, ip: StringView, name: StringVi
 
 /// Has `lines` stand for the container `peerName` in a hosts file. Each of its lines follows one that marks it.
 fn updatePeerHostsFile(hostsPath: StringView, peerName: StringView, lines: StringView) {
-    let existing = readFileText(hostsPath).ok() ?? String.from("127.0.0.1\tlocalhost\n::1\tlocalhost\n")!;
+    let _ = writeFileText(hostsPath, withPeerLines(hostsTextAt(hostsPath).view(), peerName, lines).view());
+}
+
+public fn hostsTextAt(hostsPath: StringView) -> String =>
+    readFileText(hostsPath).ok() ?? String.from("127.0.0.1\tlocalhost\n::1\tlocalhost\n")!;
+
+/// The same for the text `existing` of such a file.
+public fn withPeerLines(existing: StringView, peerName: StringView, lines: StringView) -> String {
     var out = String.create();
     var marker = String.from("# ceedocker:")!;
     marker.append(peerName)!;
     var skipNext = false;
-    for (rawLine in existing.view().split("\n")) {
+    for (rawLine in existing.split("\n")) {
         let ln = rawLine.trim();
         if (ln == marker.view()) {
             skipNext = true;
@@ -804,13 +875,13 @@ fn updatePeerHostsFile(hostsPath: StringView, peerName: StringView, lines: Strin
         }
     }
     out.append(lines)!;
-    let _ = writeFileText(hostsPath, out.view());
+    return out;
 }
 
 /// Where the `/etc/hosts` of the files under `rootfs` is on this machine. A running container may have made anything of it, such
 /// as a link to a file of the machine or a pipe that would never answer: a link leads to a place under `rootfs`, and it is
 /// null if there is something other than a file, or no `/etc`.
-fn hostsPathIn(rootfs: StringView) -> String? {
+public fn hostsPathIn(rootfs: StringView) -> String? {
     let etc = pathInRoot(rootfs, "/etc") ?? { return null; };
     if (File.kind(etc.view()).ok() != Some(Some(PathKind.Directory))) {
         return null;
@@ -899,6 +970,29 @@ public fn hostGateway(paths: borrow LinuxNativePaths, network: StringView, rootl
     return Some(loadLinuxNetworkSpec(paths, network).gateway);
 }
 
+/// Writes how a container is connected, for its `meta.json`.
+public fn appendNetworkFields(
+    out: borrow mut String,
+    networks: borrow Vector<NetworkJoin>,
+    netns: StringView,
+    cniId: StringView,
+) {
+    out.append(",\"networks\":[")!;
+    for (i in 0..networks.length) {
+        out.append(if (i > 0) ",{" else "{")!;
+        appendJsonKvString(mut out, "name", networks[i].name.view(), false);
+        appendJsonKvString(mut out, "ip", networks[i].ip.view(), true);
+        appendJsonKvString(mut out, "device", networks[i].device.view(), true);
+        out.append(",\"aliases\":")!;
+        appendJsonStrArray(mut out, networks[i].aliases);
+        out.append("}")!;
+    }
+    out.append("]")!;
+    appendJsonKvString(mut out, "netns", netns, true);
+    // Set by this version and later, whose network has one masquerade rule for all its containers.
+    appendJsonKvString(mut out, "cniId", cniId, true);
+}
+
 /// The networks in a container's `meta.json`. Older versions wrote one only, and the name of a tool as its address.
 public fn networksInMeta(meta: borrow JsonValue) -> Vector<NetworkJoin> {
     var out = Vector<NetworkJoin>.create();
@@ -907,6 +1001,9 @@ public fn networksInMeta(meta: borrow JsonValue) -> Vector<NetworkJoin> {
             var join = NetworkJoin.named(jsonStr(one, "name").view());
             join.ip = jsonStr(one, "ip");
             join.aliases = jsonTexts(one, "aliases");
+            let device = jsonStr(one, "device");
+            // Before a container could leave a network, they were in the order of the list.
+            join.device = if (device.length > 0) device else networkDevice(out.length);
             out.push(join)!;
         }
         return out;
@@ -916,6 +1013,7 @@ public fn networksInMeta(meta: borrow JsonValue) -> Vector<NetworkJoin> {
         var join = NetworkJoin.named(name.view());
         let ip = jsonStr(meta, "ipAddress");
         join.ip = if (isIpv4Like(ip.view())) ip else String.create();
+        join.device = networkDevice(0);
         out.push(join)!;
     }
     return out;
@@ -929,7 +1027,7 @@ fn isOwnNetwork(name: StringView) -> bool =>
 
 /// The lines of a hosts file for container `id`, which is in `networks`, on those that `reader` is in too. `service` is its
 /// name in Compose. A line that marks it goes before each, so that `updatePeerHostsFile` finds them again.
-fn hostsLinesOf(
+public fn hostsLinesOf(
     id: StringView,
     service: StringView,
     networks: borrow Vector<NetworkJoin>,

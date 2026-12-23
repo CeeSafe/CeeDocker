@@ -1,0 +1,314 @@
+// `network connect` and `network disconnect` on `linux-native`: a container that is there joins a network or leaves one.
+//
+// Its first network has the default route and the published ports. When it leaves that, the next one gets them. One that left
+// all of its networks is on `none`.
+
+import json;
+
+/// How a container is connected while that is changed.
+struct NetworkState {
+    /// Keeps other changes waiting.
+    lock: File;
+    id: String;
+    networks: Vector<NetworkJoin>;
+    /// For the container's `meta.json`: where its network namespace was when it was made, and its ID with the network plugins.
+    netns: String;
+    cniId: String;
+    /// The namespace now, or "" if there is none.
+    live: String;
+    /// An ended container gets its interfaces when it starts again.
+    hasEnded: bool;
+    ports: Vector<PortMapping>;
+    service: String;
+    hostname: String;
+}
+
+/// Puts container `id` on the network of `join`, whose address and interface are chosen here.
+public fn connectContainer(
+    backend: borrow LinuxNativeBackend,
+    id: StringView,
+    join: borrow NetworkJoin,
+) -> Result<void, BackendError> {
+    let name = join.name.view();
+    if (name == "host" || name == "none" || name == "slirp") {
+        return Err(refused(["a container cannot be connected to network ", name][..]));
+    }
+    if (!hasLinuxNetwork(backend.paths, name)) {
+        return Err(BackendError.of(BackendErrorKind.NotFound, sentence(["network ", name, " not found"][..]).view()));
+    }
+    var state = networkState(backend, id)?;
+    if (placeOfNetwork(state.networks, name).isSome()) {
+        let message = sentence(["container ", state.id.view(), " is already connected to network ", name][..]);
+        return Err(BackendError.of(BackendErrorKind.Conflict, message.view()));
+    }
+    let before = copyJoins(state.networks);
+    var added = join.copy();
+    added.ip = String.create();
+    added.device = freeDevice(state.networks);
+    let isFirst = state.networks.length == 0;
+    if (!state.hasEnded) {
+        if (state.live.length == 0) {
+            giveNamespace(backend, mut state)?;
+        }
+        if (isFirst) {
+            ensureContainerResolvConf(backend.paths.rootfsPath(state.id.view()).view());
+        }
+        let none = Vector<PortMapping>.create();
+        let ports = if (isFirst) borrow state.ports else borrow none;
+        if (attachNetwork(backend.paths, state.cniId.view(), mut added, state.live.view(), isFirst, ports) is Err(e)) {
+            leaveNetwork(backend.paths, state, added, isFirst);
+            return Err(e);
+        }
+    }
+    state.networks.push(added)!;
+    return noteNetworkState(backend, state, before);
+}
+
+/// Takes container `id` off network `name`.
+public fn disconnectContainer(
+    backend: borrow LinuxNativeBackend,
+    id: StringView,
+    name: StringView,
+) -> Result<void, BackendError> {
+    var state = networkState(backend, id)?;
+    let at = placeOfNetwork(state.networks, name) ?? {
+        return Err(refused(["container ", state.id.view(), " is not connected to network ", name][..]));
+    };
+    let before = copyJoins(state.networks);
+    let left = state.networks.remove(at);
+    if (state.netns.length > 0) {
+        leaveNetwork(backend.paths, state, left, at == 0);
+    }
+    // What is noted has to be right, even if the next network cannot take over.
+    var problem: BackendError? = null;
+    if (at == 0 && state.networks.length > 0 && !state.hasEnded && state.live.length > 0) {
+        problem = makeNetworkFirst(
+            backend.paths,
+            state.cniId.view(),
+            state.networks[0],
+            state.live.view(),
+            state.ports,
+        ).err();
+    }
+    noteNetworkState(backend, state, before)?;
+    return if (problem is Some(e)) Err(e) else Ok();
+}
+
+fn refused(words: Slice<StringView>) -> BackendError =>
+    BackendError.of(BackendErrorKind.InvalidInput, sentence(words).view());
+
+fn copyJoins(networks: borrow Vector<NetworkJoin>) -> Vector<NetworkJoin> {
+    var out = Vector<NetworkJoin>.create();
+    for (join in networks.view()) {
+        out.push(join.copy())!;
+    }
+    return out;
+}
+
+/// Where network `name` is among `networks`.
+fn placeOfNetwork(networks: borrow Vector<NetworkJoin>, name: StringView) -> usize? {
+    for (i in 0..networks.length) {
+        if (isSameNetwork(networks[i].name.view(), name)) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+/// The name of the first interface that none of `networks` has.
+fn freeDevice(networks: borrow Vector<NetworkJoin>) -> String {
+    // One of these is free, as there is one more than there are networks.
+    for (number in 0..networks.length) {
+        let device = networkDevice(number);
+        var isTaken = false;
+        for (join in networks.view()) {
+            isTaken = isTaken || join.device.view() == device.view();
+        }
+        if (!isTaken) {
+            return device;
+        }
+    }
+    return networkDevice(networks.length);
+}
+
+fn networkState(backend: borrow LinuxNativeBackend, id: StringView) -> Result<NetworkState, BackendError> {
+    if (backend.rootless) {
+        return Err(
+            BackendError.of(
+                BackendErrorKind.Unsupported,
+                "without root, the networks of a container cannot be changed",
+            ),
+        );
+    }
+    let info = backend.inspectContainer(id)?;
+    let lock = lockedFile(joinPath(backend.paths.root.view(), "network-changes.lock").view(), 0)?;
+    let text = match (readFileText(backend.paths.metaJsonPath(info.id.view()).view())) {
+        Ok(read) => read,
+        Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+    };
+    let meta = match (Json.parse(text.view().bytes())) {
+        Ok(parsed) => parsed,
+        Err(_) => { return Err(BackendError.of(BackendErrorKind.ParseError, "cannot read the container's networks")); }
+    };
+    var networks = networksInMeta(meta);
+    if (networks.length > 0 && networks[0].name.view() == "host") {
+        return Err(
+            refused(["container ", info.id.view(), " has the network of the machine, and cannot change it"][..]),
+        );
+    }
+    if (networks.length > 0 && networks[0].name.view() == "none") {
+        networks.clear();
+    }
+    let netns = jsonStr(meta, "netns");
+    let cniId = jsonStr(meta, "cniId");
+    if (netns.length > 0 && cniId.length == 0) {
+        // Its firewall rules are of another kind.
+        return Err(refused(["container ", info.id.view(), " is of an older version: stop and start it first"][..]));
+    }
+    let live = if (netns.length > 0) netnsForPlugins(backend.paths.netnsPath(info.id.view()).view(), netns.view())
+        else String.create();
+    let service = String.from(info.primaryLabel("com.docker.compose.service"))!;
+    return Ok(NetworkState {
+        lock: lock,
+        networks: networks,
+        netns: netns,
+        cniId: cniId,
+        live: live,
+        hasEnded: info.status.view() == "stopped",
+        ports: info.ports,
+        service: service,
+        hostname: info.hostname,
+        id: info.id,
+    });
+}
+
+/// Finds the network namespace of a container that was made without a network, and keeps it as others are kept.
+fn giveNamespace(backend: borrow LinuxNativeBackend, state: borrow mut NetworkState) -> Result<void, BackendError> {
+    let pid = backend.containerPid(state.id.view());
+    if (pid == 0) {
+        return Err(refused(["container ", state.id.view(), " has no process: start it first"][..]));
+    }
+    state.netns = String.create();
+    state.netns.add().text("/proc/").number(pid).text("/ns/net").done()!;
+    backend.holdNetns(state.id.view(), state.netns.view())?;
+    state.cniId = newCniId(state.id.view());
+    state.live = backend.paths.netnsPath(state.id.view());
+    return Ok();
+}
+
+/// Takes the interface of `join` away, and the published ports if it had them.
+fn leaveNetwork(paths: borrow LinuxNativePaths, state: borrow NetworkState, join: borrow NetworkJoin, wasFirst: bool) {
+    var one = Vector<NetworkJoin>.create();
+    one.push(join.copy())!;
+    if (wasFirst) {
+        cniTeardownPorts(paths, state.cniId.view(), one, state.live.view(), state.ports);
+    }
+    cniTeardownInterfaces(paths, state.cniId.view(), one, state.live.view(), false);
+}
+
+/// Writes down the networks that `state` has now, where there were `before`, and tells the hosts files.
+fn noteNetworkState(
+    backend: borrow LinuxNativeBackend,
+    state: borrow NetworkState,
+    before: borrow Vector<NetworkJoin>,
+) -> Result<void, BackendError> {
+    let id = state.id.view();
+    var noted = copyJoins(state.networks);
+    if (noted.length == 0) {
+        noted.push(NetworkJoin.named("none"))!;
+    }
+    let path = backend.paths.metaJsonPath(id);
+    let text = readFileText(path.view()).ok() ?? String.create();
+    let changed = withNetworks(text.view(), noted, state.netns.view(), state.cniId.view()) ?? {
+        return Err(BackendError.of(BackendErrorKind.ParseError, "cannot note the container's networks"));
+    };
+    let fresh = joinPath(backend.paths.containerDir(id).view(), "meta.json.new");
+    let written = match (writeFileText(fresh.view(), changed.view())) {
+        Ok(_) => File.rename(fresh.view(), path.view()),
+        Err(e) => Err(e),
+    };
+    if (written is Err(e)) {
+        return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+    }
+    if (!state.hasEnded) {
+        changeHosts(backend.paths, state, before);
+    }
+    return Ok();
+}
+
+/// The text of a `meta.json` with other networks. Null if it is not one that `writeMetaJson` wrote.
+fn withNetworks(
+    meta: StringView,
+    networks: borrow Vector<NetworkJoin>,
+    netns: StringView,
+    cniId: StringView,
+) -> String? {
+    // A quote inside a value has a backslash before it, so these are found as keys only.
+    let start = meta.indexOf(",\"networks\":[") ?? { return null; };
+    let end = meta.indexOf(",\"bootId\":") ?? { return null; };
+    if (end < start) {
+        return null;
+    }
+    var out = String.from(meta[..start])!;
+    appendNetworkFields(mut out, networks, netns, cniId);
+    out.append(meta[end..])!;
+    return Some(out);
+}
+
+/// Changes the hosts files of the container and of all others for its new networks.
+fn changeHosts(paths: borrow LinuxNativePaths, state: borrow NetworkState, before: borrow Vector<NetworkJoin>) {
+    let id = state.id.view();
+    let ownPath = hostsPathIn(paths.rootfsPath(id).view());
+    var own = if (borrow ownPath is Some(path)) hostsTextAt(path.view()) else String.create();
+    own = withPeerLines(own.view(), id, hostsLinesOf(id, state.service.view(), state.networks, state.networks).view());
+    let oldAddress = if (before.length > 0) before[0].ip.view() else "";
+    let newAddress = if (state.networks.length > 0) state.networks[0].ip.view() else "";
+    if (state.hostname.length > 0 && oldAddress != newAddress) {
+        own = withHostname(own.view(), oldAddress, newAddress, state.hostname.view());
+    }
+    for (peer in (Directory.list(paths.containersDir.view()).ok() ?? Vector<String>.create()).view()) {
+        if (peer.view() == id) {
+            continue;
+        }
+        let text = readFileText(paths.metaJsonPath(peer.view()).view()).ok() ?? { continue; };
+        let meta = Json.parse(text.view().bytes()).ok() ?? { continue; };
+        let networks = networksInMeta(meta);
+        let service = if (meta.get("labels") is Some(labels)) jsonStr(labels, "com.docker.compose.service")
+            else String.create();
+        own = withPeerLines(
+            own.view(),
+            peer.view(),
+            hostsLinesOf(peer.view(), service.view(), networks, state.networks).view(),
+        );
+        if (hostsPathIn(paths.rootfsPath(peer.view()).view()) is Some(path)) {
+            let old = hostsTextAt(path.view());
+            let new = withPeerLines(
+                old.view(),
+                id,
+                hostsLinesOf(id, state.service.view(), state.networks, networks).view(),
+            );
+            if (old.view() != new.view()) {
+                let _ = writeFileText(path.view(), new.view());
+            }
+        }
+    }
+    if (ownPath is Some(path)) {
+        let _ = writeFileText(path.view(), own.view());
+    }
+}
+
+/// The hosts file `text` with `hostname` at another address. Either address may be "".
+fn withHostname(text: StringView, old: StringView, new: StringView, hostname: StringView) -> String {
+    let line = sentence([old, "\t", hostname][..]);
+    var out = String.create();
+    for (one in text.split("\n")) {
+        if (one.length > 0 && one != line.view()) {
+            out.append(one)!;
+            out.append("\n")!;
+        }
+    }
+    if (new.length > 0) {
+        appendHostsLine(mut out, new, hostname, "");
+    }
+    return out;
+}

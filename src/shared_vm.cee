@@ -617,6 +617,24 @@ public struct SharedVmBackend {
     public fn removeNetwork(borrow this, name: StringView) -> Result<void, BackendError> =>
         this.change("DELETE", "/networks/", name, "");
 
+    public fn connectNetwork(borrow this, id: StringView, join: borrow NetworkJoin) -> Result<void, BackendError> {
+        var body = String.from("{")!;
+        appendJsonKvString(mut body, "Container", id, false);
+        body.append(",\"EndpointConfig\":{\"Aliases\":")!;
+        appendJsonStrArray(mut body, join.aliases);
+        body.append("}}")!;
+        let _ = this.call("POST", sentence(["/networks/", join.name.view(), "/connect"][..]).view(), body.view())?;
+        return Ok();
+    }
+
+    public fn disconnectNetwork(borrow this, id: StringView, name: StringView) -> Result<void, BackendError> {
+        var body = String.from("{")!;
+        appendJsonKvString(mut body, "Container", id, false);
+        body.append("}")!;
+        let _ = this.call("POST", sentence(["/networks/", name, "/disconnect"][..]).view(), body.view())?;
+        return Ok();
+    }
+
     public fn listVolumes(borrow this) -> Result<Vector<VolumeInfo>, BackendError> {
         let raw = this.call("GET", "/volumes", "")?;
         var list = Vector<VolumeInfo>.create();

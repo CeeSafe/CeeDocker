@@ -768,6 +768,62 @@ fn readNetworks(parsed: borrow JsonValue, spec: borrow mut CreateSpec) -> Result
     return checkNetworks(spec);
 }
 
+/// The container and the network in the body of a request to connect it to network `name`.
+public fn readConnection(parsed: borrow JsonValue, name: StringView) -> Result<(String, NetworkJoin), String> {
+    let container = jsonStr(parsed, "Container");
+    if (container.length == 0) {
+        return Err(String.from("Missing Container field")!);
+    }
+    var join = NetworkJoin.named(name);
+    if (parsed.get("EndpointConfig") is Some(wanted)) {
+        if (wanted.asObject() is Some(settings)) {
+            for (setting in settings.members()) {
+                if (optionOf(ENDPOINT_OPTIONS, setting.key.view()) is Some(option) && !isUnset(setting.value)) {
+                    return Err(sentence(["network connect does not support ", option.view()][..]));
+                }
+            }
+        }
+        for (alias in jsonTexts(wanted, "Aliases").view()) {
+            join.aliases.push(String.from(networkAlias(alias.view())?)!)!;
+        }
+    }
+    return Ok((container, join));
+}
+
+/// `[--alias ALIAS] NETWORK CONTAINER`, as `network connect` takes it, and `disconnect` with `-f` for `--alias`.
+public fn parseConnection(words: Slice<StringView>, isConnecting: bool) -> Result<(String, NetworkJoin), String> {
+    var join = NetworkJoin.named("");
+    var container = String.create();
+    var i: usize = 0;
+    while (i < words.length) {
+        let word = words[i];
+        if (isConnecting && word == "--alias" && i + 1 < words.length) {
+            i += 1;
+            join.aliases.push(String.from(networkAlias(words[i])?)!)!;
+        } else if (isConnecting && word.startsWith("--alias=")) {
+            join.aliases.push(String.from(networkAlias(word[8..])?)!)!;
+        } else if (!isConnecting && (word == "-f" || word == "--force")) {
+            // As Docker's. Nothing here needs force.
+        } else if (word.startsWith("-") || container.length > 0) {
+            return Err(sentence(["unknown option ", word][..]));
+        } else if (join.name.length == 0) {
+            join.name = String.from(word)!;
+        } else {
+            container = String.from(word)!;
+        }
+        i += 1;
+    }
+    if (container.length == 0) {
+        return Err(
+            String.from(
+                if (isConnecting) "usage: ceedocker network connect [--alias ALIAS] NETWORK CONTAINER"
+                    else "usage: ceedocker network disconnect NETWORK CONTAINER",
+            )!,
+        );
+    }
+    return Ok((container, join));
+}
+
 /// A container has no settings of its own on a network but aliases.
 fn noteNetworks(out: borrow mut Vector<String>, parsed: borrow JsonValue) {
     let networking = parsed.get("NetworkingConfig") ?? { return; };

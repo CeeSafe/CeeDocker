@@ -650,19 +650,7 @@ public struct LinuxNativeBackend {
         appendJsonKvU64(mut b, "created", metaNowUnixSeconds(), true);
         appendJsonKvU64(mut b, "memoryBytes", spec.memoryBytes, true);
         appendJsonKvU64(mut b, "cpus", spec.cpus as u64, true);
-        b.append(",\"networks\":[")!;
-        for (i in 0..networks.length) {
-            b.append(if (i > 0) ",{" else "{")!;
-            appendJsonKvString(mut b, "name", networks[i].name.view(), false);
-            appendJsonKvString(mut b, "ip", networks[i].ip.view(), true);
-            b.append(",\"aliases\":")!;
-            appendJsonStrArray(mut b, networks[i].aliases);
-            b.append("}")!;
-        }
-        b.append("]")!;
-        appendJsonKvString(mut b, "netns", netns, true);
-        // Set by this version and later, whose network has one masquerade rule for all its containers.
-        appendJsonKvString(mut b, "cniId", cniId, true);
+        appendNetworkFields(mut b, networks, netns, cniId);
         appendJsonKvString(mut b, "bootId", currentBootId().view(), true);
         appendJsonKvString(mut b, "workdir", spec.workdir.view(), true);
         appendJsonKvString(mut b, "user", spec.user.view(), true);
@@ -1155,7 +1143,7 @@ public struct LinuxNativeBackend {
                 netns.add().text("/proc/").number(pid).text("/ns/net").done()!;
             }
             if (netns.length > 0) {
-                cniId.add().text(cid).text("-").number(Clock.monotonicNanos()).done()!;
+                cniId = newCniId(cid);
                 match (cniSetupContainer(this.paths, cniId.view(), mut networks, netns.view(), spec.ports)) {
                     Ok(_) => {
                         let _ = this.holdNetns(cid, netns.view());
@@ -1427,7 +1415,7 @@ public struct LinuxNativeBackend {
     /// Keep the network namespace at `netns` open for container `id`, by a mount in its directory, until
     /// `releaseNetns`. A namespace ends with its last process, and the network plugins can only take back the
     /// firewall rules of one that is still there, so it is held from the container's making to its removal.
-    fn holdNetns(borrow this, id: StringView, netns: StringView) -> Result<void, BackendError> {
+    public fn holdNetns(borrow this, id: StringView, netns: StringView) -> Result<void, BackendError> {
         let held = this.paths.netnsPath(id);
         if (fileExists(held.view())) {
             return Ok();
@@ -3074,7 +3062,7 @@ fn currentBootId() -> String {
 /// The network namespace to name to the network plugins when they take a container's network back: the one held at
 /// `held`, or `netns` where none was. After a restart of the machine `held` is a plain file, which the plugins refuse,
 /// keeping the address; and `netns` may by then be another process's. A path to nothing has them give the address back.
-fn netnsForPlugins(held: StringView, netns: StringView) -> String {
+public fn netnsForPlugins(held: StringView, netns: StringView) -> String {
     if (!fileExists(held)) {
         return String.from(netns)!;
     }

@@ -114,7 +114,8 @@ root: `USER` in an image is ignored, and images that switch users when they star
 ### Networks
 
 As root, containers without `--network` are on `ceedocker0` (`10.88.0.0/16`). Each network you make gets a range of its own.
-`--network host` uses the machine's own network, and `--network none` gives no network.
+`--network host` uses the machine's own network, and `--network none` gives no network. As root, a container
+can [join and leave networks](cli.md#networks-and-volumes) later.
 
 ### Building images
 

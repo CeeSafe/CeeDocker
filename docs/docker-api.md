@@ -19,13 +19,12 @@ your home folder.
 | Containers | `run`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `rename`, `ps`, `inspect`, `wait` |
 | Input and output | `logs`, `attach`, `exec`, `cp`, `top`, `stats`, `events` |
 | Images | `images`, `pull`, `push`, `build`, `tag`, `rmi`, `save`, `load`, `image prune`, `builder prune` |
-| Networks, volumes | `ls`, `create`, `inspect`, `rm`; `volume prune` |
+| Networks, volumes | `ls`, `create`, `inspect`, `rm`; `network connect`, `network disconnect`; `volume prune` |
 | Engine | `version`, `info` |
 
 ## What does not
 
-These have no support: `pause`, `unpause`, `update`, `commit`, `export`, `diff`, `network connect`, `network disconnect`, and
-`prune` for anything but images, builds and volumes.
+These have no support: `pause`, `unpause`, `update`, `commit`, `export`, `diff`, and `prune` for anything but images, builds and volumes.
 
 `docker run` warns about options that have no effect, and starts the container all the same. These work:
 
@@ -37,7 +36,7 @@ These have no support: `pause`, `unpause`, `update`, `commit`, `export`, `diff`,
 | `-v`, `--mount`, `--tmpfs` | Of `--mount`, the types `bind`, `volume` and `tmpfs`, without options for propagation and drivers. `-v` [without a source](configuration.md#volumes-without-a-name), gives the folder a new volume. |
 | `--read-only`, `--cap-add`, `--cap-drop`, `--add-host` | See [`run`](cli.md#options-of-run-and-create) |
 | `-p` | A port needs a fixed number on the host: `-p 8080:80` |
-| `--network`, `--network-alias` | Several networks too, but only when the container is made. The first has the ports and the way to the internet. On `apple-container`, only the containers of Compose find others by name. |
+| `--network`, `--network-alias` | Several networks too. [`network connect`](cli.md#networks-and-volumes) adds others later. The first has the ports and the way to the internet. On `apple-container`, only the containers of Compose find others by name. |
 | `--memory`, `--cpus` | Parts of a CPU are rounded up |
 | `--health-cmd` and the other `--health-…`, `--no-healthcheck` | See [health checks](configuration.md#health-checks) |
 
@@ -70,7 +69,7 @@ So `--privileged`, `--security-opt`, `--dns`, `--device` and `--ulimit`, among o
 | `/build` | POST |
 | `/images/json`, `/images/create`, `/images/load`, `/images/prune` | GET; POST for the others |
 | `/images/{name}`; `json`, `get`; `tag`, `push` | DELETE; GET; POST |
-| `/networks`, `/networks/create`, `/networks/{id}` | GET; POST; GET, DELETE |
+| `/networks`, `/networks/create`, `/networks/{id}`; `connect`, `disconnect` | GET; POST; GET, DELETE; POST |
 | `/volumes`; `/volumes/create`, `/volumes/prune`; `/volumes/{name}` | GET; POST; GET, DELETE |
 
 - `_ping` answers for the daemon, and does not say whether the engine runs.

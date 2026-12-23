@@ -102,14 +102,22 @@ public struct NetworkJoin {
     public aliases: Vector<String>;
     /// Its address there, or "" while it has none.
     public ip: String;
+    /// Its interface there, as `eth0`, or "" while it has none.
+    public device: String;
 
     public fn named(name: StringView) -> NetworkJoin =>
-        NetworkJoin { name: String.from(name)!, aliases: Vector<String>.create(), ip: String.create() };
+        NetworkJoin {
+            name: String.from(name)!,
+            aliases: Vector<String>.create(),
+            ip: String.create(),
+            device: String.create(),
+        };
 
     public fn copy(borrow this) -> NetworkJoin => NetworkJoin {
         name: String.from(this.name.view())!,
         aliases: copyWords(this.aliases),
         ip: String.from(this.ip.view())!,
+        device: String.from(this.device.view())!,
     };
 }
 
