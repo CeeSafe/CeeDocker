@@ -60,6 +60,7 @@ public struct HttpResponse {
         let reason: StringView = match (code) {
             400 => "Bad Request",
             404 => "Not Found",
+            409 => "Conflict",
             501 => "Not Implemented",
             503 => "Service Unavailable",
             _ => "Internal Server Error",
@@ -2078,9 +2079,15 @@ public fn routeDockerApi(
     // DELETE /volumes/{name}
     if (cleanPath.startsWith("/volumes/") && method == "DELETE") {
         let vname = urlDecode(cleanPath[9..]);
+        let isForced = queryParam(query, "force");
         return match (backend.removeVolume(vname.view())) {
             Ok(_) => HttpResponse.empty(204, "No Content"),
-            Err(e) => HttpResponse.error(e),
+            Err(e) =>
+                if (e.kind == BackendErrorKind.NotFound &&
+                    (isForced.view() == "1" || isForced.view() == "true")) HttpResponse.empty(
+                    204,
+                    "No Content",
+                ) else HttpResponse.error(e),
         };
     }
 

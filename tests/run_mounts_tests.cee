@@ -194,6 +194,7 @@ fn memoryMountsCanBeReadOnly() -> Result<void, TestFailure> {
         destination: String.from("/t")!,
         mountType: String.from("tmpfs")!,
         readOnly: true,
+        noCopy: false,
     };
     var out = String.create();
     appendUserMount(mut out, mount, false);

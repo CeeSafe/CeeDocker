@@ -173,6 +173,7 @@ public struct CeeVmBackend {
                     destination: String.from("/shared")!,
                     mountType: String.from("virtiofs")!,
                     readOnly: false,
+                    noCopy: false,
                 })!;
             } else if (inForward && part.indexOf(":").isSome()) {
                 match (parsePortSpec(part)) {

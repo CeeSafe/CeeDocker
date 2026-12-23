@@ -27,6 +27,7 @@ public fn namesMount(container: StringView) -> MountInfo => MountInfo {
     destination: String.from(HOSTS_PATH)!,
     mountType: String.from("bind")!,
     readOnly: false,
+    noCopy: false,
 };
 
 public fn isNamesMount(mount: borrow MountInfo) -> bool {

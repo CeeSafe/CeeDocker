@@ -8,6 +8,8 @@ public enum BackendErrorKind {
     NotRunning,
     NotFound,
     InvalidInput,
+    /// It is in use.
+    Conflict,
     CommandFailed,
     ParseError,
     IoError,
@@ -24,6 +26,7 @@ public struct BackendError {
     public fn httpStatus(borrow this) -> u16 => match (this.kind) {
         BackendErrorKind.NotFound => 404,
         BackendErrorKind.InvalidInput => 400,
+        BackendErrorKind.Conflict => 409,
         BackendErrorKind.NotRunning => 503,
         BackendErrorKind.NotInstalled => 503,
         BackendErrorKind.Unsupported => 501,
@@ -58,6 +61,8 @@ public struct MountInfo {
     public destination: String;
     public mountType: String;
     public readOnly: bool;
+    /// Leaves an empty volume empty, where it would get what the image has in the folder.
+    public noCopy: bool;
 }
 
 /// What a container may do other than usual, and which hosts it knows by name.
@@ -303,6 +308,7 @@ public struct CreateSpec {
                 destination: String.from(m.destination.view())!,
                 mountType: String.from(m.mountType.view())!,
                 readOnly: m.readOnly,
+                noCopy: m.noCopy,
             })!;
         }
         for (l in this.labels.view()) {

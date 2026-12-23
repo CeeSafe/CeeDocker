@@ -884,6 +884,7 @@ fn stageComposeMounts(
                 destination: String.from(req.target.view())!,
                 mountType: String.from("bind")!,
                 readOnly: true,
+                noCopy: false,
             })!;
         } else {
             if (!backend.isLinuxNative() && req.target.view().startsWith("/")) {
@@ -903,6 +904,7 @@ fn stageComposeMounts(
             destination: String.from(dirDest)!,
             mountType: String.from("bind")!,
             readOnly: true,
+            noCopy: false,
         })!;
     }
     return Ok();

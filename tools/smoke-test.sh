@@ -434,6 +434,14 @@ if "$BIN" doctor --json | grep -Eq '"backend":"(shared-vm|linux-native)"'; then
     [ "$("$BIN" exec "$C_VOLUME" sh -c 'grep -c " /etc/apt " /proc/mounts; ls /etc/apt | grep -c sources' | head -2 | tr '\n' ' ')" != "0 0 " ] || fail "-v FOLDER"
     docker -H "unix://$SOCK" rm -f -v "$C_VOLUME" >/dev/null
     "$BIN" volume ls | grep -q "^$OWN_VOL$" && fail "docker rm -v leaves the volume"
+    # A volume with a name gets the image's files while it is empty, and is not removed from a container.
+    docker -H "unix://$SOCK" run -d --name "$C_VOLUME" -v "$C_VOLUME:/kept" "$IMG_VOLUME" >/dev/null || fail "run with a new volume"
+    [ "$("$BIN" exec "$C_VOLUME" sh -c 'cat /kept/f; stat -c %u:%g /kept' | tr '\n' ' ')" = "FROM_IMAGE 5:6 " ] || fail "a named volume begins with the image's files"
+    "$BIN" exec "$C_VOLUME" sh -c 'echo MINE >/kept/f'
+    docker -H "unix://$SOCK" volume rm "$C_VOLUME" 2>&1 | grep -q "in use by $C_VOLUME" || fail "volume rm of a volume in use"
+    docker -H "unix://$SOCK" rm -f "$C_VOLUME" >/dev/null
+    docker -H "unix://$SOCK" run --rm -v "$C_VOLUME:/kept" "$IMG_VOLUME" cat /kept/f | grep -q MINE || fail "a volume with files stays as it is"
+    docker -H "unix://$SOCK" volume rm "$C_VOLUME" >/dev/null || fail "volume rm"
 fi
 pass "built-in compose, builds of one tag at once, and volumes of images"
 

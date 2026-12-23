@@ -76,10 +76,20 @@ with what the image has in the folder, has a long random name, and **outlives th
 | `rename`, `compose up`, `compose restart` | The new container goes on with them. |
 | `volume prune` | Those that no container uses are removed. Volumes that you named never are. |
 
-To find the data again easily, give the folder a named volume: `-v data:/var/lib/postgresql/data`.
+To find the data again easily, give the folder a [named volume](#volumes-with-a-name): `-v data:/var/lib/postgresql/data`.
 
 On `apple-container`, these folders stay in the container's own files (`run` says so for `-v FOLDER`), and are deleted with it. Volumes of Apple's `container` begin
 empty but for a `lost+found` folder, belong to root, and serve one container at a time, so many images would not start with them.
+
+## Volumes with a name
+
+`-v data:/folder` mounts the volume `data`, which is made if it is not there. On `linux-native` and `shared-vm` these work as in Docker:
+
+- **An empty volume gets the image's files** in the folder, with their owner and permissions, when a container is made with it. One that has files
+  stays as it is. `-v data:/folder:nocopy`, or `volume-nocopy` for `--mount`, leaves it empty.
+- **A volume in use is not removed.** `volume rm` names the containers that have it, also stopped ones. Remove these first.
+
+On `apple-container`, volumes begin empty but for `lost+found`. On `ceevm` they begin empty, and `volume rm` does not look at who uses them.
 
 ## Files
 

@@ -68,6 +68,10 @@ fn wrongRightsAndMountsAreRefused() -> Result<void, TestFailure> {
     Check.equalText("unknown capability 'fly'", runMistake("--cap-drop fly img").view())?;
     Check.equalText("'a' is not HOST:IP", runMistake("--add-host a img").view())?;
     Check.equalText("unknown tmpfs option 'x=1'", runMistake("--tmpfs /a:x=1 img").view())?;
+    let empty = runWords("-v v:/v:ro,nocopy -v w:/w --mount src=x,dst=/x,volume-nocopy img").ok()!;
+    Check.isTrue(empty.mounts[0].noCopy && empty.mounts[0].readOnly, "nocopy among other options")?;
+    Check.isTrue(!empty.mounts[1].noCopy && empty.mounts[2].noCopy, "volume-nocopy")?;
+    Check.isTrue(runWords("--mount type=bind,src=/a,dst=/a,volume-nocopy img").isErr(), "not for a folder")?;
     Check.equalText("--mount does not support 'bind-propagation=shared'", runMistake("--mount bind-propagation=shared img").view())?;
     Check.isTrue(runWords("--mount type=bind,src=rel,dst=/a img").isErr() && runWords("--mount src=v img").isErr(), "paths")?;
     return Check.isTrue(runWords("--mount type=image,src=i,dst=/a img").isErr(), "a kind that there is not");
@@ -213,6 +217,7 @@ fn aNewContainerGoesOnWithVolumesWithoutAName() -> Result<void, TestFailure> {
         destination: String.from("/data")!,
         mountType: String.from("volume")!,
         readOnly: false,
+        noCopy: false,
     })!;
     var spec = runWords("-v /data/ -v /new img").ok()!;
     let folders = Vector<String>.create();

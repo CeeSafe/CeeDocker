@@ -45,6 +45,10 @@ public struct LinuxNativePaths {
     /// The layers that builds keep.
     public fn buildLayersDir(borrow this) -> String => joinPath(this.root.view(), "build-layers");
 
+    /// Is there if a container could not be made, and its folder only tells which volumes the next try gets.
+    public fn notMadePath(borrow this, id: StringView) -> String =>
+        joinPath(this.containerDir(id).view(), "not-made");
+
     /// The layers of pulled and loaded images.
     public fn layersDir(borrow this) -> String => joinPath(this.root.view(), "l");
 
@@ -378,6 +382,7 @@ public fn specOfContainer(info: borrow ContainerInfo) -> CreateSpec {
             destination: String.from(m.destination.view())!,
             mountType: String.from(m.mountType.view())!,
             readOnly: m.readOnly,
+            noCopy: m.noCopy,
         })!;
     }
     for (l in info.labels.view()) {
@@ -823,6 +828,7 @@ public struct LinuxNativeBackend {
                                 destination: jsonStr(item, "destination"),
                                 mountType: jsonStr(item, "type"),
                                 readOnly: jsonBool(item, "readOnly"),
+                                noCopy: false,
                             })!;
                         }
                     }
@@ -1841,6 +1847,10 @@ public struct LinuxNativeBackend {
         var spec = specOfContainer(info);
         spec.name = String.from(newName)!;
         spec.removeAfter = this.isAutoRemove(oldId);
+        for (i in 0..spec.mounts.length) {
+            // It is the same container, so a volume that it emptied stays empty.
+            spec.mounts[i].noCopy = true;
+        }
         let _ = this.createContainer(spec)?;
         if (created > 0) {
             recordContainerCreatedAt(newName, created);
@@ -1912,7 +1922,7 @@ public struct LinuxNativeBackend {
             }
         }
         let made = match (this.lookupImageRootfs(spec.image.view())) {
-            Some(rootfs) => makeImageVolumes(this.paths, whole, volumes, rootfs.view()),
+            Some(rootfs) => fillVolumes(this.paths, whole, volumes, rootfs.view()),
             // The next step tells about it.
             null => Ok(),
         };
@@ -1943,6 +1953,7 @@ public struct LinuxNativeBackend {
         if (hasKept && !fileExists(this.paths.metaJsonPath(id).view())) {
             // Noted before anything can fail, so that the next try finds these volumes, and `volume prune` leaves them.
             ensureDir(this.paths.containerDir(id).view());
+            let _ = writeFileText(this.paths.notMadePath(id).view(), "");
             this.writeMetaJson(id, whole, Vector<NetworkJoin>.create(), "", "");
         }
         return this.runContainer(whole);
@@ -2315,6 +2326,7 @@ public struct LinuxNativeBackend {
                 destination: String.from(m.destination.view())!,
                 mountType: String.from(m.mountType.view())!,
                 readOnly: m.readOnly,
+                noCopy: m.noCopy,
             })!;
         }
         for (l in spec.labels.view()) {
@@ -2365,6 +2377,7 @@ public struct LinuxNativeBackend {
         var networks = spec.networks(netName);
         networks[0].ip = rlIp;
         this.writeMetaJson(id, spec, networks, "", "");
+        let _ = File.remove(this.paths.notMadePath(id).view());
         recordContainerCreated(id);
         return Ok(bdir);
     }
@@ -2674,6 +2687,7 @@ impl RuntimeBackend for LinuxNativeBackend {
         if (this.startDetached(id, this.hasTerminal(id), false) is Err(e)) {
             // As if it had never been made. Its folder stays, as it may note volumes of the one before it.
             this.takeDown(id, spec.ports);
+            let _ = writeFileText(this.paths.notMadePath(id).view(), "");
             let _ = File.remove(this.paths.exitCodePath(id).view());
             for (name in made.volumes.view()) {
                 removeVolumeFolder(this.paths, name.view());
@@ -3034,8 +3048,7 @@ impl RuntimeBackend for LinuxNativeBackend {
         if (!isResourceName(name)) {
             return Err(BackendError.of(BackendErrorKind.InvalidInput, "invalid volume name"));
         }
-        removeVolumeFolder(this.paths, name);
-        return Ok();
+        return removeNamedVolume(this.paths, name);
     }
 }
 

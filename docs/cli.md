@@ -50,7 +50,7 @@
 | `--rm` | Remove the container when it ends |
 | `--name NAME` | Its name |
 | `-p [IP:]HOST:CONTAINER[/PROTO]` | Publish a port |
-| `-v SOURCE:TARGET[:ro]` | Mount a volume or a folder. Give a folder as an absolute path. |
+| `-v SOURCE:TARGET[:ro]` | Mount a [volume](configuration.md#volumes-with-a-name) or a folder. Give a folder as an absolute path. `:nocopy` leaves an empty volume empty. |
 | `-v TARGET` | Give the folder a [new volume](configuration.md#volumes-without-a-name) |
 | `--mount type=TYPE,src=SOURCE,dst=TARGET[,readonly]` | The same as `-v`, for the types `bind`, `volume` and `tmpfs` (without `src`, but with `tmpfs-size` and `tmpfs-mode`) |
 | `--tmpfs TARGET[:OPTIONS]` | A folder in memory, such as `/run:size=64m,mode=700`. Programs in it do not run without the option `exec`. |
@@ -112,7 +112,7 @@ In a running container, `ceedocker exec -it NAME sh` works. `exec` also takes `-
 |---|---|
 | `networks`, `volumes` | Lists them |
 | `network create\|rm NAME` | Makes or removes a network |
-| `volume create\|rm NAME` | Makes or removes a volume |
+| `volume create\|rm NAME` | Makes or removes a [volume](configuration.md#volumes-with-a-name). One that a container has is not removed. |
 | `volume prune` | Removes the [volumes without a name](configuration.md#volumes-without-a-name) that no container uses. Not on `apple-container`, which has none. |
 
 ## Share a port
