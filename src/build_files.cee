@@ -70,6 +70,10 @@ fn removeBuildFiles(folder: StringView) {
         if (fileExists(joinPath(stage.view(), "work").view())) {
             unmountFolder(joinPath(stage.view(), "rootfs").view());
         }
+        // `finish` was stopped.
+        if (fileExists(joinPath(stage.view(), "none").view())) {
+            unmountFolder(joinPath(stage.view(), "pin").view());
+        }
     }
     let _ = cleanupDir(folder);
 }
@@ -114,6 +118,20 @@ public struct StageFiles {
         if (this.lowers.length == 0) {
             return Ok();
         }
+        // An image that nothing is mounted on can be removed, so there is a second mount while the first one changes.
+        let pin = joinPath(this.folder.view(), "pin");
+        let nothing = joinPath(this.folder.view(), "none");
+        ensureDir(pin.view());
+        ensureDir(nothing.view());
+        var pinned = Vector<String>.create();
+        pinned.push(String.from(nothing.view())!)!;
+        for (lower in this.lowers.view()) {
+            pinned.push(String.from(lower.view())!)!;
+        }
+        let pinOptions = overlayOptions(pinned, "") ?? { return Err(cannotMount(pin.view())); };
+        if (!mountOverlay(pinOptions.view(), pin.view())) {
+            return Err(cannotMount(pin.view()));
+        }
         // The folder with the changes must not belong to a mount that can write when it is below another.
         unmountFolder(this.rootfs.view());
         var layers = Vector<String>.create();
@@ -126,6 +144,7 @@ public struct StageFiles {
             return Err(cannotMount(this.rootfs.view()));
         }
         this.lowers = layers;
+        unmountFolder(pin.view());
         return Ok();
     }
 

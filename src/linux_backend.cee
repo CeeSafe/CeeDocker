@@ -2736,7 +2736,6 @@ public fn unmountFolder(path: StringView) {
     let _ = Process.capture("umount", args, null);
 }
 
-/// Unmount the overlay of bundle directory `bdir`, if it has one.
 /// Whether a mount in `mounts`, as in /proc/self/mountinfo, takes files from `folder`, which ends with "/". Those of
 /// removed containers do not count, as they are about to go.
 fn isMountedFrom(mounts: StringView, folder: StringView, removing: StringView) -> bool {
@@ -2748,6 +2747,7 @@ fn isMountedFrom(mounts: StringView, folder: StringView, removing: StringView) -
     return false;
 }
 
+/// Unmount the overlay of bundle directory `bdir`, if it has one.
 fn unmountOverlayIn(bdir: StringView) {
     let flag = joinPath(bdir, "overlay.flag");
     if (!fileExists(flag.view())) {
