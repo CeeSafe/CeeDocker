@@ -97,6 +97,8 @@ public struct ContainerInfo {
     public image: String;
     public imageDigest: String;
     public status: String;
+    /// How it ended, for a stopped one. Apple's `container` does not tell, so it is 0 there.
+    public exitCode: i64;
     public command: String;
     public initExecutable: String;
     public initArgs: Vector<String>;

@@ -9,6 +9,8 @@ Environment=CEEDOCKER_BACKEND=linux-native
 ExecStart=%h/.local/bin/ceedocker daemon --socket %h/.ceedocker/run/docker.sock
 Restart=on-failure
 RestartSec=2
+# Containers, and the processes that wait for their ends, live on when the daemon stops or starts again.
+KillMode=process
 
 [Install]
 WantedBy=default.target

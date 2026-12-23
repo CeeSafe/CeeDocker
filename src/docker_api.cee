@@ -247,7 +247,11 @@ fn appendContainerSummaryJson(out: borrow mut String, c: borrow ContainerInfo) {
     appendJsonKvString(mut out, "Command", c.command.view(), true);
     appendJsonKvU64(mut out, "Created", lookupContainerCreated(c.id.view()), true);
     appendJsonKvString(mut out, "State", dockerState(c.status.view()), true);
-    var status = String.from(if (c.isRunning()) "Up" else "Exited (0)")!;
+    var status = String.from(if (c.isRunning()) "Up" else if (c.status.view() == "created") "Created" else "Exited (")!;
+    if (status.view().endsWith("(")) {
+        let code = c.exitCode;
+        status.format($"{code})");
+    }
     let health = if (c.isRunning()) shownHealth(c) else String.create();
     if (health.length > 0) {
         // The words of Docker.
@@ -1433,16 +1437,11 @@ public fn routeDockerApi(
                 Err(e) => { return HttpResponse.error(e); }
             };
             var b = String.create();
-            // Known for a run that a client was attached to, and for a container with a terminal on linux-native.
-            var exitCode: i64 = 0;
+            var exitCode = info.exitCode;
             if (!info.isRunning()) {
                 match (attachedState(id.view())) {
                     AttachedState.Exited(code) => { exitCode = code; }
-                    _ => {
-                        if (backend.isLinuxNative()) {
-                            exitCode = backend.linux.recordedExitCode(id.view()) ?? 0;
-                        }
-                    }
+                    _ => {}
                 }
             }
             appendContainerInspectJson(mut b, info, truncate<u64>(exitCode));

@@ -140,6 +140,7 @@ public struct CeeVmBackend {
             hostname: String.from(name)!,
             health: HealthSettings.empty(),
             host: HostSettings.empty(),
+            exitCode: 0,
             run: String.create(),
         };
 

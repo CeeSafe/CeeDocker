@@ -1,0 +1,50 @@
+// How the exit codes of containers are kept, and what follows from them.
+
+/// `linux-native` with its containers in a new folder under `out/`.
+fn exitCodeBackend(name: StringView) -> LinuxNativeBackend {
+    let root = tree(name, ["containers/c/meta.json"][..]);
+    var paths = volumePaths(root.view());
+    paths.containersDir = joinPath(root.view(), "containers");
+    let _ = writeFileText(paths.metaJsonPath("c").view(), "{}");
+    return LinuxNativeBackend {
+        runtimePath: String.from("crun")!,
+        runtimeName: String.from("crun")!,
+        rootless: true,
+        paths: paths,
+    };
+}
+
+@test
+fn onFailureGoesByTheExitCode() -> Result<void, TestFailure> {
+    Check.isFalse(restartsAfter("on-failure", Some(0i64)), "restartsAfter('on-failure', Some(0i64))")?;
+    Check.isFalse(restartsAfter("on-failure:3", Some(0i64)), "restartsAfter('on-failure:3', Some(0i64))")?;
+    Check.isTrue(restartsAfter("on-failure:3", Some(1i64)), "restartsAfter('on-failure:3', Some(1i64))")?;
+    Check.isTrue(restartsAfter("on-failure", null), "restartsAfter('on-failure', null)")?;
+    Check.isTrue(restartsAfter("always", Some(0i64)), "restartsAfter('always', Some(0i64))")?;
+    Check.isTrue(restartsAfter("unless-stopped", Some(0i64)), "restartsAfter('unless-stopped', Some(0i64))")?;
+    return Ok();
+}
+
+@test
+fn aRunNotesItsOwnEndOnly() -> Result<void, TestFailure> {
+    let backend = exitCodeBackend("exit-runs");
+    let _ = writeFileText(backend.paths.runPath("c").view(), "second");
+    let _ = writeFileText(backend.paths.pidFilePath("c").view(), "1");
+    backend.finishDetachedRun("c", "first", 3);
+    Check.isFalse(fileExists(backend.paths.exitCodePath("c").view()), "fileExists(backend.paths.exitCodePath('c').view())")?;
+    backend.finishDetachedRun("c", "second", 7);
+    Check.isTrue(backend.recordedExitCode("c") == Some(7i64), "backend.recordedExitCode('c') == Some(7i64)")?;
+    return Ok();
+}
+
+@test
+fn anUnlistedContainerHasAStatus() -> Result<void, TestFailure> {
+    let backend = exitCodeBackend("exit-status");
+    Check.equalText("", backend.unlistedStatus("c"))?;
+    let _ = writeFileText(backend.paths.runPath("c").view(), "one");
+    Check.equalText("created", backend.unlistedStatus("c"))?;
+    let _ = writeFileText(backend.paths.pidFilePath("c").view(), "1");
+    Check.equalText("stopped", backend.unlistedStatus("c"))?;
+    Check.equalText("", backend.unlistedStatus("d"))?;
+    return Ok();
+}

@@ -50,7 +50,7 @@ So `--privileged`, `--security-opt`, `--dns`, `--device` and `--ulimit`, among o
 - **`docker volume prune`** removes the [volumes without a name](configuration.md#volumes-without-a-name) that no container uses. It does not take `-a` or `--filter`.
 - **`docker compose`:** not tested. Use [`ceedocker compose`](compose.md).
 - **`docker stats`:** real figures on `linux-native` and `shared-vm`; zeros on `apple-container`.
-- **`docker wait`:** gives the exit code of a container that a client was attached to, else 0.
+- **Exit codes** in `docker wait`, `ps -a` and `inspect` are those of the containers. With `apple-container`, that of a container that no client was attached to shows as 0.
 - **`docker events`:** found by looking twice a second, so a container that lives shorter than that may not show.
 - **`docker cp`** into a container takes up to 256 MB. `docker load` and build folders can have any size.
 - **`docker attach`** and terminals have more limits: see [limitations](limitations.md).

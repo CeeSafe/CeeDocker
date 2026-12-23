@@ -40,7 +40,8 @@ flowchart TD
 - `crun` or `runc` runs it. A runtime starts a container only once, so starting one again makes it anew on the files it left.
 - As root, a container's network namespace is held by a mount until it is removed, so that its address and firewall rules can be taken back after it has ended.
 - `rm` returns once the container and its ports are gone. `ceedocker linux-finish-remove` cleans up the rest in the background, and the daemon finishes what a crash left over.
-- A detached container with a terminal has a `ceedocker linux-tty-run` process that holds the terminal.
+- A detached container has a small shell that waits for the runtime's `run` and then calls `ceedocker linux-ended`, which keeps the exit code or, with `--rm`, removes the container. With a terminal, a `ceedocker linux-tty-run` process does this and holds the terminal.
+- `run -d` leaves out the runtime's `create`: the engine makes the network namespace, and the runtime's `run` joins it.
 
 ## Source
 

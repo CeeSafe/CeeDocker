@@ -51,7 +51,8 @@ or with the label.
 
 - **The daemon carries them out**, so they work only while it runs. It looks every 2 seconds.
 - A container you stop yourself stays stopped, with `always` too.
-- `on-failure` does not look at the exit code: a container that ended well is started again too. `N` is the most times it is started again.
+- `on-failure` leaves a container that ended with exit code 0 stopped. `N` is the most times it is started again.
+- With `apple-container`, `on-failure` starts a container that ended well again too, as Apple's `container` does not tell the exit code.
 
 ## Health checks
 
