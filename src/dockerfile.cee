@@ -11,6 +11,8 @@ public struct BuildOptions {
     public context: String;
     /// The stage to stop after, by name or number, or "" for the last.
     public target: String;
+    /// What the image is for, such as `linux/amd64`, or "" for this machine.
+    public platform: String;
     public args: Vector<LabelEntry>;
 
     public fn create() -> BuildOptions => BuildOptions {
@@ -18,6 +20,7 @@ public struct BuildOptions {
         dockerfile: String.create(),
         context: String.from(".")!,
         target: String.create(),
+        platform: String.create(),
         args: Vector<LabelEntry>.create(),
     };
 
@@ -35,7 +38,7 @@ public struct BuildOptions {
             let eq = if (word.startsWith("--")) word.indexOf("=") ?? word.length else word.length;
             let name = word[..eq];
             if (name != "-t" && name != "--tag" && name != "-f" && name != "--file" && name != "--target" &&
-                name != "--build-arg") {
+                name != "--build-arg" && name != "--platform") {
                 continue;
             }
             var value: StringView = "";
@@ -51,6 +54,8 @@ public struct BuildOptions {
                 options.dockerfile = String.from(value)!;
             } else if (name == "--target") {
                 options.target = String.from(value)!;
+            } else if (name == "--platform") {
+                options.platform = String.from(value)!;
             } else {
                 options.addArg(value);
             }
@@ -104,6 +109,16 @@ public struct BuildVariables {
         isInStage: false,
         problem: String.create(),
     };
+
+    /// Takes variables that need no `ARG` before the first `FROM`. A build argument with the same name wins.
+    public fn addShared(borrow mut this, entries: borrow Vector<LabelEntry>) {
+        for (entry in entries.view()) {
+            let key = entry.key.view();
+            let value = findEntry(this.given, key) ?? String.from(entry.value.view())!;
+            this.used.push(String.from(key)!)!;
+            this.shared.push(LabelEntry { key: String.from(key)!, value: value })!;
+        }
+    }
 
     /// Begins a stage. One made from an earlier stage starts with the `ARG`s of that one, else `inherited` is empty.
     public fn beginStage(borrow mut this, inherited: borrow Vector<LabelEntry>) {

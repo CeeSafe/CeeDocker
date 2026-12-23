@@ -505,6 +505,10 @@ fn buildComposeService(
         bArgs.push("--target")!;
         bArgs.push(svc.buildTarget.view())!;
     }
+    if (svc.platform.length > 0) {
+        bArgs.push("--platform")!;
+        bArgs.push(svc.platform.view())!;
+    }
     for (arg in svc.buildArgs.view()) {
         bArgs.push("--build-arg")!;
         bArgs.push(arg.view())!;

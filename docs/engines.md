@@ -119,15 +119,20 @@ CeeDocker reads the Dockerfile itself, without BuildKit.
 
 | Works | Does not work |
 |---|---|
-| `FROM`, with `AS`, `scratch` and an earlier stage; `--target` | `--platform` |
+| `FROM`, with `AS`, `scratch`, an earlier stage and `--platform`; `--target` | |
 | `RUN`, `WORKDIR`, `USER`, `ENV`, `LABEL`, `CMD`, `ENTRYPOINT` | `EXPOSE`, `VOLUME`, `HEALTHCHECK`, `SHELL`: skipped without a message |
-| `ARG` and `--build-arg` | Arguments that BuildKit sets, such as `TARGETARCH` |
+| `ARG` and `--build-arg`; `BUILDPLATFORM`, `TARGETPLATFORM` and their `…OS`, `…ARCH` and `…VARIANT` | Other arguments that BuildKit sets, such as `TARGETSTAGE` |
+| `--platform`, for one platform | Several platforms at once |
 | `COPY` and `ADD`, with `*`, `?` and `[a-z]`, `--chown` and `--chmod`; `COPY --from` a stage or an image; `ADD` of an archive | URLs, `--parents`, `--exclude` and text in the Dockerfile (`<<EOF`): these stop the build |
 | `.dockerignore`, and `NAME.dockerignore` beside a Dockerfile called `NAME` | |
 
 `$NAME`, `${NAME}` and `${NAME:-default}` work as in Docker, also with `-`, `+` and `?`. Other forms stop the build. An `ARG`
 counts only in its stage and those made from it. One before the first `FROM` is for `FROM` lines, and a stage that needs it
 repeats `ARG NAME`.
+
+`RUN` for another platform needs emulation, such as `qemu-user-static`, which the shared VM does not have. Without it, compile in a
+stage `FROM --platform=$BUILDPLATFORM` and `COPY --from` it. An image pulled for another platform is stored beside your own, with
+a name such as `docker.io/library/alpine:3.22@linux/amd64`.
 
 There is no layer cache, so each build runs every step. It also builds stages that the target does not use, if they stand before it.
 

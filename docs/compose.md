@@ -78,7 +78,7 @@ In a folder named `shop`, this makes the containers `shop-web` and `shop-cache`,
 | `networks` | A service joins only the first; see [networks](#networks) |
 | `secrets`, `configs` | See below |
 | `restart` | `always`, `unless-stopped`, `on-failure[:N]`. Needs the [daemon](configuration.md#restart-policies). |
-| `user`, `working_dir`, `labels`, `platform` | |
+| `user`, `working_dir`, `labels`, `platform` | `platform` is for the `build` too |
 | `mem_limit`, `deploy.resources.limits.memory` | Such as `512m` or `2g`. There is no limit for CPUs. |
 | `extra_hosts` | A list of `host:ip`. `host-gateway` is not supported. On `apple-container`, needs Apple's `container` 1.0 or later. |
 | `profiles` | |
