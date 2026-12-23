@@ -2072,6 +2072,30 @@ public struct LinuxNativeBackend {
         return Ok();
     }
 
+    /// Makes the OCI layout `dir`/oci of image `reference`, by its layers if it has any that can be told apart.
+    fn writeLayoutToPush(borrow this, reference: StringView, dir: StringView) -> Result<void, BackendError> {
+        // The layers stay until they are archived.
+        let using = lockLayers(this.paths, LayerLock.Images, FileLock.Shared)?;
+        let folder = this.imageFolder(reference) ?? {
+            return Err(BackendError.of(BackendErrorKind.NotFound, "Image not found"));
+        };
+        let settings = loadLinuxImageConfig(this.paths, this.imageName(reference).view()) ?? LinuxImageConfig.empty();
+        if (layersOfImage(folder.view()) is Some(layers)) {
+            ensureDir(dir);
+            if (writeLayeredLayout(this.paths, layers, settings, dir).isOk()) {
+                return Ok();
+            }
+            cleanupDir(dir)?;
+        }
+        ensureDir(dir);
+        let rootfs = this.lookupImageRootfs(reference) ?? {
+            return Err(BackendError.of(BackendErrorKind.NotFound, "Image not found"));
+        };
+        let layer = joinPath(dir, "layer.tar");
+        runMapped("tar", ["-cf", layer.view(), "-C", rootfs.view(), "."][..])?;
+        return writeOciLayout(joinPath(dir, "oci").view(), settings, layer.view());
+    }
+
     /// Push an image to a registry using `skopeo` (expects an OCI layout dir from pull, or reports honestly).
     public fn pushImage(borrow this, reference: StringView) -> Result<String, BackendError> {
         let skopeo = findOnPath("skopeo") ?? {
@@ -2088,41 +2112,12 @@ public struct LinuxNativeBackend {
         var tempOciRoot = String.create();
         var activeOciDir = String.from(ociDir.view())!;
         if (!fileExists(ociDir.view())) {
-            let rootfs = this.lookupImageRootfs(reference) ?? {
-                return Err(BackendError.of(BackendErrorKind.NotFound, "Image not found"));
-            };
-            let nanos = Clock.monotonicNanos();
-            tempOciRoot.add().text(tempRoot()).text("/ceedocker-push-").number(nanos).done()!;
-            ensureDir(tempOciRoot.view());
-            let tmpOci = joinPath(tempOciRoot.view(), "oci");
-            let tmpLayer = joinPath(tempOciRoot.view(), "layer.tar");
-            var tarArgs = Vector<StringView>.create();
-            tarArgs.push("-cf")!;
-            tarArgs.push(tmpLayer.view())!;
-            tarArgs.push("-C")!;
-            tarArgs.push(rootfs.view())!;
-            tarArgs.push(".")!;
-            let _ = match (captureMapped("tar", tarArgs)) {
-                Ok(o) => {
-                    if (o.status != 0) {
-                        let _ = cleanupDir(tempOciRoot.view());
-                        return Err(
-                            BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
-                        );
-                    }
-                    0
-                }
-                Err(e) => {
-                    let _ = cleanupDir(tempOciRoot.view());
-                    return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
-                }
-            };
-            let settings = loadLinuxImageConfig(this.paths, this.imageName(reference).view()) ??
-                LinuxImageConfig.empty();
-            if (writeOciLayout(tmpOci.view(), settings, tmpLayer.view()) is Err(e)) {
+            tempOciRoot.add().text(tempRoot()).text("/ceedocker-push-").number(Clock.monotonicNanos()).done()!;
+            if (this.writeLayoutToPush(reference, tempOciRoot.view()) is Err(e)) {
                 let _ = cleanupDir(tempOciRoot.view());
                 return Err(e);
             }
+            let tmpOci = joinPath(tempOciRoot.view(), "oci");
             activeOciDir = tmpOci;
         }
         var src = String.from("oci:")!;

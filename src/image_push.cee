@@ -1,0 +1,257 @@
+// Pushing an image by its layers, on `linux-native` with OverlayFS: docs/image-layers-design.md.
+//
+// A layer that was pulled is pushed as the archive it came in, if that is still there, so that a registry that has it needs no
+// upload. Of others an archive is made, always the same one for the same layer.
+
+import json;
+
+/// The archive of a layer.
+struct LayerArchive {
+    /// Where it is now.
+    path: String;
+    mediaType: String;
+    digest: String;
+    size: u64;
+    /// The digest of the archive when it is not compressed.
+    diffId: String;
+}
+
+/// The archives of pulled images, by the names their layers have in `layers`.
+struct KnownArchives {
+    layers: Vector<String>;
+    archives: Vector<LayerArchive>;
+
+    fn find(borrow this, layer: StringView) -> usize? {
+        for (i in 0..this.layers.length) {
+            if (this.layers[i].view() == layer) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// Adds the layers of the OCI layout `ociDir`.
+    fn add(borrow mut this, ociDir: StringView) {
+        let index = readFileText(joinPath(ociDir, "index.json").view()).ok() ?? { return; };
+        let manifestPath = ociBlobPath(ociDir, ociLayoutDigest(index.view()).view()) ?? { return; };
+        let manifest = Json.parse((readFileText(manifestPath.view()).ok() ?? { return; }).view().bytes()).ok() ?? {
+            return;
+        };
+        let described = manifest.get("config") ?? { return; };
+        let configPath = ociBlobPath(ociDir, jsonStr(described, "digest").view()) ?? { return; };
+        let config = Json.parse(
+            (readFileText(configPath.view()).ok() ?? { return; }).view().bytes(),
+        ).ok() ?? { return; };
+        let diffIds = jsonTexts(config.get("rootfs") ?? { return; }, "diff_ids");
+        let items = (manifest.get("layers") ?? { return; }).asArray() ?? { return; };
+        if (items.length != diffIds.length) {
+            return;
+        }
+        var parent = String.create();
+        for (i in 0..items.length) {
+            let digest = jsonStr(items[i], "digest");
+            let path = ociBlobPath(ociDir, digest.view()) ?? { return; };
+            parent = keyOfLayer(parent.view(), digest.view());
+            let layer = storedLayer(parent.view());
+            if (this.find(layer.view()) is Some(at)) {
+                if (this.archives[at].diffId.view() != diffIds[i].view()) {
+                    // One of the images claims what is not so. An archive of our own is right in any case.
+                    this.archives[at].path = String.create();
+                }
+                continue;
+            }
+            this.layers.push(layer)!;
+            this.archives.push(LayerArchive {
+                path: if (fileExists(path.view())) path else String.create(),
+                mediaType: jsonStr(items[i], "mediaType"),
+                digest: digest,
+                size: jsonU64(items[i], "size"),
+                diffId: String.from(diffIds[i].view())!,
+            })!;
+        }
+    }
+}
+
+fn knownArchives(imagesDir: StringView) -> KnownArchives {
+    var known = KnownArchives { layers: Vector<String>.create(), archives: Vector<LayerArchive>.create() };
+    for (image in (Directory.list(imagesDir).ok() ?? Vector<String>.create()).view()) {
+        known.add(joinPath(joinPath(imagesDir, image.view()).view(), "oci").view());
+    }
+    return known;
+}
+
+/// Makes the OCI layout `dir`/oci of the image whose `layers` are given, the topmost first. `dir` is an empty folder for this
+/// alone. The caller holds `LayerLock.Images`.
+public fn writeLayeredLayout(
+    paths: borrow LinuxNativePaths,
+    layers: borrow Vector<String>,
+    cfg: borrow LinuxImageConfig,
+    dir: StringView,
+) -> Result<void, BackendError> {
+    let oci = joinPath(dir, "oci");
+    let blobs = joinPath(oci.view(), "blobs/sha256");
+    ensureDir(blobs.view());
+    let known = knownArchives(paths.imagesDir.view());
+    var archives = Vector<LayerArchive>.create();
+    var i = layers.length;
+    while (i > 0) {
+        i -= 1;
+        if (known.find(layers[i].view()) is Some(at) && known.archives[at].path.length > 0) {
+            let found = borrow known.archives[at];
+            let place = joinPath(blobs.view(), found.digest.view()[7..]);
+            // The image it is of may be removed during the push.
+            if (fileExists(place.view()) || File.link(found.path.view(), place.view()).isOk() ||
+                runMapped("cp", ["--", found.path.view(), place.view()][..]).isOk()) {
+                archives.push(LayerArchive {
+                    path: place,
+                    mediaType: String.from(found.mediaType.view())!,
+                    digest: String.from(found.digest.view())!,
+                    size: found.size,
+                    diffId: String.from(found.diffId.view())!,
+                })!;
+                continue;
+            }
+        }
+        archives.push(archiveLayer(paths, layers, i, dir, blobs.view())?)!;
+    }
+    var described = Vector<String>.create();
+    var diffIds = Vector<String>.create();
+    for (archive in archives.view()) {
+        described.push(ociDescriptor(archive.mediaType.view(), archive.digest.view(), archive.size))!;
+        diffIds.push(String.from(archive.diffId.view())!)!;
+    }
+    return writeLayoutTexts(oci.view(), ociImageConfig(cfg, diffIds).view(), described);
+}
+
+/// Makes the archive of `layers[at]`.
+fn archiveLayer(
+    paths: borrow LinuxNativePaths,
+    layers: borrow Vector<String>,
+    at: usize,
+    dir: StringView,
+    blobs: StringView,
+) -> Result<LayerArchive, BackendError> {
+    let files = joinPath(paths.buildLayersDir().view(), layers[at].view());
+    let archive = joinPath(dir, "layer.tar");
+    let marks = joinPath(dir, "marks");
+    ensureDir(marks.view());
+    if (at + 1 < layers.length) {
+        var folders = pathsIn(files.view(), ["-type", "d"][..])?;
+        // The root too.
+        folders.push(String.create())!;
+        var with = Vector<String>.create();
+        var below = Vector<String>.create();
+        for (i in at..layers.length) {
+            with.push(String.from(layers[i].view())!)!;
+            if (i > at) {
+                below.push(String.from(layers[i].view())!)!;
+            }
+        }
+        let shownWith = joinPath(dir, "with");
+        let shownBelow = joinPath(dir, "below");
+        ensureDir(shownWith.view());
+        ensureDir(shownBelow.view());
+        if (!mountLayers(paths, with, "", "", shownWith.view())) {
+            return Err(cannotArchive(files.view()));
+        }
+        if (!mountLayers(paths, below, "", "", shownBelow.view())) {
+            unmountFolder(shownWith.view());
+            return Err(cannotArchive(files.view()));
+        }
+        let made = markDeleted(folders, shownWith.view(), shownBelow.view(), marks.view());
+        unmountFolder(shownWith.view());
+        unmountFolder(shownBelow.view());
+        made?;
+    }
+    // The marks have to be among the files of their folder: what is unpacked later into a folder changes its time.
+    runMapped("sh", ["-c", DRESS_SCRIPT, "sh", files.view(), marks.view()][..])?;
+    var both = Vector<String>.create();
+    both.push(String.from(marks.view())!)!;
+    both.push(String.from(layers[at].view())!)!;
+    let all = joinPath(dir, "all");
+    ensureDir(all.view());
+    if (hasMountSign(marks.view()) || !mountLayers(paths, both, "", "", all.view())) {
+        return Err(cannotArchive(files.view()));
+    }
+    let archived = runMapped("sh", ["-c", ARCHIVE_SCRIPT, "sh", all.view(), archive.view()][..]);
+    unmountFolder(all.view());
+    archived?;
+    cleanupDir(marks.view())?;
+    let (digest, size) = match (digestOfFile(archive.view())) {
+        Ok(found) => found,
+        Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+    };
+    let place = joinPath(blobs, digest.view()[7..]);
+    moveDir(archive.view(), place.view())?;
+    return Ok(LayerArchive {
+        path: place,
+        mediaType: String.from("application/vnd.oci.image.layer.v1.tar")!,
+        digest: String.from(digest.view())!,
+        size: size,
+        diffId: digest,
+    });
+}
+
+fn cannotArchive(files: StringView) -> BackendError =>
+    BackendError.of(BackendErrorKind.CommandFailed, sentence(["cannot make an archive of ", files][..]));
+
+/// Puts a mark into `marks` for each file that a layer, which has `folders`, deletes: one that the layers `below` have, and that is not there
+/// `with` this one. OverlayFS has marks of its own, but one kind of them is an attribute that only some tools show.
+fn markDeleted(
+    folders: borrow Vector<String>,
+    with: StringView,
+    below: StringView,
+    marks: StringView,
+) -> Result<void, BackendError> {
+    for (folder in folders.view()) {
+        match (kindUnder(below, folder.view())) {
+            FoundKind.Folder => {}
+            _ => { continue; }
+        }
+        var left = namesIn(joinPath(with, folder.view()).view())?;
+        left.sortBy((a, b) => a.view().compare(b.view()));
+        var old = namesIn(joinPath(below, folder.view()).view())?;
+        old.sortBy((a, b) => a.view().compare(b.view()));
+        var at: usize = 0;
+        for (name in old.view()) {
+            while (at < left.length && left[at].view().compare(name.view()) < 0) {
+                at += 1;
+            }
+            if (at < left.length && left[at].view() == name.view()) {
+                continue;
+            }
+            let place = joinPath(marks, folder.view());
+            ensureDir(place.view());
+            let mark = joinPath(place.view(), sentence([DELETED, name.view()][..]).view());
+            if (writeFileText(mark.view(), "") is Err(e)) {
+                return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+            }
+        }
+    }
+    return Ok();
+}
+
+/// Gives the folders of $2 the owner, permissions and times that they have in $1, and its files, the marks, always the same time.
+const DRESS_SCRIPT: StringView = """
+    set -e
+    cd "$2"
+    find . -type f -exec touch -d @0 {} +
+    find . -type d -print0 > "$2.names"
+    tar --format=posix --numeric-owner --no-recursion --null --verbatim-files-from -C "$1" -T "$2.names" -cf "$2.tar"
+    tar --numeric-owner -xpf "$2.tar"
+    rm -f "$2.names" "$2.tar"
+    """;
+
+/// Makes the archive $2 of the folder $1. The same files always give the same archive: in the order of their names, and without
+/// the time of the last access.
+const ARCHIVE_SCRIPT: StringView = """
+    set -e
+    export LC_ALL=C
+    cd "$1"
+    find . -mindepth 1 ! -type s -printf '%P\0' > "$2.names"
+    { printf './\0'; sort -z "$2.names"; } > "$2.sorted"
+    tar --format=posix --pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime --numeric-owner --xattrs \
+        --xattrs-include=security.capability --xattrs-include='user.*' --no-recursion --null --verbatim-files-from \
+        -T "$2.sorted" -cf "$2"
+    rm -f "$2.names" "$2.sorted"
+    """;

@@ -44,7 +44,7 @@ Version 1.8.0 has none of these problems:
 - **A container started again gets a new IP address.** It keeps its files.
 - **After the machine restarts**, containers show as stopped once the daemon runs. Without it, `ceedocker start` does not find them.
 - **Exit codes:** a container that was running when the machine stopped, or whose `linux-ended` shell was killed, shows 255.
-- **`push`** of images you build has only been tested with a local `registry:2`. It sends all files as one layer, as does `save`.
+- **`push`** of images you build has only been tested with a local `registry:2`. Without root, it sends all files as one layer. `save` always writes one.
 - **Images pulled or built by an older version** share no files with others until you pull or build them again.
 
 ## `linux-native` without root
