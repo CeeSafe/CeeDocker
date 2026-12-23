@@ -34,6 +34,15 @@ public struct IgnoreRules {
         return out;
     }
 
+    /// Each rule as a `.dockerignore` has it.
+    public fn patterns(borrow this) -> Vector<String> {
+        var out = Vector<String>.create();
+        for (rule in this.rules.view()) {
+            out.push(sentence([if (rule.isException) "!" else "", rule.pattern.view()][..]))!;
+        }
+        return out;
+    }
+
     /// The rules for a build: those beside its Dockerfile, in `<name>.dockerignore`, else those of the context.
     public fn ofBuild(contextDir: StringView, dockerfile: StringView) -> Result<IgnoreRules, BackendError> {
         var own = String.from(dockerfile)!;

@@ -70,6 +70,8 @@ flowchart TD
 | `linux_net.cee`, `linux_build.cee`, `oci_spec.cee`, `rootless.cee` | Its networks, image builder, OCI configuration and user IDs |
 | `ceevm_backend.cee` | `ceevm` |
 | `daemon.cee`, `docker_api.cee`, `http_body.cee` | The daemon, the Docker API, and request bodies |
+| `buildkit.cee` | `docker build` over BuildKit's protocol: sessions, secrets, and the news of a build |
+| `file_sync.cee`, `grpc.cee`, `protobuf.cee` | For it: the client's files, gRPC over HTTP/2, and its messages |
 | `attach.cee`, `execs.cee`, `terminals.cee` | Attached runs, `exec` commands and terminals |
 | `health.cee` | Health checks: their settings, running them, and what comes of it |
 | `compose.cee` | The Compose commands |

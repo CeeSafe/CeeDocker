@@ -81,4 +81,4 @@ variables, but read it before you post it.
 
 - [Kiri](https://github.com/libracoder/kiri), which gave CeeDocker many of its ideas
 - [apple/container](https://github.com/apple/container), which runs containers on macOS
-- [CeeVM](https://github.com/CeeSafe/CeeVM), [CeeUI](https://github.com/CeeSafe/CeeUI), [ceetls](https://github.com/CeeSafe/ceetls) and [sqlite](https://github.com/CeeSafe/sqlite), the CeeSafe projects it uses
+- [CeeVM](https://github.com/CeeSafe/CeeVM), [CeeUI](https://github.com/CeeSafe/CeeUI), [ceetls](https://github.com/CeeSafe/ceetls), [CeeSafe.Web](https://github.com/CeeSafe/CeeSafe.Web) and [sqlite](https://github.com/CeeSafe/sqlite), the CeeSafe projects it uses

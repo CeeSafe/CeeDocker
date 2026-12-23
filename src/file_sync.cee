@@ -1,0 +1,394 @@
+// Files that a BuildKit client sends, `fsutil`'s protocol: https://github.com/tonistiigi/fsutil. The client lists all its files,
+// and sends those that are asked for by their place in the list, some at the same time. Here they become a tar archive, which
+// can keep their times and permissions.
+
+/// The kinds of a packet.
+const PACKET_STAT: u64 = 0;
+const PACKET_REQ: u64 = 1;
+const PACKET_DATA: u64 = 2;
+const PACKET_FIN: u64 = 3;
+const PACKET_ERR: u64 = 4;
+
+/// The bits of a mode, which are those of Go's `os.FileMode`.
+const MODE_FOLDER: u32 = 0x80000000;
+const MODE_LINK: u32 = 0x08000000;
+const MODE_SOCKET: u32 = 0x01000000;
+/// Of everything but files, folders and links.
+const MODE_OTHER: u32 = 0x07280000;
+
+/// What an entry of a tar archive is.
+const TAR_FILE: u8 = '0';
+const TAR_HARD_LINK: u8 = '1';
+const TAR_SYMBOLIC_LINK: u8 = '2';
+const TAR_FOLDER: u8 = '5';
+
+/// What may be on its way at once. The files are kept in memory until they are whole, as they come mixed.
+const MAX_ASKED: u64 = 8388608;
+const MAX_ASKED_FILES: usize = 100;
+
+/// One entry of the list.
+struct SyncEntry {
+    /// Its place in the list.
+    id: u32;
+    path: String;
+    /// With the bits of `chmod`.
+    mode: u32;
+    size: u64;
+    time: i64;
+    /// What a link leads to.
+    target: String;
+    /// As a tar archive has it.
+    kind: u8;
+}
+
+/// A file that was asked for, and what has come of it.
+struct AskedFile {
+    entry: SyncEntry;
+    data: Vector<u8>;
+    /// The bytes that are in the archive already, for a file that is too large for the memory.
+    written: u64;
+}
+
+public struct FileSync {
+    out: File;
+    /// What is not in the archive and was not asked for yet, in the order of the list.
+    waiting: Vector<SyncEntry>;
+    nextWaiting: usize;
+    /// They come last in the archive: a file in one changes its time, and it may be closed for writing.
+    folders: Vector<SyncEntry>;
+    asked: Vector<AskedFile>;
+    askedSize: u64;
+    nextId: u32;
+    hasList: bool;
+    hasSaidEnd: bool;
+    /// Both sides are done.
+    public isDone: bool;
+    public size: u64;
+
+    /// Writes the archive `path`.
+    public fn create(path: StringView) -> Result<FileSync, String> {
+        let out = match (File.create(path)) {
+            Ok(file) => file,
+            Err(e) => { return Err(String.from(e.message())!); }
+        };
+        return Ok(FileSync {
+            out: out,
+            waiting: Vector<SyncEntry>.create(),
+            nextWaiting: 0,
+            folders: Vector<SyncEntry>.create(),
+            asked: Vector<AskedFile>.create(),
+            askedSize: 0,
+            nextId: 0,
+            hasList: false,
+            hasSaidEnd: false,
+            isDone: false,
+            size: 0,
+        });
+    }
+
+    /// Takes one packet, and adds those to answer it with to `answers`.
+    public fn take(
+        borrow mut this,
+        packet: Slice<u8>,
+        answers: borrow mut Vector<Vector<u8>>,
+    ) -> Result<void, String> {
+        let fields = protoFields(packet) ?? { return Err(String.from("the client sent a packet that is wrong")!); };
+        var kind = PACKET_STAT;
+        var id: u32 = 0;
+        for (field in fields.view()) {
+            if (field.id == 1) {
+                kind = field.number;
+            } else if (field.id == 3) {
+                id = truncate<u32>(field.number);
+            }
+        }
+        if (kind == PACKET_STAT) {
+            let stat = protoBytes(packet, 2);
+            if (stat.length == 0) {
+                this.hasList = true;
+            } else {
+                this.takeEntry(stat)?;
+            }
+        } else if (kind == PACKET_DATA) {
+            this.takeData(id, protoBytes(packet, 4))?;
+        } else if (kind == PACKET_FIN) {
+            if (!this.hasSaidEnd) {
+                return Err(String.from("the client ended before it sent all files")!);
+            }
+            this.isDone = true;
+            return Ok();
+        } else if (kind == PACKET_ERR) {
+            return Err(sentence(["the client cannot send its files: ", protoText(packet, 4)][..]));
+        }
+        this.ask(mut answers)?;
+        if (this.hasList && !this.hasSaidEnd && this.asked.length == 0 && this.nextWaiting == this.waiting.length) {
+            for (i in 0..this.folders.length) {
+                let head = tarHead(borrow this.folders[i], 0);
+                this.write(head.view())?;
+            }
+            this.write(zeros(1024).view())?;
+            this.hasSaidEnd = true;
+            answers.push(packetOf(PACKET_FIN, 0))!;
+        }
+        return Ok();
+    }
+
+    fn takeEntry(borrow mut this, stat: Slice<u8>) -> Result<void, String> {
+        var entry = SyncEntry {
+            id: this.nextId,
+            path: String.from(protoText(stat, 1))!,
+            mode: 0,
+            size: 0,
+            time: 0,
+            target: String.from(protoText(stat, 7))!,
+            kind: TAR_FILE,
+        };
+        this.nextId += 1;
+        var mode: u32 = 0;
+        for (field in (protoFields(stat) ?? Vector<ProtoField>.create()).view()) {
+            if (field.id == 2) {
+                mode = truncate<u32>(field.number);
+            } else if (field.id == 5) {
+                entry.size = field.number;
+            } else if (field.id == 6) {
+                entry.time = truncate<i64>(field.number) / 1000000000;
+            }
+        }
+        if (!isPathInside(entry.path.view())) {
+            return Err(sentence(["the client sent a file with a wrong path: ", entry.path.view()][..]));
+        }
+        entry.mode = mode & 0o777;
+        // The bits for set-user-ID, set-group-ID and sticky.
+        for (i in 0..3) {
+            if ((mode & [0x00800000u32, 0x00400000u32, 0x00100000u32][i]) != 0) {
+                entry.mode = entry.mode | [0o4000u32, 0o2000u32, 0o1000u32][i];
+            }
+        }
+        if ((mode & MODE_SOCKET) != 0) {
+            return Ok();
+        }
+        if ((mode & MODE_FOLDER) != 0) {
+            entry.kind = TAR_FOLDER;
+        } else if ((mode & MODE_LINK) != 0) {
+            entry.kind = TAR_SYMBOLIC_LINK;
+        } else if ((mode & MODE_OTHER) != 0) {
+            return Err(sentence([entry.path.view(), " is a device or a pipe, which a build cannot have"][..]));
+        } else if (entry.target.length > 0) {
+            // Another name of a file earlier in the list.
+            entry.kind = TAR_HARD_LINK;
+        }
+        this.waiting.push(entry)!;
+        return Ok();
+    }
+
+    /// Goes on with the list, and asks for as many files as fit. One that is too large for the memory goes into the archive as it
+    /// comes, so nothing else does until it is whole.
+    fn ask(borrow mut this, answers: borrow mut Vector<Vector<u8>>) -> Result<void, String> {
+        while (this.nextWaiting < this.waiting.length && this.asked.length < MAX_ASKED_FILES) {
+            let next = borrow this.waiting[this.nextWaiting];
+            let isFile = next.kind == TAR_FILE;
+            // A hard link needs its file in the archive.
+            let mustWait = isFile && this.askedSize + next.size > MAX_ASKED || next.kind == TAR_HARD_LINK;
+            if (this.asked.length > 0 && (mustWait || this.askedSize > MAX_ASKED)) {
+                break;
+            }
+            let entry = SyncEntry {
+                id: next.id,
+                path: String.from(next.path.view())!,
+                mode: next.mode,
+                size: next.size,
+                time: next.time,
+                target: String.from(next.target.view())!,
+                kind: next.kind,
+            };
+            this.nextWaiting += 1;
+            if (entry.kind == TAR_FOLDER) {
+                this.folders.push(entry)!;
+                continue;
+            }
+            if (!isFile) {
+                this.writeHead(entry, 0)?;
+                continue;
+            }
+            this.askedSize += entry.size;
+            answers.push(packetOf(PACKET_REQ, entry.id))!;
+            this.asked.push(AskedFile { entry: entry, data: Vector<u8>.create(), written: 0 })!;
+        }
+        return Ok();
+    }
+
+    fn takeData(borrow mut this, id: u32, data: Slice<u8>) -> Result<void, String> {
+        var at: usize? = null;
+        for (i in 0..this.asked.length) {
+            if (this.asked[i].entry.id == id) {
+                at = Some(i);
+            }
+        }
+        let i = at ?? { return Err(String.from("the client sent a file that was not asked for")!); };
+        let size = this.asked[i].entry.size;
+        if (data.length > 0) {
+            this.asked[i].data.extend(data)!;
+            if (size > MAX_ASKED) {
+                // It is the only one.
+                if (this.asked[i].written == 0) {
+                    let head = tarHead(borrow this.asked[i].entry, size);
+                    this.write(head.view())?;
+                }
+                writeTo(mut this.out, this.asked[i].data.view())?;
+                this.asked[i].written += this.asked[i].data.length as u64;
+                this.asked[i].data.clear();
+            } else if (this.asked[i].data.length as u64 > MAX_ASKED * 2) {
+                return Err(changed(borrow this.asked[i].entry));
+            }
+            return Ok();
+        }
+        let file = this.asked.remove(i);
+        this.askedSize -= size;
+        var length = file.written;
+        if (length > 0) {
+            if (length != size) {
+                return Err(changed(borrow file.entry));
+            }
+        } else {
+            // As long as it is now, which may be longer than the list says.
+            length = file.data.length as u64;
+            this.writeHead(borrow file.entry, length)?;
+            this.write(file.data.view())?;
+        }
+        this.size += length;
+        return this.write(zeros((512 - truncate<usize>(length % 512)) % 512).view());
+    }
+
+    fn writeHead(borrow mut this, entry: borrow SyncEntry, size: u64) -> Result<void, String> {
+        let head = tarHead(entry, size);
+        return this.write(head.view());
+    }
+
+    fn write(borrow mut this, bytes: Slice<u8>) -> Result<void, String> => writeTo(mut this.out, bytes);
+}
+
+fn writeTo(out: borrow mut File, bytes: Slice<u8>) -> Result<void, String> => match (out.write(bytes)) {
+    Ok(_) => Ok(),
+    Err(e) => Err(sentence(["the client's files cannot be stored: ", e.message()][..])),
+};
+
+fn changed(entry: borrow SyncEntry) -> String =>
+    sentence([entry.path.view(), " changed while it was sent"][..]);
+
+/// Whether `path` is below the folder it is relative to.
+fn isPathInside(path: StringView) -> bool {
+    for (part in path.split("/")) {
+        if (part.length == 0 || part == "." || part == "..") {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn packetOf(kind: u64, id: u32) -> Vector<u8> {
+    var packet = ProtoWriter.create();
+    packet.number(1, kind);
+    packet.number(3, id as u64);
+    return packet.bytes;
+}
+
+fn zeros(count: usize) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    out.resize(count, 0)!;
+    return out;
+}
+
+/// The header of `entry` in a tar archive: https://pubs.opengroup.org/onlinepubs/9799919799/utilities/pax.html. What does not
+/// fit in it goes into another one before it.
+fn tarHead(entry: borrow SyncEntry, size: u64) -> Vector<u8> {
+    var more = String.create();
+    if (!fitsTarName(entry.path.view())) {
+        addPaxRecord(mut more, "path", entry.path.view());
+    }
+    if (!fitsTarName(entry.target.view())) {
+        addPaxRecord(mut more, "linkpath", entry.target.view());
+    }
+    if (size >= 0o100000000000) {
+        var text = String.create();
+        text.add().number(size).done()!;
+        addPaxRecord(mut more, "size", text.view());
+    }
+    var out = Vector<u8>.create();
+    if (more.length > 0) {
+        appendTarBlock(mut out, "pax", "", 0o644, more.length as u64, 0, 'x');
+        out.extend(more.view().bytes())!;
+        out.extend(zeros((512 - more.length % 512) % 512).view())!;
+    }
+    appendTarBlock(mut out, entry.path.view(), entry.target.view(), entry.mode, size, entry.time, entry.kind);
+    return out;
+}
+
+fn fitsTarName(name: StringView) -> bool {
+    for (byte in name.bytes()) {
+        if (byte >= 0x80) {
+            return false;
+        }
+    }
+    return name.length <= 100;
+}
+
+/// `<length> <key>=<value>` and a line's end, where the length counts itself.
+fn addPaxRecord(out: borrow mut String, key: StringView, value: StringView) {
+    let rest = key.length + value.length + 3;
+    var length = rest + 1;
+    loop {
+        var digits = String.create();
+        digits.add().number(length as u64).done()!;
+        if (rest + digits.length == length) {
+            break;
+        }
+        length = rest + digits.length;
+    }
+    out.add().number(length as u64).text(" ").text(key).text("=").text(value).text("\n").done()!;
+}
+
+fn appendTarBlock(
+    out: borrow mut Vector<u8>,
+    name: StringView,
+    target: StringView,
+    mode: u32,
+    size: u64,
+    time: i64,
+    kind: u8,
+) {
+    var block = zeros(512);
+    putBytes(mut block, 0, 100, name);
+    putOctal(mut block, 100, 8, mode as u64);
+    putOctal(mut block, 108, 8, 0);
+    putOctal(mut block, 116, 8, 0);
+    putOctal(mut block, 124, 12, size);
+    putOctal(mut block, 136, 12, checkedTruncate<u64>(time) ?? 0);
+    putBytes(mut block, 148, 8, "        ");
+    block[156] = kind;
+    putBytes(mut block, 157, 100, target);
+    putBytes(mut block, 257, 8, "ustar\000");
+    var sum: u64 = 0;
+    for (byte in block.view()) {
+        sum += byte as u64;
+    }
+    putOctal(mut block, 148, 8, sum);
+    out.extend(block.view())!;
+}
+
+fn putBytes(block: borrow mut Vector<u8>, at: usize, room: usize, text: StringView) {
+    let bytes = text.bytes();
+    for (i in 0..(if (bytes.length < room) bytes.length else room)) {
+        block[at + i] = bytes[i];
+    }
+}
+
+/// `value` in octal digits that end with a zero byte. One that does not fit loses its first digits.
+fn putOctal(block: borrow mut Vector<u8>, at: usize, room: usize, value: u64) {
+    var left = value;
+    var i = room - 1;
+    while (i > 0) {
+        i -= 1;
+        block[at + i] = '0' + truncate<u8>(left & 7);
+        left = left >> 3;
+    }
+}

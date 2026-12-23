@@ -1,0 +1,290 @@
+// The part of BuildKit's protocol that `docker build` uses.
+
+fn entry(key: StringView, value: StringView) -> LabelEntry =>
+    LabelEntry { key: String.from(key)!, value: String.from(value)! };
+
+fn someSettings(entries: Slice<StringView>) -> Vector<LabelEntry> {
+    var out = Vector<LabelEntry>.create();
+    for (i in 0..entries.length / 2) {
+        out.push(entry(entries[2 * i], entries[2 * i + 1]))!;
+    }
+    return out;
+}
+
+@test
+fn aMessageIsReadAsItWasWritten() -> Result<void, TestFailure> {
+    var inner = ProtoWriter.create();
+    inner.text(1, "in");
+    var out = ProtoWriter.create();
+    out.number(1, 300);
+    out.text(2, "text");
+    out.message(3, inner);
+    out.entry(4, "a", "1");
+    out.entry(4, "b", "");
+    let message = out.bytes.view();
+    Check.equalText("text", protoText(message, 2))?;
+    Check.equalText("in", protoText(protoBytes(message, 3), 1))?;
+    Check.equalText("", protoText(message, 9))?;
+    let entries = protoMap(message, 4);
+    Check.isTrue(entries.length == 2 && entries[0].value.view() == "1" && entries[1].key.view() == "b", "the map")?;
+    let fields = protoFields(message) ?? { return Check.isTrue(false, "the fields"); };
+    Check.isTrue(fields.length == 5 && fields[0].number == 300, "the number")?;
+    // Cut anywhere, it is either wrong or shorter, and never read past its end.
+    for (end in 0..message.length) {
+        if (protoFields(message[..end]) is Some(some)) {
+            Check.isTrue(some.length < 5, "a cut message")?;
+        }
+    }
+    return Ok();
+}
+
+/// Carries the bytes of each to the other until both are silent.
+fn carry(a: borrow mut GrpcConnection, b: borrow mut GrpcConnection) {
+    loop {
+        var moved = false;
+        for (isFirst in [true, false]) {
+            var bytes = Vector<u8>.create();
+            bytes.extend(if (isFirst) a.output() else b.output())!;
+            if (bytes.length == 0) {
+                continue;
+            }
+            moved = true;
+            if (isFirst) {
+                a.written();
+                b.feed(bytes.view());
+            } else {
+                b.written();
+                a.feed(bytes.view());
+            }
+        }
+        if (!moved) {
+            return;
+        }
+    }
+}
+
+@test
+fn aCallGoesToTheServerAndBack() -> Result<void, TestFailure> {
+    var client = GrpcConnection.create(true);
+    var server = GrpcConnection.create(false);
+    let fields = someSettings(["buildkit-controlapi-buildid", "b1"][..]);
+    let id = client.open("/a.B/C", fields) ?? { return Check.isTrue(false, "a call"); };
+    // More than the other side takes at once.
+    var large = Vector<u8>.create();
+    large.resize(3000000, 7)!;
+    client.send(id, large.view());
+    client.send(id, "second".bytes());
+    client.endSending(id);
+    carry(mut client, mut server);
+    let request = server.nextRequest() ?? { return Check.isTrue(false, "a request"); };
+    Check.equalText("/a.B/C b1", sentence([request.path.view(), " ", request.buildId.view()][..]).view())?;
+    Check.isTrue(request.message.length == 3000000 && request.message[2999999] == 7, "the large message")?;
+    let second = server.nextMessage(request.id) ?? { return Check.isTrue(false, "a second message"); };
+    Check.equalText("second", bytesToString(second.view()).view())?;
+    Check.isTrue(server.nextMessage(request.id).isNull() && server.nextRequest().isNull(), "no more")?;
+    Check.isTrue(client.statusOf(id).isNull(), "it is not answered yet")?;
+    server.send(request.id, "".bytes());
+    server.finish(request.id, GRPC_NOT_FOUND, "no 100% é\nhere");
+    carry(mut client, mut server);
+    let answer = client.nextMessage(id) ?? { return Check.isTrue(false, "an answer"); };
+    Check.isTrue(answer.length == 0 && client.statusOf(id) == Some(GRPC_NOT_FOUND), "the end")?;
+    Check.equalText("no 100% é\nhere", client.messageOf(id))?;
+    return Check.isTrue(!client.isBroken && !server.isBroken, "both go on");
+}
+
+@test
+fn whatIsNotHttp2BreaksTheConnection() -> Result<void, TestFailure> {
+    var server = GrpcConnection.create(false);
+    server.feed("GET / HTTP/1.1\r\nHost: x\r\n\r\n".bytes());
+    return Check.isTrue(server.isBroken, "it is broken");
+}
+
+/// As the client sends an entry of its list.
+fn statPacket(path: StringView, mode: u64, size: u64, link: StringView) -> Vector<u8> {
+    var stat = ProtoWriter.create();
+    stat.text(1, path);
+    stat.number(2, mode);
+    stat.number(5, size);
+    stat.number(6, 981173106000000000);
+    if (link.length > 0) {
+        stat.text(7, link);
+    }
+    var packet = ProtoWriter.create();
+    packet.message(2, stat);
+    return packet.bytes;
+}
+
+fn dataPacket(id: u64, data: StringView) -> Vector<u8> {
+    var packet = ProtoWriter.create();
+    packet.number(1, PACKET_DATA);
+    packet.number(3, id);
+    if (data.length > 0) {
+        packet.data(4, data.bytes());
+    }
+    return packet.bytes;
+}
+
+@test
+fn filesOfTheClientBecomeAnArchive() -> Result<void, TestFailure> {
+    let root = tree("file-sync", ["out/"][..]);
+    let archive = joinPath(root.view(), "a.tar");
+    var sync = FileSync.create(archive.view()).ok() ?? { return Check.isTrue(false, "an archive"); };
+    var answers = Vector<Vector<u8>>.create();
+    var long = String.create();
+    for (_ in 0..120) {
+        long.append("n")!;
+    }
+    let deep = sentence(["d/", long.view()][..]);
+    let packets = [
+        statPacket("a", 0o644, 5, ""),
+        statPacket("d", 0x80000000 + 0o711, 0, ""),
+        statPacket(deep.view(), 0o600, 3, ""),
+        statPacket("empty", 0o644, 0, ""),
+        statPacket("hard", 0o644, 0, "a"),
+        statPacket("ü link", 0x08000000 + 0o777, 0, "a"),
+        statPacket("d/last", 0o644, 0, ""),
+        ProtoWriter.create().bytes,
+        // The second file comes first.
+        dataPacket(2, "xyz"),
+        dataPacket(2, ""),
+        dataPacket(0, "he"),
+        dataPacket(0, "llo"),
+        dataPacket(0, ""),
+        dataPacket(3, ""),
+        dataPacket(6, ""),
+    ];
+    for (packet in packets) {
+        if (sync.take(packet.view(), mut answers) is Err(why)) {
+            return Check.equalText("", why.view());
+        }
+    }
+    var fin = ProtoWriter.create();
+    fin.number(1, PACKET_FIN);
+    Check.isTrue(sync.take(fin.bytes.view(), mut answers).isOk() && sync.isDone && sync.size == 8, "the end")?;
+    let to = joinPath(root.view(), "out");
+    Check.isTrue(runMapped("tar", ["-xpf", archive.view(), "-C", to.view()][..]).isOk(), "tar reads it")?;
+    let hasTime = runMapped("sh", ["-c", "test ! \"$1/d\" -nt \"$1/a\"", "sh", to.view()][..]).isOk();
+    Check.isTrue(hasTime, "the time of a folder")?;
+    Check.equalText("hello", someFile(to.view(), "a").view())?;
+    Check.equalText("hello", someFile(to.view(), "hard").view())?;
+    Check.equalText("hello", someFile(to.view(), "ü link").view())?;
+    Check.equalText("", someFile(to.view(), "empty").view())?;
+    return Check.equalText("xyz", someFile(to.view(), deep.view()).view());
+}
+
+@test
+fn filesOutsideOfTheFolderAreRefused() -> Result<void, TestFailure> {
+    let root = tree("file-sync-outside", ["x"][..]);
+    for (path in ["../a", "/a", "a/../../b", "..", ""]) {
+        var sync = FileSync.create(joinPath(root.view(), "a.tar").view()).ok() ?? {
+            return Check.isTrue(false, "an archive");
+        };
+        var answers = Vector<Vector<u8>>.create();
+        Check.isTrue(sync.take(statPacket(path, 0o644, 1, "").view(), mut answers).isErr(), path)?;
+    }
+    var other = FileSync.create(joinPath(root.view(), "a.tar").view()).ok() ?? {
+        return Check.isTrue(false, "an archive");
+    };
+    var none = Vector<Vector<u8>>.create();
+    // Nobody asked for it.
+    return Check.isTrue(other.take(dataPacket(7, "x").view(), mut none).isErr(), "a file that is not in the list");
+}
+
+fn secretsIn(text: StringView) -> String {
+    let lines = parseDockerfileLines(text).ok() ?? { return String.from("wrong lines")!; };
+    return match (secretIdsOf(lines)) {
+        Ok(ids) => joinWords(ids, " "),
+        Err(error) => error,
+    };
+}
+
+@test
+fn secretsAreFoundInTheDockerfile() -> Result<void, TestFailure> {
+    Check.equalText("a b npmrc .netrc", secretsIn("""
+        FROM x
+        RUN --mount=type=secret,id=a --mount=type=cache,target=/c,id=no cat /run/secrets/a
+        run --network=host --mount=type=secret,source=b,env=B \\
+            --mount=type=secret,id=a true
+        RUN --mount=type=secret,target=/root/npmrc true
+        RUN --mount=target=/root/.netrc,type=secret true
+        RUN echo --mount=type=secret,id=not-an-option
+        COPY --mount=type=secret,id=neither a b
+        """).view())?;
+    Check.equalText("", secretsIn("FROM x\nRUN true").view())?;
+    return Check.isTrue(
+        secretsIn("FROM x\nRUN --mount=type=secret,id=$A true").view().contains("cannot have a variable"),
+        "a variable",
+    );
+}
+
+@test
+fn theClientsOptionsBecomeWords() -> Result<void, TestFailure> {
+    let settings = someSettings([
+        "filename", "x", "target", "one", "platform", "linux/arm64", "build-arg:A", "b c=d", "no-cache", "",
+        "build-arg:BUILDKIT_INLINE_CACHE", "1", "label:a", "b", "shm-size", "1", "label:c", "d", "attest:provenance", "",
+        "add-hosts", "a=1.1.1.1",
+    ][..]);
+    Check.equalText(
+        "build|-t|t:1|-f|/D|--target|one|--platform|linux/arm64|--build-arg|A=b c=d|--no-cache",
+        joinWords(buildWords(settings, "t:1", "/D"), "|").view(),
+    )?;
+    Check.equalText("--label --shm-size --add-host", joinWords(withoutEffect(settings), " ").view())?;
+    Check.isTrue(refusalOf(settings).isNull(), "it can be built")?;
+    for (key in ["context", "context:base", "requestid"]) {
+        Check.isTrue(refusalOf(someSettings([key, "x"][..])).isSome(), key)?;
+    }
+    return Check.isTrue(refusalOf(someSettings(["platform", "linux/arm64,linux/amd64"][..])).isSome(), "two platforms");
+}
+
+fn stepsIn(event: BuildEvent) -> String {
+    var out = String.create();
+    match (event) {
+        BuildEvent.News(news) => {
+            let message = news.message.view();
+            for (field in (protoFields(message) ?? Vector<ProtoField>.create()).view()) {
+                let part = field.bytes(message);
+                if (field.id == 1) {
+                    let isOver = protoBytes(part, 6).length > 0;
+                    var isCached = false;
+                    for (one in (protoFields(part) ?? Vector<ProtoField>.create()).view()) {
+                        isCached = isCached || one.id == 4;
+                    }
+                    out.add().text(if (isOver) "end " else "begin ").text(protoText(part, 3))
+                        .text(if (isCached) " (cached)" else "").text(";").done()!;
+                } else if (field.id == 3) {
+                    out.add().text("log ").text(protoText(part, 4)).text(";").done()!;
+                }
+            }
+        }
+        _ => {}
+    }
+    return out;
+}
+
+@test
+fn linesOfABuildBecomeSteps() -> Result<void, TestFailure> {
+    var progress = BuildProgress.create("r");
+    var seen = String.create();
+    for (line in ["Step 1/2 : FROM x", " ---> Using cache", "Step 2/2 : RUN y : z", "Step by step", "Successfully built t"]) {
+        seen.append(stepsIn(progress.line(line, false)).view())!;
+    }
+    seen.append(stepsIn(progress.line("Step 9/9 : no", true)).view())!;
+    seen.append(stepsIn(progress.end("")).view())!;
+    return Check.equalText(
+        "begin [1/2] FROM x;end [1/2] FROM x (cached);begin [2/2] RUN y : z;log Step by step\n;log Step 9/9 : no\n;end [2/2] RUN y : z;",
+        seen.view(),
+    );
+}
+
+@test
+fn patternsForTheClientAreEncoded() -> Result<void, TestFailure> {
+    var fields = Vector<LabelEntry>.create();
+    addSyncField(mut fields, "a", ["x y", "*.log"][..]);
+    addSyncField(mut fields, "b", ["ü/%"][..]);
+    addSyncField(mut fields, "c", [][..]);
+    var seen = String.create();
+    for (field in fields.view()) {
+        seen.add().text(field.key.view()).text("=").text(field.value.view()).text(";").done()!;
+    }
+    return Check.equalText("a=x y;a=*.log;b=%C3%BC%2F%25;b-encoded=1;", seen.view());
+}

@@ -86,8 +86,8 @@ limitations: read them first. Keep README.md and docs/ current with what you cha
 
 - **Compiler.** The version is pinned: `ceesafec` in `ceesafe.toml` and `CEESAFEC_VERSION` (with its SHA-256 sums) in
   `.github/workflows/ci.yml`. Change them together.
-- **Dependencies** are sibling checkouts (`../CeeUI`, `../ceetls`, `../sqlite`, `../../CeeSafeLibs/json`). A new one also
-  needs a checkout step in `ci.yml`.
+- **Dependencies** are sibling checkouts (`../CeeUI`, `../ceetls`, `../sqlite`, `../../CeeSafeLibs/json`,
+  `../../CeeSafe.Web/packages`). A new one also needs a checkout step in `ci.yml`.
 - **Pure CeeSafe**, no `unsafe`, no C files. New CeeSafe gaps or bugs go in CEESAFE_FINDINGS.md.
 - **Backends.** Shared code (Compose, daemon, Docker API, proxies, desktop) goes through `ActiveBackend`
   (`src/backends.cee`). It covers Apple `container` and `linux-native` only; CeeVM is dispatched separately in `cli.cee`.

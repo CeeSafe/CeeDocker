@@ -1843,7 +1843,7 @@ public fn routeDockerApi(
 
     // POST /images/{name}/push
     if (method == "POST" && nameBetween(cleanPath, "/images/", "/push") is Some(name)) {
-        let imgRef = urlDecode(name);
+        let imgRef = imageRefWithTag(urlDecode(name).view(), queryParam(query, "tag").view());
         return match (backend.pushImage(imgRef.view())) {
             Ok(_) => HttpResponse.json(200, "OK", String.from("{\"status\":\"Pushed\"}\n")!),
             Err(e) => HttpResponse.error(e),

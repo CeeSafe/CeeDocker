@@ -45,7 +45,7 @@ So `--privileged`, `--security-opt`, `--dns`, `--device` and `--ulimit`, among o
 
 ## Notes
 
-- **`docker build`:** CeeDocker does not serve BuildKit. If `docker build` uses it, set `DOCKER_BUILDKIT=0`.
+- **`docker build`** and `docker buildx build` work as they are, with `--secret`: see [builds](#builds).
 - **`docker builder prune`** removes all that no build is using, and takes only the options `-a` and `-f`.
 - **`docker volume prune`** removes the [volumes without a name](configuration.md#volumes-without-a-name) that no container uses. It does not take `-a` or `--filter`.
 - **`docker compose`:** not tested. Use [`ceedocker compose`](compose.md).
@@ -55,6 +55,23 @@ So `--privileged`, `--security-opt`, `--dns`, `--device` and `--ulimit`, among o
 - **`docker events`:** found by looking twice a second, so a container that lives shorter than that may not show. Past events are not kept: with `--since` or `--until`, the containers that run now are shown as started.
 - **`docker cp`** into a container takes up to 256 MB. `docker load` and build folders can have any size.
 - **`docker attach`** and terminals have more limits: see [limitations](limitations.md).
+
+## Builds
+
+`docker build` sends the folder, the Dockerfile and the secrets over BuildKit's protocol. CeeDocker speaks the part of it that this
+needs, and builds with the [chosen engine](engines.md#building-images), not with BuildKit's own builder. `DOCKER_BUILDKIT=0` still works, but
+cannot give secrets.
+
+- **Work:** `-t`, `-f` (also a file outside of the folder, or `-`), `--build-arg`, `--target`, `--platform`, `--secret`, `--no-cache`, `-q`,
+  `--iidfile`, `--push`, `.dockerignore`, and `docker buildx bake`.
+- **Say that they have no effect:** `--label`, `--add-host`, `--shm-size`, `--ulimit`, `--cgroup-parent`, `--network`, `--pull` and `--cache-from`.
+- **Stop the build with an error:** an archive or an address instead of a folder, `--build-context`, `--output`, `--ssh` with a
+  `RUN --mount=type=ssh`, `--check`, `--call`, `--network none`, and more than one platform.
+- The client is asked for each secret that a `RUN --mount=type=secret` of the Dockerfile names. The name cannot have a variable in it.
+- `-q` and `--iidfile` give the image's name, not an ID. Without `-t` it gets one such as `ceedocker-local:123`.
+- The files and secrets are in `api-builds/` of the [data folder](configuration.md) during the build, where only you can read them. If the
+  client leaves, the build stops.
+- On `linux-native` and `shared-vm`, what a command prints shows once it has ended.
 
 ## Endpoints
 
@@ -67,7 +84,7 @@ So `--privileged`, `--security-opt`, `--dns`, `--device` and `--ulimit`, among o
 | `/containers/{id}/start`, `stop`, `restart`, `kill`, `wait`, `rename`, `attach`, `resize`, `exec` | POST |
 | `/containers/{id}/archive` | HEAD, GET, PUT |
 | `/exec/{id}/start`, `resize`; `/exec/{id}/json` | POST; GET |
-| `/build` | POST |
+| `/build`; `/session`, `/grpc` (BuildKit) | POST |
 | `/images/json`, `/images/create`, `/images/load`, `/images/prune` | GET; POST for the others |
 | `/images/{name}`; `json`, `get`; `tag`, `push` | DELETE; GET; POST |
 | `/networks`, `/networks/create`, `/networks/{id}`; `connect`, `disconnect` | GET; POST; GET, DELETE; POST |
@@ -75,4 +92,4 @@ So `--privileged`, `--security-opt`, `--dns`, `--device` and `--ulimit`, among o
 
 - `_ping` answers for the daemon, and does not say whether the engine runs.
 - Lists take `filters`. For containers these are `id`, `name`, `status` and `label`.
-- `events` goes on sending with `stream=1`, `follow=1`, `since` or `until`; without them it answers once.
+- `events` goes on sending until the client leaves, or until the time in `until`.

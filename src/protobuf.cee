@@ -1,0 +1,134 @@
+// The binary form of Protocol Buffers messages, as far as BuildKit's protocol needs it:
+// https://protobuf.dev/programming-guides/encoding/
+
+/// One field of a message. What a text or a message in it holds is `from..to` of the message's bytes.
+public struct ProtoField {
+    public id: u32;
+    public number: u64;
+    public from: usize;
+    public to: usize;
+
+    public fn bytes<region r>(borrow this, message: Slice<r, u8>) -> Slice<r, u8> => message[this.from..this.to];
+
+    /// Not UTF-8 is "".
+    public fn text<region r>(borrow this, message: Slice<r, u8>) -> StringView<r> =>
+        StringView.fromUtf8(message[this.from..this.to]) ?? "";
+}
+
+/// The number at `at`, which moves past it.
+fn readVarint(message: Slice<u8>, at: borrow mut usize) -> u64? {
+    var value: u64 = 0;
+    var shift: u32 = 0;
+    while (*at < message.length && shift < 64) {
+        let byte = message[*at];
+        *at += 1;
+        value = value | ((byte & 0x7F) as u64) << shift;
+        if (byte < 0x80) {
+            return Some(value);
+        }
+        shift += 7;
+    }
+    return null;
+}
+
+/// The fields of `message` in their order. Null if it is not one.
+public fn protoFields(message: Slice<u8>) -> Vector<ProtoField>? {
+    var fields = Vector<ProtoField>.create();
+    var at: usize = 0;
+    while (at < message.length) {
+        let tag = readVarint(message, mut at) ?? { return null; };
+        var field = ProtoField { id: truncate<u32>(tag >> 3), number: 0, from: at, to: at };
+        let kind = tag & 7;
+        if (kind == 0) {
+            field.number = readVarint(message, mut at) ?? { return null; };
+        } else {
+            let length = if (kind == 1) 8u64
+                else if (kind == 5) 4u64
+                else if (kind == 2) readVarint(message, mut at) ?? { return null; }
+                else 0xFFFFFFFFFFFFFFFFu64;
+            if (length > (message.length - at) as u64) {
+                return null;
+            }
+            field.from = at;
+            at += truncate<usize>(length);
+            field.to = at;
+        }
+        fields.push(field)!;
+    }
+    return Some(fields);
+}
+
+/// The last field `id` of `message` as a text, or "".
+public fn protoText<region r>(message: Slice<r, u8>, id: u32) -> StringView<r> =>
+    StringView.fromUtf8(protoBytes(message, id)) ?? "";
+
+/// The last field `id` of `message`, or nothing.
+public fn protoBytes<region r>(message: Slice<r, u8>, id: u32) -> Slice<r, u8> {
+    var from: usize = 0;
+    var to: usize = 0;
+    for (field in (protoFields(message) ?? Vector<ProtoField>.create()).view()) {
+        if (field.id == id) {
+            from = field.from;
+            to = field.to;
+        }
+    }
+    return message[from..to];
+}
+
+/// The entries of the `map<string, string>` in field `id` of `message`.
+public fn protoMap(message: Slice<u8>, id: u32) -> Vector<LabelEntry> {
+    var entries = Vector<LabelEntry>.create();
+    for (field in (protoFields(message) ?? Vector<ProtoField>.create()).view()) {
+        if (field.id == id) {
+            let entry = field.bytes(message);
+            entries.push(LabelEntry {
+                key: String.from(protoText(entry, 1))!,
+                value: String.from(protoText(entry, 2))!,
+            })!;
+        }
+    }
+    return entries;
+}
+
+/// Writes a message field by field.
+public struct ProtoWriter {
+    public bytes: Vector<u8>;
+
+    public fn create() -> ProtoWriter => ProtoWriter { bytes: Vector<u8>.create() };
+
+    fn varint(borrow mut this, value: u64) {
+        var left = value;
+        while (left >= 0x80) {
+            this.bytes.push(truncate<u8>(left) | 0x80)!;
+            left = left >> 7;
+        }
+        this.bytes.push(truncate<u8>(left))!;
+    }
+
+    public fn number(borrow mut this, id: u32, value: u64) {
+        this.varint((id as u64) << 3);
+        this.varint(value);
+    }
+
+    public fn data(borrow mut this, id: u32, value: Slice<u8>) {
+        this.varint((id as u64) << 3 | 2);
+        this.varint(value.length as u64);
+        this.bytes.extend(value)!;
+    }
+
+    public fn text(borrow mut this, id: u32, value: StringView) {
+        this.data(id, value.bytes());
+    }
+
+    public fn message(borrow mut this, id: u32, value: borrow ProtoWriter) {
+        this.data(id, value.bytes.view());
+    }
+
+    /// An entry of a `map<string, string>`.
+    public fn entry(borrow mut this, id: u32, key: StringView, value: StringView) {
+        var pair = ProtoWriter.create();
+        pair.text(1, key);
+        pair.text(2, value);
+        this.message(id, pair);
+    }
+}
