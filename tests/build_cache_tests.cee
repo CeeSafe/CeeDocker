@@ -48,9 +48,12 @@ fn contentOfTheContextCounts() -> Result<void, TestFailure> {
     let _ = File.setPermissions(a.view(), 0o755);
     let (executable, _) = contextDigests(root.view(), "src", "*.log\n**/*.log");
     Check.isTrue(first.view() != executable.view(), "permissions")?;
+    let _ = File.setPermissions(joinPath(root.view(), "src").view(), 0o700);
+    let (closed, _) = contextDigests(root.view(), "src", "*.log\n**/*.log");
+    Check.isTrue(executable.view() != closed.view(), "permissions of the folder itself")?;
     let _ = writeFileText(a.view(), "SRC/A");
     let (written, _) = contextDigests(root.view(), "src", "*.log\n**/*.log");
-    Check.isTrue(executable.view() != written.view(), "content of the same length")?;
+    Check.isTrue(closed.view() != written.view(), "content of the same length")?;
     let _ = File.rename(a.view(), joinPath(root.view(), "src/c").view());
     let (renamed, _) = contextDigests(root.view(), "src", "*.log\n**/*.log");
     Check.isTrue(written.view() != renamed.view(), "a name")?;
@@ -95,5 +98,7 @@ fn layersAreFoundByTheirKey() -> Result<void, TestFailure> {
         Check.isTrue(!removeLayers(folder.view()), "a build is running")?;
     }
     Check.isTrue(removeLayers(folder.view()), "no build is running")?;
-    return Check.equalText("locks|", joinedList(Directory.list(folder.view()).ok() ?? Vector<String>.create()).view());
+    Check.equalText("locks|", joinedList(Directory.list(folder.view()).ok() ?? Vector<String>.create()).view())?;
+    let _ = LayerStore.open(folder.view());
+    return Check.isTrue(fileExists(joinPath(folder.view(), "keys").view()), "a place for keys again");
 }

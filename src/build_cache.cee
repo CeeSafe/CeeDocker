@@ -62,6 +62,10 @@ public struct ContextFiles {
         if (!isFolder) {
             return this.addFile(place.view(), "");
         }
+        // Its own permissions count too, as a `RUN` sees them in a mounted folder.
+        if (!this.addFile(place.view(), "")) {
+            return false;
+        }
         var listing = FolderListing { names: Vector<String>.create(), isPart: false };
         if (rules.list(root, pathUnder(root, place.view()), "", mut listing) is Err(_)) {
             return false;
@@ -123,13 +127,14 @@ public struct LayerStore {
     /// Null if there cannot be one.
     public fn open(folder: StringView) -> LayerStore? {
         ensureDir(folder);
-        ensureDir(joinPath(folder, "keys").view());
         // A layer can have what a RUN wrote from a secret.
         let _ = File.setPermissions(folder, 0o700);
         let lock = File.openOrCreate(joinPath(folder, "locks").view()).ok() ?? { return null; };
         if (lock.lock(FileLock.Shared, 0, 1) is Err(_)) {
             return null;
         }
+        // Only now, as `removeLayers` removes it.
+        ensureDir(joinPath(folder, "keys").view());
         let boot = readFileText("/proc/sys/kernel/random/boot_id").ok() ?? String.create();
         return Some(LayerStore {
             folder: String.from(folder)!,
