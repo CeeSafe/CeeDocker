@@ -1,6 +1,7 @@
 // Pure CeeSafe Dockerfile builder for LinuxNativeBackend (zero extra daemons).
 // COPY and ADD are in build_copy.cee, and SHELL, EXPOSE, VOLUME, STOPSIGNAL and HEALTHCHECK in build_settings.cee.
-// Reuses LinuxNativeBackend's image store, OverlayFS/cp rootfs, and crun/runc execution.
+// The folder of a build and the files of its stages are in build_files.cee.
+// Reuses LinuxNativeBackend's image store, and crun/runc execution.
 
 import json;
 
@@ -526,12 +527,52 @@ fn parseFromStage(line: StringView) -> (StringView, StringView) {
     return (baseImg, "");
 }
 
-/// A stage of a build that is done.
 struct BuiltStage {
-    rootfs: String;
-    /// The file with its image settings.
+    files: StageFiles;
+    /// The file with its image settings, once it is done.
     config: String;
     args: Vector<LabelEntry>;
+}
+
+/// What a build tells.
+struct BuildLog {
+    text: String;
+    isShown: bool;
+
+    fn add(borrow mut this, text: StringView) {
+        this.text.append(text)!;
+        if (this.isShown) {
+            Console.write(text);
+        }
+    }
+
+    fn addError(borrow mut this, text: StringView) {
+        this.text.append(text)!;
+        if (this.isShown) {
+            Console.writeError(text);
+        }
+    }
+}
+
+/// A build between two steps.
+struct BuildState {
+    /// The folder that only this build uses.
+    folder: String;
+    tag: String;
+    native: String;
+    /// The platform of `--platform`, or "".
+    platform: String;
+    log: BuildLog;
+    variables: BuildVariables;
+    rules: IgnoreRules;
+    stageNames: Vector<String>;
+    /// The last is the one that the steps change.
+    stages: Vector<BuiltStage>;
+    /// The settings of the last stage.
+    cfg: LinuxImageConfig;
+    hasCmd: bool;
+
+    fn rootfs(borrow this) -> StringView => this.stages[this.stages.length - 1].files.rootfs.view();
 }
 
 /// The names of the Dockerfile's stages, with "" for one without a name.
@@ -571,18 +612,12 @@ struct BaseImage {
 fn fromRootfs(
     backend: borrow LinuxNativeBackend,
     name: StringView,
-    stageNames: borrow Vector<String>,
-    stages: borrow Vector<BuiltStage>,
-    platform: StringView,
-    native: StringView,
-    streamOutput: bool,
-    logOut: borrow mut String,
+    state: borrow mut BuildState,
 ) -> Result<String, BackendError> {
-    let index = findStage(stageNames, name) ?? stages.length;
-    if (index < stages.length) {
-        return Ok(String.from(stages[index].rootfs.view())!);
+    if (findStage(state.stageNames, name) is Some(index) && index + 1 < state.stages.length) {
+        return Ok(String.from(state.stages[index].files.rootfs.view())!);
     }
-    let image = baseImage(backend, name, platform, native, streamOutput, mut logOut)?;
+    let image = baseImage(backend, name, state.platform.view(), state.native.view(), mut state.log)?;
     return Ok(String.from(image.rootfs.view())!);
 }
 
@@ -593,8 +628,7 @@ fn baseImage(
     image: StringView,
     platform: StringView,
     native: StringView,
-    streamOutput: bool,
-    logOut: borrow mut String,
+    log: borrow mut BuildLog,
 ) -> Result<BaseImage, BackendError> {
     var name = backend.imageName(image);
     var isOther = false;
@@ -618,10 +652,7 @@ fn baseImage(
         var msg = String.create();
         msg.add().text("Pulling base image ").text(image).text(if (isOther) " for " else "")
             .text(if (isOther) platform else "").text("...\n").done()!;
-        logOut.append(msg.view())!;
-        if (streamOutput) {
-            Console.write(msg.view());
-        }
+        log.add(msg.view());
         let _ = if (isOther) backend.pullForPlatform(image, name.view(), platform)? else backend.pullImage(image)?;
         rootfs = backend.lookupImageRootfs(name.view());
     }
@@ -633,10 +664,7 @@ fn baseImage(
             var warning = String.create();
             warning.add().text("[Warning] ").text(image).text(" is for ").text(cfg.platform.view()).text(", not for ")
                 .text(platform).text("\n").done()!;
-            logOut.append(warning.view())!;
-            if (streamOutput) {
-                Console.write(warning.view());
-            }
+            log.add(warning.view());
         }
     }
     return Ok(BaseImage { name: name, rootfs: found });
@@ -675,7 +703,7 @@ public fn buildLinuxImageFromDockerfile(
         return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
     }
 
-    let ignoreRules = IgnoreRules.ofBuild(contextDir, dockerfilePath.view())?;
+    let rules = IgnoreRules.ofBuild(contextDir, dockerfilePath.view())?;
     let stageNames = stageNamesOf(lines);
     var lastStage = stageNames.length;
     if (options.target.length > 0) {
@@ -688,10 +716,12 @@ public fn buildLinuxImageFromDockerfile(
 
     let native = nativePlatform();
     var target = String.from(native.view())!;
+    var platform = String.create();
     if (options.platform.length > 0) {
         target = platformNamed(options.platform.view(), native.view()) ?? {
             return Err(wrongPlatform(options.platform.view()));
         };
+        platform = String.from(target.view())!;
     }
 
     var finalTag = String.from(options.tag.view())!;
@@ -700,430 +730,396 @@ public fn buildLinuxImageFromDockerfile(
     }
 
     backend.paths.ensureDirs();
-    let nanos = Clock.monotonicNanos();
-    var workRoot = String.create();
-    workRoot.add().text(tempRoot()).text("/ceedocker-build-").number(nanos).done()!;
-    var bundleDir = joinPath(workRoot.view(), "bundle");
-    var buildRootfs = joinPath(bundleDir.view(), "rootfs");
-    ensureDir(workRoot.view());
-    // A RUN's settings can have secrets.
-    let _ = File.setPermissions(workRoot.view(), 0o700);
-    ensureDir(bundleDir.view());
-    ensureDir(buildRootfs.view());
-
+    let folder = BuildFolder.create(backend.paths.buildsDir().view())?;
     var variables = BuildVariables.create(options.args);
     variables.addShared(platformVariables(native.view(), target.view()));
-    var stages = Vector<BuiltStage>.create();
+    var state = BuildState {
+        folder: String.from(folder.path.view())!,
+        tag: finalTag,
+        native: native,
+        platform: platform,
+        log: BuildLog { text: String.create(), isShown: streamOutput },
+        variables: variables,
+        rules: rules,
+        stageNames: stageNames,
+        stages: Vector<BuiltStage>.create(),
+        cfg: LinuxImageConfig.empty(),
+        hasCmd: false,
+    };
+    let saved = match (runSteps(backend, options, lines, lastStage, mut state)) {
+        Ok(_) => saveBuiltImage(backend, mut state),
+        Err(e) => Err(e),
+    };
+    folder.remove();
+    let image = saved?;
+    // Not before: a mount of this build may be on them.
+    backend.retireRootfs(image.oldRootfs.view(), image.rootfs.view());
+    return Ok(state.log.text);
+}
 
-    var logOut = String.create();
-    var cfg = LinuxImageConfig.empty();
-    var hasBase = false;
-    var hasCmd = false;
+fn runSteps(
+    backend: borrow LinuxNativeBackend,
+    options: borrow BuildOptions,
+    lines: borrow Vector<DockerfileLine>,
+    lastStage: usize,
+    state: borrow mut BuildState,
+) -> Result<void, BackendError> {
     var step: u64 = 0;
-
     for (line in lines.view()) {
         step += 1;
-        let (kw, rawRest) = splitInstruction(line.text.view());
-        if (kw == "FROM" && hasBase && stages.length == lastStage) {
+        let (keyword, rest) = splitInstruction(line.text.view());
+        if (keyword == "FROM" && state.stages.length == lastStage + 1) {
             break;
         }
-        // In RUN, CMD and ENTRYPOINT, variables are for the shell of the container.
-        let hasVariables = kw == "FROM" || kw == "WORKDIR" || kw == "USER";
-        if (kw == "FROM") {
-            variables.isInStage = false;
-        }
-        let filled = if (hasVariables) variables.fill(rawRest, cfg.env) else String.from(rawRest)!;
-        let rest = filled.view();
-        var hdr = String.create();
-        hdr.add().text("Step ").number(step).text(" : ").text(line.text.view()).text("\n").done()!;
-        logOut.append(hdr.view())!;
-        if (streamOutput) {
-            Console.write(hdr.view());
-        }
-
-        if (kw == "ARG") {
-            variables.declare(rawRest, cfg.env);
-        }
-        let pairs = if (kw == "ENV" || kw == "LABEL") variables.pairs(
-            rawRest,
-            cfg.env,
-        ) else Vector<LabelEntry>.create();
-        let instruction = if (kw == "COPY" || kw == "ADD") Some(
-            parseCopy(kw.view(), rawRest, line.inlineTexts, mut variables, cfg.env),
-        ) else null;
-        applySetting(kw.view(), rawRest, mut variables, mut cfg);
-        var runMounts = Vector<RunMount>.create();
-        var command = rest;
-        if (kw == "RUN") {
-            let (found, at) = parseRunMounts(rest, cfg.workdir.view(), mut variables, cfg.env);
-            runMounts = found;
-            command = rest[at..];
-            if (at > 0 && command.length == 0) {
-                variables.fail("RUN", "needs a command");
-            }
-        }
-        if (variables.problem.length > 0) {
-            let _ = cleanupDir(workRoot.view());
-            return Err(BackendError.of(BackendErrorKind.InvalidInput, variables.problem.view()));
-        }
-        if (kw == "ARG") {
-            continue;
-        }
-
-        if (kw == "FROM") {
-            // Keep the stage before, for `COPY --from` and `FROM` of it.
-            if (hasBase) {
-                var stagePath = String.from(workRoot.view())!;
-                stagePath.add().text("/stage-").number(stages.length as u64).done()!;
-                var configPath = String.from(stagePath.view())!;
-                configPath.append(".json")!;
-                writeLinuxImageConfig(configPath.view(), cfg);
-                if (moveDir(buildRootfs.view(), stagePath.view()) is Err(e)) {
-                    let _ = cleanupDir(workRoot.view());
-                    return Err(e);
-                }
-                stages.push(BuiltStage { rootfs: stagePath, config: configPath, args: variables.stageArgs() })!;
-            }
-            // Start a fresh build rootfs for this stage.
-            if (hasBase) {
-                ensureDir(buildRootfs.view());
-                cfg = LinuxImageConfig.empty();
-            }
-            let (platformText, afterPlatform) = splitFromPlatform(rest);
-            var platform = String.from(if (options.platform.length > 0) target.view() else "")!;
-            if (platformText is Some(text)) {
-                platform = platformNamed(text, native.view()) ?? {
-                    let _ = cleanupDir(workRoot.view());
-                    return Err(wrongPlatform(text));
-                };
-            }
-            let (baseImg, _) = parseFromStage(afterPlatform);
-            if (baseImg.startsWith("--")) {
-                let _ = cleanupDir(workRoot.view());
-                var msg = String.create();
-                msg.add().text("FROM ").text(baseImg).text(" is not supported").done()!;
-                return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
-            }
-            if (baseImg.length == 0) {
-                let _ = cleanupDir(workRoot.view());
-                return Err(BackendError.of(BackendErrorKind.InvalidInput, "FROM missing image reference"));
-            }
-            // A number is only for `COPY --from`: here it would be an image.
-            var baseStage: usize? = null;
-            for (i in 0..stages.length) {
-                if (isSameWord(stageNames[i].view(), baseImg)) {
-                    baseStage = Some(i);
-                }
-            }
-            variables.beginStage(Vector<LabelEntry>.create());
-            if (baseStage is Some(index)) {
-                if (copyDirContents(stages[index].rootfs.view(), buildRootfs.view()) is Err(e)) {
-                    let _ = cleanupDir(workRoot.view());
-                    return Err(e);
-                }
-                if (readLinuxImageConfig(stages[index].config.view()) is Some(baseCfg)) {
-                    cfg = baseCfg;
-                }
-                variables.beginStage(stages[index].args);
-            } else if (baseImg != "scratch") {
-                let pulled = baseImage(backend, baseImg, platform.view(), native.view(), streamOutput, mut logOut);
-                let base = match (pulled) {
-                    Ok(found) => found,
-                    Err(e) => {
-                        let _ = cleanupDir(workRoot.view());
-                        return Err(e);
-                    }
-                };
-                if (copyDirContents(base.rootfs.view(), buildRootfs.view()) is Err(e)) {
-                    let _ = cleanupDir(workRoot.view());
-                    return Err(e);
-                }
-                if (loadLinuxImageConfig(backend.paths, base.name.view()) is Some(baseCfg)) {
-                    cfg = baseCfg;
-                }
-            }
-            if (cfg.platform.length == 0) {
-                cfg.platform = if (platform.length > 0) platform else String.from(native.view())!;
-            }
-            hasBase = true;
-            hasCmd = false;
-        } else if (!hasBase) {
-            let _ = cleanupDir(workRoot.view());
+        var header = String.create();
+        header.add().text("Step ").number(step).text(" : ").text(line.text.view()).text("\n").done()!;
+        state.log.add(header.view());
+        if (keyword == "FROM") {
+            startStage(backend, rest, mut state)?;
+        } else if (keyword == "ARG") {
+            state.variables.declare(rest, state.cfg.env);
+            checkVariables(state.variables)?;
+        } else if (state.stages.length == 0) {
             return Err(BackendError.of(BackendErrorKind.InvalidInput, "Dockerfile must begin with FROM"));
-        } else if (kw == "WORKDIR") {
-            let wd = stripOuterQuotes(rest);
-            if (wd.length > 0) {
-                cfg.workdir = containerPath(cfg.workdir.view(), wd);
-                if (pathInRoot(buildRootfs.view(), cfg.workdir.view()) is Some(hostWd)) {
-                    ensureDirMapped(hostWd.view());
-                }
-            }
-        } else if (kw == "USER") {
-            cfg.user = String.from(stripOuterQuotes(rest))!;
-        } else if (kw == "ENV") {
-            for (pair in pairs.view()) {
-                setEnv(mut cfg.env, pairText(pair).view());
-            }
-        } else if (kw == "LABEL") {
-            for (pair in pairs.view()) {
-                cfg.labels.push(LabelEntry {
-                    key: String.from(pair.key.view())!,
-                    value: String.from(pair.value.view())!,
-                })!;
-            }
-        } else if (borrow instruction is Some(copy)) {
-            var sourceRoot = String.from(contextDir)!;
-            if (copy.from.length > 0) {
-                let found = fromRootfs(
-                    backend,
-                    copy.from.view(),
-                    stageNames,
-                    stages,
-                    if (options.platform.length > 0) target.view() else "",
-                    native.view(),
-                    streamOutput,
-                    mut logOut,
-                );
-                sourceRoot = match (found) {
-                    Ok(root) => root,
-                    Err(e) => {
-                        let _ = cleanupDir(workRoot.view());
-                        return Err(e);
-                    }
-                };
-            }
-            let copied = copyIntoImage(
-                copy,
-                kw == "ADD",
-                sourceRoot.view(),
-                ignoreRules,
-                buildRootfs.view(),
-                cfg.workdir.view(),
-                joinPath(workRoot.view(), "copy").view(),
-            );
-            if (copied is Err(e)) {
-                let _ = cleanupDir(workRoot.view());
-                return Err(e);
-            }
-        } else if (kw == "RUN") {
-            ensureContainerResolvConf(buildRootfs.view());
-            var runSpec = CreateSpec.empty(finalTag.view());
-            runSpec.workdir = String.from(cfg.workdir.view())!;
-            runSpec.env = variables.runEnvironment(cfg.env);
-            var script: String? = null;
-            if (line.inlineTexts.length == 0) {
-                runSpec.args = commandOf(command, cfg.shell);
-            } else {
-                let (text, isText) = commandWithTexts(command, line.inlineTexts);
-                if (isText && text.view().startsWith("#!")) {
-                    // Its first line names the program that runs it.
-                    let path = joinPath("/dev/pipes", baseNameOf(line.inlineTexts[0].name.view()));
-                    runSpec.args = shellCommand(path.view(), cfg.shell);
-                    script = Some(text);
-                } else {
-                    runSpec.args = shellCommand(text.view(), cfg.shell);
-                }
-            }
-            let ids = match (imageUserIds(cfg.user.view(), buildRootfs.view(), containersHaveOnlyRoot())) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = cleanupDir(workRoot.view());
-                    return Err(e);
-                }
-            };
-            let opts = OciOptions {
-                rootless: backend.rootless,
-                hostname: String.from("build")!,
-                networkNamespace: false,
-                hostUid: if (backend.rootless) currentHostId("-u") else 0,
-                hostGid: if (backend.rootless) currentHostId("-g") else 0,
-                ids: containerIds(),
-                networkNsPath: String.create(),
-                userNsPath: String.create(),
-                processUid: ids.uid,
-                processGid: ids.gid,
-            };
-            var roots = Vector<String>.create();
-            for (mount in runMounts.view()) {
-                if (mount.from.length == 0) {
-                    // The OCI runtime would take a relative path from the bundle.
-                    let here = Directory.current().ok() ?? String.create();
-                    roots.push(if (contextDir.startsWith("/")) String.from(contextDir)! else joinPath(
-                        here.view(),
-                        contextDir,
-                    ))!;
-                    continue;
-                }
-                let found = fromRootfs(
-                    backend,
-                    mount.from.view(),
-                    stageNames,
-                    stages,
-                    if (options.platform.length > 0) target.view() else "",
-                    native.view(),
-                    streamOutput,
-                    mut logOut,
-                );
-                match (found) {
-                    Ok(root) => { roots.push(root)!; }
-                    Err(e) => {
-                        let _ = cleanupDir(workRoot.view());
-                        return Err(e);
-                    }
-                }
-            }
-            let prepared = prepareMounts(
-                runMounts,
-                roots,
-                ignoreRules,
-                options.secrets,
-                buildRootfs.view(),
-                backend.paths.buildCachesDir().view(),
-                joinPath(workRoot.view(), "mounts").view(),
-                streamOutput,
-            );
-            var ready = match (prepared) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = cleanupDir(workRoot.view());
-                    return Err(e);
-                }
-            };
-            for (mount in ready.mounts.view()) {
-                runSpec.mounts.push(MountInfo {
-                    source: String.from(mount.source.view())!,
-                    destination: String.from(mount.destination.view())!,
-                    mountType: String.from(mount.mountType.view())!,
-                    readOnly: mount.readOnly,
-                })!;
-            }
-            if (script is Some(text)) {
-                let folder = joinPath(workRoot.view(), "script");
-                let path = joinPath(folder.view(), baseNameOf(line.inlineTexts[0].name.view()));
-                let _ = cleanupDir(folder.view());
-                ensureDir(folder.view());
-                let _ = File.setPermissions(folder.view(), 0o755);
-                let _ = writeFileText(path.view(), text.view());
-                let _ = File.setPermissions(path.view(), 0o755);
-                runSpec.mounts.push(MountInfo {
-                    source: folder,
-                    destination: String.from("/dev/pipes")!,
-                    mountType: String.from("bind")!,
-                    readOnly: true,
-                })!;
-            }
-            for (secret in ready.env.view()) {
-                setEnv(mut runSpec.env, secret.view());
-            }
-            let ociJson = generateOciConfigJson(runSpec, opts);
-            let cfgPath = joinPath(bundleDir.view(), "config.json");
-            let _ = writeFileText(cfgPath.view(), ociJson.view());
-
-            var runId = String.create();
-            runId.add().text("ceedocker-build-").number(Clock.monotonicNanos()).done()!;
-            var rArgs = Vector<StringView>.create();
-            rArgs.push("run")!;
-            rArgs.push("--bundle")!;
-            rArgs.push(bundleDir.view())!;
-            rArgs.push(runId.view())!;
-            let ran = backend.execRuntime(rArgs);
-            ready.finish();
-            let _ = File.remove(cfgPath.view());
-            let res = match (ran) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = cleanupDir(workRoot.view());
-                    return Err(e);
-                }
-            };
-            let outTxt = bytesToString(res.stdout.view());
-            let errTxt = bytesToString(res.stderr.view());
-            if (outTxt.length > 0) {
-                logOut.append(outTxt.view())!;
-                if (streamOutput) {
-                    Console.write(outTxt.view());
-                }
-            }
-            if (errTxt.length > 0) {
-                logOut.append(errTxt.view())!;
-                if (streamOutput) {
-                    Console.writeError(errTxt.view());
-                }
-            }
-            if (res.status != 0) {
-                let _ = cleanupDir(workRoot.view());
-                var reason = String.from(errTxt.view().trim())!;
-                if (reason.length == 0) {
-                    reason.append("RUN instruction failed")!;
-                }
-                if (cfg.platform.view() != native.view() && lowerCase(reason.view()).view().contains(
-                    "exec format error",
-                )) {
-                    reason.add().text("\nThis machine runs programs for ").text(native.view()).text(", not for ")
-                        .text(cfg.platform.view()).text(". It needs emulation, such as qemu-user-static.").done()!;
-                }
-                return Err(BackendError.of(BackendErrorKind.CommandFailed, reason.view()));
-            }
-        } else if (kw == "CMD") {
-            cfg.cmd = commandOf(rest, cfg.shell);
-            hasCmd = true;
-        } else if (kw == "ENTRYPOINT") {
-            cfg.entrypoint = commandOf(rest, cfg.shell);
-            // The base image's command was for its own entrypoint.
-            if (!hasCmd) {
-                cfg.cmd = Vector<String>.create();
-            }
-        } else if (kw == "ONBUILD") {
-            let warning: StringView = "[Warning] ONBUILD is not supported, so it has no effect\n";
-            logOut.append(warning)!;
-            if (streamOutput) {
-                Console.write(warning);
-            }
+        } else if (keyword == "RUN") {
+            runCommand(backend, options, line, rest, mut state)?;
+        } else if (keyword == "COPY" || keyword == "ADD") {
+            copyFilesOf(backend, options, line, keyword.view(), rest, mut state)?;
+        } else {
+            changeSettings(keyword.view(), rest, mut state)?;
         }
     }
 
-    let unusedArgs = variables.unusedArgs();
+    let unusedArgs = state.variables.unusedArgs();
     if (unusedArgs.length > 0) {
         var warning = String.create();
         warning.add().text("[Warning] The Dockerfile has no ARG for these build arguments: ").text(unusedArgs.view())
             .text("\n").done()!;
-        logOut.append(warning.view())!;
-        if (streamOutput) {
-            Console.write(warning.view());
+        state.log.add(warning.view());
+    }
+    return Ok();
+}
+
+fn checkVariables(variables: borrow BuildVariables) -> Result<void, BackendError> {
+    if (variables.problem.length > 0) {
+        return Err(BackendError.of(BackendErrorKind.InvalidInput, variables.problem.view()));
+    }
+    return Ok();
+}
+
+/// Does a `FROM`. The stage before is kept, for `COPY --from` and `FROM` of it.
+fn startStage(
+    backend: borrow LinuxNativeBackend,
+    text: StringView,
+    state: borrow mut BuildState,
+) -> Result<void, BackendError> {
+    state.variables.isInStage = false;
+    let filled = state.variables.fill(text, state.cfg.env);
+    checkVariables(state.variables)?;
+    if (state.stages.length > 0) {
+        let last = state.stages.length - 1;
+        writeLinuxImageConfig(state.stages[last].config.view(), state.cfg);
+        state.stages[last].files.finish()?;
+        state.stages[last].args = state.variables.stageArgs();
+        state.cfg = LinuxImageConfig.empty();
+    }
+    let (platformText, afterPlatform) = splitFromPlatform(filled.view());
+    var platform = String.from(state.platform.view())!;
+    if (platformText is Some(named)) {
+        platform = platformNamed(named, state.native.view()) ?? { return Err(wrongPlatform(named)); };
+    }
+    let (baseImg, _) = parseFromStage(afterPlatform);
+    if (baseImg.startsWith("--")) {
+        var msg = String.create();
+        msg.add().text("FROM ").text(baseImg).text(" is not supported").done()!;
+        return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+    }
+    if (baseImg.length == 0) {
+        return Err(BackendError.of(BackendErrorKind.InvalidInput, "FROM missing image reference"));
+    }
+    // A number is only for `COPY --from`: here it would be an image.
+    var baseStage: usize? = null;
+    for (i in 0..state.stages.length) {
+        if (isSameWord(state.stageNames[i].view(), baseImg)) {
+            baseStage = Some(i);
         }
     }
+    var name = String.from("stage-")!;
+    name.add().number(state.stages.length as u64).done()!;
+    let folder = joinPath(state.folder.view(), name.view());
+    var config = String.from(folder.view())!;
+    config.append(".json")!;
+    var files = StageFiles.empty(folder.view());
+    state.variables.beginStage(Vector<LabelEntry>.create());
+    if (baseStage is Some(index)) {
+        let base = borrow state.stages[index];
+        files = StageFiles.onStage(folder.view(), base.files, !backend.rootless)?;
+        if (readLinuxImageConfig(base.config.view()) is Some(baseCfg)) {
+            state.cfg = baseCfg;
+        }
+        state.variables.beginStage(base.args);
+    } else if (baseImg != "scratch") {
+        let base = baseImage(backend, baseImg, platform.view(), state.native.view(), mut state.log)?;
+        // Once it is mounted, nobody removes it.
+        let lock = backend.lockImage(base.name.view())?;
+        if (!fileExists(base.rootfs.view())) {
+            var msg = String.create();
+            msg.add().text("the image ").text(baseImg).text(" was just removed or replaced: build again").done()!;
+            return Err(BackendError.of(BackendErrorKind.NotFound, msg.view()));
+        }
+        files = StageFiles.onFolder(folder.view(), base.rootfs.view(), !backend.rootless)?;
+        if (loadLinuxImageConfig(backend.paths, base.name.view()) is Some(baseCfg)) {
+            state.cfg = baseCfg;
+        }
+    }
+    if (state.cfg.platform.length == 0) {
+        state.cfg.platform = if (platform.length > 0) platform else String.from(state.native.view())!;
+    }
+    state.stages.push(BuiltStage { files: files, config: config, args: Vector<LabelEntry>.create() })!;
+    state.hasCmd = false;
+    return Ok();
+}
 
-    // Install resulting rootfs into ~/.ceedocker/linux/images/<safeTag>/<version>/rootfs
-    let oldRootfs = backend.lookupImageRootfs(finalTag.view()) ?? String.create();
-    let finalName = backend.imageName(finalTag.view());
+/// Does an instruction that changes the image's settings. Of these, only `WORKDIR` changes files.
+fn changeSettings(keyword: StringView, text: StringView, state: borrow mut BuildState) -> Result<void, BackendError> {
+    applySetting(keyword, text, mut state.variables, mut state.cfg);
+    if (keyword == "ENV" || keyword == "LABEL") {
+        let pairs = state.variables.pairs(text, state.cfg.env);
+        for (pair in pairs.view()) {
+            if (keyword == "ENV") {
+                setEnv(mut state.cfg.env, pairText(pair).view());
+            } else {
+                state.cfg.labels.push(LabelEntry {
+                    key: String.from(pair.key.view())!,
+                    value: String.from(pair.value.view())!,
+                })!;
+            }
+        }
+    } else if (keyword == "WORKDIR") {
+        let filled = state.variables.fill(text, state.cfg.env);
+        let folder = stripOuterQuotes(filled.view());
+        if (folder.length > 0) {
+            state.cfg.workdir = containerPath(state.cfg.workdir.view(), folder);
+            if (pathInRoot(state.rootfs(), state.cfg.workdir.view()) is Some(path)) {
+                ensureDirMapped(path.view());
+            }
+        }
+    } else if (keyword == "USER") {
+        let filled = state.variables.fill(text, state.cfg.env);
+        state.cfg.user = String.from(stripOuterQuotes(filled.view()))!;
+    } else if (keyword == "CMD") {
+        // In CMD and ENTRYPOINT, variables are for the shell of the container.
+        state.cfg.cmd = commandOf(text, state.cfg.shell);
+        state.hasCmd = true;
+    } else if (keyword == "ENTRYPOINT") {
+        state.cfg.entrypoint = commandOf(text, state.cfg.shell);
+        // The base image's command was for its own entrypoint.
+        if (!state.hasCmd) {
+            state.cfg.cmd = Vector<String>.create();
+        }
+    } else if (keyword == "ONBUILD") {
+        state.log.add("[Warning] ONBUILD is not supported, so it has no effect\n");
+    }
+    return checkVariables(state.variables);
+}
+
+/// Does a `COPY` or an `ADD`.
+fn copyFilesOf(
+    backend: borrow LinuxNativeBackend,
+    options: borrow BuildOptions,
+    line: borrow DockerfileLine,
+    keyword: StringView,
+    text: StringView,
+    state: borrow mut BuildState,
+) -> Result<void, BackendError> {
+    let copy = parseCopy(keyword, text, line.inlineTexts, mut state.variables, state.cfg.env);
+    checkVariables(state.variables)?;
+    let source = if (copy.from.length > 0) fromRootfs(backend, copy.from.view(), mut state)?
+        else String.from(options.context.view())!;
+    return copyIntoImage(
+        copy,
+        keyword == "ADD",
+        source.view(),
+        state.rules,
+        state.rootfs(),
+        state.cfg.workdir.view(),
+        joinPath(state.folder.view(), "copy").view(),
+    );
+}
+
+/// Does a `RUN`.
+fn runCommand(
+    backend: borrow LinuxNativeBackend,
+    options: borrow BuildOptions,
+    line: borrow DockerfileLine,
+    rest: StringView,
+    state: borrow mut BuildState,
+) -> Result<void, BackendError> {
+    let (runMounts, at) = parseRunMounts(rest, state.cfg.workdir.view(), mut state.variables, state.cfg.env);
+    let command = rest[at..];
+    if (at > 0 && command.length == 0) {
+        state.variables.fail("RUN", "needs a command");
+    }
+    checkVariables(state.variables)?;
+    let contextDir = options.context.view();
+    ensureContainerResolvConf(state.rootfs());
+    var runSpec = CreateSpec.empty(state.tag.view());
+    runSpec.workdir = String.from(state.cfg.workdir.view())!;
+    runSpec.env = state.variables.runEnvironment(state.cfg.env);
+    var script: String? = null;
+    if (line.inlineTexts.length == 0) {
+        runSpec.args = commandOf(command, state.cfg.shell);
+    } else {
+        let (text, isText) = commandWithTexts(command, line.inlineTexts);
+        if (isText && text.view().startsWith("#!")) {
+            // Its first line names the program that runs it.
+            let path = joinPath("/dev/pipes", baseNameOf(line.inlineTexts[0].name.view()));
+            runSpec.args = shellCommand(path.view(), state.cfg.shell);
+            script = Some(text);
+        } else {
+            runSpec.args = shellCommand(text.view(), state.cfg.shell);
+        }
+    }
+    let ids = imageUserIds(state.cfg.user.view(), state.rootfs(), containersHaveOnlyRoot())?;
+    let opts = OciOptions {
+        rootless: backend.rootless,
+        hostname: String.from("build")!,
+        networkNamespace: false,
+        hostUid: if (backend.rootless) currentHostId("-u") else 0,
+        hostGid: if (backend.rootless) currentHostId("-g") else 0,
+        ids: containerIds(),
+        networkNsPath: String.create(),
+        userNsPath: String.create(),
+        processUid: ids.uid,
+        processGid: ids.gid,
+    };
+    var roots = Vector<String>.create();
+    for (mount in runMounts.view()) {
+        if (mount.from.length == 0) {
+            // The OCI runtime would take a relative path from the bundle.
+            let here = Directory.current().ok() ?? String.create();
+            roots.push(if (contextDir.startsWith("/")) String.from(contextDir)! else joinPath(
+                here.view(),
+                contextDir,
+            ))!;
+            continue;
+        }
+        roots.push(fromRootfs(backend, mount.from.view(), mut state)?)!;
+    }
+    var ready = prepareMounts(
+        runMounts,
+        roots,
+        state.rules,
+        options.secrets,
+        state.rootfs(),
+        backend.paths.buildCachesDir().view(),
+        joinPath(state.folder.view(), "mounts").view(),
+        state.log.isShown,
+    )?;
+    for (mount in ready.mounts.view()) {
+        runSpec.mounts.push(MountInfo {
+            source: String.from(mount.source.view())!,
+            destination: String.from(mount.destination.view())!,
+            mountType: String.from(mount.mountType.view())!,
+            readOnly: mount.readOnly,
+        })!;
+    }
+    if (script is Some(text)) {
+        let folder = joinPath(state.folder.view(), "script");
+        let path = joinPath(folder.view(), baseNameOf(line.inlineTexts[0].name.view()));
+        let _ = cleanupDir(folder.view());
+        ensureDir(folder.view());
+        let _ = File.setPermissions(folder.view(), 0o755);
+        let _ = writeFileText(path.view(), text.view());
+        let _ = File.setPermissions(path.view(), 0o755);
+        runSpec.mounts.push(MountInfo {
+            source: folder,
+            destination: String.from("/dev/pipes")!,
+            mountType: String.from("bind")!,
+            readOnly: true,
+        })!;
+    }
+    for (secret in ready.env.view()) {
+        setEnv(mut runSpec.env, secret.view());
+    }
+    let ociJson = generateOciConfigJson(runSpec, opts);
+    let bundle = String.from(state.stages[state.stages.length - 1].files.folder.view())!;
+    let cfgPath = joinPath(bundle.view(), "config.json");
+    let _ = writeFileText(cfgPath.view(), ociJson.view());
+
+    var runId = String.create();
+    runId.add().text("ceedocker-build-").number(Clock.monotonicNanos()).done()!;
+    var rArgs = Vector<StringView>.create();
+    rArgs.push("run")!;
+    rArgs.push("--bundle")!;
+    rArgs.push(bundle.view())!;
+    rArgs.push(runId.view())!;
+    let ran = backend.execRuntime(rArgs);
+    ready.finish();
+    let _ = File.remove(cfgPath.view());
+    let res = ran?;
+    let outTxt = bytesToString(res.stdout.view());
+    let errTxt = bytesToString(res.stderr.view());
+    if (outTxt.length > 0) {
+        state.log.add(outTxt.view());
+    }
+    if (errTxt.length > 0) {
+        state.log.addError(errTxt.view());
+    }
+    if (res.status != 0) {
+        var reason = String.from(errTxt.view().trim())!;
+        if (reason.length == 0) {
+            reason.append("RUN instruction failed")!;
+        }
+        if (state.cfg.platform.view() != state.native.view() && lowerCase(reason.view()).view().contains(
+            "exec format error",
+        )) {
+            reason.add().text("\nThis machine runs programs for ").text(state.native.view()).text(", not for ")
+                .text(state.cfg.platform.view()).text(". It needs emulation, such as qemu-user-static.").done()!;
+        }
+        return Err(BackendError.of(BackendErrorKind.CommandFailed, reason.view()));
+    }
+    return Ok();
+}
+
+struct SavedImage {
+    rootfs: String;
+    /// The files that the image had before, or "".
+    oldRootfs: String;
+    /// Of the image, until the old files are gone too. It ends with this.
+    lock: File;
+}
+
+/// Puts the last stage into ~/.ceedocker/linux/images/<name>/<version>/rootfs.
+fn saveBuiltImage(
+    backend: borrow LinuxNativeBackend,
+    state: borrow mut BuildState,
+) -> Result<SavedImage, BackendError> {
+    if (state.stages.length == 0) {
+        return Err(BackendError.of(BackendErrorKind.InvalidInput, "Dockerfile must begin with FROM"));
+    }
+    let finalName = backend.imageName(state.tag.view());
     let safeName = safeImageDirName(finalName.view());
     let imgDir = joinPath(backend.paths.imagesDir.view(), safeName.view());
+    let lock = backend.lockImage(finalName.view())?;
+    let oldRootfs = backend.lookupImageRootfs(finalName.view()) ?? String.create();
     let finalRootfs = backend.newImageRootfs(finalName.view());
-    match (copyDirContents(buildRootfs.view(), finalRootfs.view())) {
-        Ok(_) => {}
-        Err(e) => {
-            backend.retireRootfs(finalRootfs.view(), "");
-            let _ = cleanupDir(workRoot.view());
-            return Err(e);
-        }
+    if (state.stages[state.stages.length - 1].files.moveTo(finalRootfs.view()) is Err(e)) {
+        backend.retireRootfs(finalRootfs.view(), "");
+        return Err(e);
     }
-    saveLinuxImageConfig(backend.paths, finalName.view(), cfg);
+    saveLinuxImageConfig(backend.paths, finalName.view(), state.cfg);
     // The layout of a pulled image this one replaces, which a push would send.
     let _ = cleanupDir(joinPath(imgDir.view(), "oci").view());
     backend.recordImage(finalName.view(), "local-build", dirSizeBytes(finalRootfs.view()), finalRootfs.view());
-    backend.retireRootfs(oldRootfs.view(), finalRootfs.view());
-    let _ = cleanupDir(workRoot.view());
 
     var doneLine = String.create();
-    doneLine.add().text("Successfully built ").text(finalTag.view()).text("\n").done()!;
-    logOut.append(doneLine.view())!;
-    if (streamOutput) {
-        Console.write(doneLine.view());
-    }
-    return Ok(logOut);
+    doneLine.add().text("Successfully built ").text(state.tag.view()).text("\n").done()!;
+    state.log.add(doneLine.view());
+    return Ok(SavedImage { rootfs: finalRootfs, oldRootfs: oldRootfs, lock: lock });
 }
 
-fn moveDir(from: StringView, to: StringView) -> Result<void, BackendError> {
+public fn moveDir(from: StringView, to: StringView) -> Result<void, BackendError> {
     var args = Vector<StringView>.create();
     args.push(from)!;
     args.push(to)!;
@@ -1135,7 +1131,7 @@ fn moveDir(from: StringView, to: StringView) -> Result<void, BackendError> {
     };
 }
 
-fn copyDirContents(srcDir: StringView, dstDir: StringView) -> Result<void, BackendError> {
+public fn copyDirContents(srcDir: StringView, dstDir: StringView) -> Result<void, BackendError> {
     var cpArgs = Vector<StringView>.create();
     cpArgs.push("-a")!;
     var srcGlob = String.from(srcDir)!;

@@ -326,7 +326,18 @@ SMOKE_TOKEN=-ENV_SECRET_OK "$BIN" compose -f "$TMP/secret/compose.yml" build >"$
     fail "compose build with secrets: $(tail -5 "$TMP/secret/build.log")"
 docker -H "unix://$SOCK" run --rm "$IMG_SECRET" cat /both | grep -q "FILE_SECRET_OK-ENV_SECRET_OK" || fail "compose build.secrets"
 "$BIN" compose -f "$TMP/secret/compose.yml" build 2>&1 | grep -q "not set: SMOKE_TOKEN" || fail "compose build without a secret's variable"
-pass "built-in compose"
+# Not on apple-container, whose own builder refuses some of these.
+if "$BIN" doctor --json | grep -Eq '"backend":"(shared-vm|linux-native)"'; then
+    printf 'FROM docker.io/library/ubuntu:latest\nARG N\nRUN echo "SAME_TAG_$N" > /both\n' > "$TMP/secret/Dockerfile"
+    SAME_TAG_PIDS=""
+    for n in 1 2 3 4; do
+        "$BIN" build --build-arg N=$n -t "$IMG_SECRET" "$TMP/secret" >"$TMP/secret/build$n.log" 2>&1 &
+        SAME_TAG_PIDS="$SAME_TAG_PIDS $!"
+    done
+    for pid in $SAME_TAG_PIDS; do wait "$pid" || fail "builds of one tag at once: $(tail -n 3 "$TMP"/secret/build?.log)"; done
+    docker -H "unix://$SOCK" run --rm "$IMG_SECRET" cat /both | grep -q "SAME_TAG_[1-4]" || fail "the image after builds of one tag at once"
+fi
+pass "built-in compose, and builds of one tag at once"
 
 echo "==> 5. HTTP & HTTPS local domain proxies"
 "$BIN" domains serve --port "$HTTP_PORT" >/dev/null 2>&1 &

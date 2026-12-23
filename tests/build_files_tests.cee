@@ -1,0 +1,74 @@
+fn someFile(folder: StringView, name: StringView) -> String =>
+    readFileText(joinPath(folder, name).view()).ok() ?? String.from("nothing")!;
+
+@test
+fn onlyStoppedBuildsAreRemoved() -> Result<void, TestFailure> {
+    let builds = tree("builds", ["1/stage-0/rootfs/a", "1.lock", "2/b", "notes"][..]);
+    let running = BuildFolder.create(builds.view()).ok() ?? { return Check.isTrue(false, "a folder"); };
+    Check.isTrue(!fileExists(joinPath(builds.view(), "1").view()), "a stopped build")?;
+    Check.isTrue(!fileExists(joinPath(builds.view(), "1.lock").view()), "its lock")?;
+    // Without a lock, it is not known to be a build.
+    Check.isTrue(fileExists(joinPath(builds.view(), "2/b").view()), "another folder")?;
+    let other = BuildFolder.create(builds.view()).ok() ?? { return Check.isTrue(false, "a second folder"); };
+    Check.isTrue(fileExists(running.path.view()) && fileExists(other.path.view()), "two builds at once")?;
+    running.remove();
+    Check.isTrue(!fileExists(running.path.view()) && fileExists(other.path.view()), "the end of one")?;
+    other.remove();
+    return Check.isTrue(!fileExists(other.path.view()), "the end of the other");
+}
+
+@test
+fn aStageLeavesItsBaseAlone() -> Result<void, TestFailure> {
+    let base = tree("stage-base", ["a", "b"][..]);
+    let work = tree("stage-work", ["x"][..]);
+    var first = StageFiles.onFolder(joinPath(work.view(), "stage-0").view(), base.view(), false).ok() ?? {
+        return Check.isTrue(false, "a stage on a folder");
+    };
+    let _ = writeFileText(joinPath(first.rootfs.view(), "a").view(), "changed");
+    Check.isTrue(first.finish().isOk(), "its end")?;
+    let second = StageFiles.onStage(joinPath(work.view(), "stage-1").view(), first, false).ok() ?? {
+        return Check.isTrue(false, "a stage on a stage");
+    };
+    let _ = writeFileText(joinPath(second.rootfs.view(), "b").view(), "also");
+    Check.equalText("a", someFile(base.view(), "a").view())?;
+    Check.equalText("changed", someFile(second.rootfs.view(), "a").view())?;
+    Check.equalText("b", someFile(first.rootfs.view(), "b").view())?;
+    let image = joinPath(work.view(), "image");
+    ensureDir(image.view());
+    Check.isTrue(second.moveTo(image.view()).isOk(), "the image")?;
+    return Check.equalText("also", someFile(image.view(), "b").view());
+}
+
+@test
+fn mountsThatLinuxWouldMisreadAreNotMade() -> Result<void, TestFailure> {
+    var layers = Vector<String>.create();
+    layers.push(String.from("/top")!)!;
+    layers.push(String.from("/base")!)!;
+    Check.equalText(
+        "index=off,redirect_dir=off,metacopy=off,lowerdir=/top:/base,upperdir=/w/upper,workdir=/w/work",
+        (overlayOptions(layers, "/w") ?? String.create()).view(),
+    )?;
+    Check.equalText(
+        "index=off,redirect_dir=off,metacopy=off,lowerdir=/top:/base",
+        (overlayOptions(layers, "") ?? String.create()).view(),
+    )?;
+    Check.isTrue(overlayOptions(layers, "/w:x").isNull(), "a colon in the folder")?;
+    for (i in 0..400) {
+        layers.push(String.from("/some/layer")!)!;
+    }
+    Check.isTrue(overlayOptions(layers, "/w").isNull(), "too long")?;
+    layers.clear();
+    layers.push(String.from("/a,b")!)!;
+    return Check.isTrue(overlayOptions(layers, "/w").isNull(), "a comma in a layer");
+}
+
+@test
+fn imagesInUseAreFoundByTheirMounts() -> Result<void, TestFailure> {
+    let build = "36 55 0:32 / /l/builds/1/stage-0/rootfs rw - overlay overlay rw,lowerdir=/l/images/a_1/v/rootfs,upperdir=/u";
+    let removed = "37 55 0:33 / /l/removing/x-1/bundle/rootfs rw - overlay overlay rw,lowerdir=/l/images/b_1/v/rootfs";
+    var mounts = String.from(removed)!;
+    mounts.add().text("\n").text(build).text("\n").done()!;
+    Check.isTrue(isMountedFrom(mounts.view(), "/l/images/a_1/", "/l/removing"), "a build uses it")?;
+    Check.isTrue(!isMountedFrom(mounts.view(), "/l/images/a/", "/l/removing"), "a name that only starts like it")?;
+    return Check.isTrue(!isMountedFrom(mounts.view(), "/l/images/b_1/", "/l/removing"), "a removed container");
+}
