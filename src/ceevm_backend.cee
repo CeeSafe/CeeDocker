@@ -114,6 +114,7 @@ public struct CeeVmBackend {
         img.append(name)!;
 
         var info = ContainerInfo {
+            uid: String.create(),
             id: String.from(name)!,
             name: String.from(name)!,
             image: img,

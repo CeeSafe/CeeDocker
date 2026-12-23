@@ -59,7 +59,7 @@ fn addImageVolumes(spec: borrow mut CreateSpec, folders: Slice<String>) -> Vecto
         if (isTaken) {
             continue;
         }
-        let name = newVolumeName();
+        let name = newHexId();
         spec.mounts.insert(
             place,
             MountInfo {
@@ -103,23 +103,12 @@ fn nameNewVolumes(spec: borrow mut CreateSpec) -> Vector<String> {
     var names = Vector<String>.create();
     for (i in 0..spec.mounts.length) {
         if (isNewVolume(spec.mounts[i])) {
-            let name = newVolumeName();
+            let name = newHexId();
             spec.mounts[i].source = String.from(name.view())!;
             names.push(name)!;
         }
     }
     return names;
-}
-
-/// 64 hexadecimal digits, as Docker names them.
-fn newVolumeName() -> String {
-    var bytes = [0u8; 32];
-    Random.fill(mut bytes[..])!;
-    var name = String.create();
-    for (b in bytes[..]) {
-        name.format($"{b:02x}");
-    }
-    return name;
 }
 
 /// Copies the folder $1 of the image under $0 to the volume $2 if that is empty, which gets its owner and mode too. The copy is

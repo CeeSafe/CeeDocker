@@ -246,11 +246,17 @@ grep -q "FG_ERR" "$TMP/fg.err" || fail "docker run stderr"
 docker -H "unix://$SOCK" ps -a | grep -q "$C_FG" && fail "docker run --rm left its container"
 if [ "${CEEDOCKER_BACKEND:-}" = shared-vm ]; then
     # Apple's runtime does not tell how a detached container ended.
-    docker -H "unix://$SOCK" run -d --name "$C_FG" docker.io/library/ubuntu:latest /bin/sh -c "exit 7" >/dev/null
+    ID=$(docker -H "unix://$SOCK" run -d --name "$C_FG" docker.io/library/ubuntu:latest /bin/sh -c "exit 7")
+    SHORT=$(echo "$ID" | cut -c1-12)
+    [ "$(docker -H "unix://$SOCK" inspect -f '{{.Id}} {{.Name}}' "$SHORT")" = "$ID /$C_FG" ] || fail "docker inspect with a short ID"
+    "$BIN" ps -a | grep "^$SHORT " | grep -q " $C_FG\$" || fail "ps shows the ID and the name"
     RC=$(docker -H "unix://$SOCK" wait "$C_FG")
     [ "$RC" = 7 ] || fail "docker wait: $RC, not 7"
     docker -H "unix://$SOCK" ps -a | grep "$C_FG" | grep -q "Exited (7)" || fail "docker ps -a exit code"
-    docker -H "unix://$SOCK" rm "$C_FG" >/dev/null
+    docker -H "unix://$SOCK" rm "$SHORT" >/dev/null || fail "docker rm with a short ID"
+    SMOKE_VALUE=passed "$BIN" run -d --name "$C_FG" -e SMOKE_VALUE docker.io/library/ubuntu:latest sleep 30 >/dev/null
+    [ "$("$BIN" exec "$C_FG" printenv SMOKE_VALUE)" = passed ] || fail "run -e NAME takes the caller's value"
+    "$BIN" rm -f "$C_FG" >/dev/null
 fi
 echo "FG_STDIN_OK" | docker -H "unix://$SOCK" run --rm -i --name "$C_FG" docker.io/library/ubuntu:latest cat |
     grep -q "FG_STDIN_OK" || fail "docker run -i stdin"
@@ -280,7 +286,7 @@ docker -H "unix://$SOCK" inspect "$C_HEALTH" | grep -q "HEALTH_OUT" || fail "doc
 becomes "$C_HEALTH" healthy
 docker -H "unix://$SOCK" ps --filter health=healthy | grep "$C_HEALTH" | grep -q "(healthy)" || fail "docker ps shows health"
 # It shows the first 12 characters of a name.
-"$BIN" ps | grep "^smoke-health " | grep -q "(healthy)" || fail "ps shows health"
+"$BIN" ps | grep "smoke-health" | grep -q "(healthy)" || fail "ps shows health"
 docker -H "unix://$SOCK" rm -f "$C_HEALTH" >/dev/null
 docker -H "unix://$SOCK" run -d --name "$C_HEALTH" --health-cmd "false" --health-retries 1 "$IMG_HEALTH" >/dev/null
 becomes "$C_HEALTH" unhealthy

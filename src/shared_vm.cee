@@ -351,6 +351,11 @@ public struct SharedVmBackend {
                 return Ok(list.remove(i));
             }
         }
+        for (i in 0..list.length) {
+            if (isIdStart(id) && list[i].uid.view().startsWith(id)) {
+                return Ok(list.remove(i));
+            }
+        }
         return Err(BackendError.of(BackendErrorKind.NotFound, "Container not found"));
     }
 
@@ -871,9 +876,10 @@ public fn parseApiContainers(raw: StringView) -> Result<Vector<ContainerInfo>, B
 fn parseApiContainer(obj: borrow JsonValue) -> ContainerInfo {
     // An empty object gives a record with nothing in it.
     var info = parseContainerObject(Json.parse("{}".bytes())!);
-    info.id = jsonStr(obj, "Id");
+    info.uid = jsonStr(obj, "Id");
     let name = firstText(obj, "Names");
     info.name = String.from(if (name.view().startsWith("/")) name.view()[1..] else name.view())!;
+    info.id = String.from(if (info.name.length > 0) info.name.view() else info.uid.view())!;
     info.image = jsonStr(obj, "Image");
     info.imageDigest = jsonStr(obj, "ImageID");
     info.command = jsonStr(obj, "Command");

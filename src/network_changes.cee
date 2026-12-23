@@ -140,7 +140,8 @@ fn networkState(backend: borrow LinuxNativeBackend, id: StringView) -> Result<Ne
             ),
         );
     }
-    let info = backend.inspectContainer(id)?;
+    let name = containerNamed(backend.paths, id)?;
+    let info = backend.inspectContainer(name.view())?;
     let lock = lockedFile(joinPath(backend.paths.root.view(), "network-changes.lock").view(), 0)?;
     let text = match (readFileText(backend.paths.metaJsonPath(info.id.view()).view())) {
         Ok(read) => read,

@@ -1569,52 +1569,52 @@ fn pollEventTransitions(
         let running = c.isRunning();
         let health = if (running) shownHealth(c) else String.create();
         if (isFirst) {
-            if (running && eventMatchesFilterRaw(filtersJson, c.id.view(), c.name.view(), "start")) {
-                lines.push(formatContainerEventLine(c.id.view(), c.name.view(), c.image.view(), "start", nowSec))!;
+            if (running && eventMatchesFilterRaw(filtersJson, c.fullId(), c.name.view(), "start")) {
+                lines.push(formatContainerEventLine(c.fullId(), c.name.view(), c.image.view(), "start", nowSec))!;
             }
         } else {
-            match (findEventSnap(prev, c.id.view())) {
+            match (findEventSnap(prev, c.fullId())) {
                 Some(idx) => {
                     let wasRunning = prev[idx].running;
                     var action = String.from("health_status: ")!;
                     action.append(health.view())!;
                     if (health.length > 0 && health.view() != "starting" && health.view() != prev[idx].health.view() &&
-                        (eventMatchesFilterRaw(filtersJson, c.id.view(), c.name.view(), "health_status") ||
-                            eventMatchesFilterRaw(filtersJson, c.id.view(), c.name.view(), action.view()))) {
+                        (eventMatchesFilterRaw(filtersJson, c.fullId(), c.name.view(), "health_status") ||
+                            eventMatchesFilterRaw(filtersJson, c.fullId(), c.name.view(), action.view()))) {
                         lines.push(
-                            formatContainerEventLine(c.id.view(), c.name.view(), c.image.view(), action.view(), nowSec),
+                            formatContainerEventLine(c.fullId(), c.name.view(), c.image.view(), action.view(), nowSec),
                         )!;
                     }
                     if (!wasRunning && running) {
-                        if (eventMatchesFilterRaw(filtersJson, c.id.view(), c.name.view(), "start")) {
+                        if (eventMatchesFilterRaw(filtersJson, c.fullId(), c.name.view(), "start")) {
                             lines.push(
-                                formatContainerEventLine(c.id.view(), c.name.view(), c.image.view(), "start", nowSec),
+                                formatContainerEventLine(c.fullId(), c.name.view(), c.image.view(), "start", nowSec),
                             )!;
                         }
                     } else if (wasRunning && !running) {
-                        if (eventMatchesFilterRaw(filtersJson, c.id.view(), c.name.view(), "die")) {
+                        if (eventMatchesFilterRaw(filtersJson, c.fullId(), c.name.view(), "die")) {
                             lines.push(
-                                formatContainerEventLine(c.id.view(), c.name.view(), c.image.view(), "die", nowSec),
+                                formatContainerEventLine(c.fullId(), c.name.view(), c.image.view(), "die", nowSec),
                             )!;
                         }
                     }
                 }
                 null => {
-                    if (eventMatchesFilterRaw(filtersJson, c.id.view(), c.name.view(), "create")) {
+                    if (eventMatchesFilterRaw(filtersJson, c.fullId(), c.name.view(), "create")) {
                         lines.push(
-                            formatContainerEventLine(c.id.view(), c.name.view(), c.image.view(), "create", nowSec),
+                            formatContainerEventLine(c.fullId(), c.name.view(), c.image.view(), "create", nowSec),
                         )!;
                     }
-                    if (running && eventMatchesFilterRaw(filtersJson, c.id.view(), c.name.view(), "start")) {
+                    if (running && eventMatchesFilterRaw(filtersJson, c.fullId(), c.name.view(), "start")) {
                         lines.push(
-                            formatContainerEventLine(c.id.view(), c.name.view(), c.image.view(), "start", nowSec),
+                            formatContainerEventLine(c.fullId(), c.name.view(), c.image.view(), "start", nowSec),
                         )!;
                     }
                 }
             }
         }
         next.push(EventSnapItem {
-            id: String.from(c.id.view())!,
+            id: String.from(c.fullId())!,
             name: String.from(c.name.view())!,
             image: String.from(c.image.view())!,
             running: running,
@@ -1874,10 +1874,27 @@ fn removeUpload(path: StringView) {
     }
 }
 
+/// See `withContainerName`.
+fn withNamedContainer(target: StringView) -> Result<String, BackendError> {
+    let backend = ActiveBackend.configured();
+    return if (backend.isLinuxNative()) withContainerName(backend.linux.paths, target) else Ok(String.from(target)!);
+}
+
 async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
-    let req = await readHttpRequest(stream)?;
+    var req = await readHttpRequest(stream)?;
     if (req.method.length == 0 || req.target.length == 0) {
         return Ok();
+    }
+    if (req.target.view().indexOf("/containers/").isSome()) {
+        match (await Async.blocking(() => withNamedContainer(req.target.view()))) {
+            Ok(target) => { req.target = target; }
+            Err(e) => {
+                let _ = await Async.blocking(() => { removeUpload(req.bodyPath.view()); });
+                await stream.write(HttpResponse.error(e).serialize(false).view())?;
+                let _ = stream.shutdownWrite();
+                return Ok();
+            }
+        }
     }
     if (isDial(req.target.view())) {
         return await serveDial(stream, req.target.view());

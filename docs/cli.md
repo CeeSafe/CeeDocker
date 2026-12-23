@@ -42,6 +42,9 @@
 | `inspect NAME` | Shows a container's details as JSON |
 | `rename OLD NEW` | Renames a stopped container. `linux-native` and `shared-vm` only. |
 
+On `linux-native` and `shared-vm`, these commands also take a container's ID, as `ps` shows it, or at least the first four
+characters of it. A container's name must be complete. On `apple-container` the ID is the name.
+
 ### Options of `run` and `create`
 
 | Option | Meaning |
@@ -49,6 +52,7 @@
 | `-d`, `--detach` | Run in the background |
 | `--rm` | Remove the container when it ends |
 | `--name NAME` | Its name |
+| `-e KEY[=VALUE]` | Set a variable. Without a value it gets the one from your shell; if there is none, the container does not have it, even if its image does. |
 | `-p [IP:]HOST:CONTAINER[/PROTO]` | Publish a port |
 | `-v SOURCE:TARGET[:ro]` | Mount a [volume](configuration.md#volumes-with-a-name) or a folder. Give a folder as an absolute path. `:nocopy` leaves an empty volume empty. |
 | `-v TARGET` | Give the folder a [new volume](configuration.md#volumes-without-a-name) |
@@ -58,7 +62,6 @@
 | `--cap-add NAME`, `--cap-drop NAME` | Give or take a capability, such as `NET_RAW` for `ping`, or `ALL` |
 | `--add-host NAME:IP` | Let it know a host by name. The IP `host-gateway` is your machine, also from the shared VM; a server there must listen on more than `127.0.0.1`. |
 | `-h`, `--hostname NAME` | Its name for itself. Not on `apple-container`, where that is always the container's name. |
-| `-e KEY=VALUE` | Set a variable |
 | `-l KEY=VALUE` | Set a label |
 | `-w FOLDER` | Working directory |
 | `-u USER[:GROUP]` | User to run as |

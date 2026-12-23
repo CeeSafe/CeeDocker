@@ -123,7 +123,10 @@ public struct NetworkJoin {
 
 /// A container summary/detail record.
 public struct ContainerInfo {
+    /// What its engine calls it: its name.
     public id: String;
+    /// The ID that the Docker API gives it; "" if that is its name.
+    public uid: String;
     public name: String;
     public image: String;
     public imageDigest: String;
@@ -162,9 +165,14 @@ public struct ContainerInfo {
     public fn isRunning(borrow this) -> bool => this.status == "running";
 
     public fn shortId(borrow this) -> StringView {
-        let v = this.id.view();
+        let v = this.fullId();
         return if (v.length > 12) v[..12] else v;
     }
+
+    public fn shortName(borrow this) -> StringView =>
+        if (this.id.length > 12) this.id.view()[..12] else this.id.view();
+
+    public fn fullId(borrow this) -> StringView => if (this.uid.length > 0) this.uid.view() else this.id.view();
 
     public fn primaryLabel(borrow this, key: StringView) -> StringView {
         for (l in this.labels.view()) {
