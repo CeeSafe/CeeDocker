@@ -79,6 +79,31 @@ fn newVolumeName() -> String {
     return name;
 }
 
+/// Copies the folder $1 of the image under $0 to the volume $2, which gets its owner and mode too. The runtime mounts on what
+/// links in the image lead to, all within the image, so this follows them the same way. A script does it, as without root
+/// only a process with the container's users may see every folder.
+const FILL_VOLUME_SCRIPT: StringView = """
+    left=$1 at= links=0
+    while [ -n "$left" ]; do
+        part=${left%%/*}
+        case $left in */*) left=${left#*/} ;; *) left= ;; esac
+        case $part in
+            ''|.) continue ;;
+            ..) at=${at%/*}; continue ;;
+        esac
+        if [ -L "$0$at/$part" ]; then
+            links=$((links + 1))
+            [ $links -le 40 ] || { echo "too many links on the way to $1" >&2; exit 1; }
+            link=$(readlink "$0$at/$part") || exit 1
+            case $link in /*) at= ;; esac
+            left=$link/$left
+        else
+            at=$at/$part
+        fi
+    done
+    if [ -d "$0$at" ]; then exec cp -a "$0$at/." "$2"; fi
+    """;
+
 /// Makes the volumes `names` that `spec` mounts, with what the image under `rootfs` has in their folders.
 fn makeImageVolumes(
     paths: borrow LinuxNativePaths,
@@ -94,13 +119,11 @@ fn makeImageVolumes(
         noteAnonymousVolume(mount.source.view());
         let volume = joinPath(paths.volumesDir.view(), mount.source.view());
         ensureDir(volume.view());
-        // The runtime mounts on what a link in the image leads to.
-        let folder = pathInRoot(rootfs, mount.destination.view()) ?? { continue; };
         var args = Vector<StringView>.create();
         args.push("-c")!;
-        // Asked there, as without root this process may not see the folder. The volume gets its owner and mode too.
-        args.push("if [ -d \"$0\" ]; then exec cp -a \"$0/.\" \"$1\"; fi")!;
-        args.push(folder.view())!;
+        args.push(FILL_VOLUME_SCRIPT)!;
+        args.push(rootfs)!;
+        args.push(mount.destination.view())!;
         args.push(volume.view())!;
         match (captureMapped("sh", args)) {
             Ok(out) => {
@@ -221,12 +244,27 @@ public fn removeVolumeFolder(paths: borrow LinuxNativePaths, name: StringView) {
     }
 }
 
-/// Mounts in `spec`, for a container that replaces `old`, the volumes that `old` has from its image, if the new image
-/// names their folders too. So Compose keeps their data when it makes a container anew.
-public fn keepImageVolumes(backend: borrow LinuxNativeBackend, old: borrow ContainerInfo, spec: borrow mut CreateSpec) {
+/// Mounts in `spec`, for a container that replaces `id`, the volumes that `id` has from its image, if the new image names
+/// their folders too. So Compose keeps their data when it makes a container anew. It goes by what was noted about `id`,
+/// which is there even if the last try to make it failed.
+public fn keepImageVolumes(backend: borrow LinuxNativeBackend, id: StringView, spec: borrow mut CreateSpec) {
     let image = loadLinuxImageConfig(backend.paths, backend.imageName(spec.image.view()).view()) ?? { return; };
+    let old = mountsInMeta(backend.paths.metaJsonPath(id).view()) ?? { return; };
+    // Those of a container made with `--rm` go with it.
+    if (!backend.isAutoRemove(id)) {
+        takeVolumes(backend.paths.volumesDir.view(), old, image.volumes, mut spec);
+    }
+}
+
+/// Mounts in `spec` those volumes of `old` whose folders are among `folders`, where it mounts nothing itself.
+fn takeVolumes(
+    volumesDir: StringView,
+    old: borrow Vector<MountInfo>,
+    folders: borrow Vector<String>,
+    spec: borrow mut CreateSpec,
+) {
     // Where new ones would go.
-    let names = addImageVolumes(mut spec, image.volumes);
+    let names = addImageVolumes(mut spec, folders);
     var i: usize = 0;
     while (i < spec.mounts.length) {
         if (!containsName(names, spec.mounts[i].source.view())) {
@@ -234,8 +272,10 @@ public fn keepImageVolumes(backend: borrow LinuxNativeBackend, old: borrow Conta
             continue;
         }
         var kept = String.create();
-        for (mount in old.mounts.view()) {
-            if (mount.mountType.view() == "volume" && mount.destination.view() == spec.mounts[i].destination.view()) {
+        for (mount in old.view()) {
+            if (mount.mountType.view() == "volume" &&
+                mount.destination.view() == spec.mounts[i].destination.view() &&
+                fileExists(joinPath(volumesDir, mount.source.view()).view())) {
                 kept = String.from(mount.source.view())!;
             }
         }

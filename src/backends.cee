@@ -155,6 +155,17 @@ public struct ActiveBackend {
             force,
         ) else if (this.isLinux) this.linux.removeContainer(id, force) else this.apple.removeContainer(id, force);
 
+    /// Runs a container in place of the one with its name, if there is one, whatever state that is in. It goes on with the
+    /// volumes that the old one has from its image; on Apple's `container` there are none.
+    public fn replaceContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> {
+        if (this.isLinux && !this.isShared) {
+            return this.linux.replaceContainer(spec);
+        }
+        let _ = this.stopContainer(spec.name.view());
+        let _ = this.removeContainer(spec.name.view(), true);
+        return this.runContainer(spec);
+    }
+
     /// Removes the container and the volumes it has from its image. On Apple's `container` it has none.
     public fn removeWithVolumes(borrow this, id: StringView, force: bool) -> Result<void, BackendError> =>
         if (this.isShared) this.shared.removeWithVolumes(

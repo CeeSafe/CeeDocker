@@ -1643,8 +1643,29 @@ public struct LinuxNativeBackend {
     public fn removeWithVolumes(borrow this, id: StringView, force: bool) -> Result<void, BackendError> {
         let volumes = if (isResourceName(id)) imageVolumesOf(this.paths, id) else Vector<String>.create();
         this.removeOnly(id, force)?;
-        let _ = removeUnusedVolumes(this.paths, volumes);
+        if (volumes.length > 0) {
+            // Another container that is being made may use them.
+            let alone = lockVolumes(this.paths, FileLock.Exclusive)?;
+            let _ = removeUnusedVolumes(this.paths, volumes);
+        }
         return Ok();
+    }
+
+    /// See `ActiveBackend.replaceContainer`.
+    public fn replaceContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> {
+        let id = spec.name.view();
+        let _ = this.stopContainer(id);
+        if (this.isAutoRemove(id)) {
+            // Its volumes go with it.
+            let _ = this.removeContainer(id, true);
+            return this.runContainer(spec);
+        }
+        // From here until the new container has them, nothing uses the volumes of the old one.
+        let using = lockVolumes(this.paths, FileLock.Shared)?;
+        var whole = spec.copy();
+        keepImageVolumes(this, id, mut whole);
+        let _ = this.removeOnly(id, true);
+        return this.runContainer(whole);
     }
 
     public fn pruneVolumes(borrow this) -> Result<VolumePrune, BackendError> {
