@@ -2452,6 +2452,12 @@ impl RuntimeBackend for LinuxNativeBackend {
         let lock = this.lockImage(stored.name.view())?;
         let safeName = safeImageDirName(stored.name.view());
         let imgDir = joinPath(this.paths.imagesDir.view(), safeName.view());
+        let mounts = readFileText("/proc/self/mountinfo").ok() ?? String.create();
+        if (isMountedFrom(mounts.view(), joinPath(imgDir.view(), "").view(), this.paths.removingDir().view())) {
+            var msg = String.create();
+            msg.add().text("a container or a running build uses the image ").text(stored.name.view()).done()!;
+            return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+        }
         var rmArgs = Vector<StringView>.create();
         rmArgs.push("-rf")!;
         rmArgs.push(imgDir.view())!;
@@ -2487,9 +2493,11 @@ impl RuntimeBackend for LinuxNativeBackend {
                 }
             }
             if (!inUse) {
-                reclaimed += img.sizeBytes;
-                let _ = this.removeImage(img.reference.view());
-                deleted += 1;
+                // A build may use it.
+                if (this.removeImage(img.reference.view()).isOk()) {
+                    reclaimed += img.sizeBytes;
+                    deleted += 1;
+                }
             }
         }
         let _ = pruneCaches(this.paths.buildCachesDir().view());
@@ -2729,6 +2737,17 @@ public fn unmountFolder(path: StringView) {
 }
 
 /// Unmount the overlay of bundle directory `bdir`, if it has one.
+/// Whether a mount in `mounts`, as in /proc/self/mountinfo, takes files from `folder`, which ends with "/". Those of
+/// removed containers do not count, as they are about to go.
+fn isMountedFrom(mounts: StringView, folder: StringView, removing: StringView) -> bool {
+    for (line in mounts.split("\n")) {
+        if (line.contains(folder) && !line.contains(joinPath(removing, "").view())) {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn unmountOverlayIn(bdir: StringView) {
     let flag = joinPath(bdir, "overlay.flag");
     if (!fileExists(flag.view())) {

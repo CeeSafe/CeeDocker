@@ -61,3 +61,14 @@ fn mountsThatLinuxWouldMisreadAreNotMade() -> Result<void, TestFailure> {
     layers.push(String.from("/a,b")!)!;
     return Check.isTrue(overlayOptions(layers, "/w").isNull(), "a comma in a layer");
 }
+
+@test
+fn imagesInUseAreFoundByTheirMounts() -> Result<void, TestFailure> {
+    let build = "36 55 0:32 / /l/builds/1/stage-0/rootfs rw - overlay overlay rw,lowerdir=/l/images/a_1/v/rootfs,upperdir=/u";
+    let removed = "37 55 0:33 / /l/removing/x-1/bundle/rootfs rw - overlay overlay rw,lowerdir=/l/images/b_1/v/rootfs";
+    var mounts = String.from(removed)!;
+    mounts.add().text("\n").text(build).text("\n").done()!;
+    Check.isTrue(isMountedFrom(mounts.view(), "/l/images/a_1/", "/l/removing"), "a build uses it")?;
+    Check.isTrue(!isMountedFrom(mounts.view(), "/l/images/a/", "/l/removing"), "a name that only starts like it")?;
+    return Check.isTrue(!isMountedFrom(mounts.view(), "/l/images/b_1/", "/l/removing"), "a removed container");
+}

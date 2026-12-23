@@ -860,6 +860,13 @@ fn startStage(
         state.variables.beginStage(base.args);
     } else if (baseImg != "scratch") {
         let base = baseImage(backend, baseImg, platform.view(), state.native.view(), mut state.log)?;
+        // Once it is mounted, nobody removes it.
+        let lock = backend.lockImage(base.name.view())?;
+        if (!fileExists(base.rootfs.view())) {
+            var msg = String.create();
+            msg.add().text("the image ").text(baseImg).text(" was just removed or replaced: build again").done()!;
+            return Err(BackendError.of(BackendErrorKind.NotFound, msg.view()));
+        }
         files = StageFiles.onFolder(folder.view(), base.rootfs.view(), !backend.rootless)?;
         if (loadLinuxImageConfig(backend.paths, base.name.view()) is Some(baseCfg)) {
             state.cfg = baseCfg;

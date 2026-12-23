@@ -88,7 +88,7 @@ In a running container, `ceedocker exec -it NAME sh` works. `exec` also takes `-
 | `push IMAGE` | Pushes an image to its registry |
 | `build [-t TAG] [-f FILE] [--target STAGE] [--build-arg NAME=VALUE] [--platform OS/ARCH] [--secret id=NAME,src=FILE] [FOLDER]` | Builds an image from a Dockerfile |
 | `tag IMAGE NEW` | Gives an image another name |
-| `rmi IMAGE...` | Removes images |
+| `rmi IMAGE...` | Removes images. With `linux-native` and `shared-vm`, not one that a container or a running build uses |
 | `save -o FILE.tar IMAGE` | Saves an image to a file |
 | `load -i FILE.tar [-t TAG]` | Loads an image from a file |
 
