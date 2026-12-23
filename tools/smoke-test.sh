@@ -141,8 +141,10 @@ grep -q "CP_SMOKE_OK" "$TMP/out.txt" || fail "docker cp roundtrip"
 
 cat > "$TMP/ctx/Dockerfile" <<'DF'
 ARG RELEASE=none
-FROM docker.io/library/ubuntu:$RELEASE AS base
+FROM --platform=$BUILDPLATFORM docker.io/library/ubuntu:$RELEASE AS base
 ARG WORD
+ARG TARGETARCH
+RUN test "$TARGETARCH" = "$(dpkg --print-architecture)"
 ENV FIRST="a b" \
     # comments do not end it
     SAID=$WORD

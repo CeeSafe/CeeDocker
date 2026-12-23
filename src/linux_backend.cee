@@ -1708,6 +1708,25 @@ public struct LinuxNativeBackend {
                     return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
                 }
             };
+            // `umoci new` takes this machine's architecture.
+            let config = loadLinuxImageConfig(this.paths, this.imageName(reference).view()) ?? LinuxImageConfig.empty();
+            if (config.platform.length > 0) {
+                var archArgs = Vector<StringView>.create();
+                for (word in ["config", "--image", refLatest.view(), "--os", "linux", "--architecture"]) {
+                    archArgs.push(word)!;
+                }
+                archArgs.push(platformArchitecture(config.platform.view()))!;
+                let failure: BackendError? = match (Process.capture(umoci.view(), archArgs, null)) {
+                    Ok(o) => if (o.status == 0) null else Some(
+                        BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
+                    ),
+                    Err(e) => Some(BackendError.of(BackendErrorKind.IoError, e.message())),
+                };
+                if (failure is Some(e)) {
+                    let _ = cleanupDir(tempOciRoot.view());
+                    return Err(e);
+                }
+            }
             var addArgs = Vector<StringView>.create();
             addArgs.push("raw")!;
             addArgs.push("add-layer")!;
@@ -1992,7 +2011,16 @@ public struct LinuxNativeBackend {
         return Ok(rootfs);
     }
 
-    public fn pullWithSkopeoUmoci(borrow this, reference: StringView) -> Result<String, BackendError> {
+    public fn pullWithSkopeoUmoci(borrow this, reference: StringView) -> Result<String, BackendError> =>
+        this.pullForPlatform(reference, this.imageName(reference).view(), "");
+
+    /// Pulls `reference` for `platform`, or for this machine if it is "", and stores it as `name`.
+    public fn pullForPlatform(
+        borrow this,
+        reference: StringView,
+        name: StringView,
+        platform: StringView,
+    ) -> Result<String, BackendError> {
         let skopeo = findOnPath("skopeo") ?? {
             return Err(
                 BackendError.of(
@@ -2010,9 +2038,8 @@ public struct LinuxNativeBackend {
             );
         };
         this.paths.ensureDirs();
-        let old = this.findImage(reference);
-        let name = this.imageName(reference);
-        let safeName = safeImageDirName(name.view());
+        let old = this.findImage(name);
+        let safeName = safeImageDirName(name);
         let imgDir = joinPath(this.paths.imagesDir.view(), safeName.view());
         let ociDir = joinPath(imgDir.view(), "oci");
         // A directory of its own for each version: containers may still run on the last one. Its name tells whether the
@@ -2032,6 +2059,16 @@ public struct LinuxNativeBackend {
         dst.append(":latest")!;
 
         var sArgs = Vector<StringView>.create();
+        if (platform.length > 0) {
+            sArgs.push("--override-os")!;
+            sArgs.push("linux")!;
+            sArgs.push("--override-arch")!;
+            sArgs.push(platformArchitecture(platform))!;
+            if (platformVariant(platform).length > 0) {
+                sArgs.push("--override-variant")!;
+                sArgs.push(platformVariant(platform))!;
+            }
+        }
         sArgs.push("copy")!;
         sArgs.push(src.view())!;
         sArgs.push(dst.view())!;
@@ -2086,9 +2123,9 @@ public struct LinuxNativeBackend {
         }
 
         // What a local build under the same name left.
-        let _ = File.remove(linuxImageConfigPath(this.paths, name.view()).view());
+        let _ = File.remove(linuxImageConfigPath(this.paths, name).view());
         let shownDigest = if (digest.length > 0) digest.view() else "oci-unpacked";
-        this.recordImage(name.view(), shownDigest, dirSizeBytes(rootfs.view()), rootfs.view());
+        this.recordImage(name, shownDigest, dirSizeBytes(rootfs.view()), rootfs.view());
         if (oldRootfs.length > 0) {
             this.retireRootfs(oldRootfs.view(), rootfs.view());
             var gcArgs = Vector<StringView>.create();

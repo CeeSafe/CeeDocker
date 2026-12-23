@@ -16,6 +16,18 @@ public struct LinuxImageConfig {
     public workdir: String;
     public user: String;
     public labels: Vector<LabelEntry>;
+    /// Such as `linux/amd64`, or "" if it is not known.
+    public platform: String;
+
+    public fn empty() -> LinuxImageConfig => LinuxImageConfig {
+        entrypoint: Vector<String>.create(),
+        cmd: Vector<String>.create(),
+        env: Vector<String>.create(),
+        workdir: String.create(),
+        user: String.create(),
+        labels: Vector<LabelEntry>.create(),
+        platform: String.create(),
+    };
 }
 
 public fn linuxImageConfigPath(paths: borrow LinuxNativePaths, reference: StringView) -> String {
@@ -33,6 +45,7 @@ public fn writeLinuxImageConfig(path: StringView, cfg: borrow LinuxImageConfig) 
     out.append("{")!;
     appendJsonKvString(mut out, "workdir", cfg.workdir.view(), false);
     appendJsonKvString(mut out, "user", cfg.user.view(), true);
+    appendJsonKvString(mut out, "platform", cfg.platform.view(), true);
     out.append(",\"entrypoint\":")!;
     appendJsonStrArray(mut out, cfg.entrypoint);
     out.append(",\"cmd\":")!;
@@ -59,6 +72,7 @@ public fn readLinuxImageConfig(path: StringView) -> LinuxImageConfig? {
         workdir: jsonStr(parsed, "workdir"),
         user: jsonStr(parsed, "user"),
         labels: jsonLabels(parsed, "labels"),
+        platform: jsonStr(parsed, "platform"),
     });
 }
 
@@ -97,6 +111,14 @@ public fn ociBlobPath(ociDir: StringView, digest: StringView) -> String? {
 public fn parseOciImageConfig(raw: StringView) -> LinuxImageConfig? {
     let parsed = Json.parse(raw.bytes()).ok() ?? { return null; };
     let cfg = parsed.get("config") ?? { return null; };
+    var platform = jsonStr(parsed, "os");
+    for (key in ["architecture", "variant"]) {
+        let part = jsonStr(parsed, key);
+        if (part.length > 0) {
+            platform.append("/")!;
+            platform.append(part.view())!;
+        }
+    }
     return Some(LinuxImageConfig {
         entrypoint: jsonStrList(cfg, "Entrypoint"),
         cmd: jsonStrList(cfg, "Cmd"),
@@ -104,6 +126,7 @@ public fn parseOciImageConfig(raw: StringView) -> LinuxImageConfig? {
         workdir: jsonStr(cfg, "WorkingDir"),
         user: jsonStr(cfg, "User"),
         labels: jsonLabels(cfg, "Labels"),
+        platform: platformNamed(platform.view(), "") ?? String.create(),
     });
 }
 
@@ -383,7 +406,17 @@ fn parseTwoTokens(rest: StringView) -> (StringView, StringView) {
     return (first, second);
 }
 
-fn parseFromStage(rest: StringView) -> (StringView, StringView) {
+/// The value of `--platform` at the start of `rest`, if it is there, and what comes after it.
+public fn splitFromPlatform(rest: StringView) -> (StringView?, StringView) {
+    let (first, tail) = parseTwoTokens(rest);
+    if (!first.startsWith("--platform=")) {
+        return (null, rest);
+    }
+    return (Some(stripOuterQuotes(first[11..])), tail);
+}
+
+fn parseFromStage(line: StringView) -> (StringView, StringView) {
+    let (_, rest) = splitFromPlatform(line);
     let (baseImg, rawTail) = parseTwoTokens(rest);
     let tail = rawTail.trim();
     if (tail.length == 0) {
@@ -417,27 +450,73 @@ fn stageNamesOf(lines: borrow Vector<String>) -> Vector<String> {
     return names;
 }
 
-/// The files of an image to build from, which is pulled if it is not here.
-fn baseImageRootfs(
+/// An image to build from.
+struct BaseImage {
+    /// The name it is stored under.
+    name: String;
+    rootfs: String;
+}
+
+/// The image `image` for `platform`, which is pulled if it is not here. Without a platform, it is the one that containers
+/// use, whatever it is for.
+fn baseImage(
     backend: borrow LinuxNativeBackend,
     image: StringView,
+    platform: StringView,
+    native: StringView,
     streamOutput: bool,
     logOut: borrow mut String,
-) -> Result<String, BackendError> {
-    if (backend.lookupImageRootfs(image) is Some(rootfs)) {
-        return Ok(rootfs);
+) -> Result<BaseImage, BackendError> {
+    var name = backend.imageName(image);
+    var isOther = false;
+    if (platform.length > 0) {
+        var have = String.from(native)!;
+        if (loadLinuxImageConfig(backend.paths, name.view()) is Some(cfg)) {
+            if (cfg.platform.length > 0) {
+                have = String.from(cfg.platform.view())!;
+            }
+        }
+        // Stored beside the one that containers use, under a name that no image can have.
+        isOther = have.view() != platform;
+        if (isOther) {
+            name = canonicalImageRef(image);
+            name.append("@")!;
+            name.append(platform)!;
+        }
     }
-    var msg = String.create();
-    msg.add().text("Pulling base image ").text(image).text("...\n").done()!;
-    logOut.append(msg.view())!;
-    if (streamOutput) {
-        Console.write(msg.view());
+    var rootfs = backend.lookupImageRootfs(name.view());
+    if (rootfs.isNull()) {
+        var msg = String.create();
+        msg.add().text("Pulling base image ").text(image).text(if (isOther) " for " else "")
+            .text(if (isOther) platform else "").text("...\n").done()!;
+        logOut.append(msg.view())!;
+        if (streamOutput) {
+            Console.write(msg.view());
+        }
+        let _ = if (isOther) backend.pullForPlatform(image, name.view(), platform)? else backend.pullImage(image)?;
+        rootfs = backend.lookupImageRootfs(name.view());
     }
-    let _ = backend.pullImage(image)?;
-    return match (backend.lookupImageRootfs(image)) {
-        Some(rootfs) => Ok(rootfs),
-        null => Err(BackendError.of(BackendErrorKind.NotFound, "Base image rootfs not found after pull")),
+    let found = rootfs ?? {
+        return Err(BackendError.of(BackendErrorKind.NotFound, "Base image rootfs not found after pull"));
     };
+    if (platform.length > 0 && loadLinuxImageConfig(backend.paths, name.view()) is Some(cfg)) {
+        if (cfg.platform.length > 0 && cfg.platform.view() != platform) {
+            var warning = String.create();
+            warning.add().text("[Warning] ").text(image).text(" is for ").text(cfg.platform.view()).text(", not for ")
+                .text(platform).text("\n").done()!;
+            logOut.append(warning.view())!;
+            if (streamOutput) {
+                Console.write(warning.view());
+            }
+        }
+    }
+    return Ok(BaseImage { name: name, rootfs: found });
+}
+
+fn wrongPlatform(text: StringView) -> BackendError {
+    var msg = String.create();
+    msg.add().text("'").text(text).text("' is not a platform to build for. Name one, such as linux/amd64").done()!;
+    return BackendError.of(BackendErrorKind.InvalidInput, msg.view());
 }
 
 /// Build an image from a Dockerfile using `crun`/`runc`.
@@ -470,6 +549,14 @@ public fn buildLinuxImageFromDockerfile(
         };
     }
 
+    let native = nativePlatform();
+    var target = String.from(native.view())!;
+    if (options.platform.length > 0) {
+        target = platformNamed(options.platform.view(), native.view()) ?? {
+            return Err(wrongPlatform(options.platform.view()));
+        };
+    }
+
     var finalTag = String.from(options.tag.view())!;
     if (finalTag.length == 0) {
         finalTag.add().text("ceedocker-local:").number(Clock.monotonicNanos()).done()!;
@@ -486,17 +573,11 @@ public fn buildLinuxImageFromDockerfile(
     ensureDir(buildRootfs.view());
 
     var variables = BuildVariables.create(options.args);
+    variables.addShared(platformVariables(native.view(), target.view()));
     var stages = Vector<BuiltStage>.create();
 
     var logOut = String.create();
-    var cfg = LinuxImageConfig {
-        entrypoint: Vector<String>.create(),
-        cmd: Vector<String>.create(),
-        env: Vector<String>.create(),
-        workdir: String.create(),
-        user: String.create(),
-        labels: Vector<LabelEntry>.create(),
-    };
+    var cfg = LinuxImageConfig.empty();
     var hasBase = false;
     var hasCmd = false;
     var step: u64 = 0;
@@ -556,16 +637,23 @@ public fn buildLinuxImageFromDockerfile(
             // Start a fresh build rootfs for this stage.
             if (hasBase) {
                 ensureDir(buildRootfs.view());
-                cfg = LinuxImageConfig {
-                    entrypoint: Vector<String>.create(),
-                    cmd: Vector<String>.create(),
-                    env: Vector<String>.create(),
-                    workdir: String.create(),
-                    user: String.create(),
-                    labels: Vector<LabelEntry>.create(),
+                cfg = LinuxImageConfig.empty();
+            }
+            let (platformText, afterPlatform) = splitFromPlatform(rest);
+            var platform = String.from(if (options.platform.length > 0) target.view() else "")!;
+            if (platformText is Some(text)) {
+                platform = platformNamed(text, native.view()) ?? {
+                    let _ = cleanupDir(workRoot.view());
+                    return Err(wrongPlatform(text));
                 };
             }
-            let (baseImg, _) = parseFromStage(rest);
+            let (baseImg, _) = parseFromStage(afterPlatform);
+            if (baseImg.startsWith("--")) {
+                let _ = cleanupDir(workRoot.view());
+                var msg = String.create();
+                msg.add().text("FROM ").text(baseImg).text(" is not supported").done()!;
+                return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+            }
             if (baseImg.length == 0) {
                 let _ = cleanupDir(workRoot.view());
                 return Err(BackendError.of(BackendErrorKind.InvalidInput, "FROM missing image reference"));
@@ -588,24 +676,24 @@ public fn buildLinuxImageFromDockerfile(
                 }
                 variables.beginStage(stages[index].args);
             } else if (baseImg != "scratch") {
-                let baseRootfs = match (baseImageRootfs(backend, baseImg, streamOutput, mut logOut)) {
-                    Ok(path) => path,
+                let pulled = baseImage(backend, baseImg, platform.view(), native.view(), streamOutput, mut logOut);
+                let base = match (pulled) {
+                    Ok(found) => found,
                     Err(e) => {
                         let _ = cleanupDir(workRoot.view());
                         return Err(e);
                     }
                 };
-                match (copyDirContents(baseRootfs.view(), buildRootfs.view())) {
-                    Ok(_) => {}
-                    Err(e) => {
-                        let _ = cleanupDir(workRoot.view());
-                        return Err(e);
-                    }
+                if (copyDirContents(base.rootfs.view(), buildRootfs.view()) is Err(e)) {
+                    let _ = cleanupDir(workRoot.view());
+                    return Err(e);
                 }
-                match (loadLinuxImageConfig(backend.paths, backend.imageName(baseImg).view())) {
-                    Some(baseCfg) => { cfg = baseCfg; }
-                    null => {}
+                if (loadLinuxImageConfig(backend.paths, base.name.view()) is Some(baseCfg)) {
+                    cfg = baseCfg;
                 }
+            }
+            if (cfg.platform.length == 0) {
+                cfg.platform = if (platform.length > 0) platform else String.from(native.view())!;
             }
             hasBase = true;
             hasCmd = false;
@@ -640,8 +728,10 @@ public fn buildLinuxImageFromDockerfile(
                 if (index < stages.length) {
                     sourceRoot = String.from(stages[index].rootfs.view())!;
                 } else {
-                    sourceRoot = match (baseImageRootfs(backend, copy.from.view(), streamOutput, mut logOut)) {
-                        Ok(path) => path,
+                    let wanted = if (options.platform.length > 0) target.view() else "";
+                    let pulled = baseImage(backend, copy.from.view(), wanted, native.view(), streamOutput, mut logOut);
+                    sourceRoot = match (pulled) {
+                        Ok(found) => found.rootfs,
                         Err(e) => {
                             let _ = cleanupDir(workRoot.view());
                             return Err(e);
@@ -723,12 +813,17 @@ public fn buildLinuxImageFromDockerfile(
             }
             if (res.status != 0) {
                 let _ = cleanupDir(workRoot.view());
-                return Err(
-                    BackendError.of(
-                        BackendErrorKind.CommandFailed,
-                        if (errTxt.view().trim().length > 0) errTxt.view().trim() else "RUN instruction failed",
-                    ),
-                );
+                var reason = String.from(errTxt.view().trim())!;
+                if (reason.length == 0) {
+                    reason.append("RUN instruction failed")!;
+                }
+                if (cfg.platform.view() != native.view() && lowerCase(reason.view()).view().contains(
+                    "exec format error",
+                )) {
+                    reason.add().text("\nThis machine runs programs for ").text(native.view()).text(", not for ")
+                        .text(cfg.platform.view()).text(". It needs emulation, such as qemu-user-static.").done()!;
+                }
+                return Err(BackendError.of(BackendErrorKind.CommandFailed, reason.view()));
             }
         } else if (kw == "CMD") {
             cfg.cmd = parseCmdOrEntrypoint(rest);

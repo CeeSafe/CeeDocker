@@ -1,0 +1,110 @@
+// Names of platforms, such as `linux/arm64`, in the one form that containerd gives them.
+
+/// `text` as `linux/ARCHITECTURE` or `linux/ARCHITECTURE/VARIANT`. What it leaves out is taken from `native`, this
+/// machine's platform. Null if it does not name one Linux platform.
+public fn platformNamed(text: StringView, native: StringView) -> String? {
+    var parts = Vector<String>.create();
+    for (part in text.trim().split("/")) {
+        if (!isPlatformPart(part)) {
+            return null;
+        }
+        parts.push(lowerCase(part))!;
+    }
+    if (parts.length == 1 && (parts[0].view() == "linux" || parts[0].view() == "local")) {
+        return Some(String.from(native)!);
+    }
+    if (parts.length == 1) {
+        parts.insert(0, String.from("linux")!)!;
+    }
+    if (parts.length > 3 || parts[0].view() != "linux") {
+        return null;
+    }
+    var out = String.from("linux/")!;
+    out.append(architectureNamed(
+        parts[1].view(),
+        if (parts.length == 3) parts[2].view() else "",
+    ).view())!;
+    return Some(out);
+}
+
+fn isPlatformPart(part: StringView) -> bool {
+    for (ch in part.bytes()) {
+        let isLetter = ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z';
+        if (!isLetter && !(ch >= '0' && ch <= '9') && ch != '_' && ch != '-') {
+            return false;
+        }
+    }
+    return part.length > 0;
+}
+
+/// `text` with its ASCII letters in lower case.
+public fn lowerCase(text: StringView) -> String {
+    var out = Vector<u8>.create();
+    for (b in text.bytes()) {
+        out.push(lowerLetter(b))!;
+    }
+    return bytesToString(out.view());
+}
+
+/// Docker's name for an architecture, with its variant after a slash. The usual variant is left out, but not on `arm`.
+fn architectureNamed(name: StringView, variant: StringView) -> String {
+    let isArm = name == "arm" || name == "armhf" || name == "armel" || name == "armv7l" || name == "armv6l";
+    let isArm64 = name == "arm64" || name == "aarch64";
+    let isAmd64 = name == "amd64" || name == "x86_64" || name == "x86-64";
+    let is386 = name == "386" || name == "i386" || name == "i686";
+    var out = String.from(
+        if (isArm) "arm" else if (isArm64) "arm64" else if (isAmd64) "amd64" else if (is386) "386" else name,
+    )!;
+    var kind = variant;
+    if (isArm && kind.length == 0) {
+        kind = if (name == "armel" || name == "armv6l") "v6" else "v7";
+    }
+    if (kind.length == 0 || is386 || isAmd64 && kind == "v1" || isArm64 && (kind == "v8" || kind == "8")) {
+        return out;
+    }
+    out.append(if (kind[0] >= '0' && kind[0] <= '9') "/v" else "/")!;
+    out.append(kind)!;
+    return out;
+}
+
+/// The architecture in a name that `platformNamed` gave.
+public fn platformArchitecture(platform: StringView) -> StringView {
+    let rest = platform[if (platform.startsWith("linux/")) 6 else 0..];
+    return rest[..rest.indexOf("/") ?? rest.length];
+}
+
+/// The variant in a name that `platformNamed` gave, or "".
+public fn platformVariant(platform: StringView) -> StringView {
+    let rest = platform[if (platform.startsWith("linux/")) 6 else 0..];
+    let slash = rest.indexOf("/") ?? { return ""; };
+    return rest[slash + 1..];
+}
+
+/// This machine's platform.
+public fn nativePlatform() -> String {
+    var args = Vector<StringView>.create();
+    args.push("-m")!;
+    let out = match (Process.capture("uname", args, null)) {
+        Ok(o) => bytesToString(o.stdout.view()),
+        Err(_) => String.create(),
+    };
+    var name = String.from("linux/")!;
+    name.append(out.view().trim())!;
+    return platformNamed(name.view(), "") ?? String.from("linux/amd64")!;
+}
+
+/// The variables that a Dockerfile has for the platforms of the machine that builds and of the image.
+public fn platformVariables(build: StringView, target: StringView) -> Vector<LabelEntry> {
+    var out = Vector<LabelEntry>.create();
+    for (isTarget in [false, true]) {
+        let platform = if (isTarget) target else build;
+        for (name in ["PLATFORM", "OS", "ARCH", "VARIANT"]) {
+            var key = String.from(if (isTarget) "TARGET" else "BUILD")!;
+            key.append(name)!;
+            let value = if (name == "PLATFORM") platform else if (name == "OS") "linux"
+                else if (name == "ARCH") platformArchitecture(platform) else platformVariant(platform);
+            out.push(LabelEntry { key: key, value: String.from(value)! })!;
+        }
+    }
+    return out;
+}

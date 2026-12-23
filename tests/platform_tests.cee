@@ -1,0 +1,96 @@
+// Platforms of images, and the variables that a Dockerfile has for them.
+
+fn named(text: StringView) -> String => platformNamed(text, "linux/arm64") ?? String.from("none")!;
+
+@test
+fn platformsHaveOneName() -> Result<void, TestFailure> {
+    Check.equalText("linux/amd64", named("linux/amd64").view())?;
+    Check.equalText("linux/amd64", named("x86_64").view())?;
+    Check.equalText("linux/amd64", named("Linux/AMD64/v1").view())?;
+    Check.equalText("linux/amd64/v3", named("linux/amd64/v3").view())?;
+    Check.equalText("linux/arm64", named("linux/arm64/v8").view())?;
+    Check.equalText("linux/arm64", named("aarch64").view())?;
+    Check.equalText("linux/arm/v7", named("arm").view())?;
+    Check.equalText("linux/arm/v7", named("linux/arm/7").view())?;
+    Check.equalText("linux/arm/v6", named("linux/arm/v6").view())?;
+    Check.equalText("linux/arm/v7", named("linux/armv7l").view())?;
+    Check.equalText("linux/386", named("i686").view())?;
+    Check.equalText("linux/riscv64", named("linux/riscv64").view())?;
+    Check.equalText("linux/arm64", named("linux").view())?;
+    return Check.equalText("linux/arm64", named("local").view());
+}
+
+@test
+fn otherPlatformsAreRefused() -> Result<void, TestFailure> {
+    for (text in ["", "/", "linux/", "windows/amd64", "darwin/arm64", "linux/amd64,linux/arm64", "linux/a/b/c", "a b"]) {
+        Check.equalText("none", named(text).view())?;
+    }
+    return Ok();
+}
+
+fn platformValue(entries: borrow Vector<LabelEntry>, key: StringView) -> String {
+    for (entry in entries.view()) {
+        if (entry.key.view() == key) {
+            return String.from(entry.value.view())!;
+        }
+    }
+    return String.from("none")!;
+}
+
+@test
+fn platformVariablesAreForBuilderAndImage() -> Result<void, TestFailure> {
+    let all = platformVariables("linux/arm64", "linux/arm/v7");
+    Check.equalU64(8, all.length as u64)?;
+    Check.equalText("linux/arm64", platformValue(all, "BUILDPLATFORM").view())?;
+    Check.equalText("arm64", platformValue(all, "BUILDARCH").view())?;
+    Check.equalText("", platformValue(all, "BUILDVARIANT").view())?;
+    Check.equalText("linux/arm/v7", platformValue(all, "TARGETPLATFORM").view())?;
+    Check.equalText("linux", platformValue(all, "TARGETOS").view())?;
+    Check.equalText("arm", platformValue(all, "TARGETARCH").view())?;
+    return Check.equalText("v7", platformValue(all, "TARGETVARIANT").view());
+}
+
+@test
+fn stagesAskForPlatformVariables() -> Result<void, TestFailure> {
+    let env = Vector<String>.create();
+    var given = Vector<LabelEntry>.create();
+    given.push(LabelEntry { key: String.from("TARGETVARIANT")!, value: String.from("mine")! })!;
+    var variables = BuildVariables.create(given);
+    variables.addShared(platformVariables("linux/arm64", "linux/amd64"));
+    // `FROM` needs no `ARG` for them.
+    Check.equalText("--platform=linux/arm64 a", variables.fill("--platform=$BUILDPLATFORM a", env).view())?;
+    variables.beginStage(Vector<LabelEntry>.create());
+    Check.equalText("", variables.fill("$TARGETARCH", env).view())?;
+    variables.declare("TARGETARCH TARGETOS=own TARGETVARIANT", env);
+    Check.equalText("amd64 own mine", variables.fill("$TARGETARCH $TARGETOS $TARGETVARIANT", env).view())?;
+    return Check.equalText("", variables.unusedArgs().view());
+}
+
+@test
+fn fromTakesAPlatform() -> Result<void, TestFailure> {
+    let (platform, rest) = splitFromPlatform("--platform=linux/amd64  alpine:3 AS base");
+    Check.equalText("linux/amd64", platform ?? "none")?;
+    Check.equalText("alpine:3 AS base", rest)?;
+    let (missing, all) = splitFromPlatform("alpine:3");
+    Check.equalText("none", missing ?? "none")?;
+    Check.equalText("alpine:3", all)?;
+    var words = Vector<StringView>.create();
+    for (word in ["--platform", "linux/amd64", "-t", "a", "."]) {
+        words.push(word)!;
+    }
+    Check.equalText("linux/amd64", BuildOptions.of(words).platform.view())?;
+    // The name of a stage comes after it.
+    var lines = Vector<String>.create();
+    lines.push(String.from("FROM --platform=$BUILDPLATFORM alpine AS base")!)!;
+    lines.push(String.from("FROM base")!)!;
+    return Check.isTrue(findStage(stageNamesOf(lines), "base") == Some(0), "the stage's name");
+}
+
+@test
+fn registriesTellTheirImagesPlatform() -> Result<void, TestFailure> {
+    let arm = parseOciImageConfig("{\"os\":\"linux\",\"architecture\":\"arm64\",\"variant\":\"v8\",\"config\":{}}")
+        ?? LinuxImageConfig.empty();
+    Check.equalText("linux/arm64", arm.platform.view())?;
+    let old = parseOciImageConfig("{\"config\":{}}") ?? LinuxImageConfig.empty();
+    return Check.equalText("", old.platform.view());
+}

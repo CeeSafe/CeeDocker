@@ -913,6 +913,7 @@ fn handleDockerBuild(backend: borrow ActiveBackend, query: StringView, tarPath: 
     options.dockerfile = String.from(dfPath.view())!;
     options.context = String.from(workDir.view())!;
     options.target = queryParam(query, "target");
+    options.platform = queryParam(query, "platform");
     options.args = buildArgsOfQuery(query);
 
     var bArgs = Vector<StringView>.create();
@@ -926,6 +927,10 @@ fn handleDockerBuild(backend: borrow ActiveBackend, query: StringView, tarPath: 
     if (options.target.length > 0) {
         bArgs.push("--target")!;
         bArgs.push(options.target.view())!;
+    }
+    if (options.platform.length > 0) {
+        bArgs.push("--platform")!;
+        bArgs.push(options.platform.view())!;
     }
     var settings = Vector<String>.create();
     for (arg in options.args.view()) {
