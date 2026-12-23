@@ -144,3 +144,18 @@ fn volumesAreFilledFromWhereLinksLeadInTheImage() -> Result<void, TestFailure> {
     Check.equalText("", filledFrom(at, "/a file").view())?;
     return Check.equalText("too many links on the way to /loop\n", filledFrom(at, "/loop").view());
 }
+
+@test
+fn aVolumeIsKnownByItsPathToo() -> Result<void, TestFailure> {
+    let root = tree("volumes-path", ["volumes/v1/sub/", "volumes/v2/", "link -> volumes/v1/sub", "volumes-other/x/"][..]);
+    let here = Process.capture("sh", commandWords(["-c", "cd \"$0\" && pwd -P", root.view()][..]), null)!;
+    let real = String.from(bytesToString(here.stdout.view()).view().trim())!;
+    let volumes = joinPath(real.view(), "volumes");
+    let dir = volumes.view();
+    Check.equalText("v1", volumeOfSource(dir, "v1").view())?;
+    Check.equalText("v1", volumeOfSource(dir, joinPath(dir, "v1").view()).view())?;
+    Check.equalText("v1", volumeOfSource(dir, joinPath(dir, "v2/../v1/sub/").view()).view())?;
+    Check.equalText("v1", volumeOfSource(dir, joinPath(real.view(), "link").view()).view())?;
+    let other = joinPath(real.view(), "volumes-other/x");
+    return Check.equalText(other.view(), volumeOfSource(dir, other.view()).view());
+}

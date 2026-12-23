@@ -177,7 +177,23 @@ public fn imageVolumesOf(paths: borrow LinuxNativePaths, id: StringView) -> Vect
     return out;
 }
 
-/// The sources of all mounts of all containers, running or not. An error if one's cannot be read, as nothing is known to be
+/// The volume that the mount source `source` is or lies in: its name, or a path in `volumesDir`, also by way of links. Another
+/// path is returned as it is. `volumesDir` has no links.
+fn volumeOfSource(volumesDir: StringView, source: StringView) -> String {
+    if (!source.startsWith("/")) {
+        return String.from(source)!;
+    }
+    let path = pathInRoot("/", source) ?? String.from(source)!;
+    var start = String.from(volumesDir)!;
+    start.append("/")!;
+    if (!path.view().startsWith(start.view())) {
+        return path;
+    }
+    let inside = path.view()[start.length..];
+    return String.from(inside[..inside.indexOf("/") ?? inside.length])!;
+}
+
+/// The volumes and other sources of all mounts of all containers, running or not. An error if one's cannot be read, as nothing is known to be
 /// unused then.
 fn mountedSources(paths: borrow LinuxNativePaths) -> Result<Vector<String>, BackendError> {
     var out = Vector<String>.create();
@@ -185,6 +201,7 @@ fn mountedSources(paths: borrow LinuxNativePaths) -> Result<Vector<String>, Back
         Ok(found) => found,
         Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
     };
+    let volumesDir = pathInRoot("/", paths.volumesDir.view()) ?? String.from(paths.volumesDir.view())!;
     for (id in folders.view()) {
         let path = paths.metaJsonPath(id.view());
         if (!fileExists(path.view())) {
@@ -197,7 +214,7 @@ fn mountedSources(paths: borrow LinuxNativePaths) -> Result<Vector<String>, Back
             return Err(BackendError.of(BackendErrorKind.ParseError, text.view()));
         };
         for (mount in mounts.view()) {
-            out.push(String.from(mount.source.view())!)!;
+            out.push(volumeOfSource(volumesDir.view(), mount.source.view()))!;
         }
     }
     return Ok(out);
