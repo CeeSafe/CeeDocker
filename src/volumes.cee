@@ -1,0 +1,306 @@
+// The volumes of `linux-native` that nobody named: a container gets one for each folder that `VOLUME` in its image names,
+// as in Docker. It begins with what the image has in that folder. `rm` leaves it; `rm -v`, the end of a container made
+// with `--rm`, and `volume prune` remove it. meta.db knows which volumes these are, so that no other is ever removed.
+
+import json;
+
+/// How Docker marks such a volume.
+public const ANONYMOUS_VOLUME_LABEL: StringView = "com.docker.volume.anonymous";
+
+/// What `volume prune` removed.
+public struct VolumePrune {
+    public names: Vector<String>;
+    public bytes: u64;
+
+    public fn create() -> VolumePrune => VolumePrune { names: Vector<String>.create(), bytes: 0 };
+}
+
+/// Waits until volumes may be used (`Shared`: while a container is made) or removed as unused (`Exclusive`). That lasts as
+/// long as the file. A container that is being made does not show yet which volumes it uses.
+public fn lockVolumes(paths: borrow LinuxNativePaths, kind: FileLock) -> Result<File, BackendError> {
+    paths.ensureDirs();
+    let path = joinPath(paths.root.view(), "volumes.lock");
+    let file = match (File.openOrCreate(path.view())) {
+        Ok(opened) => opened,
+        Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+    };
+    if (file.lock(kind, 0, 1) is Err(e)) {
+        return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+    }
+    return Ok(file);
+}
+
+/// Adds a mount of a new volume to `spec` for each of `folders` that it mounts nothing on, and returns the volumes' names.
+/// A mount comes before those in folders of its own, which it would hide otherwise.
+fn addImageVolumes(spec: borrow mut CreateSpec, folders: borrow Vector<String>) -> Vector<String> {
+    var names = Vector<String>.create();
+    for (folder in folders.view()) {
+        let path = containerPath("/", folder.view());
+        if (path.view() == "/" || !folder.view().startsWith("/")) {
+            continue;
+        }
+        var below = String.from(path.view())!;
+        below.append("/")!;
+        var place = spec.mounts.length;
+        var isTaken = false;
+        for (i in 0..spec.mounts.length) {
+            let other = containerPath("/", spec.mounts[i].destination.view());
+            isTaken = isTaken || other.view() == path.view();
+            if (place > i && other.view().startsWith(below.view())) {
+                place = i;
+            }
+        }
+        if (isTaken) {
+            continue;
+        }
+        let name = newVolumeName();
+        spec.mounts.insert(
+            place,
+            MountInfo {
+                source: String.from(name.view())!,
+                destination: path,
+                mountType: String.from("volume")!,
+                readOnly: false,
+            },
+        )!;
+        names.push(name)!;
+    }
+    return names;
+}
+
+/// 64 hexadecimal digits, as Docker names them.
+fn newVolumeName() -> String {
+    var bytes = [0u8; 32];
+    Random.fill(mut bytes[..])!;
+    var name = String.create();
+    for (b in bytes[..]) {
+        name.format($"{b:02x}");
+    }
+    return name;
+}
+
+/// Copies the folder $1 of the image under $0 to the volume $2, which gets its owner and mode too. The runtime mounts on what
+/// links in the image lead to, all within the image, so this follows them the same way. A script does it, as without root
+/// only a process with the container's users may see every folder.
+const FILL_VOLUME_SCRIPT: StringView = """
+    left=$1 at= links=0
+    while [ -n "$left" ]; do
+        part=${left%%/*}
+        case $left in */*) left=${left#*/} ;; *) left= ;; esac
+        case $part in
+            ''|.) continue ;;
+            ..) at=${at%/*}; continue ;;
+        esac
+        if [ -L "$0$at/$part" ]; then
+            links=$((links + 1))
+            [ $links -le 40 ] || { echo "too many links on the way to $1" >&2; exit 1; }
+            link=$(readlink "$0$at/$part") || exit 1
+            case $link in /*) at= ;; esac
+            left=$link/$left
+        else
+            at=$at/$part
+        fi
+    done
+    if [ -d "$0$at" ]; then exec cp -a "$0$at/." "$2"; fi
+    """;
+
+/// Makes the volumes `names` that `spec` mounts, with what the image under `rootfs` has in their folders.
+fn makeImageVolumes(
+    paths: borrow LinuxNativePaths,
+    spec: borrow CreateSpec,
+    names: borrow Vector<String>,
+    rootfs: StringView,
+) -> Result<void, BackendError> {
+    for (mount in spec.mounts.view()) {
+        if (!containsName(names, mount.source.view())) {
+            continue;
+        }
+        // Noted first: one that is not noted would never be removed.
+        noteAnonymousVolume(mount.source.view());
+        let volume = joinPath(paths.volumesDir.view(), mount.source.view());
+        ensureDir(volume.view());
+        var args = Vector<StringView>.create();
+        args.push("-c")!;
+        args.push(FILL_VOLUME_SCRIPT)!;
+        args.push(rootfs)!;
+        args.push(mount.destination.view())!;
+        args.push(volume.view())!;
+        match (captureMapped("sh", args)) {
+            Ok(out) => {
+                if (out.status != 0) {
+                    let said = bytesToString(out.stderr.view());
+                    return Err(BackendError.of(BackendErrorKind.CommandFailed, said.view().trim()));
+                }
+            }
+            Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+        }
+    }
+    return Ok();
+}
+
+fn containsName(names: borrow Vector<String>, name: StringView) -> bool {
+    for (one in names.view()) {
+        if (one.view() == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The mounts in a container's `meta.json`, or null if that cannot be read.
+fn mountsInMeta(path: StringView) -> Vector<MountInfo>? {
+    let text = readFileText(path).ok() ?? { return null; };
+    let parsed = Json.parse(text.view().bytes()).ok() ?? { return null; };
+    var out = Vector<MountInfo>.create();
+    if (parsed.get("mounts") is Some(mounts) && mounts.asArray() is Some(items)) {
+        for (item in items.view()) {
+            out.push(MountInfo {
+                source: jsonStr(item, "source"),
+                destination: jsonStr(item, "destination"),
+                mountType: jsonStr(item, "type"),
+                readOnly: jsonBool(item, "readOnly"),
+            })!;
+        }
+    }
+    return Some(out);
+}
+
+/// The volumes that container `id` has from its image.
+public fn imageVolumesOf(paths: borrow LinuxNativePaths, id: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
+    let mounts = mountsInMeta(paths.metaJsonPath(id).view()) ?? { return out; };
+    for (mount in mounts.view()) {
+        if (mount.mountType.view() == "volume") {
+            out.push(String.from(mount.source.view())!)!;
+        }
+    }
+    return out;
+}
+
+/// The volume that the mount source `source` is or lies in: its name, or a path in `volumesDir`, also by way of links. Another
+/// path is returned as it is. `volumesDir` has no links.
+fn volumeOfSource(volumesDir: StringView, source: StringView) -> String {
+    if (!source.startsWith("/")) {
+        return String.from(source)!;
+    }
+    let path = pathInRoot("/", source) ?? String.from(source)!;
+    var start = String.from(volumesDir)!;
+    start.append("/")!;
+    if (!path.view().startsWith(start.view())) {
+        return path;
+    }
+    let inside = path.view()[start.length..];
+    return String.from(inside[..inside.indexOf("/") ?? inside.length])!;
+}
+
+/// The volumes and other sources of all mounts of all containers, running or not. An error if one's cannot be read, as nothing is known to be
+/// unused then.
+fn mountedSources(paths: borrow LinuxNativePaths) -> Result<Vector<String>, BackendError> {
+    var out = Vector<String>.create();
+    let folders = match (Directory.list(paths.containersDir.view())) {
+        Ok(found) => found,
+        Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+    };
+    let volumesDir = pathInRoot("/", paths.volumesDir.view()) ?? String.from(paths.volumesDir.view())!;
+    for (id in folders.view()) {
+        let path = paths.metaJsonPath(id.view());
+        if (!fileExists(path.view())) {
+            continue;
+        }
+        let mounts = mountsInMeta(path.view()) ?? {
+            var text = String.from("cannot read which volumes container ")!;
+            text.append(id.view())!;
+            text.append(" uses")!;
+            return Err(BackendError.of(BackendErrorKind.ParseError, text.view()));
+        };
+        for (mount in mounts.view()) {
+            out.push(volumeOfSource(volumesDir.view(), mount.source.view()))!;
+        }
+    }
+    return Ok(out);
+}
+
+/// Removes those of `names` that nobody named and no container uses.
+public fn removeUnusedVolumes(paths: borrow LinuxNativePaths, names: borrow Vector<String>) -> VolumePrune {
+    var pruned = VolumePrune.create();
+    if (names.length == 0) {
+        return pruned;
+    }
+    let used = match (mountedSources(paths)) {
+        Ok(sources) => sources,
+        Err(e) => {
+            Console.writeErrorLine($"ceedocker: warning: volumes are left: {e.message}");
+            return pruned;
+        }
+    };
+    let anonymous = anonymousVolumes();
+    for (name in names.view()) {
+        if (containsName(used, name.view()) || !containsName(anonymous, name.view())) {
+            continue;
+        }
+        let path = joinPath(paths.volumesDir.view(), name.view());
+        let size = dirSizeBytes(path.view());
+        removeVolumeFolder(paths, name.view());
+        if (!fileExists(path.view())) {
+            pruned.names.push(String.from(name.view())!)!;
+            pruned.bytes += size;
+        }
+    }
+    return pruned;
+}
+
+/// Removes the folder of volume `name`, whose name is a valid one, and what is noted about it.
+public fn removeVolumeFolder(paths: borrow LinuxNativePaths, name: StringView) {
+    let path = joinPath(paths.volumesDir.view(), name);
+    var args = Vector<StringView>.create();
+    args.push("-rf")!;
+    args.push(path.view())!;
+    let _ = captureMapped("rm", args);
+    if (!fileExists(path.view())) {
+        forgetAnonymousVolume(name);
+    }
+}
+
+/// Mounts in `spec`, for a container that replaces `id`, the volumes that `id` has from its image, if the new image names
+/// their folders too. So Compose keeps their data when it makes a container anew. It goes by what was noted about `id`,
+/// which is there even if the last try to make it failed.
+public fn keepImageVolumes(backend: borrow LinuxNativeBackend, id: StringView, spec: borrow mut CreateSpec) {
+    let image = loadLinuxImageConfig(backend.paths, backend.imageName(spec.image.view()).view()) ?? { return; };
+    let old = mountsInMeta(backend.paths.metaJsonPath(id).view()) ?? { return; };
+    // Those of a container made with `--rm` go with it.
+    if (!backend.isAutoRemove(id)) {
+        takeVolumes(backend.paths.volumesDir.view(), old, image.volumes, mut spec);
+    }
+}
+
+/// Mounts in `spec` those volumes of `old` whose folders are among `folders`, where it mounts nothing itself.
+fn takeVolumes(
+    volumesDir: StringView,
+    old: borrow Vector<MountInfo>,
+    folders: borrow Vector<String>,
+    spec: borrow mut CreateSpec,
+) {
+    // Where new ones would go.
+    let names = addImageVolumes(mut spec, folders);
+    var i: usize = 0;
+    while (i < spec.mounts.length) {
+        if (!containsName(names, spec.mounts[i].source.view())) {
+            i += 1;
+            continue;
+        }
+        var kept = String.create();
+        for (mount in old.view()) {
+            if (mount.mountType.view() == "volume" &&
+                mount.destination.view() == spec.mounts[i].destination.view() &&
+                fileExists(joinPath(volumesDir, mount.source.view()).view())) {
+                kept = String.from(mount.source.view())!;
+            }
+        }
+        if (kept.length > 0) {
+            spec.mounts[i].source = kept;
+            i += 1;
+        } else {
+            let _ = spec.mounts.remove(i);
+        }
+    }
+}

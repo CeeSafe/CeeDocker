@@ -1061,10 +1061,7 @@ fn composeUp(
 
         // Replace stopped/existing container with same name cleanly
         clearContainerStopped(cname.view());
-        let _ = backend.stopContainer(cname.view());
-        let _ = backend.removeContainer(cname.view(), true);
-
-        match (backend.runContainer(spec)) {
+        match (backend.replaceContainer(spec)) {
             Ok(_) => {
                 if (pendingCopies.length > 0) {
                     applyPendingFileCopies(backend, cname.view(), pendingCopies);

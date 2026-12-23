@@ -1635,7 +1635,120 @@ public struct LinuxNativeBackend {
         if (created > 0) {
             recordContainerCreatedAt(newName, created);
         }
-        let _ = this.removeContainer(oldId, true)?;
+        // Its volumes are the new one's.
+        return this.removeOnly(oldId, true);
+    }
+
+    /// Removes the container and the volumes it has from its image, unless another uses them.
+    public fn removeWithVolumes(borrow this, id: StringView, force: bool) -> Result<void, BackendError> {
+        let volumes = if (isResourceName(id)) imageVolumesOf(this.paths, id) else Vector<String>.create();
+        this.removeOnly(id, force)?;
+        if (volumes.length > 0) {
+            // Another container that is being made may use them.
+            let alone = lockVolumes(this.paths, FileLock.Exclusive)?;
+            let _ = removeUnusedVolumes(this.paths, volumes);
+        }
+        return Ok();
+    }
+
+    /// See `ActiveBackend.replaceContainer`.
+    public fn replaceContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> {
+        let id = spec.name.view();
+        let _ = this.stopContainer(id);
+        if (this.isAutoRemove(id)) {
+            // Its volumes go with it.
+            let _ = this.removeContainer(id, true);
+            return this.runContainer(spec);
+        }
+        // From here until the new container has them, nothing uses the volumes of the old one.
+        let using = lockVolumes(this.paths, FileLock.Shared)?;
+        var whole = spec.copy();
+        keepImageVolumes(this, id, mut whole);
+        let _ = this.removeOnly(id, true);
+        if (whole.mounts.length > spec.mounts.length && !fileExists(this.paths.metaJsonPath(id).view())) {
+            // Noted before anything can fail, so that the next try finds these volumes, and `volume prune` leaves them.
+            ensureDir(this.paths.containerDir(id).view());
+            this.writeMetaJson(id, whole, "", "", "", "");
+        }
+        return this.runContainer(whole);
+    }
+
+    public fn pruneVolumes(borrow this) -> Result<VolumePrune, BackendError> {
+        let alone = lockVolumes(this.paths, FileLock.Exclusive)?;
+        return Ok(removeUnusedVolumes(this.paths, anonymousVolumes()));
+    }
+
+    /// Removes the container, and leaves its volumes.
+    public fn removeOnly(borrow this, id: StringView, force: bool) -> Result<void, BackendError> {
+        if (!isResourceName(id)) {
+            return Err(BackendError.of(BackendErrorKind.InvalidInput, "invalid container name"));
+        }
+        let finishedRun = fileExists(this.paths.exitCodePath(id).view());
+        let netns = this.readMetaNetns(id);
+        var netName = String.create();
+        var ports = Vector<PortMapping>.create();
+        var running = false;
+        match (this.inspectContainer(id)) {
+            Ok(info) => {
+                if (info.networkNames.length > 0) {
+                    netName = String.from(info.networkNames[0].view())!;
+                }
+                running = info.isRunning();
+                ports = info.ports;
+            }
+            Err(_) => {}
+        }
+        // `delete --force` waits for the end of what it kills in steps of 100 ms (runc); this waits closer.
+        let waited = force && running && this.killAndWait(id);
+        var args = Vector<StringView>.create();
+        args.push("delete")!;
+        if (force && !waited) {
+            args.push("--force")!;
+        }
+        args.push(id)!;
+        var delRes = this.execRuntimeChecked(args);
+        if (delRes.isErr() && waited) {
+            args.insert(1, "--force")!;
+            delRes = this.execRuntimeChecked(args);
+        }
+        match (delRes) {
+            Err(e) => {
+                // A run the runtime has forgotten has nothing to delete; any other container is left as it is.
+                if (!force && !finishedRun) {
+                    return Err(e);
+                }
+            }
+            Ok(_) => {}
+        }
+        if (this.rootless) {
+            teardownRootlessNet(this.paths.containerDir(id).view(), 0);
+        } else if (netns.length > 0) {
+            removeBridgeHostsPeer(this.paths, id, netName.view());
+            let held = this.paths.netnsPath(id);
+            let live = netnsForPlugins(held.view(), netns.view());
+            let cniId = this.readMetaCniId(id);
+            cniTeardownPorts(this.paths, cniId.view(), netName.view(), live.view(), ports);
+        }
+        // The rest takes a while, mostly the network's: a process of its own does it after this returns, on the
+        // directory moved out of the way of a new container of the same name.
+        if (!this.rootless && this.handOffRemoval(id)) {
+            removeContainerCreated(id);
+            return Ok();
+        }
+        if (!this.rootless && netns.length > 0) {
+            let held = this.paths.netnsPath(id);
+            let live = netnsForPlugins(held.view(), netns.view());
+            let cniId = this.readMetaCniId(id);
+            cniTeardownInterface(this.paths, cniId.view(), netName.view(), live.view(), !this.hasNetworkMasquerade(id));
+        }
+        this.unmountOverlayIfActive(id);
+        this.releaseNetns(id);
+        let cdir = this.paths.containerDir(id);
+        var rmArgs = Vector<StringView>.create();
+        rmArgs.push("-rf")!;
+        rmArgs.push(cdir.view())!;
+        let _ = captureMapped("rm", rmArgs);
+        removeContainerCreated(id);
         return Ok();
     }
 
@@ -2260,7 +2373,24 @@ impl RuntimeBackend for LinuxNativeBackend {
             msg.append("' is already in use")!;
             return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
         }
-        this.makeContainer(cid.view(), spec, false, "")?;
+        let using = lockVolumes(this.paths, FileLock.Shared)?;
+        var whole = spec.copy();
+        var volumes = Vector<String>.create();
+        if (loadLinuxImageConfig(this.paths, this.imageName(spec.image.view()).view()) is Some(image)) {
+            volumes = addImageVolumes(mut whole, image.volumes);
+        }
+        let made = match (this.lookupImageRootfs(spec.image.view())) {
+            Some(rootfs) => makeImageVolumes(this.paths, whole, volumes, rootfs.view()),
+            // The next step tells about it.
+            null => Ok(),
+        };
+        let result = if (made.isErr()) made else this.makeContainer(cid.view(), whole, false, "");
+        if (result is Err(e)) {
+            for (name in volumes.view()) {
+                removeVolumeFolder(this.paths, name.view());
+            }
+            return Err(e);
+        }
         return Ok(cid);
     }
 
@@ -2327,78 +2457,9 @@ impl RuntimeBackend for LinuxNativeBackend {
         return Ok();
     }
 
-    fn removeContainer(borrow this, id: StringView, force: bool) -> Result<void, BackendError> {
-        if (!isResourceName(id)) {
-            return Err(BackendError.of(BackendErrorKind.InvalidInput, "invalid container name"));
-        }
-        let finishedRun = fileExists(this.paths.exitCodePath(id).view());
-        let netns = this.readMetaNetns(id);
-        var netName = String.create();
-        var ports = Vector<PortMapping>.create();
-        var running = false;
-        match (this.inspectContainer(id)) {
-            Ok(info) => {
-                if (info.networkNames.length > 0) {
-                    netName = String.from(info.networkNames[0].view())!;
-                }
-                running = info.isRunning();
-                ports = info.ports;
-            }
-            Err(_) => {}
-        }
-        // `delete --force` waits for the end of what it kills in steps of 100 ms (runc); this waits closer.
-        let waited = force && running && this.killAndWait(id);
-        var args = Vector<StringView>.create();
-        args.push("delete")!;
-        if (force && !waited) {
-            args.push("--force")!;
-        }
-        args.push(id)!;
-        var delRes = this.execRuntimeChecked(args);
-        if (delRes.isErr() && waited) {
-            args.insert(1, "--force")!;
-            delRes = this.execRuntimeChecked(args);
-        }
-        match (delRes) {
-            Err(e) => {
-                // A run the runtime has forgotten has nothing to delete; any other container is left as it is.
-                if (!force && !finishedRun) {
-                    return Err(e);
-                }
-            }
-            Ok(_) => {}
-        }
-        if (this.rootless) {
-            teardownRootlessNet(this.paths.containerDir(id).view(), 0);
-        } else if (netns.length > 0) {
-            removeBridgeHostsPeer(this.paths, id, netName.view());
-            let held = this.paths.netnsPath(id);
-            let live = netnsForPlugins(held.view(), netns.view());
-            let cniId = this.readMetaCniId(id);
-            cniTeardownPorts(this.paths, cniId.view(), netName.view(), live.view(), ports);
-        }
-        // The rest takes a while, mostly the network's: a process of its own does it after this returns, on the
-        // directory moved out of the way of a new container of the same name.
-        if (!this.rootless && this.handOffRemoval(id)) {
-            removeContainerCreated(id);
-            return Ok();
-        }
-        if (!this.rootless && netns.length > 0) {
-            let held = this.paths.netnsPath(id);
-            let live = netnsForPlugins(held.view(), netns.view());
-            let cniId = this.readMetaCniId(id);
-            cniTeardownInterface(this.paths, cniId.view(), netName.view(), live.view(), !this.hasNetworkMasquerade(id));
-        }
-        this.unmountOverlayIfActive(id);
-        this.releaseNetns(id);
-        let cdir = this.paths.containerDir(id);
-        var rmArgs = Vector<StringView>.create();
-        rmArgs.push("-rf")!;
-        rmArgs.push(cdir.view())!;
-        let _ = captureMapped("rm", rmArgs);
-        removeContainerCreated(id);
-        return Ok();
-    }
+    /// One made with `--rm` takes the volumes along that nobody named.
+    fn removeContainer(borrow this, id: StringView, force: bool) -> Result<void, BackendError> =>
+        if (this.isAutoRemove(id)) this.removeWithVolumes(id, force) else this.removeOnly(id, force);
 
     fn containerLogs(borrow this, id: StringView, tail: u32) -> Result<String, BackendError> {
         let logFile = this.paths.logPath(id);
@@ -2650,15 +2711,20 @@ impl RuntimeBackend for LinuxNativeBackend {
             Ok(e) => e,
             Err(_) => { return Ok(list); }
         };
+        let anonymous = anonymousVolumes();
         for (ent in entries.view()) {
             let vname = bytesToString(ent.name.bytes());
             let mp = joinPath(this.paths.volumesDir.view(), vname.view());
+            var labels = Vector<LabelEntry>.create();
+            if (containsName(anonymous, vname.view())) {
+                labels.push(LabelEntry { key: String.from(ANONYMOUS_VOLUME_LABEL)!, value: String.create() })!;
+            }
             list.push(VolumeInfo {
                 name: vname,
                 driver: String.from("local")!,
                 mountpoint: mp,
                 sizeBytes: 0,
-                labels: Vector<LabelEntry>.create(),
+                labels: labels,
             })!;
         }
         return Ok(list);
@@ -2678,11 +2744,7 @@ impl RuntimeBackend for LinuxNativeBackend {
         if (!isResourceName(name)) {
             return Err(BackendError.of(BackendErrorKind.InvalidInput, "invalid volume name"));
         }
-        let mp = joinPath(this.paths.volumesDir.view(), name);
-        var rmArgs = Vector<StringView>.create();
-        rmArgs.push("-rf")!;
-        rmArgs.push(mp.view())!;
-        let _ = captureMapped("rm", rmArgs);
+        removeVolumeFolder(this.paths, name);
         return Ok();
     }
 }

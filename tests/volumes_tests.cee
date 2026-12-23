@@ -1,0 +1,161 @@
+// The volumes that containers get from `VOLUME` in their image: where they are mounted, and which ones are unused.
+
+fn mountsWith(mounts: Slice<StringView>, folders: Slice<StringView>) -> String {
+    var spec = CreateSpec.empty("i");
+    for (one in mounts) {
+        spec.mounts.push(parseMountSpec(one)!)!;
+    }
+    var wanted = Vector<String>.create();
+    for (folder in folders) {
+        wanted.push(String.from(folder)!)!;
+    }
+    let names = addImageVolumes(mut spec, wanted);
+    var out = String.create();
+    for (m in spec.mounts.view()) {
+        let isNew = containsName(names, m.source.view());
+        if (isNew && (m.source.length != 64 || !isResourceName(m.source.view()) || m.mountType.view() != "volume")) {
+            return String.from("wrong name")!;
+        }
+        out.append(if (out.length > 0) " " else "")!;
+        out.append(if (isNew) "+" else m.source.view())!;
+        out.append(":")!;
+        out.append(m.destination.view())!;
+    }
+    return out;
+}
+
+@test
+fn imageVolumesAreMountedWhereNothingIs() -> Result<void, TestFailure> {
+    Check.equalText("+:/data", mountsWith([][..], ["/data"][..]).view())?;
+    Check.equalText("a:/data/", mountsWith(["a:/data/"][..], ["/data"][..]).view())?;
+    Check.equalText("a:/data +:/data2", mountsWith(["a:/data"][..], ["/data", "/data2/"][..]).view())?;
+    // The volume must not hide what is mounted in it.
+    Check.equalText("b:/b +:/data a:/data/sub", mountsWith(["b:/b", "a:/data/sub"][..], ["/data"][..]).view())?;
+    Check.equalText("+:/a +:/a/b", mountsWith([][..], ["/a/b", "/a"][..]).view())?;
+    Check.equalText("a:/a +:/a/b", mountsWith(["a:/a"][..], ["/a/b"][..]).view())?;
+    return Check.equalText("", mountsWith([][..], ["/", "data", ""][..]).view());
+}
+
+fn volumePaths(root: StringView) -> LinuxNativePaths {
+    var paths = LinuxNativePaths.default();
+    paths.root = String.from(root)!;
+    paths.containersDir = joinPath(root, "containers");
+    paths.volumesDir = joinPath(root, "volumes");
+    return paths;
+}
+
+@test
+fn mountedVolumesAreFoundOrNothingIsUnused() -> Result<void, TestFailure> {
+    let root = tree("volumes", ["containers/a/", "containers/b/", "containers/new/"][..]);
+    let paths = volumePaths(root.view());
+    writeFileText(
+        paths.metaJsonPath("a").view(),
+        "{\"mounts\":[{\"source\":\"v1\",\"destination\":\"/x\",\"type\":\"volume\",\"readOnly\":false},{\"source\":\"mine\",\"destination\":\"/y\",\"type\":\"bind\"}]}",
+    )!;
+    writeFileText(paths.metaJsonPath("b").view(), "{\"mounts\":[]}")!;
+    var used = mountedSources(paths).ok()!;
+    Check.isTrue(used.length == 2 && containsName(used, "v1") && containsName(used, "mine"), "both are used")?;
+    let own = imageVolumesOf(paths, "a");
+    Check.isTrue(own.length == 1 && own[0].view() == "v1", "one is from the image")?;
+    writeFileText(paths.metaJsonPath("b").view(), "{\"mounts\":[")!;
+    return Check.isTrue(mountedSources(paths).isErr(), "a file that cannot be read stops it");
+}
+
+@test
+fn volumesWithoutANameAreNoted() -> Result<void, TestFailure> {
+    let root = freshRoot("volumes");
+    var store = MetaStore.open(root.view())!;
+    Check.isTrue(store.anonymousVolumes()!.length == 0, "there are none")?;
+    store.addAnonymousVolume("a")!;
+    store.addAnonymousVolume("a")!;
+    store.addAnonymousVolume("b")!;
+    Check.isTrue(store.anonymousVolumes()!.length == 2, "each once")?;
+    store.removeAnonymousVolume("a")!;
+    let left = store.anonymousVolumes()!;
+    return Check.isTrue(left.length == 1 && left[0].view() == "b", "the other is left");
+}
+
+fn takenFrom(root: StringView, old: Slice<StringView>, folders: Slice<StringView>) -> String {
+    var mounts = Vector<MountInfo>.create();
+    for (one in old) {
+        var mount = parseMountSpec(one)!;
+        mount.mountType = String.from(if (one.startsWith("v")) "volume" else "bind")!;
+        mounts.push(mount)!;
+    }
+    var wanted = Vector<String>.create();
+    for (folder in folders) {
+        wanted.push(String.from(folder)!)!;
+    }
+    var spec = CreateSpec.empty("i");
+    spec.mounts.push(parseMountSpec("mine:/m/sub")!)!;
+    takeVolumes(root, mounts, wanted, mut spec);
+    var out = String.create();
+    for (m in spec.mounts.view()) {
+        out.append(if (out.length > 0) " " else "")!;
+        out.append(m.source.view())!;
+        out.append(":")!;
+        out.append(m.destination.view())!;
+    }
+    return out;
+}
+
+@test
+fn aNewContainerTakesTheVolumesOfTheOld() -> Result<void, TestFailure> {
+    let root = tree("volumes-kept", ["v1/", "v2/", "b/"][..]);
+    let dir = root.view();
+    Check.equalText("v2:/m mine:/m/sub v1:/data", takenFrom(dir, ["v1:/data", "v2:/m"][..], ["/data", "/m"][..]).view())?;
+    // The new image has no such folder, the volume is gone, or it is not one of an image.
+    Check.equalText("mine:/m/sub", takenFrom(dir, ["v1:/data"][..], ["/other"][..]).view())?;
+    Check.equalText("mine:/m/sub", takenFrom(dir, ["v3:/data"][..], ["/data"][..]).view())?;
+    return Check.equalText("mine:/m/sub", takenFrom(dir, ["b:/data"][..], ["/data"][..]).view());
+}
+
+fn filledFrom(root: StringView, folder: StringView) -> String {
+    let volume = joinPath(root, "volume");
+    let out = Process.capture(
+        "sh",
+        commandWords(
+            [
+                "-c", "rm -rf \"$2\"; mkdir \"$2\"; sh -c \"$3\" \"$0/image\" \"$1\" \"$2\" 2>&1; cd \"$2\" && ls | tr '\\n' ' '",
+                root, folder, volume.view(), FILL_VOLUME_SCRIPT,
+            ][..],
+        ),
+        null,
+    )!;
+    return bytesToString(out.stdout.view());
+}
+
+@test
+fn volumesAreFilledFromWhereLinksLeadInTheImage() -> Result<void, TestFailure> {
+    let root = tree(
+        "volumes-fill",
+        [
+            "image/data/f", "image/data/s/g", "image/abs -> /data", "image/up -> ../../../data/./s", "image/far -> abs/s",
+            "image/loop -> loop", "image/etc/own", "image/out -> /etc", "image/a file",
+        ][..],
+    );
+    let at = root.view();
+    Check.equalText("f s ", filledFrom(at, "/data").view())?;
+    Check.equalText("f s ", filledFrom(at, "/abs").view())?;
+    Check.equalText("g ", filledFrom(at, "/up").view())?;
+    Check.equalText("g ", filledFrom(at, "/far/").view())?;
+    Check.equalText("own ", filledFrom(at, "/out").view())?;
+    Check.equalText("", filledFrom(at, "/none").view())?;
+    Check.equalText("", filledFrom(at, "/a file").view())?;
+    return Check.equalText("too many links on the way to /loop\n", filledFrom(at, "/loop").view());
+}
+
+@test
+fn aVolumeIsKnownByItsPathToo() -> Result<void, TestFailure> {
+    let root = tree("volumes-path", ["volumes/v1/sub/", "volumes/v2/", "link -> volumes/v1/sub", "volumes-other/x/"][..]);
+    let here = Process.capture("sh", commandWords(["-c", "cd \"$0\" && pwd -P", root.view()][..]), null)!;
+    let real = String.from(bytesToString(here.stdout.view()).view().trim())!;
+    let volumes = joinPath(real.view(), "volumes");
+    let dir = volumes.view();
+    Check.equalText("v1", volumeOfSource(dir, "v1").view())?;
+    Check.equalText("v1", volumeOfSource(dir, joinPath(dir, "v1").view()).view())?;
+    Check.equalText("v1", volumeOfSource(dir, joinPath(dir, "v2/../v1/sub/").view()).view())?;
+    Check.equalText("v1", volumeOfSource(dir, joinPath(real.view(), "link").view()).view())?;
+    let other = joinPath(real.view(), "volumes-other/x");
+    return Check.equalText(other.view(), volumeOfSource(dir, other.view()).view());
+}

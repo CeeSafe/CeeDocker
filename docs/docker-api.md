@@ -19,13 +19,13 @@ your home folder.
 | Containers | `run`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `rename`, `ps`, `inspect`, `wait` |
 | Input and output | `logs`, `attach`, `exec`, `cp`, `top`, `stats`, `events` |
 | Images | `images`, `pull`, `push`, `build`, `tag`, `rmi`, `save`, `load`, `image prune`, `builder prune` |
-| Networks, volumes | `ls`, `create`, `inspect`, `rm` |
+| Networks, volumes | `ls`, `create`, `inspect`, `rm`; `volume prune` |
 | Engine | `version`, `info` |
 
 ## What does not
 
 These have no support: `pause`, `unpause`, `update`, `commit`, `export`, `diff`, `network connect`, `network disconnect`, and
-`prune` for anything but images and builds.
+`prune` for anything but images, builds and volumes.
 
 **Options of `docker run` that CeeDocker does not know are ignored without a message.** It knows these:
 
@@ -44,6 +44,7 @@ So `--privileged`, `--cap-add`, `--add-host`, `--dns` and `--tmpfs`, among other
 
 - **`docker build`:** CeeDocker does not serve BuildKit. If `docker build` uses it, set `DOCKER_BUILDKIT=0`.
 - **`docker builder prune`** removes all that no build is using, and takes only the options `-a` and `-f`.
+- **`docker volume prune`** removes [volumes that containers got from their image](configuration.md#volumes-of-an-image) and that none uses. It does not take `-a` or `--filter`.
 - **`docker compose`:** not tested. Use [`ceedocker compose`](compose.md).
 - **`docker stats`:** real figures on `linux-native` and `shared-vm`; zeros on `apple-container`.
 - **`docker wait`:** gives the exit code of a container that a client was attached to, else 0.
@@ -66,7 +67,7 @@ So `--privileged`, `--cap-add`, `--add-host`, `--dns` and `--tmpfs`, among other
 | `/images/json`, `/images/create`, `/images/load`, `/images/prune` | GET; POST for the others |
 | `/images/{name}`; `json`, `get`; `tag`, `push` | DELETE; GET; POST |
 | `/networks`, `/networks/create`, `/networks/{id}` | GET; POST; GET, DELETE |
-| `/volumes`, `/volumes/create`, `/volumes/{name}` | GET; POST; GET, DELETE |
+| `/volumes`; `/volumes/create`, `/volumes/prune`; `/volumes/{name}` | GET; POST; GET, DELETE |
 
 - `_ping` answers for the daemon, and does not say whether the engine runs.
 - Lists take `filters`. For containers these are `id`, `name`, `status` and `label`.

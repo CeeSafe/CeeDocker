@@ -20,6 +20,7 @@ What does not work, or not as you may expect. Limits that belong to one feature 
 - **`docker stats` shows zeros.** Apple's `container` is not asked for its figures.
 - **`docker exec -d`** waits half a second for the command to fail. A later failure shows only in the exit code.
 - **A health check that runs out of time** and ignores `SIGTERM` goes on in the container, as Apple's `container` cannot end it otherwise.
+- **`VOLUME` in an image** gives a container no volume. See [volumes of an image](configuration.md#volumes-of-an-image).
 - **Terminal size:** a command that asks for it at once may see none, as it is set just after the start.
 - **Containers not made by CeeDocker** may show no creation time.
 

@@ -20,9 +20,11 @@ C_OLD="smoke-old-$TAG"
 C_NEW="smoke-new-$TAG"
 C_FG="smoke-fg-$TAG"
 C_HEALTH="smoke-health-$TAG"
+C_VOLUME="smoke-volume-$TAG"
 IMG_BUILD="ceedocker-smoke-build:$TAG"
 IMG_SECRET="ceedocker-smoke-secret:$TAG"
 IMG_HEALTH="ceedocker-smoke-health:$TAG"
+IMG_VOLUME="ceedocker-smoke-volume:$TAG"
 IMG_TAG_CLI="ceedocker-smoke-tag:$TAG"
 IMG_TAG_API="ceedocker-smoke-api:$TAG"
 IMG_LOADED_API="ceedocker-smoke-loaded:$TAG"
@@ -43,6 +45,7 @@ cleanup() {
     "$BIN" rm -f "$C_CLI" "$C_NEW" "$C_OLD" >/dev/null 2>&1
     "$BIN" rm -f "$C_FG" >/dev/null 2>&1
     "$BIN" rm -f "$C_HEALTH" >/dev/null 2>&1
+    "$BIN" rm -f -v "$C_VOLUME" >/dev/null 2>&1
     "$BIN" compose -f "$TMP/$PROJECT/compose.yml" down >/dev/null 2>&1
     "$BIN" volume rm "${PROJECT}_kept" >/dev/null 2>&1
     "$BIN" volume rm "$VOL" >/dev/null 2>&1
@@ -50,6 +53,7 @@ cleanup() {
     "$BIN" rmi "$IMG_BUILD" >/dev/null 2>&1
     "$BIN" rmi "$IMG_SECRET" >/dev/null 2>&1
     "$BIN" rmi "$IMG_HEALTH" >/dev/null 2>&1
+    "$BIN" rmi "$IMG_VOLUME" >/dev/null 2>&1
     "$BIN" rmi "$IMG_TAG_CLI" >/dev/null 2>&1
     "$BIN" rmi "$IMG_TAG_API" >/dev/null 2>&1
     "$BIN" rmi "$IMG_LOADED_API" >/dev/null 2>&1
@@ -391,8 +395,21 @@ if "$BIN" doctor --json | grep -Eq '"backend":"(shared-vm|linux-native)"'; then
     "$BIN" builder prune | grep -q "Total reclaimed space" || fail "builder prune"
     [ "$(cached)" = 0 ] || fail "builder prune removes the steps"
     docker -H "unix://$SOCK" run --rm "$IMG_SECRET" cat /g | grep -q TWO || fail "the image after builder prune"
+    # The volumes that an image asks for. `volume prune` is left out, as it would remove others than ours.
+    mkdir -p "$TMP/volume"
+    printf 'FROM docker.io/library/ubuntu:latest\nRUN mkdir /kept && echo FROM_IMAGE >/kept/f && chown 5:6 /kept\nVOLUME /kept\nCMD ["sleep","120"]\n' >"$TMP/volume/Dockerfile"
+    "$BIN" build -t "$IMG_VOLUME" "$TMP/volume" >"$TMP/volume/build.log" 2>&1 || fail "build with VOLUME: $(tail -5 "$TMP/volume/build.log")"
+    docker -H "unix://$SOCK" run -d --name "$C_VOLUME" "$IMG_VOLUME" >/dev/null || fail "run an image with VOLUME"
+    OWN_VOL=$(docker -H "unix://$SOCK" inspect -f '{{(index .Mounts 0).Name}}' "$C_VOLUME")
+    [ "$("$BIN" exec "$C_VOLUME" sh -c 'cat /kept/f; stat -c %u:%g /kept; grep -c " /kept " /proc/mounts' | tr '\n' ' ')" = "FROM_IMAGE 5:6 1 " ] || fail "a volume begins with the image's files"
+    "$BIN" volume ls | grep -q "^$OWN_VOL$" || fail "a volume for VOLUME"
+    "$BIN" exec "$C_VOLUME" sh -c 'echo MINE >/kept/g'
+    "$BIN" stop "$C_VOLUME" >/dev/null && "$BIN" start "$C_VOLUME" >/dev/null
+    "$BIN" exec "$C_VOLUME" cat /kept/g | grep -q MINE || fail "a container started again keeps its volume"
+    docker -H "unix://$SOCK" rm -f -v "$C_VOLUME" >/dev/null
+    "$BIN" volume ls | grep -q "^$OWN_VOL$" && fail "docker rm -v leaves the volume"
 fi
-pass "built-in compose, and builds of one tag at once"
+pass "built-in compose, builds of one tag at once, and volumes of images"
 
 echo "==> 5. HTTP & HTTPS local domain proxies"
 "$BIN" domains serve --port "$HTTP_PORT" >/dev/null 2>&1 &

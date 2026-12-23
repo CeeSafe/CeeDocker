@@ -200,6 +200,50 @@ public struct CreateSpec {
         detach: true,
         health: HealthSettings.empty(),
     };
+
+    public fn copy(borrow this) -> CreateSpec {
+        var out = CreateSpec.empty(this.image.view());
+        out.name = String.from(this.name.view())!;
+        out.entrypoint = String.from(this.entrypoint.view())!;
+        out.args = copyWords(this.args);
+        out.env = copyWords(this.env);
+        out.workdir = String.from(this.workdir.view())!;
+        out.user = String.from(this.user.view())!;
+        out.hostname = String.from(this.hostname.view())!;
+        for (p in this.ports.view()) {
+            out.ports.push(PortMapping {
+                hostIp: String.from(p.hostIp.view())!,
+                hostPort: p.hostPort,
+                containerPort: p.containerPort,
+                protocol: String.from(p.protocol.view())!,
+            })!;
+        }
+        for (m in this.mounts.view()) {
+            out.mounts.push(MountInfo {
+                source: String.from(m.source.view())!,
+                destination: String.from(m.destination.view())!,
+                mountType: String.from(m.mountType.view())!,
+                readOnly: m.readOnly,
+            })!;
+        }
+        for (l in this.labels.view()) {
+            out.labels.push(LabelEntry {
+                key: String.from(l.key.view())!,
+                value: String.from(l.value.view())!,
+            })!;
+        }
+        out.network = String.from(this.network.view())!;
+        out.platform = String.from(this.platform.view())!;
+        out.cpus = this.cpus;
+        out.memoryBytes = this.memoryBytes;
+        out.tty = this.tty;
+        out.interactive = this.interactive;
+        out.openStdin = this.openStdin;
+        out.removeAfter = this.removeAfter;
+        out.detach = this.detach;
+        out.health = this.health.copy();
+        return out;
+    }
 }
 
 /// Abstraction over a container runtime backend (Apple container on macOS today; Linux/CeeVM later).
