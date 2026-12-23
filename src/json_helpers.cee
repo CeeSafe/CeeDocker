@@ -35,8 +35,16 @@ public fn jsonBool(obj: borrow JsonValue, key: StringView) -> bool {
 
 /// Append a JSON-escaped string including surrounding double quotes.
 public fn appendJsonString(out: borrow mut String, text: StringView) {
+    let digits: StringView = "0123456789abcdef";
     out.append("\"")!;
-    for (b in text.bytes()) {
+    var from: usize = 0;
+    for (i in 0..text.length) {
+        let b = text[i];
+        if (b >= 32 && b != '"' && b != '\\') {
+            continue;
+        }
+        out.append(text[from..i])!;
+        from = i + 1;
         if (b == '"') {
             out.append("\\\"")!;
         } else if (b == '\\') {
@@ -47,13 +55,15 @@ public fn appendJsonString(out: borrow mut String, text: StringView) {
             out.append("\\r")!;
         } else if (b == '\t') {
             out.append("\\t")!;
-        } else if (b < 32) {
-            out.append(" ")!;
         } else {
-            let one = [b];
-            out.append(StringView.fromUtf8(one[..]) ?? "")!;
+            let high = (b / 16) as usize;
+            let low = (b % 16) as usize;
+            out.append("\\u00")!;
+            out.append(digits[high..high + 1])!;
+            out.append(digits[low..low + 1])!;
         }
     }
+    out.append(text[from..])!;
     out.append("\"")!;
 }
 

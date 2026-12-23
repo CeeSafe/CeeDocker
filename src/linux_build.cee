@@ -130,6 +130,103 @@ public fn parseOciImageConfig(raw: StringView) -> LinuxImageConfig? {
     });
 }
 
+/// An OCI image configuration with the settings of an image, and without layers.
+public fn ociImageConfig(cfg: borrow LinuxImageConfig) -> String {
+    let platform = if (cfg.platform.length > 0) String.from(cfg.platform.view())! else nativePlatform();
+    var out = String.from("{\"os\":\"linux\"")!;
+    appendJsonKvString(mut out, "architecture", platformArchitecture(platform.view()), true);
+    if (platformVariant(platform.view()).length > 0) {
+        appendJsonKvString(mut out, "variant", platformVariant(platform.view()), true);
+    }
+    out.append(",\"config\":{\"Env\":")!;
+    appendJsonStrArray(mut out, cfg.env);
+    if (cfg.entrypoint.length > 0) {
+        out.append(",\"Entrypoint\":")!;
+        appendJsonStrArray(mut out, cfg.entrypoint);
+    }
+    if (cfg.cmd.length > 0) {
+        out.append(",\"Cmd\":")!;
+        appendJsonStrArray(mut out, cfg.cmd);
+    }
+    if (cfg.workdir.length > 0) {
+        appendJsonKvString(mut out, "WorkingDir", cfg.workdir.view(), true);
+    }
+    if (cfg.user.length > 0) {
+        appendJsonKvString(mut out, "User", cfg.user.view(), true);
+    }
+    // The last label of a name counts.
+    var labels = Vector<LabelEntry>.create();
+    for (label in cfg.labels.view()) {
+        var isNew = true;
+        for (i in 0..labels.length) {
+            if (labels[i].key.view() == label.key.view()) {
+                labels[i].value = String.from(label.value.view())!;
+                isNew = false;
+            }
+        }
+        if (isNew) {
+            labels.push(LabelEntry {
+                key: String.from(label.key.view())!,
+                value: String.from(label.value.view())!,
+            })!;
+        }
+    }
+    if (labels.length > 0) {
+        out.append(",\"Labels\":{")!;
+        for (i in 0..labels.length) {
+            appendJsonKvString(mut out, labels[i].key.view(), labels[i].value.view(), i > 0);
+        }
+        out.append("}")!;
+    }
+    out.append("},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[]}}")!;
+    return out;
+}
+
+/// Makes the OCI layout `dir` with one image, `latest`, that has the settings `cfg` and no layers yet.
+public fn writeOciLayout(dir: StringView, cfg: borrow LinuxImageConfig) -> Result<void, BackendError> {
+    ensureDir(dir);
+    ensureDir(joinPath(dir, "blobs").view());
+    ensureDir(joinPath(dir, "blobs/sha256").view());
+    var manifest = String.from(
+        "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":",
+    )!;
+    manifest.append(
+        writeOciBlob(dir, "application/vnd.oci.image.config.v1+json", ociImageConfig(cfg).view())?.view(),
+    )!;
+    manifest.append(",\"layers\":[]}")!;
+    let descriptor = writeOciBlob(dir, "application/vnd.oci.image.manifest.v1+json", manifest.view())?;
+    var index = String.from("{\"schemaVersion\":2,\"manifests\":[")!;
+    index.append(descriptor.view()[..descriptor.length - 1])!;
+    index.append(",\"annotations\":{\"org.opencontainers.image.ref.name\":\"latest\"}}]}")!;
+    writeLayoutFile(joinPath(dir, "index.json").view(), index.view())?;
+    return writeLayoutFile(joinPath(dir, "oci-layout").view(), "{\"imageLayoutVersion\":\"1.0.0\"}");
+}
+
+/// Stores `text` in the OCI layout `dir`, and gives the JSON object that describes it.
+fn writeOciBlob(dir: StringView, mediaType: StringView, text: StringView) -> Result<String, BackendError> {
+    let digits: StringView = "0123456789abcdef";
+    var digest = String.create();
+    for (b in Sha256.of(text.bytes())) {
+        let high = (b / 16) as usize;
+        let low = (b % 16) as usize;
+        digest.append(digits[high..high + 1])!;
+        digest.append(digits[low..low + 1])!;
+    }
+    let blobs = joinPath(dir, "blobs/sha256");
+    writeLayoutFile(joinPath(blobs.view(), digest.view()).view(), text)?;
+    var out = String.create();
+    out.add().text("{\"mediaType\":\"").text(mediaType).text("\",\"digest\":\"sha256:").text(digest.view())
+        .text("\",\"size\":").number(text.length as u64).text("}").done()!;
+    return Ok(out);
+}
+
+fn writeLayoutFile(path: StringView, text: StringView) -> Result<void, BackendError> {
+    if (writeFileText(path, text) is Err(e)) {
+        return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+    }
+    return Ok();
+}
+
 /// The strings under `key`: a list, or one string alone.
 public fn jsonStrList(obj: borrow JsonValue, key: StringView) -> Vector<String> {
     var out = Vector<String>.create();

@@ -1668,65 +1668,14 @@ public struct LinuxNativeBackend {
                     return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
                 }
             };
-            var initArgs = Vector<StringView>.create();
-            initArgs.push("init")!;
-            initArgs.push("--layout")!;
-            initArgs.push(tmpOci.view())!;
-            let _ = match (Process.capture(umoci.view(), initArgs, null)) {
-                Ok(o) => {
-                    if (o.status != 0) {
-                        let _ = cleanupDir(tempOciRoot.view());
-                        return Err(
-                            BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
-                        );
-                    }
-                    0
-                }
-                Err(e) => {
-                    let _ = cleanupDir(tempOciRoot.view());
-                    return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
-                }
-            };
+            let settings = loadLinuxImageConfig(this.paths, this.imageName(reference).view()) ??
+                LinuxImageConfig.empty();
+            if (writeOciLayout(tmpOci.view(), settings) is Err(e)) {
+                let _ = cleanupDir(tempOciRoot.view());
+                return Err(e);
+            }
             var refLatest = String.from(tmpOci.view())!;
             refLatest.append(":latest")!;
-            var newArgs = Vector<StringView>.create();
-            newArgs.push("new")!;
-            newArgs.push("--image")!;
-            newArgs.push(refLatest.view())!;
-            let _ = match (Process.capture(umoci.view(), newArgs, null)) {
-                Ok(o) => {
-                    if (o.status != 0) {
-                        let _ = cleanupDir(tempOciRoot.view());
-                        return Err(
-                            BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
-                        );
-                    }
-                    0
-                }
-                Err(e) => {
-                    let _ = cleanupDir(tempOciRoot.view());
-                    return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
-                }
-            };
-            // `umoci new` takes this machine's architecture.
-            let config = loadLinuxImageConfig(this.paths, this.imageName(reference).view()) ?? LinuxImageConfig.empty();
-            if (config.platform.length > 0) {
-                var archArgs = Vector<StringView>.create();
-                for (word in ["config", "--image", refLatest.view(), "--os", "linux", "--architecture"]) {
-                    archArgs.push(word)!;
-                }
-                archArgs.push(platformArchitecture(config.platform.view()))!;
-                let failure: BackendError? = match (Process.capture(umoci.view(), archArgs, null)) {
-                    Ok(o) => if (o.status == 0) null else Some(
-                        BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
-                    ),
-                    Err(e) => Some(BackendError.of(BackendErrorKind.IoError, e.message())),
-                };
-                if (failure is Some(e)) {
-                    let _ = cleanupDir(tempOciRoot.view());
-                    return Err(e);
-                }
-            }
             var addArgs = Vector<StringView>.create();
             addArgs.push("raw")!;
             addArgs.push("add-layer")!;
