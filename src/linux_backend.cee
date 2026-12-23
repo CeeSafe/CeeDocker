@@ -42,6 +42,9 @@ public struct LinuxNativePaths {
     /// The caches of `RUN --mount=type=cache`.
     public fn buildCachesDir(borrow this) -> String => joinPath(this.root.view(), "build-cache");
 
+    /// The layers that builds keep.
+    public fn buildLayersDir(borrow this) -> String => joinPath(this.root.view(), "build-layers");
+
     /// The file with the locks of the images and of their index.
     public fn imageLocks(borrow this) -> String => joinPath(this.imagesDir.view(), "images.lock");
 
@@ -2501,6 +2504,7 @@ impl RuntimeBackend for LinuxNativeBackend {
             }
         }
         let _ = pruneCaches(this.paths.buildCachesDir().view());
+        let _ = removeLayers(this.paths.buildLayersDir().view());
         var msg = String.create();
         let sz = formatBytes(reclaimed);
         msg.add().text("Deleted ").number(deleted).text(" unused image(s), reclaimed ").text(sz.view()).done()!;

@@ -100,7 +100,8 @@ It works both ways, and root and your own user have separate images and containe
 | | As root | Without root |
 |---|---|---|
 | Container files | OverlayFS: starts at once, stores only changes | A full copy of the image for each container |
-| Files of a build | OverlayFS for each stage; a full copy only for the image | A full copy for each stage |
+| Files of a build | OverlayFS for each step; a full copy only for the image | A full copy for each stage |
+| Unchanged steps of a build | [Reused](#steps-that-are-reused) | Run every time |
 | Network | A bridge for each network, with CNI plugins | `pasta`, or `slirp4netns` |
 | Containers find each other by name | Yes, on the same network | No |
 | Root in the container is | Root | Your own user |
@@ -146,7 +147,26 @@ image, unless the command writes it there. In a Compose file, use
 A `RUN --mount=type=cache` keeps its files from one build to the next, in `linux/build-cache/` of the
 [data folder](configuration.md). `docker image prune` empties the caches that no build is using.
 
-There is no layer cache, so each build runs every step. It also builds stages that the target does not use, if they stand before it.
+A build also builds stages that the target does not use, if they stand before it.
+
+#### Steps that are reused
+
+As root and in the shared VM, a build reuses what earlier builds did, up to the first step that changed, and says
+`---> Using cache`. `--no-cache` runs all steps. The rules are Docker's:
+
+- `COPY`, `ADD` and `RUN --mount=type=bind` run again if a file's name, content or permissions changed (for a mount, also its owner), but not for a
+  new time.
+- `RUN` runs again if the command, or an `ENV` or `ARG` before it, changed. What it downloads is not looked at, so
+  `RUN apt-get update` stays as it is until something before it changes.
+- Another value of a secret, other files in a `type=cache` and other proxy variables do not count.
+- A new version of the base image runs everything again.
+
+Also as in Docker, each step works on top of the files of the one before. If a `RUN` changes a file that an earlier step gave two names with
+`ln`, only the name it uses changes.
+
+If two builds need the same step, the second waits for the first. The results are in `linux/build-layers/` of the
+[data folder](configuration.md), which only root can read, as a command may have written a secret into a file. They have no size limit
+yet: `docker image prune` removes them all, unless a build is running. Images do not need them.
 
 ### Security
 

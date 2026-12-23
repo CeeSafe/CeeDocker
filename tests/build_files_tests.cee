@@ -21,12 +21,12 @@ fn onlyStoppedBuildsAreRemoved() -> Result<void, TestFailure> {
 fn aStageLeavesItsBaseAlone() -> Result<void, TestFailure> {
     let base = tree("stage-base", ["a", "b"][..]);
     let work = tree("stage-work", ["x"][..]);
-    var first = StageFiles.onFolder(joinPath(work.view(), "stage-0").view(), base.view(), false).ok() ?? {
+    var first = StageFiles.onFolder(joinPath(work.view(), "stage-0").view(), base.view(), "", false).ok() ?? {
         return Check.isTrue(false, "a stage on a folder");
     };
     let _ = writeFileText(joinPath(first.rootfs.view(), "a").view(), "changed");
-    Check.isTrue(first.finish().isOk(), "its end")?;
-    let second = StageFiles.onStage(joinPath(work.view(), "stage-1").view(), first, false).ok() ?? {
+    Check.equalText("", first.endStep().view())?;
+    var second = StageFiles.onStage(joinPath(work.view(), "stage-1").view(), mut first).ok() ?? {
         return Check.isTrue(false, "a stage on a stage");
     };
     let _ = writeFileText(joinPath(second.rootfs.view(), "b").view(), "also");
@@ -41,25 +41,24 @@ fn aStageLeavesItsBaseAlone() -> Result<void, TestFailure> {
 
 @test
 fn mountsThatLinuxWouldMisreadAreNotMade() -> Result<void, TestFailure> {
+    let stage = StageFiles.empty(joinPath(tree("options", [][..]).view(), "stage-0").view(), "", false);
+    let nothing = stage.nothing();
     var layers = Vector<String>.create();
-    layers.push(String.from("/top")!)!;
     layers.push(String.from("/base")!)!;
-    Check.equalText(
-        "index=off,redirect_dir=off,metacopy=off,lowerdir=/top:/base,upperdir=/w/upper,workdir=/w/work",
-        (overlayOptions(layers, "/w") ?? String.create()).view(),
-    )?;
-    Check.equalText(
-        "index=off,redirect_dir=off,metacopy=off,lowerdir=/top:/base",
-        (overlayOptions(layers, "") ?? String.create()).view(),
-    )?;
-    Check.isTrue(overlayOptions(layers, "/w:x").isNull(), "a colon in the folder")?;
-    for (i in 0..400) {
-        layers.push(String.from("/some/layer")!)!;
+    let start: StringView = "index=off,redirect_dir=off,metacopy=off,lowerdir=";
+    var expected = String.from(start)!;
+    expected.add().text("/base:").text(nothing.view()).done()!;
+    Check.equalText(expected.view(), (stage.options(layers, "") ?? String.create()).view())?;
+    layers.insert(0, String.from("0123/f")!)!;
+    expected = String.from(start)!;
+    expected.append("0123/f:/base,upperdir=/w/c,workdir=/w/c.work")!;
+    Check.equalText(expected.view(), (stage.options(layers, "/w/c") ?? String.create()).view())?;
+    for (i in 0..600) {
+        layers.push(String.from("0123/f")!)!;
     }
-    Check.isTrue(overlayOptions(layers, "/w").isNull(), "too long")?;
-    layers.clear();
-    layers.push(String.from("/a,b")!)!;
-    return Check.isTrue(overlayOptions(layers, "/w").isNull(), "a comma in a layer");
+    Check.isTrue(stage.options(layers, "/w/c").isNull(), "too long")?;
+    Check.isTrue(hasMountSign("/a,b") && hasMountSign("/a:b") && hasMountSign("/a\\b"), "signs")?;
+    return Check.isTrue(!hasMountSign("/var/lib/docker.io_x@y-1"), "no signs");
 }
 
 @test

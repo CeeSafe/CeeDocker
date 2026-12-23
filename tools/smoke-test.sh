@@ -325,6 +325,8 @@ YAML
 SMOKE_TOKEN=-ENV_SECRET_OK "$BIN" compose -f "$TMP/secret/compose.yml" build >"$TMP/secret/build.log" 2>&1 ||
     fail "compose build with secrets: $(tail -5 "$TMP/secret/build.log")"
 docker -H "unix://$SOCK" run --rm "$IMG_SECRET" cat /both | grep -q "FILE_SECRET_OK-ENV_SECRET_OK" || fail "compose build.secrets"
+SMOKE_TOKEN=-ENV_SECRET_OK "$BIN" compose -f "$TMP/secret/compose.yml" build --no-cache >"$TMP/secret/build.log" 2>&1 ||
+    fail "compose build --no-cache: $(tail -5 "$TMP/secret/build.log")"
 "$BIN" compose -f "$TMP/secret/compose.yml" build 2>&1 | grep -q "not set: SMOKE_TOKEN" || fail "compose build without a secret's variable"
 # Not on apple-container, whose own builder refuses some of these.
 if "$BIN" doctor --json | grep -Eq '"backend":"(shared-vm|linux-native)"'; then
@@ -336,6 +338,16 @@ if "$BIN" doctor --json | grep -Eq '"backend":"(shared-vm|linux-native)"'; then
     done
     for pid in $SAME_TAG_PIDS; do wait "$pid" || fail "builds of one tag at once: $(tail -n 3 "$TMP"/secret/build?.log)"; done
     docker -H "unix://$SOCK" run --rm "$IMG_SECRET" cat /both | grep -q "SAME_TAG_[1-4]" || fail "the image after builds of one tag at once"
+    printf 'FROM docker.io/library/ubuntu:latest\nCOPY f /f\nRUN echo %s; cat /f >/g\n' "$TMP" >"$TMP/secret/Dockerfile.cache"
+    # With a name of this run, as the layers of earlier runs are still there.
+    echo "ONE $TMP" >"$TMP/secret/f"
+    cached() { "$BIN" build "$@" -f "$TMP/secret/Dockerfile.cache" -t "$IMG_SECRET" "$TMP/secret" 2>&1 | grep -c "Using cache" || true; }
+    cached >/dev/null
+    [ "$(cached)" = 2 ] || fail "unchanged steps are reused"
+    [ "$(cached --no-cache)" = 0 ] || fail "build --no-cache"
+    echo "TWO $TMP" >"$TMP/secret/f"
+    [ "$(cached)" = 0 ] || fail "a changed file runs its steps again"
+    docker -H "unix://$SOCK" run --rm "$IMG_SECRET" cat /g | grep -q TWO || fail "the image after a changed file"
 fi
 pass "built-in compose, and builds of one tag at once"
 

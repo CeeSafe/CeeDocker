@@ -1,6 +1,6 @@
 # Design: a layer cache for the Linux builder
 
-Status: the first of the [three parts](#in-three-pull-requests) is done. It is about `shared-vm` and `linux-native`;
+Status: the first two of the [three parts](#in-three-pull-requests) are done. It is about `shared-vm` and `linux-native`;
 `apple-container` uses BuildKit, which has a cache.
 
 ## Goal
@@ -24,12 +24,12 @@ So the copies cost more than many steps do. Keeping a full copy for each step wo
 ## Proposal
 
 **Each step that changes files becomes a layer.** `RUN`, `COPY`, `ADD` and `WORKDIR` run on an OverlayFS mount of the base image and
-the layers before. What the step wrote is moved to `linux/build-layers/<id>/`, with a small file beside it that has its key, size
-and time of last use. `ENV`, `CMD`, `LABEL` and the like only change settings. They are always applied again, which costs nothing.
+the layers before. What the step wrote is moved to `linux/build-layers/<id>/f`, with a small file beside it that has its key.
+`linux/build-layers/keys/<key>` has the ID, so that `--no-cache` can replace a layer that other builds are using. `ENV`, `CMD`, `LABEL` and the like only change settings. They are always applied again, which costs nothing.
 
 **At the end** the mount is copied into the image's folder, as now. Images stay independent of the cache, so containers, `push` and
-`save` do not change, and emptying the cache cannot break an image. If the last layer and the settings are those that the image
-already has, the image is left alone.
+`save` do not change, and emptying the cache cannot break an image. If the last layer is the one that the image
+already has, its files are left alone.
 
 **A step is reused if its key is the same.** The key is the SHA-256 of the ID of the layer before and:
 
@@ -38,7 +38,12 @@ already has, the image is left alone.
 | `FROM` | The version of the image's files, so a newly pulled or rebuilt base starts over |
 | `RUN` | Command, `<<EOF` texts, shell, user, folder, platform, `ENV`, declared `ARG`s, and the `--mount` options |
 | `RUN --mount=type=bind` | Also the content of the mounted files |
-| `COPY`, `ADD` | Options, target, and for each file its path, content, permissions, and owner if that is kept |
+| `COPY`, `ADD` | Options, target, and for each file its path, content, permissions, or for `--from` the ID of the last layer it takes from |
+
+A layer's ID is random. So a stage that ran again also runs what copies from it, even if the copied files are the same; BuildKit
+compares them. Extended attributes of files in the build folder are not looked at.
+
+If files of the build folder change while a step reads them, which their sizes and times show, its layer is not kept.
 
 As in Docker, these are **not** in the key: the times of files, the values of secrets, what is in a `type=cache` mount, and the
 proxy variables. `RUN apt-get update` is therefore reused until something before it changes, or with `--no-cache`.
@@ -49,10 +54,13 @@ old one are no longer found, and cannot end up on different files.
 ## What can go wrong
 
 - **Too many layers.** With 60 layers and full paths, `mount` succeeded and silently left out the base image: Linux cuts the list at
-  4096 characters. With short relative paths, 120 layers worked. The builder will use those, and stop with an error before the limit.
+  4096 characters. The builder therefore uses short relative paths, and before the limit, at about 170 layers, it
+  copies them into one.
 - **Two builds at once.** A lock for each key: the second build waits, and then uses the first one's layer. `RUN --mount=type=cache`
   has such locks already.
 - **A build that is stopped halfway.** A layer gets its name only when it is complete. Half-made ones are removed by the next build.
+- **A crash of the machine.** Files written just before can be empty afterwards. A build therefore ends with a `sync`, and layers
+  without one count only until the next start.
 - **Removing what is in use.** Builds hold a shared lock on the cache; removing layers needs it alone. A base image's files stay as
   long as a build has them mounted.
 - **Secrets.** If a command writes a secret to a file, it is in the image, and then also in the cache after the image is gone. The
@@ -63,11 +71,11 @@ old one are no longer found, and cannot end up on different files.
 
 1. **Overlay instead of copies**, without reuse: done. Each stage is one mount, and a build makes one full copy instead of one for each
    stage and one more. The builder's main function, about 470 lines, is split into steps.
-2. **Keys and reuse**, with `--no-cache` and Docker's `nocache`. Both are ignored today. Reused steps are marked `(cached)`.
+2. **Keys and reuse**, with `--no-cache` and Docker's `nocache`. Done. Reused steps say `Using cache`, as in Docker.
 3. **Size limit and removal**: after a build, the layers not used for longest go until the rest is below the limit.
 
-Expected afterwards, not measured: a rebuild without changes in about a second plus the time to hash the copied files; a rebuild with
-a changed last step in one full copy plus that step.
+Measured after the second part, with `node:22` on a busy Mac: a rebuild without changes takes 0.1 seconds instead of 11 to 15, and one
+with a changed file in the second of three steps 6 seconds, mostly for the full copy.
 
 Tests for each: the same Dockerfile built with and without the cache must give the same files, owners and permissions. Then one change
 at a time, to see that exactly the right steps run again; two builds at once; a build stopped halfway; and both smoke tests.
@@ -84,4 +92,4 @@ at a time, to see that exactly the right steps run again; two builds at once; a 
 1. The cache is on by default, as in Docker.
 2. Its limit is 10 GB, with a variable to change it.
 3. `docker builder prune` empties it. `docker image prune` will then leave the build caches alone, as in Docker. Until the third part
-   is done, it empties those of `RUN --mount=type=cache`.
+   is done, it empties the layers and the caches of `RUN --mount=type=cache`.

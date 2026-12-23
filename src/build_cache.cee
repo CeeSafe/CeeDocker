@@ -1,0 +1,316 @@
+// The layers that builds keep for each other: docs/layer-cache-design.md. A layer is what one step of a Dockerfile wrote,
+// as the upper folder of an OverlayFS mount.
+//
+// linux/build-layers/<id>/f         the files
+// linux/build-layers/<id>/key       the key it was made for, and the machine's boot
+// linux/build-layers/<id>/synced    is there when the files are surely on the disk
+// linux/build-layers/keys/<key>     the ID of the layer for a key
+// linux/build-layers/locks          place 0 is for the store, the others for keys
+
+/// What has to be the same for a step to be reused.
+public struct StepKey {
+    hash: Sha256;
+
+    /// For a step after the layer `parent`. The number changes when the builder does the same step in another way.
+    public fn create(parent: StringView, step: StringView) -> StepKey {
+        var key = StepKey { hash: Sha256.create() };
+        key.add("version", "1");
+        key.add("parent", parent);
+        key.add("step", step);
+        return key;
+    }
+
+    /// Adds a value. Its length is there too, so that no two lists of values look the same.
+    public fn add(borrow mut this, name: StringView, value: StringView) {
+        var head = String.create();
+        head.add().text(name).text(":").number(value.length as u64).text(":").done()!;
+        this.hash.update(head.view().bytes());
+        this.hash.update(value.bytes());
+    }
+
+    public fn addAll(borrow mut this, name: StringView, values: borrow Vector<String>) {
+        var count = String.create();
+        count.add().number(values.length as u64).done()!;
+        this.add(name, count.view());
+        for (value in values.view()) {
+            this.add("", value.view());
+        }
+    }
+
+    public fn finish(this) -> String {
+        let digest = digestText(this.hash.finish());
+        return String.from(digest.view()[7..])!;
+    }
+}
+
+struct LinkedFile {
+    device: u64;
+    inode: u64;
+    name: String;
+}
+
+/// Files that a step takes from the build context.
+public struct ContextFiles {
+    /// Their names, content and permissions. It has no times, as in Docker.
+    content: Sha256;
+    /// Sizes and times, which tell whether a file changed after it was read.
+    state: Sha256;
+    readsContent: bool;
+    /// A mounted file keeps its owner and its other names, a copied one does not.
+    isMount: bool;
+    /// Files that have other names too: a copy keeps such links.
+    linked: Vector<LinkedFile>;
+    /// What `add` is at.
+    path: String;
+
+    public fn create(readsContent: bool, isMount: bool) -> ContextFiles => ContextFiles {
+        content: Sha256.create(),
+        state: Sha256.create(),
+        readsContent: readsContent,
+        isMount: isMount,
+        linked: Vector<LinkedFile>.create(),
+        path: String.create(),
+    };
+
+    /// Adds the file or folder `path` under `root`, without what `rules` leave out. False if it cannot be read.
+    public fn add(borrow mut this, root: StringView, path: StringView, rules: borrow IgnoreRules) -> bool {
+        let place = pathInRoot(root, path) ?? { return false; };
+        this.path = String.from(path)!;
+        let isFolder = File.kind(place.view()).ok() == Some(Some(PathKind.Directory));
+        this.addText(path, if (isFolder) "folder" else "file");
+        if (!isFolder) {
+            return this.addFile(place.view(), "");
+        }
+        // Its own permissions count too, as a `RUN` sees them in a mounted folder.
+        if (!this.addFile(place.view(), "")) {
+            return false;
+        }
+        var listing = FolderListing { names: Vector<String>.create(), isPart: false };
+        if (rules.list(root, pathUnder(root, place.view()), "", mut listing) is Err(_)) {
+            return false;
+        }
+        if (this.isMount) {
+            // Then a copy is mounted, which has other permissions than the folder.
+            this.addText("left out", if (listing.isPart) "some" else "none");
+        }
+        listing.names.sortBy((a, b) => if (a.view() < b.view()) -1 else if (a.view() == b.view()) 0 else 1);
+        for (name in listing.names.view()) {
+            if (!this.addFile(joinPath(place.view(), name.view()).view(), name.view())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    fn addText(borrow mut this, name: StringView, value: StringView) {
+        var text = String.create();
+        text.add().number(name.length as u64).text(":").text(name).number(value.length as u64).text(":")
+            .text(value).done()!;
+        this.content.update(text.view().bytes());
+        this.state.update(text.view().bytes());
+    }
+
+    fn addFile(borrow mut this, path: StringView, name: StringView) -> bool {
+        let status = File.linkStatus(path).ok() ?? { return false; };
+        var times = String.create();
+        // Not the inode: in the folders that the shared VM has from the Mac, a file can get another number.
+        times.add().number(status.size).text(" ").text(timeText(status.modified).view())
+            .text(timeText(status.changed).view()).done()!;
+        this.state.update(times.view().bytes());
+        var mode = String.create();
+        mode.add().number(status.permissions as u64).done()!;
+        if (this.isMount) {
+            mode.add().text(" ").number(status.user as u64).text(":").number(status.group as u64).done()!;
+            if (status.kind == FileKind.File) {
+                mode.add().text(" ").number(status.links as u64).done()!;
+            }
+        }
+        this.addText(name, mode.view());
+        if (status.kind == FileKind.Directory) {
+            this.addText("folder", "");
+        } else if (status.kind == FileKind.SymbolicLink) {
+            let link = File.readSymbolicLink(path).ok() ?? { return false; };
+            // It may be no UTF-8.
+            this.addText("link", digestText(Sha256.of(link.bytes())).view());
+        } else if (status.kind != FileKind.File) {
+            return false;
+        } else {
+            if (status.links > 1) {
+                this.addLink(status.device, status.inode, name);
+            }
+            if (this.readsContent) {
+                let (digest, _) = digestOfFile(path).ok() ?? { return false; };
+                this.content.update(digest.view().bytes());
+            }
+        }
+        return true;
+    }
+
+    /// Adds the first name of a file that has several. Names that the step does not take do not count.
+    fn addLink(borrow mut this, device: u64, inode: u64, leaf: StringView) {
+        let name = joinPath(this.path.view(), leaf);
+        for (i in 0..this.linked.length) {
+            if (this.linked[i].inode == inode && this.linked[i].device == device) {
+                let first = String.from(this.linked[i].name.view())!;
+                this.addText("same file as", first.view());
+                return;
+            }
+        }
+        this.linked.push(LinkedFile { device: device, inode: inode, name: name })!;
+    }
+
+    /// The digests of the content and of the state.
+    public fn finish(this) -> (String, String) => (digestText(this.content.finish()), digestText(this.state.finish()));
+}
+
+/// The layers of all builds. While this is there, none is removed.
+public struct LayerStore {
+    public folder: String;
+    boot: String;
+    /// Shared with other builds. It ends with this.
+    lock: File;
+    /// The layers this build made.
+    made: Vector<String>;
+
+    /// Null if there cannot be one.
+    public fn open(folder: StringView) -> LayerStore? {
+        ensureDir(folder);
+        // A layer can have what a RUN wrote from a secret.
+        let _ = File.setPermissions(folder, 0o700);
+        let lock = File.openOrCreate(joinPath(folder, "locks").view()).ok() ?? { return null; };
+        if (lock.lock(FileLock.Shared, 0, 1) is Err(_)) {
+            return null;
+        }
+        // Only now, as `removeLayers` removes it.
+        ensureDir(joinPath(folder, "keys").view());
+        let boot = readFileText("/proc/sys/kernel/random/boot_id").ok() ?? String.create();
+        return Some(LayerStore {
+            folder: String.from(folder)!,
+            boot: String.from(boot.view().trim())!,
+            lock: lock,
+            made: Vector<String>.create(),
+        });
+    }
+
+    /// The ID of the layer for `key`.
+    public fn find(borrow this, key: StringView) -> String? {
+        let id = readFileText(joinPath(joinPath(this.folder.view(), "keys").view(), key).view()).ok() ?? {
+            return null;
+        };
+        let layer = joinPath(this.folder.view(), id.view());
+        if (id.length != ID_LENGTH || !fileExists(joinPath(layer.view(), "f").view())) {
+            return null;
+        }
+        let note = readFileText(joinPath(layer.view(), "key").view()).ok() ?? { return null; };
+        if (!note.view().startsWith(key)) {
+            return null;
+        }
+        // After a crash of the machine, files that were just written can be empty.
+        let isWhole = fileExists(joinPath(layer.view(), "synced").view()) || note.view() == this.note(key).view();
+        return if (isWhole) Some(id) else null;
+    }
+
+    fn note(borrow this, key: StringView) -> String {
+        var note = String.from(key)!;
+        note.add().text("\n").text(this.boot.view()).done()!;
+        return note;
+    }
+
+    /// Waits until no other build does the step for `key`. That lasts as long as the file.
+    public fn lockStep(borrow this, key: StringView, log: borrow mut BuildLog) -> Result<File, BackendError> {
+        let path = joinPath(this.folder.view(), "locks");
+        var place: u64 = 0;
+        for (b in Sha256.of(key.bytes())[..4]) {
+            place = place * 256 + (b as u64);
+        }
+        if (File.openOrCreate(path.view()) is Ok(file) &&
+            file.tryLock(FileLock.Exclusive, place + 1, 1).ok() == Some(true)) {
+            return Ok(file);
+        }
+        log.add("Waiting for a build that does the same step...\n");
+        return lockedFile(path.view(), place + 1);
+    }
+
+    /// Takes the folder `files` as the layer for `key`, and gives its ID. `scratch` is a folder that does not exist, on the
+    /// same disk.
+    public fn keep(
+        borrow mut this,
+        files: StringView,
+        key: StringView,
+        scratch: StringView,
+    ) -> Result<String, BackendError> {
+        let id = newLayerId(key);
+        ensureDir(scratch);
+        moveDir(files, joinPath(scratch, "f").view())?;
+        let place = joinPath(this.folder.view(), id.view());
+        let index = joinPath(joinPath(this.folder.view(), "keys").view(), key);
+        var fresh = String.from(index.view())!;
+        fresh.add().text(".").text(id.view()).done()!;
+        let kept = keepFiles(scratch, this.note(key).view(), place.view(), id.view(), fresh.view(), index.view());
+        if (kept is Err(e)) {
+            return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+        }
+        this.made.push(String.from(id.view())!)!;
+        return Ok(id);
+    }
+
+    /// Makes sure that the layers of this build are on the disk, for builds after a crash of the machine.
+    public fn sync(borrow mut this) {
+        if (this.made.length > 0 && runMapped("sync", ["-f", this.folder.view()][..]).isOk()) {
+            for (id in this.made.view()) {
+                let layer = joinPath(this.folder.view(), id.view());
+                let _ = writeFileText(joinPath(layer.view(), "synced").view(), "");
+            }
+        }
+        this.made = Vector<String>.create();
+    }
+}
+
+const ID_LENGTH: usize = 20;
+
+fn timeText(time: UnixTime) -> String {
+    var text = String.create();
+    text.add().number(truncate<u64>(time.seconds)).text(".").number(time.nanoseconds as u64).text(" ").done()!;
+    return text;
+}
+
+/// An ID that no other layer has. It is short, as a mount has to name many of them.
+public fn newLayerId(key: StringView) -> String {
+    let now = Clock.now();
+    var text = String.from(key)!;
+    text.add().text(" ").text(timeText(now).view()).number(Clock.monotonicNanos()).done()!;
+    let digest = digestText(Sha256.of(text.view().bytes()));
+    return String.from(digest.view()[7..7 + ID_LENGTH])!;
+}
+
+/// The layer has its place before the key leads to it, and both appear in one step.
+fn keepFiles(
+    scratch: StringView,
+    note: StringView,
+    place: StringView,
+    id: StringView,
+    fresh: StringView,
+    index: StringView,
+) -> Result<void, IoError> {
+    writeFileText(joinPath(scratch, "key").view(), note)?;
+    File.rename(scratch, place)?;
+    writeFileText(fresh, id)?;
+    return File.rename(fresh, index);
+}
+
+/// Removes all layers in the store `folder`, unless a build is running. Says whether it did.
+public fn removeLayers(folder: StringView) -> bool {
+    let names = Directory.list(folder).ok() ?? { return false; };
+    let lock = File.openOrCreate(joinPath(folder, "locks").view()).ok() ?? { return false; };
+    if (lock.tryLock(FileLock.Exclusive, 0, 1).ok() != Some(true)) {
+        return false;
+    }
+    // Without the keys first, a build would find layers that are half gone.
+    let _ = cleanupDir(joinPath(folder, "keys").view());
+    for (name in names.view()) {
+        if (name.view() != "locks") {
+            let _ = cleanupDir(joinPath(folder, name.view()).view());
+        }
+    }
+    return true;
+}

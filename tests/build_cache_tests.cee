@@ -1,0 +1,163 @@
+fn keyOf(parent: StringView, first: StringView, second: StringView) -> String {
+    var key = StepKey.create(parent, "RUN");
+    key.add("a", first);
+    key.add("b", second);
+    return key.finish();
+}
+
+@test
+fn keysTellStepsApart() -> Result<void, TestFailure> {
+    let key = keyOf("p", "x", "yz");
+    Check.equalText(key.view(), keyOf("p", "x", "yz").view())?;
+    Check.isTrue(key.length == 64 && key.view() != keyOf("q", "x", "yz").view(), "another parent")?;
+    Check.isTrue(key.view() != keyOf("p", "xy", "z").view(), "the same text, cut elsewhere")?;
+    var one = StepKey.create("p", "RUN");
+    var values = Vector<String>.create();
+    one.addAll("list", values);
+    var other = StepKey.create("p", "RUN");
+    values.push(String.create())!;
+    other.addAll("list", values);
+    return Check.isTrue(one.finish().view() != other.finish().view(), "nothing, and an empty value");
+}
+
+fn contextDigests(root: StringView, path: StringView, rules: StringView) -> (String, String) {
+    var files = ContextFiles.create(true, false);
+    if (!files.add(root, path, IgnoreRules.of(rules))) {
+        return (String.create(), String.create());
+    }
+    return files.finish();
+}
+
+@test
+fn contentOfTheContextCounts() -> Result<void, TestFailure> {
+    let root = tree("content", ["src/a", "src/sub/b", "src/x.log", "link -> src/a"][..]);
+    let (first, state) = contextDigests(root.view(), "src", "*.log\n**/*.log");
+    let (same, sameState) = contextDigests(root.view(), "src", "*.log\n**/*.log");
+    Check.equalText(first.view(), same.view())?;
+    Check.equalText(state.view(), sameState.view())?;
+    let (all, _) = contextDigests(root.view(), "src", "");
+    Check.isTrue(first.view() != all.view(), "what the rules leave out")?;
+
+    // Another time is no other content, but it tells that something wrote the file.
+    let a = joinPath(root.view(), "src/a");
+    let _ = Process.capture("touch", wordsOf(["-t", "200101010000", a.view()][..]), null);
+    let (touched, touchedState) = contextDigests(root.view(), "src", "*.log\n**/*.log");
+    Check.equalText(first.view(), touched.view())?;
+    Check.isTrue(state.view() != touchedState.view(), "a new time")?;
+
+    let _ = File.setPermissions(a.view(), 0o755);
+    let (executable, _) = contextDigests(root.view(), "src", "*.log\n**/*.log");
+    Check.isTrue(first.view() != executable.view(), "permissions")?;
+    let _ = File.setPermissions(joinPath(root.view(), "src").view(), 0o700);
+    let (closed, _) = contextDigests(root.view(), "src", "*.log\n**/*.log");
+    Check.isTrue(executable.view() != closed.view(), "permissions of the folder itself")?;
+    let _ = writeFileText(a.view(), "SRC/A");
+    let (written, _) = contextDigests(root.view(), "src", "*.log\n**/*.log");
+    Check.isTrue(closed.view() != written.view(), "content of the same length")?;
+    let _ = File.rename(a.view(), joinPath(root.view(), "src/c").view());
+    let (renamed, _) = contextDigests(root.view(), "src", "*.log\n**/*.log");
+    Check.isTrue(written.view() != renamed.view(), "a name")?;
+
+    // Two names of one file, and then two files with the same content.
+    let twin = joinPath(root.view(), "src/twin");
+    let c = joinPath(root.view(), "src/c");
+    let _ = Process.capture("ln", wordsOf([c.view(), twin.view()][..]), null);
+    let (linked, linkedState) = contextDigests(root.view(), "src", "");
+    var again = ContextFiles.create(false, false);
+    Check.isTrue(again.add(root.view(), "src", IgnoreRules.of("")), "a second look")?;
+    let (_, stateAgain) = again.finish();
+    Check.equalText(linkedState.view(), stateAgain.view())?;
+    let _ = File.remove(twin.view());
+    let _ = Process.capture("cp", wordsOf(["-p", c.view(), twin.view()][..]), null);
+    let (copied, _) = contextDigests(root.view(), "src", "");
+    Check.isTrue(linked.length > 0 && linked.view() != copied.view(), "hard links")?;
+    let (missing, _) = contextDigests(root.view(), "link", "");
+    return Check.equalText("", missing.view());
+}
+
+fn mountDigest(root: StringView, sources: Slice<StringView>, rules: StringView) -> String {
+    var mounts = Vector<RunMount>.create();
+    for (source in sources) {
+        var mount = RunMount.create();
+        mount.source = String.from(source)!;
+        mounts.push(mount)!;
+    }
+    let (content, _) = mountedContext(mounts, root, IgnoreRules.of(rules), true);
+    return content;
+}
+
+@test
+fn mountsOfTheContextCount() -> Result<void, TestFailure> {
+    let root = tree("mounted", ["src/a", "b"][..]);
+    let file = mountDigest(root.view(), ["b"][..], "");
+    Check.isTrue(file.length > 0, "a file")?;
+    Check.equalText("", mountDigest(root.view(), ["b"][..], "b").view())?;
+    let whole = mountDigest(root.view(), ["src"][..], "src/x");
+    let _ = writeFileText(joinPath(root.view(), "src/x").view(), "");
+    let part = mountDigest(root.view(), ["src"][..], "src/x");
+    Check.isTrue(whole.length > 0 && whole.view() != part.view(), "a folder of which something is left out")?;
+
+    // One file in two mounts, and then two with the same content.
+    let b = joinPath(root.view(), "b");
+    let c = joinPath(root.view(), "c");
+    let _ = Process.capture("ln", wordsOf([b.view(), c.view()][..]), null);
+    let linked = mountDigest(root.view(), ["b", "c"][..], "");
+    let _ = File.remove(c.view());
+    let _ = Process.capture("cp", wordsOf(["-p", b.view(), c.view()][..]), null);
+    let copied = mountDigest(root.view(), ["b", "c"][..], "");
+    let _ = Process.capture("ln", wordsOf([b.view(), joinPath(root.view(), "d").view()][..]), null);
+    let counted = mountDigest(root.view(), ["b", "c"][..], "");
+    Check.isTrue(copied.view() != counted.view(), "how many names a file has")?;
+    Check.isTrue(linked.length > 0 && linked.view() != copied.view(), "hard links between mounts")?;
+
+    // Targets of links that are no UTF-8.
+    let link = joinPath(root.view(), "src/link");
+    let script = "rm -f \"$1\"; ln -s \"$(printf \"$2\")\" \"$1\"";
+    let _ = Process.capture("sh", wordsOf(["-c", script, "sh", link.view(), "\\377"][..]), null);
+    let (one, _) = contextDigests(root.view(), "src", "");
+    let _ = Process.capture("sh", wordsOf(["-c", script, "sh", link.view(), "\\376"][..]), null);
+    let (other, _) = contextDigests(root.view(), "src", "");
+    return Check.isTrue(one.length > 0 && one.view() != other.view(), "where a link leads");
+}
+
+fn wordsOf(words: Slice<StringView>) -> Vector<StringView> {
+    var out = Vector<StringView>.create();
+    for (word in words) {
+        out.push(word)!;
+    }
+    return out;
+}
+
+@test
+fn layersAreFoundByTheirKey() -> Result<void, TestFailure> {
+    let root = tree("layers", ["work/files/a"][..]);
+    let folder = joinPath(root.view(), "store");
+    let files = joinPath(root.view(), "work/files");
+    let scratch = joinPath(root.view(), "work/kept");
+    let key = keyOf("p", "1", "2");
+    {
+        var store = LayerStore.open(folder.view()) ?? { return Check.isTrue(false, "a store"); };
+        Check.isTrue(store.find(key.view()).isNull(), "nothing yet")?;
+        let id = store.keep(files.view(), key.view(), scratch.view()).ok() ?? {
+            return Check.isTrue(false, "a layer");
+        };
+        Check.equalText(id.view(), (store.find(key.view()) ?? String.create()).view())?;
+        Check.equalText("work/files/a", someFile(joinPath(folder.view(), id.view()).view(), "f/a").view())?;
+        Check.isTrue(store.find(keyOf("p", "1", "3").view()).isNull(), "another key")?;
+        // As after a crash of the machine: it is not known whether the files are whole.
+        let note = joinPath(joinPath(folder.view(), id.view()).view(), "key");
+        let _ = writeFileText(note.view(), "0\nanother boot");
+        Check.isTrue(store.find(key.view()).isNull(), "a layer for another key")?;
+        var older = String.from(key.view())!;
+        older.append("\nanother boot")!;
+        let _ = writeFileText(note.view(), older.view());
+        Check.isTrue(store.find(key.view()).isNull(), "a layer of another boot")?;
+        let _ = writeFileText(joinPath(joinPath(folder.view(), id.view()).view(), "synced").view(), "");
+        Check.isTrue(store.find(key.view()).isSome(), "a layer that is on the disk")?;
+        Check.isTrue(!removeLayers(folder.view()), "a build is running")?;
+    }
+    Check.isTrue(removeLayers(folder.view()), "no build is running")?;
+    Check.equalText("locks|", joinedList(Directory.list(folder.view()).ok() ?? Vector<String>.create()).view())?;
+    let _ = LayerStore.open(folder.view());
+    return Check.isTrue(fileExists(joinPath(folder.view(), "keys").view()), "a place for keys again");
+}
