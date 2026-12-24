@@ -365,6 +365,7 @@ public fn removeVolumeFolder(paths: borrow LinuxNativePaths, name: StringView) {
     let _ = captureMapped("rm", args);
     if (!fileExists(path.view())) {
         forgetAnonymousVolume(name);
+        noteVolumeLabels(name, Vector<LabelEntry>.create());
     }
 }
 

@@ -292,6 +292,15 @@ fn appendContainerSummaryJson(out: borrow mut String, c: borrow ContainerInfo) {
     out.append("}")!;
 }
 
+/// `,"Labels":{…}`.
+public fn appendLabels(out: borrow mut String, labels: borrow Vector<LabelEntry>) {
+    out.append(",\"Labels\":{")!;
+    for (i in 0..labels.length) {
+        appendJsonKvString(mut out, labels[i].key.view(), labels[i].value.view(), i > 0);
+    }
+    out.append("}")!;
+}
+
 fn appendMounts(out: borrow mut String, c: borrow ContainerInfo) {
     out.append(",\"Mounts\":[")!;
     for (i in 0..c.mounts.length) {
@@ -302,7 +311,8 @@ fn appendMounts(out: borrow mut String, c: borrow ContainerInfo) {
         out.append("{")!;
         let isTmpfs = m.mountType.view() == "tmpfs";
         let hasName = !isTmpfs && !m.source.view().startsWith("/");
-        appendJsonKvString(mut out, "Type", if (hasName) "volume" else m.mountType.view(), false);
+        let kind = if (m.mountType.view() == "virtiofs") "bind" else m.mountType.view();
+        appendJsonKvString(mut out, "Type", if (hasName) "volume" else kind, false);
         if (hasName) {
             appendJsonKvString(mut out, "Name", m.source.view(), true);
         }
@@ -1528,6 +1538,7 @@ public fn routeDockerApi(
         appendJsonKvString(mut b, "Architecture", "aarch64", true);
         appendJsonKvString(mut b, "OperatingSystem", "macOS (Apple Virtualization)", true);
         appendJsonKvString(mut b, "Name", "ceedocker", true);
+        appendJsonKvString(mut b, "SystemTime", logTimeText(nanoseconds(Clock.now())).view(), true);
         appendJsonKvString(mut b, "DockerRootDir", st.dataRoot.view(), true);
         b.append("}")!;
         return HttpResponse.json(200, "OK", b);
@@ -1577,6 +1588,8 @@ public fn routeDockerApi(
             Err(e) => { return HttpResponse.error(e); }
         };
         let given = if (id.length > 0) id.view() else spec.name.view();
+        // To Apple's runtime it is a stopped container, which its restart policy would start.
+        markContainerStopped(given);
         var warnings = backend.withoutEffect(spec);
         if (Json.parse(body.bytes()).ok() is Some(parsed)) {
             if (parsed.get("HostConfig") is Some(hostConfig)) {
@@ -1629,12 +1642,15 @@ public fn routeDockerApi(
             return HttpResponse.json(200, "OK", b);
         }
         if (sub == "/start" && method == "POST") {
-            clearContainerStopped(id.view());
+            // Its restart policy may act on it only once it runs, or both would start it.
             if (requestAttachedStart(id.view())) {
-                return awaitAttachedStart(backend, id.view());
+                let answer = awaitAttachedStart(backend, id.view());
+                clearContainerStopped(id.view());
+                return answer;
             }
             return match (backend.startContainer(id.view())) {
                 Ok(_) => {
+                    clearContainerStopped(id.view());
                     noteContainerStart(id.view());
                     HttpResponse.empty(204, "No Content")
                 }
@@ -1649,10 +1665,13 @@ public fn routeDockerApi(
             };
         }
         if (sub == "/restart" && method == "POST") {
-            clearContainerStopped(id.view());
+            // Until it runs again its restart policy is not to act on it.
+            markContainerStopped(id.view());
             let _ = backend.stopContainer(id.view());
             forgetAttachedRuns(id.view());
-            return match (backend.startContainer(id.view())) {
+            let started = backend.startContainer(id.view());
+            clearContainerStopped(id.view());
+            return match (started) {
                 Ok(_) => {
                     noteContainerStart(id.view());
                     HttpResponse.empty(204, "No Content")
@@ -1801,7 +1820,10 @@ public fn routeDockerApi(
                 return HttpResponse.badRequest("Missing name query parameter");
             }
             return match (backend.renameContainer(id.view(), newName.view())) {
-                Ok(_) => HttpResponse.empty(204, "No Content"),
+                Ok(_) => {
+                    noteRenamed(id.view(), newName.view());
+                    HttpResponse.empty(204, "No Content")
+                }
                 Err(e) => HttpResponse.error(e),
             };
         }
@@ -1830,12 +1852,10 @@ public fn routeDockerApi(
             return HttpResponse.raw(101, "UPGRADED", "application/vnd.docker.multiplexed-stream", framed);
         }
         if (sub == "" && method == "DELETE") {
-            clearContainerStopped(id.view());
             forgetAttachedRuns(id.view());
             let force = isTruthy(queryParam(query, "force").view());
-            let removed = if (isTruthy(queryParam(query, "v").view())) backend.removeWithVolumes(id.view(), force)
-                else backend.removeContainer(id.view(), force);
-            return match (removed) {
+            let withVolumes = isTruthy(queryParam(query, "v").view());
+            return match (removeForGood(backend, id.view(), force, withVolumes)) {
                 Ok(_) => HttpResponse.empty(204, "No Content"),
                 Err(e) => HttpResponse.error(e),
             };
@@ -2141,7 +2161,7 @@ public fn routeDockerApi(
         if (name.length == 0) {
             return HttpResponse.badRequest("Missing Name field");
         }
-        return match (backend.createNetwork(name.view())) {
+        return match (backend.createNetwork(name.view(), jsonLabels(parsed, "Labels"))) {
             Ok(_) => {
                 var b = String.create();
                 b.append("{")!;
@@ -2193,7 +2213,9 @@ public fn routeDockerApi(
                 b.append(",\"IPAM\":{\"Config\":[{")!;
                 appendJsonKvString(mut b, "Subnet", n.subnet.view(), false);
                 appendJsonKvString(mut b, "Gateway", n.gateway.view(), true);
-                b.append("}]}}")!;
+                b.append("}]}")!;
+                appendLabels(mut b, n.labels);
+                b.append("}")!;
                 return HttpResponse.json(200, "OK", b);
             }
         }
@@ -2247,7 +2269,7 @@ public fn routeDockerApi(
         if (name.length == 0) {
             return HttpResponse.badRequest("Missing Name field");
         }
-        return match (backend.createVolume(name.view(), 0)) {
+        return match (backend.createVolume(name.view(), 0, jsonLabels(parsed, "Labels"))) {
             Ok(_) => {
                 var b = String.create();
                 b.append("{")!;

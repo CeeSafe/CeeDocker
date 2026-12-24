@@ -433,7 +433,7 @@ fn makeVolumes(
         if (isExternal) {
             return Err(missingExternal("volume", name.view()));
         }
-        backend.createVolume(name.view(), 0)?;
+        backend.createVolume(name.view(), 0, Vector<LabelEntry>.create())?;
         Console.writeLine($"[+] Volume {name} created");
     }
     return Ok();
@@ -516,7 +516,7 @@ fn makeNetworks(
                     return Err(missingExternal("network", name));
                 }
             }
-            backend.createNetwork(name)?;
+            backend.createNetwork(name, Vector<LabelEntry>.create())?;
             Console.writeLine($"[+] Network {name} created");
             present.push(String.from(name)!)!;
         }
@@ -1216,8 +1216,11 @@ fn composeUp(
             Console.writeErrorLine($"ceedocker compose: warning: {svc.name}: {text}");
         }
         // Replace stopped/existing container with same name cleanly
+        // Meanwhile the restart policy of the old one must not act on it.
+        markContainerStopped(cname.view());
+        let replaced = backend.replaceContainer(spec);
         clearContainerStopped(cname.view());
-        match (backend.replaceContainer(spec)) {
+        match (replaced) {
             Ok(_) => {
                 if (pendingCopies.length > 0) {
                     applyPendingFileCopies(backend, cname.view(), pendingCopies);
@@ -1267,9 +1270,9 @@ fn composeDown(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
     let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
     for (c in all.view()) {
         if (c.primaryLabel("com.docker.compose.project") == cf.project.view()) {
-            clearContainerStopped(c.id.view());
+            markContainerStopped(c.id.view());
             let _ = backend.stopContainer(c.id.view());
-            match (backend.removeContainer(c.id.view(), true)) {
+            match (removeForGood(backend, c.id.view(), true, false)) {
                 Ok(_) => { Console.writeLine($"[-] Container {c.id} removed"); }
                 Err(e) => { Console.writeErrorLine($"ceedocker compose: {c.id}: {e.message}"); }
             }

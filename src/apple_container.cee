@@ -219,7 +219,8 @@ public struct AppleContainerBackend {
         if (aliases.length > 0) {
             spec.labels.push(LabelEntry { key: String.from(ALIASES_LABEL)!, value: aliases })!;
         }
-        if (asked.host.extraHosts.length == 0) {
+        let isOfCompose = labelValue(spec.labels, "com.docker.compose.project").length > 0;
+        if (asked.host.extraHosts.length == 0 && !isOfCompose) {
             return Ok(spec);
         }
         if (spec.name.length == 0) {
@@ -244,7 +245,9 @@ public struct AppleContainerBackend {
         for (entry in asked.host.extraHosts.view()) {
             known.push(withGateway(entry.view(), gateway.view()))!;
         }
-        spec.labels.push(LabelEntry { key: String.from(EXTRA_HOSTS_LABEL)!, value: joinWords(known, ",") })!;
+        if (known.length > 0) {
+            spec.labels.push(LabelEntry { key: String.from(EXTRA_HOSTS_LABEL)!, value: joinWords(known, ",") })!;
+        }
         var hasHosts = false;
         for (mount in spec.mounts.view()) {
             hasHosts = hasHosts || mount.destination.view() == HOSTS_PATH;
@@ -264,7 +267,9 @@ public struct AppleContainerBackend {
         if (spec.host.extraHosts.length > 0 && !canMountNames(this.version().view())) {
             out.push(String.from("--add-host needs version 1.0 or later of Apple's container, so it has no effect")!)!;
         }
-        if (aliasesText(spec.networks("default")).length > 0 && !hasNamesMount(spec.mounts)) {
+        let hasNames = hasNamesMount(spec.mounts) ||
+            labelValue(spec.labels, "com.docker.compose.project").length > 0 && canMountNames(this.version().view());
+        if (aliasesText(spec.networks("default")).length > 0 && !hasNames) {
             out.push(String.from("on apple-container only containers of Compose find others by --network-alias")!)!;
         }
         for (mount in spec.mounts.view()) {
@@ -509,6 +514,10 @@ public struct AppleContainerBackend {
             })!;
         }
         for (m in info.mounts.view()) {
+            if (isNamesMount(m)) {
+                // The new one gets a file of its own.
+                continue;
+            }
             spec.mounts.push(MountInfo {
                 source: String.from(m.source.view())!,
                 destination: String.from(m.destination.view())!,
@@ -518,16 +527,30 @@ public struct AppleContainerBackend {
             })!;
         }
         for (l in info.labels.view()) {
+            if (l.key.view() == ALIASES_LABEL) {
+                // It comes from the networks.
+                continue;
+            }
+            if (l.key.view() == EXTRA_HOSTS_LABEL) {
+                for (entry in l.value.view().split(",")) {
+                    spec.host.extraHosts.push(String.from(entry)!)!;
+                }
+                continue;
+            }
             spec.labels.push(LabelEntry {
                 key: String.from(l.key.view())!,
                 value: String.from(l.value.view())!,
             })!;
         }
         let _ = this.createContainer(spec)?;
+        // Its restart policy must not start it: it was not running. This comes before the time, as the policy leaves a
+        // container alone that was just made.
+        markContainerStopped(newName);
         if (created > 0) {
             recordContainerCreatedAt(newName, created);
         }
         let _ = this.removeContainer(oldId, true)?;
+        clearContainerStopped(oldId);
         return Ok();
     }
 
@@ -1054,10 +1077,18 @@ impl RuntimeBackend for AppleContainerBackend {
         return parseNetworkList(raw.view());
     }
 
-    fn createNetwork(borrow this, name: StringView) -> Result<void, BackendError> {
+    fn createNetwork(borrow this, name: StringView, labels: borrow Vector<LabelEntry>) -> Result<void, BackendError> {
+        var words = Vector<String>.create();
         var args = Vector<StringView>.create();
         args.push("network")!;
         args.push("create")!;
+        for (label in labels.view()) {
+            words.push(sentence([label.key.view(), "=", label.value.view()][..]))!;
+        }
+        for (word in words.view()) {
+            args.push("--label")!;
+            args.push(word.view())!;
+        }
         args.push(name)!;
         let _ = this.execChecked(args)?;
         return Ok();
@@ -1082,7 +1113,13 @@ impl RuntimeBackend for AppleContainerBackend {
         return parseVolumeList(raw.view());
     }
 
-    fn createVolume(borrow this, name: StringView, sizeBytes: u64) -> Result<void, BackendError> {
+    fn createVolume(
+        borrow this,
+        name: StringView,
+        sizeBytes: u64,
+        labels: borrow Vector<LabelEntry>,
+    ) -> Result<void, BackendError> {
+        var words = Vector<String>.create();
         var args = Vector<StringView>.create();
         var sizeStr = String.create();
         args.push("volume")!;
@@ -1091,6 +1128,13 @@ impl RuntimeBackend for AppleContainerBackend {
             sizeStr.add().number(sizeBytes / (1024 * 1024)).text("M").done()!;
             args.push("-s")!;
             args.push(sizeStr.view())!;
+        }
+        for (label in labels.view()) {
+            words.push(sentence([label.key.view(), "=", label.value.view()][..]))!;
+        }
+        for (word in words.view()) {
+            args.push("--label")!;
+            args.push(word.view())!;
         }
         args.push(name)!;
         let _ = this.execChecked(args)?;
@@ -1344,14 +1388,19 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
                         Some(mounts) => {
                             for (m in mounts.view()) {
                                 var mtype = String.from("bind")!;
+                                var volume = String.create();
                                 match (m.get("type")) {
                                     Some(tObj) => {
                                         if (tObj.get("virtiofs").isSome()) {
                                             mtype = String.from("virtiofs")!;
                                         } else if (tObj.get("tmpfs").isSome()) {
                                             mtype = String.from("tmpfs")!;
-                                        } else if (tObj.get("volume").isSome()) {
-                                            mtype = String.from("volume")!;
+                                        } else if (tObj.get("volume") is Some(ofVolume)) {
+                                            // Its source here is the file that the volume is in.
+                                            volume = jsonStr(ofVolume, "name");
+                                            if (volume.length == 0) {
+                                                mtype = String.from("volume")!;
+                                            }
                                         }
                                     }
                                     null => {}
@@ -1374,7 +1423,8 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
                                     null => {}
                                 }
                                 info.mounts.push(MountInfo {
-                                    source: if (mtype.view() == "tmpfs") joinWords(jsonTexts(m, "options"), ",")
+                                    source: if (volume.length > 0) volume
+                                        else if (mtype.view() == "tmpfs") joinWords(jsonTexts(m, "options"), ",")
                                         else jsonStr(m, "source"),
                                     destination: jsonStr(m, "destination"),
                                     mountType: mtype,
@@ -1621,7 +1671,7 @@ public fn parseVolumeList(raw: StringView) -> Result<Vector<VolumeInfo>, Backend
                     driver: String.from("local")!,
                     mountpoint: jsonStr(made, "source"),
                     sizeBytes: jsonU64(made, "sizeInBytes"),
-                    labels: Vector<LabelEntry>.create(),
+                    labels: jsonLabels(made, "labels"),
                 })!;
             }
         }

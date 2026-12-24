@@ -107,3 +107,19 @@ fn aRequestNamesItsContainer() -> Result<void, TestFailure> {
     }
     return Check.equalText("No such container: web", noSuchContainer("web").message.view());
 }
+
+@test
+fn aRenamedContainerIsFoundByItsFirstName() -> Result<void, TestFailure> {
+    noteRenamed("ab_t1", "t1");
+    Check.equalText("t1", (renamedTo("ab_t1") ?? String.create()).view())?;
+    noteRenamed("t1", "t2");
+    Check.equalText("t2", (renamedTo("ab_t1") ?? String.create()).view())?;
+    // The next one has the first name again.
+    noteRenamed("cd_t1", "t1");
+    Check.isTrue(renamedTo("t1").isNull(), "t1 is a container's name now")?;
+    Check.equalText("t2", (renamedTo("ab_t1") ?? String.create()).view())?;
+    let (from, end) = nameInTarget("/v1.47/containers/web/start?a=/containers/x");
+    Check.equalText("web", "/v1.47/containers/web/start?a=/containers/x"[from..end])?;
+    let (none, end2) = nameInTarget("/images/containers/web");
+    return Check.isTrue(none == end2, "not about a container");
+}

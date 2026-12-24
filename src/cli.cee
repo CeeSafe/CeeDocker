@@ -832,7 +832,7 @@ fn dispatchCeeVm(command: StringView) -> i32 {
         }
         let name = Process.argument(3) ?? { printUsage(); return 1; };
         if (sub == "create") {
-            return match (vm.createVolume(name, 0)) {
+            return match (vm.createVolume(name, 0, Vector<LabelEntry>.create())) {
                 Ok(_) => { Console.writeLine(name); 0 }
                 Err(e) => dieBackend(e),
             };
@@ -1202,9 +1202,12 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         var code: i32 = 0;
         for (name in names.view()) {
             let id = name.view();
-            clearContainerStopped(id);
             match (backend.startContainer(id)) {
-                Ok(_) => { Console.writeLine(id); }
+                Ok(_) => {
+                    // Not before: the restart policy would start it too.
+                    clearContainerStopped(id);
+                    Console.writeLine(id);
+                }
                 Err(e) => { code = dieContainer(id, e); }
             }
         }
@@ -1510,7 +1513,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         }
         let name = Process.argument(3) ?? { printUsage(); return 1; };
         if (sub == "create") {
-            return match (backend.createNetwork(name)) {
+            return match (backend.createNetwork(name, Vector<LabelEntry>.create())) {
                 Ok(_) => { Console.writeLine(name); 0 }
                 Err(e) => dieBackend(e),
             };
@@ -1555,7 +1558,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         }
         let name = Process.argument(3) ?? { printUsage(); return 1; };
         if (sub == "create") {
-            return match (backend.createVolume(name, 0)) {
+            return match (backend.createVolume(name, 0, Vector<LabelEntry>.create())) {
                 Ok(_) => { Console.writeLine(name); 0 }
                 Err(e) => dieBackend(e),
             };
@@ -1750,9 +1753,12 @@ public fn dispatchCli(command: StringView) -> i32 {
         var code: i32 = 0;
         for (name in names.view()) {
             let id = name.view();
-            clearContainerStopped(id);
             match (backend.startContainer(id)) {
-                Ok(_) => { Console.writeLine(id); }
+                Ok(_) => {
+                    // Not before: the restart policy would start it too.
+                    clearContainerStopped(id);
+                    Console.writeLine(id);
+                }
                 Err(e) => { code = dieContainer(id, e); }
             }
         }
@@ -1789,9 +1795,15 @@ public fn dispatchCli(command: StringView) -> i32 {
         var code: i32 = 0;
         for (name in names.view()) {
             let id = name.view();
-            clearContainerStopped(id);
             let force = hasFlag("-f") || hasFlag("--force");
-            match (backend.removeContainer(id, force)) {
+            // As in `removeForGood`.
+            let wasStopped = isContainerManuallyStopped(id);
+            markContainerStopped(id);
+            let removed = backend.removeContainer(id, force);
+            if (removed.isOk() || !wasStopped) {
+                clearContainerStopped(id);
+            }
+            match (removed) {
                 Ok(_) => { Console.writeLine(id); }
                 Err(e) => { code = diedRemoving(id, e, force, code); }
             }
@@ -2008,7 +2020,7 @@ public fn dispatchCli(command: StringView) -> i32 {
         }
         let name = Process.argument(3) ?? { printUsage(); return 1; };
         if (sub == "create") {
-            return match (backend.createNetwork(name)) {
+            return match (backend.createNetwork(name, Vector<LabelEntry>.create())) {
                 Ok(_) => { Console.writeLine(name); 0 }
                 Err(e) => dieBackend(e),
             };
@@ -2032,7 +2044,7 @@ public fn dispatchCli(command: StringView) -> i32 {
         }
         let name = Process.argument(3) ?? { printUsage(); return 1; };
         if (sub == "create") {
-            return match (backend.createVolume(name, 0)) {
+            return match (backend.createVolume(name, 0, Vector<LabelEntry>.create())) {
                 Ok(_) => { Console.writeLine(name); 0 }
                 Err(e) => dieBackend(e),
             };
