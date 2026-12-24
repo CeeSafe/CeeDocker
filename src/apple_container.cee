@@ -102,21 +102,34 @@ public struct AppleContainerBackend {
     /// Fills in the health check of a container's image. Apple's `container` leaves that out of what it says about images,
     /// but keeps the image's configuration as it is, in the layout of OCI.
     fn addImageHealth(borrow this, info: borrow mut ContainerInfo) {
-        if (this.storedImageConfig(info) is Some(image)) {
+        let stored = this.storedImageConfig(
+            info.imageDigest.view(),
+            info.platformOs.view(),
+            info.platformArch.view(),
+        );
+        if (stored is Some(image)) {
             info.health.fillFrom(image.health, image.shell);
         }
     }
 
-    fn storedImageConfig(borrow this, info: borrow ContainerInfo) -> LinuxImageConfig? {
+    /// The settings of the image with `digest`, for the platform `os`/`arch`.
+    public fn storedImageConfig(
+        borrow this,
+        digest: StringView,
+        os: StringView,
+        arch: StringView,
+    ) -> LinuxImageConfig? {
         let home = Environment.variable("HOME") ?? "";
         let usual = joinPath(home, USUAL_DATA_ROOT);
-        if (imageConfigIn(joinPath(usual.view(), "content").view(), info) is Some(found)) {
+        if (imageConfigIn(joinPath(usual.view(), "content").view(), digest, os, arch) is Some(found)) {
             return Some(found);
         }
         let root = this.dataRoot();
         return if (root.length > 0 && root.view() != usual.view()) imageConfigIn(
             joinPath(root.view(), "content").view(),
-            info,
+            digest,
+            os,
+            arch,
         ) else null;
     }
 
@@ -1085,9 +1098,9 @@ fn healthLabel(health: borrow HealthSettings) -> String {
     return out;
 }
 
-/// The settings of the image of `info`, for its platform, in the OCI layout at `root`.
-fn imageConfigIn(root: StringView, info: borrow ContainerInfo) -> LinuxImageConfig? {
-    let path = ociBlobPath(root, info.imageDigest.view()) ?? { return null; };
+/// The settings of the image with `digest`, for the platform `os`/`arch`, in the OCI layout at `root`.
+fn imageConfigIn(root: StringView, digest: StringView, os: StringView, arch: StringView) -> LinuxImageConfig? {
+    let path = ociBlobPath(root, digest) ?? { return null; };
     let index = readFileText(path.view()).ok() ?? { return null; };
     let parsed = Json.parse(index.view().bytes()).ok() ?? { return null; };
     if (parsed.get("config").isSome()) {
@@ -1097,8 +1110,8 @@ fn imageConfigIn(root: StringView, info: borrow ContainerInfo) -> LinuxImageConf
     let manifests = list.asArray() ?? { return null; };
     for (entry in manifests.view()) {
         if (entry.get("platform") is Some(platform) &&
-            jsonStr(platform, "os").view() == info.platformOs.view() &&
-            jsonStr(platform, "architecture").view() == info.platformArch.view()) {
+            jsonStr(platform, "os").view() == os &&
+            jsonStr(platform, "architecture").view() == arch) {
             let file = ociBlobPath(root, jsonStr(entry, "digest").view()) ?? { return null; };
             let manifest = readFileText(file.view()).ok() ?? { return null; };
             return imageConfigOf(root, manifest.view());

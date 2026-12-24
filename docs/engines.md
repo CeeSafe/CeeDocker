@@ -126,7 +126,7 @@ CeeDocker reads the Dockerfile itself, without BuildKit.
 | `FROM`, with `AS`, `scratch`, an earlier stage and `--platform`; `--target` | |
 | `RUN`, `CMD`, `ENTRYPOINT`, `SHELL` | |
 | `RUN --mount` with `type=bind`, `cache`, `secret` and `tmpfs`; `--secret` | `type=ssh`, `RUN --network` and `RUN --security`: these stop the build. `size` of a `tmpfs` has no effect. |
-| `WORKDIR`, `USER`, `ENV`, `LABEL`, `STOPSIGNAL` | `ONBUILD`: has no effect, and the build says so |
+| `WORKDIR`, `USER`, `ENV`, `LABEL` and `--label`, `STOPSIGNAL` | `ONBUILD`: has no effect, and the build says so |
 | `HEALTHCHECK`, which the [daemon runs](configuration.md#health-checks) | |
 | `VOLUME`: a container gets [a volume of its own](configuration.md#volumes-without-a-name) | |
 | `EXPOSE` | It is only kept with the image, for a push. |

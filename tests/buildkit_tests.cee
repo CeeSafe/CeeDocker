@@ -225,10 +225,10 @@ fn theClientsOptionsBecomeWords() -> Result<void, TestFailure> {
         "add-hosts", "a=1.1.1.1",
     ][..]);
     Check.equalText(
-        "build|-t|t:1|-f|/D|--target|one|--platform|linux/arm64|--build-arg|A=b c=d|--no-cache",
+        "build|-t|t:1|-f|/D|--target|one|--platform|linux/arm64|--build-arg|A=b c=d|--no-cache|--label|a=b|--label|c=d",
         joinWords(buildWords(settings, "t:1", "/D"), "|").view(),
     )?;
-    Check.equalText("--label --shm-size --add-host", joinWords(withoutEffect(settings), " ").view())?;
+    Check.equalText("--shm-size --add-host", joinWords(withoutEffect(settings), " ").view())?;
     Check.isTrue(refusalOf(settings).isNull(), "it can be built")?;
     for (key in ["context", "context:base", "requestid"]) {
         Check.isTrue(refusalOf(someSettings([key, "x"][..])).isSome(), key)?;

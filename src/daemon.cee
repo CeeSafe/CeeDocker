@@ -1970,8 +1970,8 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
     }
     if (followedLogs(req.method.view(), req.target.view()) is Some(id)) {
         let found = await Async.blocking(() => ActiveBackend.configured().inspectContainer(id.view()).ok());
-        // Otherwise the router answers, with what there is. A container that waits for its start is not followed either.
-        if (found is Some(info) && info.status.view() != "created" && info.status.view() != "stopped") {
+        // Otherwise the router answers, with what there is.
+        if (found is Some(info) && mayWrite(info)) {
             return await handleFollowedLogs(stream, req.target.view(), id.view(), info.tty);
         }
     }

@@ -923,10 +923,10 @@ fn handleArchivePut(
     return HttpResponse.empty(200, "OK");
 }
 
-/// The `buildargs` of a build request, a JSON object. One that is null has no value at the client, so it is not given.
-fn buildArgsOfQuery(query: StringView) -> Vector<LabelEntry> {
+/// The `buildargs` or `labels` of a build request, a JSON object. One that is null has no value at the client, so it is not given.
+fn buildPairsOfQuery(query: StringView, name: StringView) -> Vector<LabelEntry> {
     var out = Vector<LabelEntry>.create();
-    let parsed = Json.parse(queryParam(query, "buildargs").view().bytes()).ok() ?? { return out; };
+    let parsed = Json.parse(queryParam(query, name).view().bytes()).ok() ?? { return out; };
     let members = parsed.asObject() ?? { return out; };
     for (member in members.members()) {
         let value = member.value.asStr() ?? { continue; };
@@ -974,7 +974,8 @@ fn handleDockerBuild(backend: borrow ActiveBackend, query: StringView, tarPath: 
     options.context = String.from(workDir.view())!;
     options.target = queryParam(query, "target");
     options.platform = queryParam(query, "platform");
-    options.args = buildArgsOfQuery(query);
+    options.args = buildPairsOfQuery(query, "buildargs");
+    options.labels = buildPairsOfQuery(query, "labels");
     let noCache = queryParam(query, "nocache");
     options.noCache = noCache.view() == "1" || noCache.view() == "true";
 
@@ -1004,6 +1005,14 @@ fn handleDockerBuild(backend: borrow ActiveBackend, query: StringView, tarPath: 
     for (setting in settings.view()) {
         bArgs.push("--build-arg")!;
         bArgs.push(setting.view())!;
+    }
+    var labels = Vector<String>.create();
+    for (label in options.labels.view()) {
+        labels.push(pairText(label))!;
+    }
+    for (label in labels.view()) {
+        bArgs.push("--label")!;
+        bArgs.push(label.view())!;
     }
     bArgs.push(workDir.view())!;
     if (backend.isLinuxNative()) {
@@ -1869,6 +1878,10 @@ public fn routeDockerApi(
                 appendJsonKvString(mut b, "Os", "linux", true);
                 appendJsonKvString(mut b, "Architecture", "arm64", true);
                 appendJsonKvU64(mut b, "Size", img.sizeBytes, true);
+                if (backend.imageConfig(img) is Some(config)) {
+                    b.append(",\"Config\":")!;
+                    b.append(ociSettings(config).view())!;
+                }
                 b.append("}")!;
                 return HttpResponse.json(200, "OK", b);
             }

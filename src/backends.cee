@@ -185,6 +185,22 @@ public struct ActiveBackend {
             force,
         ) else if (this.isLinux) this.linux.removeWithVolumes(id, force) else this.apple.removeContainer(id, force);
 
+    /// The settings of `image`, where they are known. The shared VM's own daemon answers for its images.
+    public fn imageConfig(borrow this, image: borrow ImageInfo) -> LinuxImageConfig? {
+        if (this.isShared) {
+            return null;
+        }
+        if (this.isLinux) {
+            return loadLinuxImageConfig(this.linux.paths, image.reference.view());
+        }
+        for (arch in ["arm64", "amd64"]) {
+            if (this.apple.storedImageConfig(image.digest.view(), "linux", arch) is Some(found)) {
+                return Some(found);
+            }
+        }
+        return null;
+    }
+
     public fn containerLogs(borrow this, id: StringView, tail: u32) -> Result<String, BackendError> =>
         if (this.isShared) this.shared.containerLogs(
             id,
