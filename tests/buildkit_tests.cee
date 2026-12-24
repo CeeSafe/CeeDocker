@@ -92,6 +92,55 @@ fn aCallGoesToTheServerAndBack() -> Result<void, TestFailure> {
     return Check.isTrue(!client.isBroken && !server.isBroken, "both go on");
 }
 
+/// Sends the start of build `ref` and its end, which the client does at the same time, and returns how the start was
+/// answered.
+fn statusOfBuild(ref: StringView, isEndFirst: bool, error: StringView) -> String {
+    var client = GrpcConnection.create(true);
+    let events = Channel<BuildEvent>.create(8)!;
+    var link = ControlLink {
+        grpc: GrpcConnection.create(false),
+        builds: Vector<ClientBuild>.create(),
+        platform: String.from("linux/arm64")!,
+        reply: events.clone(),
+    };
+    let fields = someSettings(["buildkit-controlapi-buildid", ref][..]);
+    var start: u32 = 0;
+    for (isEnd in [isEndFirst, !isEndFirst]) {
+        let path = if (isEnd) "/moby.buildkit.v1.frontend.LLBBridge/Return" else "/moby.buildkit.v1.Control/Solve";
+        let id = client.open(path, fields) ?? { return String.from("no call")!; };
+        var message = ProtoWriter.create();
+        if (!isEnd) {
+            start = id;
+            message.text(1, ref);
+        } else if (error.length > 0) {
+            var status = ProtoWriter.create();
+            status.text(2, error);
+            message.message(2, status);
+        }
+        client.send(id, message.bytes.view());
+        client.endSending(id);
+        carry(mut client, mut link.grpc);
+        while (link.grpc.nextRequest() is Some(request)) {
+            let _ = link.answer(request);
+        }
+        carry(mut client, mut link.grpc);
+    }
+    let _ = client.nextMessage(start);
+    let status = client.statusOf(start) ?? { return String.from("no answer")!; };
+    var out = String.create();
+    out.add().number(status as u64).text(" ").text(client.messageOf(start)).done()!;
+    return out;
+}
+
+@test
+fn aBuildMayEndBeforeItsStartIsRead() -> Result<void, TestFailure> {
+    for (isEndFirst in [false, true]) {
+        Check.equalText("0 ", statusOfBuild("b1", isEndFirst, "").view())?;
+        Check.equalText("2 it broke", statusOfBuild("b1", isEndFirst, "it broke").view())?;
+    }
+    return Ok();
+}
+
 @test
 fn whatIsNotHttp2BreaksTheConnection() -> Result<void, TestFailure> {
     var server = GrpcConnection.create(false);
