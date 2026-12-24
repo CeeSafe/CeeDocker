@@ -181,12 +181,12 @@ fn aClientIsToldWhatHasNoEffect() -> Result<void, TestFailure> {
         --privileged is not supported, so it has no effect
         --dns is not supported, so it has no effect
         Unheard is not supported, so it has no effect
-        port 80/tcp is not published, as it needs one fixed port of the host
+        port 82/tcp is not published, as only one port of the host can be given
         --cpus 1.500 is rounded up to 2, as only whole CPUs are supported
 
         """, unsupportedIn("""
         {"StopSignal":"INT","HostConfig":{"Privileged":true,"Dns":["1.1.1.1"],"Unheard":5,"NanoCpus":1500000000,
-         "PortBindings":{"80/tcp":[{"HostIp":"","HostPort":""}],"81/tcp":[{"HostPort":"8081"}]}}}
+         "PortBindings":{"80/tcp":[{"HostIp":"","HostPort":""}],"81/tcp":[{"HostPort":"8081"}],"82/tcp":[{"HostPort":"90-99"}]}}}
         """).view())?;
     return Check.equalText("""
         --ip is not supported, so it has no effect

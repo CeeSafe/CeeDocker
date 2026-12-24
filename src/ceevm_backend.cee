@@ -163,7 +163,11 @@ public struct CeeVmBackend {
             } else if (part.startsWith("forward ")) {
                 inForward = true;
                 match (parsePortSpec(part[8..].trim())) {
-                    Some(pm) => { info.ports.push(pm)!; }
+                    Some(pm) => {
+                        if (pm.hostPort > 0) {
+                            info.ports.push(pm)!;
+                        }
+                    }
                     null => {}
                 }
             } else if (part.startsWith("share ")) {
@@ -178,7 +182,11 @@ public struct CeeVmBackend {
                 })!;
             } else if (inForward && part.indexOf(":").isSome()) {
                 match (parsePortSpec(part)) {
-                    Some(pm) => { info.ports.push(pm)!; }
+                    Some(pm) => {
+                        if (pm.hostPort > 0) {
+                            info.ports.push(pm)!;
+                        }
+                    }
                     null => {}
                 }
             } else {
@@ -481,7 +489,8 @@ impl RuntimeBackend for CeeVmBackend {
         for (p in spec.ports.view()) {
             args.push(String.from("--forward")!)!;
             var ps = String.create();
-            ps.add().number(p.hostPort as u64).text(":").number(p.containerPort as u64).done()!;
+            let hostPort = if (p.hostPort > 0) p.hostPort else freePort(Vector<u16>.create()) ?? { continue; };
+            ps.add().number(hostPort as u64).text(":").number(p.containerPort as u64).done()!;
             args.push(ps)!;
         }
         if (spec.mounts.length > 0 && spec.mounts[0].source.length > 0) {

@@ -1,0 +1,68 @@
+fn portsOf(spec: borrow CreateSpec) -> String {
+    var out = String.create();
+    for (port in spec.ports.view()) {
+        out.append(portKey(port).view())!;
+        out.append(if (port.hostPort == 0) "? " else " ")!;
+    }
+    return out;
+}
+
+@test
+fn publishAllTakesWhatIsNotPublishedYet() -> Result<void, TestFailure> {
+    var spec = parseRunWords(["-dP", "-p", "8080:80", "--expose", "90", "-p", "53/udp", "x"][..]).ok()!;
+    Check.isTrue(spec.publishAll && spec.detach, "-dP")?;
+    publishExposed(mut spec, copyWords(spec.exposed));
+    var image = Vector<String>.create();
+    for (one in ["80/tcp", "53/tcp", "53/udp", "90/tcp"]) {
+        image.push(String.from(one)!)!;
+    }
+    publishExposed(mut spec, image);
+    return Check.equalText("80/tcp 53/udp? 90/tcp? 53/tcp? ", portsOf(spec.copy()).view());
+}
+
+@test
+fn openPortsGetFreeOnes() -> Result<void, TestFailure> {
+    var spec = CreateSpec.empty("x");
+    for (_ in 0..40) {
+        spec.ports.push(parsePortSpec("80")!)!;
+    }
+    spec.ports.push(parsePortSpec("8080:80")!)!;
+    chooseHostPorts(mut spec, Vector<ContainerInfo>.create()).ok()!;
+    Check.isFalse(needsHostPort(spec), "all have one")?;
+    Check.equalU64(8080, spec.ports[40].hostPort as u64)?;
+    for (i in 0..40usize) {
+        let port = spec.ports[i].hostPort;
+        Check.isTrue(port >= 32768 && port < 49152, "in the range")?;
+        for (j in 0..i) {
+            Check.isTrue(spec.ports[j].hostPort != port, "each has its own")?;
+        }
+    }
+    return Ok();
+}
+
+@test
+fn aFreePortIsNotInUse() -> Result<void, TestFailure> {
+    let port = freePort(Vector<u16>.create())!;
+    Check.isTrue(canListen(port), "it is free")?;
+    for (address in ["127.0.0.1", "0.0.0.0"]) {
+        let listener = TcpListener.bind(address, port)!;
+        Check.isFalse(canListen(port), address)?;
+        let _ = listener.shutdown();
+    }
+    return Check.isTrue(canListen(port), "and again");
+}
+
+@test
+fn inspectShowsThePorts() -> Result<void, TestFailure> {
+    var out = String.create();
+    var ports = Vector<PortMapping>.create();
+    for (one in ["8080:80", "53:53/udp", "127.0.0.1:8081:80"]) {
+        ports.push(parsePortSpec(one)!)!;
+    }
+    appendPortMap(mut out, ports.view(), "0.0.0.0");
+    let web = "\"80/tcp\":[{\"HostIp\":\"0.0.0.0\",\"HostPort\":\"8080\"},{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"8081\"}]";
+    let names = "\"53/udp\":[{\"HostIp\":\"0.0.0.0\",\"HostPort\":\"53\"}]";
+    Check.equalText(sentence(["{", web, ",", names, "}"][..]).view(), out.view())?;
+    Check.equalText("0.0.0.0:8080", hostPlace(ports[0]).view())?;
+    return Check.equalText("[::1]:8080", hostPlace(parsePortSpec("::1:8080:80")!).view());
+}

@@ -1,0 +1,147 @@
+// Ports of this machine for `-p 80` and `-P`, which name none. Docker takes a new one at each start. Here a container gets one
+// when it is made, and keeps it.
+
+/// Below the ports that macOS gives to outgoing connections, and within those that Docker takes on Linux. In the shared VM
+/// nobody can tell what is in use on the Mac, so a port is taken at random: two rarely meet.
+const FIRST_FREE_PORT: u32 = 32768;
+const FREE_PORTS: u32 = 16384;
+
+public fn protocolOf(port: borrow PortMapping) -> StringView =>
+    if (port.protocol.length > 0) port.protocol.view() else "tcp";
+
+/// A port of a container as Docker writes it, `80/tcp`.
+public fn portKey(port: borrow PortMapping) -> String {
+    var key = String.create();
+    key.add().number(port.containerPort as u64).text("/").text(protocolOf(port)).done()!;
+    return key;
+}
+
+/// Adds `exposed`, ports such as `80/tcp`, to those that `spec` publishes, but for those it already does.
+public fn publishExposed(spec: borrow mut CreateSpec, exposed: borrow Vector<String>) {
+    for (one in exposed.view()) {
+        let port = parsePortSpec(one.view()) ?? { continue; };
+        let key = portKey(port);
+        var isPublished = false;
+        for (other in spec.ports.view()) {
+            isPublished = isPublished || portKey(other).view() == key.view();
+        }
+        if (!isPublished) {
+            spec.ports.push(port)!;
+        }
+    }
+}
+
+public fn needsHostPort(spec: borrow CreateSpec) -> bool {
+    for (port in spec.ports.view()) {
+        if (port.hostPort == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Gives each port of `spec` that has none of this machine a free one, which none of `containers` has, running or not.
+public fn chooseHostPorts(
+    spec: borrow mut CreateSpec,
+    containers: borrow Vector<ContainerInfo>,
+) -> Result<void, BackendError> {
+    var taken = Vector<u16>.create();
+    for (container in containers.view()) {
+        for (port in container.ports.view()) {
+            taken.push(port.hostPort)!;
+        }
+    }
+    for (port in spec.ports.view()) {
+        taken.push(port.hostPort)!;
+    }
+    for (i in 0..spec.ports.length) {
+        if (spec.ports[i].hostPort == 0) {
+            let chosen = freePort(taken) ?? {
+                return Err(BackendError.of(BackendErrorKind.CommandFailed, "found no free port of this machine"));
+            };
+            taken.push(chosen)!;
+            spec.ports[i].hostPort = chosen;
+        }
+    }
+    return Ok();
+}
+
+/// A port that is not among `taken` and that no program listens on.
+public fn freePort(taken: borrow Vector<u16>) -> u16? {
+    for (_ in 0..1000) {
+        var bytes = [0u8; 2];
+        Random.fill(mut bytes[..])!;
+        let number = (bytes[0] as u32 * 256 + bytes[1] as u32) % FREE_PORTS + FIRST_FREE_PORT;
+        let port = truncate<u16>(number);
+        var isTaken = false;
+        for (other in taken.view()) {
+            isTaken = isTaken || other == port;
+        }
+        if (!isTaken && canListen(port)) {
+            return Some(port);
+        }
+    }
+    return null;
+}
+
+/// Whether no program listens on `port`. On macOS the first address can be free while one listens on the second.
+fn canListen(port: u16) -> bool {
+    for (address in ["0.0.0.0", "127.0.0.1"]) {
+        // Closed before the next: on Linux the one would be in the way of the other.
+        let isFree = TcpListener.bind(address, port).isOk();
+        if (!isFree) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// `ceedocker port NAME [PORT[/PROTO]]`.
+public fn cmdPort(backend: borrow ActiveBackend) -> i32 {
+    let given = Process.argument(2) ?? {
+        Console.writeErrorLine("usage: ceedocker port NAME [PORT[/PROTO]]");
+        return 1;
+    };
+    let name = match (backend.containerNamed(given)) {
+        Ok(name) => name,
+        Err(e) => { return dieBackend(e); }
+    };
+    let info = match (backend.inspectContainer(name.view())) {
+        Ok(info) => info,
+        Err(e) => { return dieBackend(e); }
+    };
+    var wanted = String.from(Process.argument(3) ?? "")!;
+    if (wanted.length > 0 && wanted.view().indexOf("/").isNull()) {
+        wanted.append("/tcp")!;
+    }
+    var isFound = false;
+    for (port in info.ports.view()) {
+        let key = portKey(port);
+        if (wanted.length > 0 && wanted.view() != key.view()) {
+            continue;
+        }
+        isFound = true;
+        let place = hostPlace(port);
+        if (wanted.length > 0) {
+            Console.writeLine(place.view());
+        } else {
+            Console.writeLine($"{key} -> {place}");
+        }
+    }
+    if (wanted.length > 0 && !isFound) {
+        Console.writeErrorLine($"ceedocker: {given} does not publish port {wanted}");
+        return 1;
+    }
+    return 0;
+}
+
+/// `0.0.0.0:8080`, or `[::1]:8080`.
+fn hostPlace(port: borrow PortMapping) -> String {
+    let ip = if (port.hostIp.length > 0) port.hostIp.view() else "0.0.0.0";
+    let needsBrackets = ip.contains(":") && !ip.startsWith("[");
+    var out = String.create();
+    out.add().text(if (needsBrackets) "[" else "").text(ip).text(if (needsBrackets) "]:" else ":").number(
+        port.hostPort as u64,
+    ).done()!;
+    return out;
+}

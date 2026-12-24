@@ -80,7 +80,7 @@ fn isRunFlagGroup(arg: StringView) -> bool {
         return false;
     }
     for (letter in arg[1..].bytes()) {
-        if (letter != 'd' && letter != 'i' && letter != 't') {
+        if (letter != 'd' && letter != 'i' && letter != 't' && letter != 'P') {
             return false;
         }
     }
@@ -151,6 +151,8 @@ fn setRunFlag(spec: borrow mut CreateSpec, option: StringView, on: bool) -> bool
         spec.tty = on;
     } else if (option == "--rm") {
         spec.removeAfter = on;
+    } else if (option == "-P" || option == "--publish-all") {
+        spec.publishAll = on;
     } else if (option == "--read-only") {
         spec.host.readOnlyRoot = on;
     } else if (option == "--no-healthcheck") {
@@ -227,6 +229,8 @@ fn setRunOption(spec: borrow mut CreateSpec, option: StringView, value: StringVi
                 warnOption(sentence(["port '", value, "' is not HOST:CONTAINER, so it is not published"][..]).view());
             }
         }
+    } else if (option == "--expose") {
+        spec.exposed.push(String.from(value)!)!;
     } else if (option == "-v" || option == "--volume") {
         let mount = parseMountSpec(value) ?? {
             return Err(
@@ -554,7 +558,6 @@ const HOST_OPTIONS: StringView = """
     PidMode --pid
     PidsLimit --pids-limit
     Privileged --privileged
-    PublishAllPorts --publish-all
     Runtime --runtime
     SecurityOpt --security-opt
     ShmSize --shm-size
@@ -569,7 +572,7 @@ const HOST_OPTIONS: StringView = """
 
 /// Fields of `HostConfig` that are carried out, are for the client itself, or are for Windows.
 const KNOWN_HOST_FIELDS: StringView =
-    " Binds Mounts Tmpfs CapAdd CapDrop ReadonlyRootfs ExtraHosts ContainerIDFile NetworkMode PortBindings RestartPolicy AutoRemove ConsoleSize Memory NanoCpus Isolation MaskedPaths ReadonlyPaths CpuCount CpuPercent IOMaximumIOps IOMaximumBandwidth ";
+    " Binds Mounts Tmpfs CapAdd CapDrop ReadonlyRootfs ExtraHosts ContainerIDFile NetworkMode PortBindings PublishAllPorts RestartPolicy AutoRemove ConsoleSize Memory NanoCpus Isolation MaskedPaths ReadonlyPaths CpuCount CpuPercent IOMaximumIOps IOMaximumBandwidth ";
 
 /// The same for the other settings, which are not in `HostConfig`. Others there only describe the container.
 const CONFIG_OPTIONS: StringView = """
@@ -711,7 +714,7 @@ fn noteMountOptions(out: borrow mut Vector<String>, host: borrow JsonValue) {
     }
 }
 
-/// Ports without a number on the host: Docker would choose one.
+/// Ports with something else than one port of the host, such as a range: Docker would choose one of them.
 fn noteUnpublished(out: borrow mut Vector<String>, host: borrow JsonValue) {
     let bindings = host.get("PortBindings") ?? { return; };
     let ports = bindings.asObject() ?? { return; };
@@ -719,10 +722,14 @@ fn noteUnpublished(out: borrow mut Vector<String>, host: borrow JsonValue) {
         let places = member.value.asArray() ?? { continue; };
         for (place in places.view()) {
             let port = jsonStr(place, "HostPort");
-            if ((port.view().parseInt<u16>() ?? 0u16) == 0) {
+            if (port.length > 0 && port.view().parseInt<u16>().isNull()) {
                 out.push(
                     sentence(
-                        ["port ", member.key.view(), " is not published, as it needs one fixed port of the host"][..],
+                        [
+                            "port ",
+                            member.key.view(),
+                            " is not published, as only one port of the host can be given",
+                        ][..],
                     ),
                 )!;
             }

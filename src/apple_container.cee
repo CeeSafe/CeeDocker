@@ -176,6 +176,42 @@ public struct AppleContainerBackend {
         return root;
     }
 
+    /// Adds the ports that `-P` publishes, and chooses those of this Mac that `spec` leaves open.
+    fn settlePorts(borrow this, spec: borrow mut CreateSpec) -> Result<void, BackendError> {
+        if (spec.publishAll) {
+            publishExposed(mut spec, copyWords(spec.exposed));
+            publishExposed(mut spec, this.imagePorts(spec.image.view(), spec.platform.view())?);
+        }
+        return if (needsHostPort(spec)) chooseHostPorts(mut spec, this.listContainers(true)?) else Ok();
+    }
+
+    /// The ports that `image` exposes. It is pulled if it is not there.
+    fn imagePorts(
+        borrow this,
+        image: StringView,
+        platform: StringView,
+    ) -> Result<Vector<String>, BackendError> {
+        for (isPulled in [false, true]) {
+            for (known in this.listImages()?.view()) {
+                if (!sameImageRef(known.reference.view(), image)) {
+                    continue;
+                }
+                for (arch in ["arm64", "amd64"]) {
+                    if (platform.length > 0 && !platform.contains(arch)) {
+                        continue;
+                    }
+                    if (this.storedImageConfig(known.digest.view(), "linux", arch) is Some(found)) {
+                        return Ok(copyWords(found.ports));
+                    }
+                }
+            }
+            if (!isPulled) {
+                let _ = this.pullImage(image)?;
+            }
+        }
+        return Err(BackendError.of(BackendErrorKind.CommandFailed, "cannot read which ports the image exposes"));
+    }
+
     /// `asked` with what gives the container a hosts file with its extra hosts, and others one with its aliases.
     fn withNames(borrow this, asked: borrow CreateSpec) -> Result<CreateSpec, BackendError> {
         var spec = asked.copy();
@@ -849,7 +885,8 @@ impl RuntimeBackend for AppleContainerBackend {
 
     fn createContainer(borrow this, asked: borrow CreateSpec) -> Result<String, BackendError> {
         makeHostFolders(asked)?;
-        let spec = this.withNames(asked)?;
+        var spec = this.withNames(asked)?;
+        this.settlePorts(mut spec)?;
         prepareNames(this, spec)?;
         let args = this.buildContainerArgs("create", spec);
         let raw = this.execOwned(args)?;
@@ -861,7 +898,8 @@ impl RuntimeBackend for AppleContainerBackend {
 
     fn runContainer(borrow this, asked: borrow CreateSpec) -> Result<String, BackendError> {
         makeHostFolders(asked)?;
-        let spec = this.withNames(asked)?;
+        var spec = this.withNames(asked)?;
+        this.settlePorts(mut spec)?;
         prepareNames(this, spec)?;
         let args = this.buildContainerArgs("run", spec);
         let raw = match (this.execOwned(args)) {

@@ -111,3 +111,16 @@ fn downloadsGoOnAfterACut() -> Result<void, TestFailure> {
     let other: StringView = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n01X3456789";
     return Check.isTrue(changed.take(other.bytes()).isNull(), "the files changed meanwhile");
 }
+
+@test
+fn optionsWithoutAValueDoNotHideTheTerminal() -> Result<void, TestFailure> {
+    for (option in ["-P", "--publish-all", "--read-only", "--no-healthcheck", "-dP"]) {
+        var words = Vector<StringView>.create();
+        for (word in [option, "-it", "alpine"]) {
+            words.push(word)!;
+        }
+        let flags = TerminalFlags.of(words);
+        Check.isTrue(flags.interactive && flags.tty, option)?;
+    }
+    return Ok();
+}
