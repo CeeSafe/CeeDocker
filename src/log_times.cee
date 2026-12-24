@@ -46,6 +46,90 @@ fn requestedTime(text: StringView) -> u64 {
     return seconds * 1000000000 + nanos;
 }
 
+/// A time that a user gives, in nanoseconds since 1970: how long before `now`, as `10m` or `1h30m`; a date with or without a
+/// time and a zone, as `2026-12-24`, `2026-12-24T10:00` and `2026-12-24T10:00:00.5+03:00`; or seconds since 1970. Null if it is
+/// none of these.
+fn givenTime(text: StringView, now: u64) -> u64? {
+    for (b in text.bytes()) {
+        // Other characters could not be cut anywhere.
+        if (b >= 128) {
+            return null;
+        }
+    }
+    if (parseDurationMs(text) is Some(ago)) {
+        let nanos = ago * 1000000;
+        return Some(if (nanos < now) now - nanos else 0);
+    }
+    if (localTime(text) is Some(time)) {
+        return Some(time);
+    }
+    if (text.length > 11 && (text[10] == 'T' || text[10] == ' ')) {
+        // Where the zone begins.
+        var place: usize = 11;
+        while (place < text.length && (text[place] >= '0' && text[place] <= ':' || text[place] == '.')) {
+            place += 1;
+        }
+        var whole = wholeTime(text[..place]) ?? { return null; };
+        whole.append(text[place..])!;
+        let time = UnixTime.parseRfc3339(whole.view()) ?? { return null; };
+        return Some(nanoseconds(time));
+    }
+    var points: usize = 0;
+    for (b in text.bytes()) {
+        if (b == '.') {
+            points += 1;
+        } else if (b < '0' || b > '9') {
+            return null;
+        }
+    }
+    return if (text.length == 0 || points > 1 || text[..1].parseInt<u64>().isNull()) null else Some(
+        requestedTime(text),
+    );
+}
+
+/// A date, or one with hours or minutes, as one with seconds.
+fn wholeTime(text: StringView) -> String? {
+    let rest = match (text.length) {
+        10 => "T00:00:00",
+        13 => ":00:00",
+        16 => ":00",
+        _ => if (text.length >= 19) "" else { return null; },
+    };
+    return Some(sentence([text, rest][..]));
+}
+
+/// The date `text`, which has no zone, by this machine's, in nanoseconds since 1970.
+fn localTime(text: StringView) -> u64? {
+    let whole = wholeTime(text) ?? { return null; };
+    let time = DateTime.parse(whole.view()) ?? { return null; };
+    let asUtc = time.secondsSinceEpochAsUtc();
+    // The zone's offset is that of the moment itself, not of the one that UTC calls by this name.
+    let near = asUtc - Clock.localOffset(UnixTime { seconds: asUtc, nanoseconds: 0 }) as i64;
+    let seconds = asUtc - Clock.localOffset(UnixTime { seconds: near, nanoseconds: 0 }) as i64;
+    return Some(nanoseconds(UnixTime { seconds: seconds, nanoseconds: time.time.nanosecond() }));
+}
+
+/// The words after `ceedocker logs`, for a machine in another zone: dates without one as seconds since 1970.
+public fn withoutLocalTimes(words: Slice<StringView>) -> Vector<String> {
+    var out = Vector<String>.create();
+    var isTime = false;
+    for (word in words) {
+        let from: usize = if (word.startsWith("--since=") || word.startsWith("--until=")) 8 else 0;
+        var said = String.from(word)!;
+        if (isTime || from > 0) {
+            if (localTime(word[from..]) is Some(time)) {
+                let seconds = time / 1000000000;
+                let rest = time % 1000000000;
+                said = String.from(word[..from])!;
+                said.format($"{seconds}.{rest:09}");
+            }
+        }
+        out.push(said)!;
+        isTime = word == "--since" || word == "--until";
+    }
+    return out;
+}
+
 fn appendNote(out: borrow mut Vector<u8>, first: u64, second: u64) {
     for (value in [first, second]) {
         for (i in 0u32..8) {

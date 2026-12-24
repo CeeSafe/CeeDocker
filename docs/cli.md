@@ -37,7 +37,7 @@
 | `ps [-a]` | Lists running containers, with their [health](configuration.md#health-checks); `-a` lists all |
 | `start\|stop\|kill NAME...` | Starts, stops or kills containers |
 | `rm [-f] [-v] NAME...` | Removes containers; `-f` also running ones, `-v` also their [volumes without a name](configuration.md#volumes-without-a-name) |
-| `logs [-f] [-n LINES] NAME` | Shows the last lines a container wrote: 200, unless you say, or `-n all`. `-f` goes on until it ends; not with `ceevm`. |
+| `logs [OPTIONS] NAME` | Shows [what a container wrote](#logs) |
 | `exec [OPTIONS] NAME CMD...` | Runs a command in a running container |
 | `inspect NAME` | Shows a container's details as JSON |
 | `port NAME [PORT[/PROTO]]` | Shows which ports of your machine lead to the container's |
@@ -128,6 +128,23 @@ In a running container, `ceedocker exec -it NAME sh` works. `exec` also takes `-
 
 - On `apple-container`, `build` passes all options on to `container build`. On the other engines it takes only those shown; see [what the builder supports](engines.md#building-images).
 - On `linux-native` and `shared-vm`, a saved file holds the image's files but not its name or settings. Give `load` the name with `-t`.
+
+## Logs
+
+`ceedocker logs NAME` shows the last 200 lines that a container wrote.
+
+| Option | |
+|---|---|
+| `-n LINES`, `--tail LINES` | How many of the last lines, or `all` |
+| `-f`, `--follow` | Go on until the container ends |
+| `-t`, `--timestamps` | The time before each line, in UTC |
+| `--since TIME`, `--until TIME` | Only what was written from or up to then. Without `-n`, that is all of it. |
+
+A `TIME` is how long ago, as `10m` or `1h30m`; a date, as `2026-12-24`, `2026-12-24T10:00` or `2026-12-24T10:00:00Z`, which
+without a zone is in yours; or seconds since 1970.
+
+**The times need the daemon**, which notes them while it runs: see [the times of `docker logs`](docker-api.md#notes). With
+`ceevm`, only `-n` works.
 
 ## Networks and volumes
 
