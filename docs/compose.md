@@ -89,7 +89,7 @@ In a folder named `shop`, or with `name: shop` at the top, this makes the contai
 | `hostname` | Not on `apple-container`, where it is always the container's name |
 | `environment`, `env_file` | A variable without a value gets the one from your shell |
 | `ports` | `"[IP:]HOST:CONTAINER[/PROTO]"`. Other forms, such as ranges, are not published, and `up` says so. |
-| `volumes` | `SOURCE:TARGET[:ro][,nocopy]`, where the source is a folder or a [volume](#volumes), or only a folder of the container for a [volume without a name](configuration.md#volumes-without-a-name). Relative folders start with `./` or `../`. The long form is not supported. |
+| `volumes` | `SOURCE:TARGET[:ro][,nocopy]`, where the source is a folder or a [volume](#volumes), or only a folder of the container for a [volume without a name](configuration.md#volumes-without-a-name). Relative folders start with `./` or `../`. Or the [long form](#volumes-in-the-long-form). |
 | `networks` | See [networks](#networks). Of their settings, only `aliases`. |
 | `secrets`, `configs` | See below |
 | `restart` | `always`, `unless-stopped`, `on-failure[:N]`. Needs the [daemon](configuration.md#restart-policies). |
@@ -193,6 +193,32 @@ An empty volume [gets the files of the image](configuration.md#volumes-with-a-na
 
 A service whose image names folders for data gets [volumes for these](configuration.md#volumes-without-a-name) too, as for
 `- /folder`, except on `apple-container`. `up` and `restart` keep them, but after `down` the next `up` makes new ones: name a volume for data that matters.
+
+### Volumes in the long form
+
+```yaml
+services:
+  db:
+    image: postgres:17
+    volumes:
+      - type: volume
+        source: data
+        target: /var/lib/postgresql/data
+      - type: bind
+        source: ./init
+        target: /docker-entrypoint-initdb.d
+        read_only: true
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          size: 64m
+```
+
+- **`bind`:** a `source` such as `init` is a folder of the project too, not a volume. It must exist, unless you set `create_host_path: true` under `bind`.
+- **`volume`:** without a `source` it is a [volume without a name](configuration.md#volumes-without-a-name). `nocopy: true` under `volume` leaves an empty one empty.
+- **`tmpfs`:** `size`, and `mode`, which is octal only if it begins with 0, as in `0700`.
+
+`up` says which other settings, such as `propagation` or `subpath`, have no effect. If the type is missing or another one, or something else is wrong, it says so and starts nothing.
 
 ### Volumes from earlier versions
 

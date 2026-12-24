@@ -365,10 +365,90 @@ fn nestedKeysAreNotTheServices() -> Result<void, TestFailure> {
     Check.equalText("A=1|CDT_PORT=9090|B=2|", joinedList(web.env).view())?;
     Check.equalU64(2 * 1024 * 1024, web.memoryBytes)?;
     Check.equalText("./b:/b|", joinedList(web.volumes).view())?;
+    Check.equalText("bind ./a > /a|", mountList(web.mounts).view())?;
     Check.equalText("sh|-c|echo image: b||", joinedList(web.command).view())?;
     return Check.equalText(
-        "deploy.resources.reservations|volumes (long form)|",
+        "deploy.resources.reservations|",
         joinedList(web.ignored).view(),
+    );
+}
+
+fn mountList(mounts: borrow Vector<MountInfo>) -> String {
+    var out = String.create();
+    for (m in mounts.view()) {
+        out.add().text(m.mountType.view()).text(" ").text(m.source.view()).text(" > ").text(m.destination.view())
+            .text(if (m.readOnly) " ro" else "").text(if (m.noCopy) " nocopy" else "").text("|").done()!;
+    }
+    return out;
+}
+
+@test
+fn volumesMayHaveTheLongForm() -> Result<void, TestFailure> {
+    var vars = ComposeVariables.create();
+    vars.addDotEnv("WHERE=/srv");
+    let cf = parseComposeYaml(
+        "p",
+        "/project",
+        """
+        services:
+          db:
+            image: x
+            volumes:
+              - short:/s
+              - { type: volume, source: data, target: "${WHERE}/data", read_only: true, volume: { nocopy: true } }
+              - { type: volume, target: /own }
+              - { type: bind, source: data, target: /folder, bind: { create_host_path: true, propagation: rslave } }
+              - { type: bind, source: ../up, target: /up, consistency: cached, x-note: a }
+              - type: tmpfs
+                target: /t
+                tmpfs:
+                  size: 64m
+                  mode: 0o1777
+              - { type: tmpfs, target: /u, tmpfs: { mode: 448 } }
+          other:
+            image: x
+            volumes:
+              - { type: volume, source: data, target: /again }
+              - { type: volume, source: more, target: /more }
+        """,
+        mut vars,
+    );
+    let db = borrow cf.services[0];
+    Check.equalText("short:/s|", joinedList(db.volumes).view())?;
+    Check.equalText(
+        "bind data > /srv/data ro nocopy|volume  > /own|bind ./data > /folder|bind ../up > /up|tmpfs noexec,nosuid,nodev,size=67108864,mode=1777 > /t|tmpfs noexec,nosuid,nodev,mode=0700 > /u|",
+        mountList(db.mounts).view(),
+    )?;
+    Check.equalText("./data|", joinedList(db.newFolders).view())?;
+    Check.equalText("volumes.bind.propagation|", joinedList(db.ignored).view())?;
+    Check.equalText("", joinedList(db.mountProblems).view())?;
+    Check.equalText("/project/data", mountSourceName(cf, db.mounts[2].source.view()).view())?;
+    Check.equalText("p_data", mountSourceName(cf, db.mounts[0].source.view()).view())?;
+    return Check.equalText("short|data|more|", joinedList(usedVolumes(cf, "")).view());
+}
+
+@test
+fn mistakesInTheLongFormAreFound() -> Result<void, TestFailure> {
+    let cf = read(
+        """
+        services:
+          a:
+            image: x
+            volumes:
+              - { source: data, target: /a }
+              - { type: bind, target: /a }
+              - { type: volume, source: ./a, target: /a }
+              - { type: volume, source: a }
+              - { type: npipe, source: a, target: /a }
+              - { type: tmpfs, target: /a, tmpfs: { size: big } }
+              - { type: tmpfs, target: /a, tmpfs: { mode: 0999 } }
+              - [a, b]
+        """,
+    );
+    Check.equalU64(0, cf.services[0].mounts.length as u64)?;
+    return Check.equalText(
+        "the volume on '/a' has no type: bind, volume or tmpfs|the volume on '/a' has type bind, but no source|'./a' is not a volume's name|a mount needs a target with an absolute path|mounts of type 'npipe' are not supported|'big' is not a size for a tmpfs|'0999' is not a mode for a tmpfs|an item of volumes is a list|",
+        joinedList(cf.services[0].mountProblems).view(),
     );
 }
 
