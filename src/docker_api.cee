@@ -229,7 +229,8 @@ fn parseU32(s: StringView) -> u32 {
     return truncate<u32>(v);
 }
 
-fn parseU16(s: StringView) -> u16 => truncate<u16>(parseU32(s) as u64);
+/// A port's number, or 0 if `s` is anything else, such as a range.
+fn parseU16(s: StringView) -> u16 => s.trim().parseInt<u16>() ?? 0;
 
 fn dockerState(status: StringView) -> StringView =>
     if (status == "running") "running" else if (status == "stopped") "exited" else status;

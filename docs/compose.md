@@ -88,8 +88,8 @@ In a folder named `shop`, or with `name: shop` at the top, this makes the contai
 | `healthcheck` | `test`, `interval`, `timeout`, `retries`, `start_period`, `start_interval` and `disable`; see [health checks](#health-checks) |
 | `hostname` | Not on `apple-container`, where it is always the container's name |
 | `environment`, `env_file` | A variable without a value gets the one from your shell |
-| `ports` | `"[IP:]HOST:CONTAINER[/PROTO]"`. Other forms, such as ranges, are not published, and `up` says so. |
-| `volumes` | `SOURCE:TARGET[:ro][,nocopy]`, where the source is a folder or a [volume](#volumes), or only a folder of the container for a [volume without a name](configuration.md#volumes-without-a-name). Relative folders start with `./` or `../`. A folder that is not there is made. Or the [long form](#volumes-in-the-long-form). |
+| `ports` | `"[IP:]HOST:CONTAINER[/PROTO]"`, or the [long form](#ports-in-the-long-form). Ranges, and ports without one of the host, are not published, and `up` says so. |
+| `volumes` | `SOURCE:TARGET[:ro][,nocopy]`, where the source is a folder or a [volume](#volumes), or only a folder of the container for a [volume without a name](configuration.md#volumes-without-a-name). Relative folders start with `./` or `../`, those in your home folder with `~/`. A folder that is not there is made. Or the [long form](#volumes-in-the-long-form). |
 | `networks` | See [networks](#networks). Of their settings, only `aliases`. |
 | `secrets`, `configs` | See below |
 | `restart` | `always`, `unless-stopped`, `on-failure[:N]`. Needs the [daemon](configuration.md#restart-policies). |
@@ -193,6 +193,23 @@ An empty volume [gets the files of the image](configuration.md#volumes-with-a-na
 
 A service whose image names folders for data gets [volumes for these](configuration.md#volumes-without-a-name) too, as for
 `- /folder`, except on `apple-container`. `up` and `restart` keep them, but after `down` the next `up` makes new ones: name a volume for data that matters.
+
+### Ports in the long form
+
+```yaml
+services:
+  web:
+    image: nginx
+    ports:
+      - target: 80
+        published: "8080"
+        host_ip: 127.0.0.1
+        protocol: tcp
+```
+
+`target` is the port in the container and `published` the one on your machine. `host_ip` and `protocol` may be left out. `published` must be
+one port: Docker would choose a free one if it is missing or a range, but here the port is not published. `mode`, `name` and `app_protocol`
+change nothing.
 
 ### Volumes in the long form
 
