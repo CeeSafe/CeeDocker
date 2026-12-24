@@ -881,6 +881,7 @@ impl RuntimeBackend for AppleContainerBackend {
         args.push(id)!;
         match (this.execChecked(args)) {
             Ok(_) => {
+                forgetLogTimes(id);
                 refreshNames(this);
                 return Ok();
             }
