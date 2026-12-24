@@ -124,6 +124,9 @@ fn portsMayNameAnAddress() -> Result<void, TestFailure> {
     Check.equalText("127.0.0.1|8080|80|tcp", port("127.0.0.1:8080:80").view())?;
     Check.equalText("[::1]|8080|80|tcp", port("[::1]:8080:80").view())?;
     Check.equalText("none", port("80").view())?;
+    for (wrong in ["9000-9010:92", "8080:80-90", "99999:80", "80x:80", "127.0.0.1::80", ":80", "80:"]) {
+        Check.equalText("none", port(wrong).view())?;
+    }
     return Check.equalText("none", port("target: 80").view());
 }
 
