@@ -1,0 +1,442 @@
+// gRPC over one HTTP/2 connection, as its server or its client. What is read is given to it, and what is to be written is
+// taken from it: https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md
+
+import web_core;
+import web_http;
+import web_http2;
+
+public const GRPC_OK: u32 = 0;
+public const GRPC_CANCELLED: u32 = 1;
+public const GRPC_UNKNOWN: u32 = 2;
+public const GRPC_NOT_FOUND: u32 = 5;
+public const GRPC_UNIMPLEMENTED: u32 = 12;
+
+/// The largest message that is taken.
+const MAX_GRPC_MESSAGE: usize = 67108864;
+
+/// How much each side may send before it is told that there is room again.
+const GRPC_STREAM_WINDOW: u32 = 1048576;
+const GRPC_CONNECTION_WINDOW: u32 = 4194304;
+
+/// One call, by the number of its stream.
+struct GrpcCall {
+    id: u32;
+    /// Such as `/moby.buildkit.v1.Control/Solve`.
+    path: String;
+    /// Which build it is for, or "".
+    buildId: String;
+    received: Vector<u8>;
+    /// How much of `received` was taken.
+    taken: usize;
+    /// The other side sends no more.
+    hasAll: bool;
+    toSend: Vector<u8>;
+    sent: usize;
+    hasHead: bool;
+    /// `nextRequest` has given it.
+    isTaken: bool;
+    /// This side sends no more after `toSend`. A server then sends `status` and `message`.
+    isEnding: bool;
+    isEnded: bool;
+    /// How the call ended: from the other side for a client. Null before that.
+    status: u32?;
+    message: String;
+}
+
+/// A call for a server, with its first message.
+public struct GrpcRequest {
+    public id: u32;
+    public path: String;
+    public buildId: String;
+    public message: Vector<u8>;
+}
+
+@noncopy
+public struct GrpcConnection {
+    isClient: bool;
+    http: H2Connection;
+    input: OwnedBuffer;
+    head: HeaderBlock;
+    data: Vector<u8>;
+    calls: Vector<GrpcCall>;
+    /// Nothing more can be done with the connection.
+    public isBroken: bool;
+
+    public fn create(isClient: bool) -> GrpcConnection {
+        let settings = H2Settings {
+            headerTableSize: 4096,
+            enablePush: false,
+            maxConcurrentStreams: 100,
+            initialWindowSize: GRPC_STREAM_WINDOW,
+            maxFrameSize: 16384,
+            maxHeaderListSize: 65536,
+        };
+        let guards = H2Guards.defaults(65536);
+        var http = if (isClient) H2Connection.client(settings, guards)! else H2Connection.create(settings, guards)!;
+        http.start(GRPC_CONNECTION_WINDOW)!;
+        return GrpcConnection {
+            isClient: isClient,
+            http: http,
+            input: OwnedBuffer.create(131072)!,
+            head: HeaderBlock.create(),
+            data: Vector<u8>.create(),
+            calls: Vector<GrpcCall>.create(),
+            isBroken: false,
+        };
+    }
+
+    fn indexOf(borrow this, id: u32) -> usize? {
+        for (i in 0..this.calls.length) {
+            if (this.calls[i].id == id) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    fn headText(borrow this, name: StringView) -> StringView {
+        for (i in 0..this.head.count()) {
+            if (StringView.fromUtf8(this.head.name(i)) == Some(name)) {
+                return StringView.fromUtf8(this.head.value(i)) ?? "";
+            }
+        }
+        return "";
+    }
+
+    /// Takes what was read from the other side.
+    public fn feed(borrow mut this, bytes: Slice<u8>) {
+        var left = bytes;
+        while (left.length > 0 && !this.isBroken) {
+            this.input.compact();
+            let room = this.input.spareLength();
+            let n = if (left.length < room) left.length else room;
+            if (n == 0 || this.input.append(left[..n]).isErr()) {
+                this.isBroken = true;
+                return;
+            }
+            left = left[n..];
+            this.takeFrames();
+        }
+    }
+
+    fn takeFrames(borrow mut this) {
+        loop {
+            this.data.clear();
+            this.head.clear();
+            let now = Clock.monotonicNanos() / 1000000;
+            let event = match (this.http.next(mut this.input, mut this.head, mut this.data, now)) {
+                Ok(e) => e,
+                Err(code) => {
+                    let _ = this.http.goAway(code);
+                    this.isBroken = true;
+                    return;
+                }
+            };
+            match (event) {
+                H2Event.NeedMore => { return; }
+                H2Event.Request(id, isWhole) => {
+                    var call = newCall(id, this.headText(":path"));
+                    call.buildId = String.from(this.headText("buildkit-controlapi-buildid"))!;
+                    call.hasAll = isWhole;
+                    this.calls.push(call)!;
+                }
+                H2Event.Response(id, isWhole) => {
+                    this.noteStatus(id, isWhole);
+                }
+                H2Event.Data(id, isLast) => {
+                    let n = this.data.length;
+                    if (this.indexOf(id) is Some(i)) {
+                        this.calls[i].received.extend(this.data.view())!;
+                        this.calls[i].hasAll = isLast;
+                    }
+                    if (this.http.consumed(id, n).isErr()) {
+                        this.isBroken = true;
+                        return;
+                    }
+                }
+                H2Event.Trailers(id) => { this.noteStatus(id, true); }
+                H2Event.TooLarge(id) => {
+                    let _ = this.http.resetStream(id, ErrorCodes.refusedStream());
+                }
+                H2Event.Reset(id, _) => { this.drop(id); }
+                H2Event.StreamError(id, _) => { this.drop(id); }
+                H2Event.WindowOpened(_) => {}
+                H2Event.GoAway(_, _) => {}
+            }
+        }
+    }
+
+    /// Takes the status of a call from what `head` has, which ends the call if it `isLast`.
+    fn noteStatus(borrow mut this, id: u32, isLast: bool) {
+        let i = this.indexOf(id) ?? { return; };
+        let status = this.headText("grpc-status");
+        let message = plainMessageText(this.headText("grpc-message"));
+        if (status.length > 0) {
+            this.calls[i].status = Some(saturatingTruncate<u32>(parseU64Simple(status)));
+            this.calls[i].message = message;
+        } else if (isLast && this.calls[i].status.isNull()) {
+            this.calls[i].status = Some(if (this.isClient) GRPC_UNKNOWN else GRPC_OK);
+        }
+        if (isLast) {
+            this.calls[i].hasAll = true;
+        }
+    }
+
+    /// The other side has given up on the call.
+    fn drop(borrow mut this, id: u32) {
+        let i = this.indexOf(id) ?? { return; };
+        if (this.isClient) {
+            this.calls[i].status = Some(GRPC_CANCELLED);
+            this.calls[i].message = String.from("the client gave up")!;
+            this.calls[i].hasAll = true;
+            this.calls[i].isEnded = true;
+        } else {
+            let _ = this.calls.remove(i);
+        }
+    }
+
+    /// The next whole message of call `id`.
+    public fn nextMessage(borrow mut this, id: u32) -> Vector<u8>? {
+        let i = this.indexOf(id) ?? { return null; };
+        let ready = this.calls[i].received.view()[this.calls[i].taken..];
+        if (ready.length < 5) {
+            return null;
+        }
+        let length =
+            (ready[1] as usize) << 24 | (ready[2] as usize) << 16 | (ready[3] as usize) << 8 | ready[4] as usize;
+        // No compression was agreed on.
+        if (ready[0] != 0 || length > MAX_GRPC_MESSAGE) {
+            this.isBroken = true;
+            return null;
+        }
+        if (ready.length < 5 + length) {
+            return null;
+        }
+        var message = Vector<u8>.create();
+        message.extend(ready[5..5 + length])!;
+        this.calls[i].taken += 5 + length;
+        if (this.calls[i].taken == this.calls[i].received.length) {
+            this.calls[i].received.clear();
+            this.calls[i].taken = 0;
+        } else if (this.calls[i].taken > 1048576) {
+            var rest = Vector<u8>.create();
+            rest.extend(this.calls[i].received.view()[this.calls[i].taken..])!;
+            this.calls[i].received = rest;
+            this.calls[i].taken = 0;
+        }
+        return Some(message);
+    }
+
+    /// Server: the next call whose first message is there.
+    public fn nextRequest(borrow mut this) -> GrpcRequest? {
+        for (i in 0..this.calls.length) {
+            if (this.calls[i].isTaken) {
+                continue;
+            }
+            let id = this.calls[i].id;
+            let message = this.nextMessage(id) ?? {
+                if (this.calls[i].hasAll) {
+                    this.calls[i].isTaken = true;
+                }
+                continue;
+            };
+            this.calls[i].isTaken = true;
+            return Some(GrpcRequest {
+                id: id,
+                path: String.from(this.calls[i].path.view())!,
+                buildId: String.from(this.calls[i].buildId.view())!,
+                message: message,
+            });
+        }
+        return null;
+    }
+
+    /// What the other side said of how call `id` ended.
+    public fn messageOf(borrow this, id: u32) -> StringView {
+        let i = this.indexOf(id) ?? { return ""; };
+        return this.calls[i].message.view();
+    }
+
+    /// How call `id` ended, once all its messages are taken.
+    public fn statusOf(borrow this, id: u32) -> u32? {
+        let i = this.indexOf(id) ?? { return Some(GRPC_CANCELLED); };
+        return if (this.calls[i].received.length == 0) this.calls[i].status else null;
+    }
+
+    /// Client: starts a call. `fields` are more headers. Null if there cannot be another one.
+    public fn open(borrow mut this, path: StringView, fields: borrow Vector<LabelEntry>) -> u32? {
+        var head = HeaderBlock.create();
+        head.push(":method".bytes(), "POST".bytes(), false)!;
+        head.push(":scheme".bytes(), "http".bytes(), false)!;
+        head.push(":path".bytes(), path.bytes(), false)!;
+        head.push(":authority".bytes(), "localhost".bytes(), false)!;
+        head.push("content-type".bytes(), "application/grpc".bytes(), false)!;
+        head.push("te".bytes(), "trailers".bytes(), false)!;
+        for (field in fields.view()) {
+            head.push(field.key.view().bytes(), field.value.view().bytes(), false)!;
+        }
+        let id = this.http.openRequest(head, false, false).ok() ?? { return null; };
+        var call = newCall(id, path);
+        call.hasHead = true;
+        this.calls.push(call)!;
+        return Some(id);
+    }
+
+    public fn send(borrow mut this, id: u32, message: Slice<u8>) {
+        let i = this.indexOf(id) ?? { return; };
+        if (this.calls[i].isEnding) {
+            return;
+        }
+        let n = message.length as u64;
+        this.calls[i].toSend.push(0)!;
+        for (shift in [24u32, 16u32, 8u32, 0u32]) {
+            this.calls[i].toSend.push(truncate<u8>(n >> shift))!;
+        }
+        this.calls[i].toSend.extend(message)!;
+    }
+
+    /// Client: no more messages follow.
+    public fn endSending(borrow mut this, id: u32) {
+        if (this.indexOf(id) is Some(i)) {
+            this.calls[i].isEnding = true;
+        }
+    }
+
+    /// Server: ends the call after the messages sent so far.
+    public fn finish(borrow mut this, id: u32, status: u32, message: StringView) {
+        let i = this.indexOf(id) ?? { return; };
+        if (!this.calls[i].isEnding) {
+            this.calls[i].isEnding = true;
+            this.calls[i].status = Some(status);
+            this.calls[i].message = String.from(message)!;
+        }
+    }
+
+    /// Forgets a call. One that has not ended is cancelled.
+    public fn forget(borrow mut this, id: u32) {
+        let i = this.indexOf(id) ?? { return; };
+        let _ = this.http.resetStream(id, ErrorCodes.cancel());
+        let _ = this.calls.remove(i);
+    }
+
+    /// What is to be written now. The caller empties it with `written`.
+    public fn output(borrow mut this) -> Slice<u8> {
+        var i: usize = 0;
+        while (i < this.calls.length) {
+            if (this.moveOn(i).isErr()) {
+                this.isBroken = true;
+                break;
+            }
+            if (!this.isClient && this.calls[i].isEnded) {
+                let _ = this.calls.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        return this.http.output();
+    }
+
+    public fn written(borrow mut this) {
+        this.http.outputWritten();
+    }
+
+    fn moveOn(borrow mut this, i: usize) -> Result<void, u32> {
+        let id = this.calls[i].id;
+        let isEnding = this.calls[i].isEnding;
+        if (this.calls[i].isEnded || this.calls[i].toSend.length == 0 && !isEnding) {
+            return Ok();
+        }
+        if (!this.calls[i].hasHead) {
+            this.calls[i].hasHead = true;
+            var head = HeaderBlock.create();
+            head.push(":status".bytes(), "200".bytes(), false)!;
+            head.push("content-type".bytes(), "application/grpc".bytes(), false)!;
+            this.http.sendHeaders(id, head, false)?;
+        }
+        while (this.calls[i].sent < this.calls[i].toSend.length) {
+            let left = this.calls[i].toSend.length - this.calls[i].sent;
+            let allowed = this.http.sendAllowance(id);
+            let n = if (left < allowed) left else allowed;
+            if (n == 0) {
+                return Ok();
+            }
+            let from = this.calls[i].sent;
+            this.http.sendData(id, this.calls[i].toSend.view()[from..from + n], false)?;
+            this.calls[i].sent += n;
+        }
+        this.calls[i].toSend.clear();
+        this.calls[i].sent = 0;
+        if (!isEnding) {
+            return Ok();
+        }
+        this.calls[i].isEnded = true;
+        if (this.isClient) {
+            return this.http.sendData(id, "".bytes(), true);
+        }
+        var trailers = HeaderBlock.create();
+        var status = String.create();
+        status.add().number((this.calls[i].status ?? GRPC_OK) as u64).done()!;
+        trailers.push("grpc-status".bytes(), status.view().bytes(), false)!;
+        if (this.calls[i].message.length > 0) {
+            let message = grpcMessageText(this.calls[i].message.view());
+            trailers.push("grpc-message".bytes(), message.view().bytes(), false)!;
+        }
+        return this.http.sendHeaders(id, trailers, true);
+    }
+}
+
+fn newCall(id: u32, path: StringView) -> GrpcCall => GrpcCall {
+    id: id,
+    path: String.from(path)!,
+    buildId: String.create(),
+    received: Vector<u8>.create(),
+    taken: 0,
+    hasAll: false,
+    toSend: Vector<u8>.create(),
+    sent: 0,
+    hasHead: false,
+    isTaken: false,
+    isEnding: false,
+    isEnded: false,
+    status: null,
+    message: String.create(),
+};
+
+/// `text` as `grpc-message` has it: printable ASCII, and all else as `%` and two digits.
+fn grpcMessageText(text: StringView) -> String {
+    var out = String.create();
+    let bytes = text.bytes();
+    for (i in 0..bytes.length) {
+        let byte = bytes[i];
+        if (byte >= 0x20 && byte < 0x7F && byte != '%') {
+            out.append(text[i..i + 1])!;
+        } else {
+            out.append("%")!;
+            appendHexByte(mut out, byte);
+        }
+    }
+    return out;
+}
+
+/// The opposite of `grpcMessageText`.
+fn plainMessageText(text: StringView) -> String {
+    let bytes = text.bytes();
+    var out = Vector<u8>.create();
+    var i: usize = 0;
+    while (i < bytes.length) {
+        if (bytes[i] == '%' && i + 2 < bytes.length && isHex(bytes[i + 1]) && isHex(bytes[i + 2])) {
+            out.push(hexVal(bytes[i + 1]) << 4 | hexVal(bytes[i + 2]))!;
+            i += 3;
+        } else {
+            out.push(bytes[i])!;
+            i += 1;
+        }
+    }
+    return bytesToString(out.view());
+}
+
+fn appendHexByte(out: borrow mut String, byte: u8) {
+    for (digit in [byte >> 4, byte & 15]) {
+        out.append("0123456789ABCDEF"[digit as usize..digit as usize + 1])!;
+    }
+}

@@ -67,6 +67,8 @@ struct ParsedHttpRequest {
     /// The file the body is in instead, for an upload that may be large. Whoever has the request removes it.
     bodyPath: String;
     upgrade: bool;
+    /// Of a BuildKit client, or "".
+    sessionId: String;
     problem: BodyProblem;
 }
 
@@ -116,6 +118,7 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
             body: Vector<u8>.create(),
             bodyPath: String.create(),
             upgrade: false,
+            sessionId: String.create(),
             problem: BodyProblem.None,
         });
     };
@@ -125,6 +128,7 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
     var contentLength: u64 = 0;
     var chunked = false;
     var upgrade = false;
+    var sessionId = String.create();
 
     var first = true;
     for (line in headText.split("\r\n")) {
@@ -157,6 +161,8 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
                 chunked = true;
             } else if (startsWithIgnoreCase(trimmed, "upgrade:") && containsIgnoreCase(trimmed, "tcp")) {
                 upgrade = true;
+            } else if (startsWithIgnoreCase(trimmed, SESSION_HEADER)) {
+                sessionId = String.from(trimmed[SESSION_HEADER.length..].trim())!;
             }
         }
     }
@@ -167,6 +173,7 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
         body: Vector<u8>.create(),
         bodyPath: String.create(),
         upgrade: upgrade,
+        sessionId: sessionId,
         problem: BodyProblem.None,
     };
     var file: File? = null;
@@ -1897,6 +1904,15 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
                 let _ = stream.shutdownWrite();
                 return Ok();
             }
+        }
+    }
+    if (req.method.view() == "POST") {
+        let path = stripApiVersion(req.target.view());
+        if (path == "/grpc") {
+            return await serveBuildControl(stream);
+        }
+        if (path == "/session" && req.sessionId.length > 0) {
+            return await serveBuildSession(stream, req.sessionId);
         }
     }
     if (isDial(req.target.view())) {

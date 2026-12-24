@@ -23,6 +23,8 @@ What does not work, or not as you may expect. Limits that belong to one feature 
 - **`VOLUME` in an image and `-v FOLDER`** give a container no volume. See [volumes without a name](configuration.md#volumes-without-a-name).
 - **Terminal size:** a command that asks for it at once may see none, as it is set just after the start.
 - **Containers not made by CeeDocker** may show no creation time.
+- **Builds** use Apple's builder. A secret can have about 12 KB: with a larger one, the build stops with "Stream unexpectedly closed".
+  `COPY` gives files the time of the build, and folders the mode 755.
 
 ### Apple `container` 0.5.0
 

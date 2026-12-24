@@ -1298,7 +1298,10 @@ fn runCommand(
     rArgs.push("--bundle")!;
     rArgs.push(bundle.view())!;
     rArgs.push(runId.view())!;
+    let note = joinPath(state.folder.view(), STEP_CONTAINER_FILE);
+    let _ = writeFileText(note.view(), runId.view());
     let ran = backend.execRuntime(rArgs);
+    let _ = File.remove(note.view());
     ready.finish();
     let _ = File.remove(cfgPath.view());
     let res = ran?;

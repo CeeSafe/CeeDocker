@@ -15,3 +15,6 @@ ceeui = { path = "../CeeUI/ceeui" }
 ceeui_desktop = { path = "../CeeUI/ceeui-desktop" }
 ceeui_fonts = { path = "../CeeUI/ceeui-fonts" }
 sqlite = { path = "../sqlite" }
+web_core = { path = "../../CeeSafe.Web/packages/web_core" }
+web_http = { path = "../../CeeSafe.Web/packages/web_http" }
+web_http2 = { path = "../../CeeSafe.Web/packages/web_http2" }

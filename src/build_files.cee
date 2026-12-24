@@ -29,6 +29,16 @@ public struct BuildFolder {
         return Ok(BuildFolder { path: path, lock: lock, lockPath: lockPath });
     }
 
+    /// Removes what is left of builds that were stopped, and ends what they still run.
+    public fn clearStopped(builds: StringView) {
+        if (!fileExists(joinPath(builds, "all.lock").view())) {
+            return;
+        }
+        let all = lockedFile(joinPath(builds, "all.lock").view(), 0).ok() ?? { return; };
+        removeStopped(builds);
+        let _ = all.unlock(0, 1);
+    }
+
     public fn remove(borrow this) {
         removeBuildFiles(this.path.view());
         let _ = File.remove(this.lockPath.view());
@@ -63,7 +73,18 @@ fn removeStopped(builds: StringView) {
     }
 }
 
+/// The file in a build's folder with the name of the container that its `RUN` has. It goes on without the build.
+public const STEP_CONTAINER_FILE: StringView = "container";
+
 fn removeBuildFiles(folder: StringView) {
+    let container = readFileText(joinPath(folder, STEP_CONTAINER_FILE).view()).ok() ?? String.create();
+    if (container.length > 0) {
+        var args = Vector<StringView>.create();
+        for (word in ["delete", "--force", container.view()]) {
+            args.push(word)!;
+        }
+        let _ = captureRuntime(ociRuntimePath().view(), args, null);
+    }
     let names = Directory.list(folder).ok() ?? Vector<String>.create();
     for (name in names.view()) {
         let stage = joinPath(folder, name.view());

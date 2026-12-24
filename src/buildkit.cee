@@ -1,0 +1,1334 @@
+// What `docker build` and `docker buildx build` need of BuildKit: https://github.com/moby/buildkit. CeeDocker builds with its own
+// builder, and speaks the part of the protocol with which the client starts a build, sends its files and secrets, and
+// follows it. A client opens two connections, both HTTP/2 after an upgrade:
+//
+// - `/session`: here the client is the server, and the daemon asks for files and secrets. The build runs with this one.
+// - `/grpc`: the client asks for a build, and for its news.
+//
+// Each connection has one task that owns it. All others send it events.
+
+public const SESSION_HEADER: StringView = "x-docker-expose-session-uuid:";
+
+const UPGRADED: StringView = "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n";
+
+/// How long a build waits for its session.
+const SESSION_WAIT_MS: u64 = 10000;
+
+/// What the task of a connection hears of.
+enum BuildEvent {
+    /// The other side sent something.
+    Bytes(Vector<u8>),
+    /// The other side has gone.
+    Left,
+    /// For a session: a build to do.
+    Job(BuildJob),
+    /// For a `/grpc` connection: a `StatusResponse` for the client.
+    News(BuildNews),
+    /// The build has ended.
+    Over(BuildOutcome),
+}
+
+struct BuildJob {
+    /// What the client calls the build.
+    ref: String;
+    sessionId: String;
+    settings: Vector<LabelEntry>;
+    tags: Vector<String>;
+    reply: Channel<BuildEvent>;
+}
+
+struct BuildNews {
+    ref: String;
+    message: Vector<u8>;
+}
+
+struct BuildOutcome {
+    ref: String;
+    /// "" for a build that went well.
+    error: String;
+    /// What the client is told of the image.
+    response: Vector<LabelEntry>;
+}
+
+struct BuildSession {
+    id: String;
+    events: Channel<BuildEvent>;
+}
+
+static BUILD_SESSIONS: Mutex<Vector<BuildSession>> = Mutex<Vector<BuildSession>>.constant(Vector<BuildSession>.empty());
+
+fn addBuildSession(id: StringView, events: Channel<BuildEvent>) {
+    var guard = BUILD_SESSIONS.lock();
+    guard.data().push(BuildSession { id: String.from(id)!, events: events })!;
+}
+
+fn dropBuildSession(id: StringView) {
+    var guard = BUILD_SESSIONS.lock();
+    let sessions = guard.data();
+    for (i in 0..sessions.length) {
+        if (sessions[i].id.view() == id) {
+            let _ = sessions.remove(i);
+            return;
+        }
+    }
+}
+
+fn eventsOfSession(id: StringView) -> Channel<BuildEvent>? {
+    var guard = BUILD_SESSIONS.lock();
+    for (session in guard.data().view()) {
+        if (session.id.view() == id) {
+            return Some(session.events.clone());
+        }
+    }
+    return null;
+}
+
+fn startHandover(job: borrow BuildJob) {
+    let copy = BuildJob {
+        ref: String.from(job.ref.view())!,
+        sessionId: String.from(job.sessionId.view())!,
+        settings: copyEntries(job.settings),
+        tags: copyTexts(job.tags),
+        reply: job.reply.clone(),
+    };
+    let _ = Thread.service("build-start", move () => handToSession(copy));
+}
+
+/// Hands `job` to its session, which may only just be connecting.
+fn handToSession(job: BuildJob) {
+    let reply = job.reply.clone();
+    let ref = String.from(job.ref.view())!;
+    var waited: u64 = 0;
+    while (waited < SESSION_WAIT_MS && !reply.isClosed()) {
+        if (eventsOfSession(job.sessionId.view()) is Some(events)) {
+            if (events.send(BuildEvent.Job(job)).isOk()) {
+                return;
+            }
+            break;
+        }
+        Thread.sleep(20);
+        waited += 20;
+    }
+    let _ = reply.send(BuildEvent.Over(failedBuild(ref.view(), "the client's session is not there")));
+}
+
+fn failedBuild(ref: StringView, error: StringView) -> BuildOutcome => BuildOutcome {
+    ref: String.from(ref)!,
+    error: String.from(error)!,
+    response: Vector<LabelEntry>.create(),
+};
+
+/// Sends what `stream` brings to `events`. It never ends by itself: who waits for the events does.
+async fn passOnEvents(stream: borrow AsyncUnixStream, events: borrow Channel<BuildEvent>) -> Result<bool, AsyncError> {
+    var buf = Vector<u8>.create();
+    buf.resize(65536, 0)!;
+    loop {
+        let n = match (await stream.read(mut buf.viewMut()[..])) {
+            Ok(count) => count,
+            Err(AsyncError.Cancelled) => { return Err(AsyncError.Cancelled); }
+            Err(_) => 0,
+        };
+        if (n == 0) {
+            break;
+        }
+        var bytes = Vector<u8>.create();
+        bytes.extend(buf.view()[..n])!;
+        await events.sendAsync(BuildEvent.Bytes(bytes))?;
+    }
+    await events.sendAsync(BuildEvent.Left)?;
+    loop {
+        await Timer.sleep(3600000)?;
+    }
+}
+
+/// Writes what `grpc` has to say. A client that has gone shows at the next read.
+async fn writeOut(stream: borrow AsyncUnixStream, grpc: borrow mut GrpcConnection) {
+    loop {
+        let output = grpc.output();
+        if (output.length == 0) {
+            return;
+        }
+        let wrote = await stream.write(output);
+        grpc.written();
+        if (wrote.isErr()) {
+            return;
+        }
+    }
+}
+
+// --- The session ---
+
+/// Serves `/session` until the client leaves.
+public async fn serveBuildSession(stream: AsyncUnixStream, id: String) -> Result<void, AsyncError> {
+    await stream.write(UPGRADED.bytes())?;
+    let events = Channel<BuildEvent>.create(64)!;
+    let known = events.clone();
+    await Async.blocking(() => { addBuildSession(id.view(), known.clone()); });
+    let _ = await Async.race(
+        async () => await passOnEvents(borrow stream, borrow events),
+        async () => await workForSession(borrow stream, borrow events),
+    );
+    events.close();
+    await Async.blocking(() => { dropBuildSession(id.view()); });
+    let _ = stream.shutdownWrite();
+    return Ok();
+}
+
+struct SessionLink {
+    grpc: GrpcConnection;
+    jobs: Vector<BuildJob>;
+    hasLeft: bool;
+    /// Of the build that ran, once it has ended.
+    outcomes: Vector<BuildOutcome>;
+}
+
+/// Takes the next event of a session.
+async fn stepSession(
+    stream: borrow AsyncUnixStream,
+    events: borrow Channel<BuildEvent>,
+    link: borrow mut SessionLink,
+) -> Result<void, AsyncError> {
+    await writeOut(stream, mut link.grpc);
+    let event = await events.recvAsync()? ?? BuildEvent.Left;
+    match (event) {
+        BuildEvent.Bytes(bytes) => {
+            link.grpc.feed(bytes.view());
+            if (link.grpc.isBroken) {
+                link.hasLeft = true;
+            }
+        }
+        BuildEvent.Left => { link.hasLeft = true; }
+        BuildEvent.Job(job) => { link.jobs.push(job)!; }
+        BuildEvent.Over(outcome) => { link.outcomes.push(outcome)!; }
+        BuildEvent.News(_) => {}
+    }
+    await writeOut(stream, mut link.grpc);
+    return Ok();
+}
+
+async fn workForSession(
+    stream: borrow AsyncUnixStream,
+    events: borrow Channel<BuildEvent>,
+) -> Result<bool, AsyncError> {
+    var link = SessionLink {
+        grpc: GrpcConnection.create(true),
+        jobs: Vector<BuildJob>.create(),
+        hasLeft: false,
+        outcomes: Vector<BuildOutcome>.create(),
+    };
+    while (!link.hasLeft) {
+        if (link.jobs.length == 0) {
+            await stepSession(stream, events, mut link)?;
+            continue;
+        }
+        let job = link.jobs.remove(0);
+        let outcome = match (await doBuildJob(stream, events, mut link, borrow job)?) {
+            Ok(done) => done,
+            Err(error) => failedBuild(job.ref.view(), error.view()),
+        };
+        let _ = await job.reply.sendAsync(BuildEvent.Over(outcome));
+    }
+    return Ok(true);
+}
+
+const CLIENT_LEFT: StringView = "the client left during the build";
+
+/// Gets all that a build needs from the client, and builds.
+async fn doBuildJob(
+    stream: borrow AsyncUnixStream,
+    events: borrow Channel<BuildEvent>,
+    link: borrow mut SessionLink,
+    job: borrow BuildJob,
+) -> Result<Result<BuildOutcome, String>, AsyncError> {
+    // Those of builds that were stopped, also with the daemon, go with the next one.
+    let folder = match (await Async.blocking(() => {
+        let builds = joinPath(CeeDockerPaths.default().root.view(), "api-builds");
+        return BuildFolder.create(builds.view());
+    })) {
+        Ok(made) => made,
+        Err(e) => { return Ok(Err(e.message)); }
+    };
+    let ready = await prepareBuild(stream, events, mut link, job, folder.path.view())?;
+    let words = match (ready) {
+        Ok(found) => found,
+        Err(error) => {
+            await Async.blocking(() => { folder.remove(); });
+            return Ok(Err(error));
+        }
+    };
+    let stop = Channel<bool>.create(1)!;
+    link.outcomes.clear();
+    // The thread that builds takes it.
+    var folders = Vector<BuildFolder>.create();
+    folders.push(folder)!;
+    let started = await Async.blocking(() => startBuild(job, words, folders.remove(0), events, borrow stop));
+    if (!started) {
+        return Ok(Err(String.from("the build cannot be started")!));
+    }
+    loop {
+        if (link.outcomes.length > 0) {
+            return Ok(Ok(link.outcomes.remove(0)));
+        }
+        if (link.hasLeft) {
+            stop.close();
+            return Ok(Err(String.from(CLIENT_LEFT)!));
+        }
+        await stepSession(stream, events, mut link)?;
+    }
+}
+
+/// Builds in a thread of its own, which tells `events` when it is over.
+fn startBuild(
+    job: borrow BuildJob,
+    words: borrow Vector<String>,
+    folder: BuildFolder,
+    events: borrow Channel<BuildEvent>,
+    stop: borrow Channel<bool>,
+) -> bool {
+    let ref = String.from(job.ref.view())!;
+    let args = copyTexts(words);
+    let tags = copyTexts(job.tags);
+    let reply = job.reply.clone();
+    let done = events.clone();
+    let stopHeard = stop.clone();
+    return Thread.service("build", move () => {
+        let outcome = runBuild(ref.view(), args, tags, borrow reply, borrow stopHeard);
+        folder.remove();
+        let _ = done.send(BuildEvent.Over(outcome));
+    }).isOk();
+}
+
+fn copyTexts(texts: borrow Vector<String>) -> Vector<String> {
+    var out = Vector<String>.create();
+    for (text in texts.view()) {
+        out.push(String.from(text.view())!)!;
+    }
+    return out;
+}
+
+/// Gets the files and secrets into `folder`. Returns the words for `ceedocker`.
+async fn prepareBuild(
+    stream: borrow AsyncUnixStream,
+    events: borrow Channel<BuildEvent>,
+    link: borrow mut SessionLink,
+    job: borrow BuildJob,
+    folder: StringView,
+) -> Result<Result<Vector<String>, String>, AsyncError> {
+    var progress = BuildProgress.create(job.ref.view());
+    let named = settingOf(job.settings, "filename");
+    let dockerfile = if (named.length > 0) named else "Dockerfile";
+    let dockerfileKey = settingOf(job.settings, "dockerfilekey");
+    let contextKey = settingOf(job.settings, "contextkey");
+
+    let _ = await job.reply.sendAsync(progress.begin(sentence(["[internal] load ", dockerfile][..]).view()));
+    let ownRules = sentence([dockerfile, ".dockerignore"][..]);
+    let dockerfiles = joinPath(folder, "dockerfile");
+    let gotDockerfile = await fetchFolder(
+        stream,
+        events,
+        mut link,
+        if (dockerfileKey.length > 0) dockerfileKey else "dockerfile",
+        [dockerfile, ownRules.view()][..],
+        [][..],
+        dockerfiles.view(),
+    )?;
+    if (gotDockerfile is Err(error)) {
+        return Ok(Err(error));
+    }
+    let context = joinPath(folder, "context");
+    let contextName = if (contextKey.length > 0) contextKey else "context";
+    let gotRules = await fetchFolder(
+        stream,
+        events,
+        mut link,
+        contextName,
+        [".dockerignore"][..],
+        [][..],
+        context.view(),
+    )?;
+    if (gotRules is Err(error)) {
+        return Ok(Err(error));
+    }
+    let path = joinPath(dockerfiles.view(), dockerfile);
+    let plan = match (await Async.blocking(() => planBuild(path.view(), context.view()))) {
+        Ok(read) => read,
+        Err(error) => { return Ok(Err(error)); }
+    };
+
+    let _ = await job.reply.sendAsync(progress.begin("[internal] load build context"));
+    var leftOut = Vector<StringView>.create();
+    for (pattern in plan.leftOut.view()) {
+        leftOut.push(pattern.view())!;
+    }
+    let gotContext = await fetchFolder(
+        stream,
+        events,
+        mut link,
+        contextName,
+        [][..],
+        leftOut.view(),
+        context.view(),
+    )?;
+    let size = match (gotContext) {
+        Ok(bytes) => bytes,
+        Err(error) => { return Ok(Err(error)); }
+    };
+    var said = String.from("transferred: ")!;
+    said.append(sizeText(size).view())!;
+    let _ = await job.reply.sendAsync(progress.log(said.view(), false));
+
+    var words = buildWords(job.settings, job.tags[0].view(), path.view());
+    for (i in 0..plan.secrets.length) {
+        let id = plan.secrets[i].view();
+        let secret = match (await fetchSecret(stream, events, mut link, id)?) {
+            Ok(value) => value,
+            Err(error) => { return Ok(Err(error)); }
+        };
+        // Without it, the build says so if the Dockerfile requires it.
+        let value = secret ?? { continue; };
+        var place = String.create();
+        place.add().text(folder).text("/secret-").number(i as u64).done()!;
+        if (await Async.blocking(() => writeSecret(place.view(), value.view())) is Err(error)) {
+            return Ok(Err(error));
+        }
+        words.push(String.from("--secret")!)!;
+        words.push(sentence(["id=", id, ",src=", place.view()][..]))!;
+    }
+    words.push(context)!;
+    let _ = await job.reply.sendAsync(progress.end(""));
+    return Ok(Ok(words));
+}
+
+fn writeSecret(path: StringView, value: Slice<u8>) -> Result<void, String> {
+    var file = match (File.createNew(path)) {
+        Ok(made) => made,
+        Err(e) => { return Err(sentence(["a secret cannot be stored: ", e.message()][..])); }
+    };
+    let _ = File.setPermissions(path, 0o600);
+    return match (file.write(value)) {
+        Ok(_) => Ok(),
+        Err(e) => Err(sentence(["a secret cannot be stored: ", e.message()][..])),
+    };
+}
+
+/// What the Dockerfile and `.dockerignore` say about what the client is to send.
+struct BuildPlan {
+    leftOut: Vector<String>;
+    secrets: Vector<String>;
+}
+
+fn planBuild(dockerfile: StringView, context: StringView) -> Result<BuildPlan, String> {
+    let text = match (readFileText(dockerfile)) {
+        Ok(read) => read,
+        Err(_) => { return Err(sentence(["the client has no file ", baseNameOf(dockerfile)][..])); }
+    };
+    let lines = match (parseDockerfileLines(text.view())) {
+        Ok(parsed) => parsed,
+        Err(e) => { return Err(e.message); }
+    };
+    let rules = match (IgnoreRules.ofBuild(context, dockerfile)) {
+        Ok(read) => read,
+        Err(e) => { return Err(e.message); }
+    };
+    return Ok(BuildPlan { leftOut: rules.patterns(), secrets: secretIdsOf(lines)? });
+}
+
+/// The secrets that the `RUN`s of a Dockerfile name, each once. The client does not say which ones it has.
+fn secretIdsOf(lines: borrow Vector<DockerfileLine>) -> Result<Vector<String>, String> {
+    var ids = Vector<String>.create();
+    for (line in lines.view()) {
+        let words = splitWords(line.text.view());
+        if (words.length == 0 || lowerCase(words[0].view()).view() != "run") {
+            continue;
+        }
+        for (word in words.view()[1..]) {
+            if (!word.view().startsWith("--")) {
+                break;
+            }
+            if (!word.view().startsWith("--mount=")) {
+                continue;
+            }
+            let id = secretIdOf(word.view()[8..]);
+            if (id.length == 0) {
+                continue;
+            }
+            if (id.view().contains("$")) {
+                return Err(sentence(["the name of the secret ", id.view(), " cannot have a variable here"][..]));
+            }
+            if (id.view().contains(",")) {
+                return Err(sentence(["the name of the secret ", id.view(), " cannot have a comma"][..]));
+            }
+            if (!hasText(ids, id.view())) {
+                ids.push(id)!;
+            }
+        }
+    }
+    return Ok(ids);
+}
+
+/// The name of the secret that a `--mount` is for, or "". See `parseRunMount`.
+fn secretIdOf(mount: StringView) -> String {
+    var isSecret = false;
+    var id = String.create();
+    var target = String.create();
+    for (field in splitFields(mount).view()) {
+        let eq = field.view().indexOf("=") ?? { continue; };
+        let name = lowerCase(field.view()[..eq]);
+        let value = field.view()[eq + 1..];
+        if (name.view() == "type") {
+            isSecret = lowerCase(value).view() == "secret";
+        } else if (name.view() == "id" || name.view() == "source" || name.view() == "src") {
+            id = String.from(value)!;
+        } else if (name.view() == "target" || name.view() == "dst" || name.view() == "destination") {
+            target = String.from(baseNameOf(value))!;
+        }
+    }
+    return if (!isSecret) String.create() else if (id.length > 0) id else target;
+}
+
+fn hasText(texts: borrow Vector<String>, text: StringView) -> bool {
+    for (one in texts.view()) {
+        if (one.view() == text) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn settingOf(settings: borrow Vector<LabelEntry>, name: StringView) -> borrow(settings) StringView {
+    for (setting in settings.view()) {
+        if (setting.key.view() == name) {
+            return setting.value.view();
+        }
+    }
+    return "";
+}
+
+/// The words after `ceedocker` for a build with the client's `settings`, without its folder.
+fn buildWords(settings: borrow Vector<LabelEntry>, tag: StringView, dockerfile: StringView) -> Vector<String> {
+    var words = Vector<String>.create();
+    for (word in ["build", "-t", tag, "-f", dockerfile]) {
+        words.push(String.from(word)!)!;
+    }
+    for (setting in settings.view()) {
+        let key = setting.key.view();
+        if (key == "target" || key == "platform") {
+            words.push(sentence(["--", key][..]))!;
+            words.push(String.from(setting.value.view())!)!;
+        } else if (key == "no-cache") {
+            words.push(String.from("--no-cache")!)!;
+        } else if (key.startsWith("build-arg:") && !key.startsWith("build-arg:BUILDKIT_")) {
+            words.push(String.from("--build-arg")!)!;
+            words.push(sentence([key[10..], "=", setting.value.view()][..]))!;
+        }
+    }
+    return words;
+}
+
+/// Why a build with `settings` cannot be done as the client asks. Null if it can.
+fn refusalOf(settings: borrow Vector<LabelEntry>) -> StringView<static>? {
+    for (setting in settings.view()) {
+        let key = setting.key.view();
+        if (key == "context") {
+            return Some("the build context can only be a folder of the client, not an archive or an address");
+        }
+        if (key.startsWith("context:")) {
+            return Some("--build-context is not supported");
+        }
+        if (key == "requestid") {
+            return Some("--call and --check are not supported");
+        }
+        if (key == "platform" && setting.value.view().contains(",")) {
+            return Some("a build can only be for one platform");
+        }
+        if (key == "force-network-mode" && setting.value.view() == "none") {
+            return Some("--network none is not supported");
+        }
+    }
+    return null;
+}
+
+/// The options among `settings` that have no effect.
+fn withoutEffect(settings: borrow Vector<LabelEntry>) -> Vector<String> {
+    var names = Vector<String>.create();
+    for (setting in settings.view()) {
+        let key = setting.key.view();
+        let name: StringView = if (key.startsWith("label:")) "--label"
+            else if (key == "add-hosts") "--add-host"
+            else if (key == "cgroup-parent" || key == "shm-size" || key == "ulimit") key
+            else if (key == "force-network-mode") "--network"
+            else if (key == "cache-from" || key == "cache-imports") "--cache-from"
+            else if (key == "image-resolve-mode" && setting.value.view() == "pull") "--pull"
+            else "";
+        if (name.length == 0) {
+            continue;
+        }
+        let shown = if (name.startsWith("--")) String.from(name)! else sentence(["--", name][..]);
+        if (!hasText(names, shown.view())) {
+            names.push(shown)!;
+        }
+    }
+    return names;
+}
+
+/// Gets the client's folder `name` and unpacks it at `place`. Returns the size of its files.
+async fn fetchFolder(
+    stream: borrow AsyncUnixStream,
+    events: borrow Channel<BuildEvent>,
+    link: borrow mut SessionLink,
+    name: StringView,
+    only: Slice<StringView>,
+    leftOut: Slice<StringView>,
+    place: StringView,
+) -> Result<Result<u64, String>, AsyncError> {
+    var fields = Vector<LabelEntry>.create();
+    addSyncField(mut fields, "dir-name", [name][..]);
+    addSyncField(mut fields, "include-patterns", only);
+    addSyncField(mut fields, "exclude-patterns", leftOut);
+    let id = link.grpc.open("/moby.filesync.v1.FileSync/DiffCopy", fields) ?? {
+        return Ok(Err(String.from("the client takes no more requests")!));
+    };
+    let archive = sentence([place, ".tar"][..]);
+    var sync = match (await Async.blocking(() => FileSync.create(archive.view()))) {
+        Ok(made) => made,
+        Err(error) => { return Ok(Err(error)); }
+    };
+    var error = String.create();
+    while (!sync.isDone && error.length == 0) {
+        await stepSession(stream, events, mut link)?;
+        var packets = Vector<Vector<u8>>.create();
+        while (link.grpc.nextMessage(id) is Some(packet)) {
+            packets.push(packet)!;
+        }
+        if (packets.length > 0) {
+            var answers = Vector<Vector<u8>>.create();
+            let taken = await Async.blocking(() => {
+                for (packet in packets.view()) {
+                    sync.take(packet.view(), mut answers)?;
+                }
+                return Ok();
+            });
+            if (taken is Err(why)) {
+                error = why;
+            }
+            for (answer in answers.view()) {
+                link.grpc.send(id, answer.view());
+            }
+        }
+        if (link.hasLeft) {
+            error = String.from(CLIENT_LEFT)!;
+        } else if (!sync.isDone && error.length == 0 && link.grpc.statusOf(id).isSome()) {
+            error = sentence(["the client cannot send its files: ", link.grpc.messageOf(id)][..]);
+        }
+    }
+    if (error.length > 0) {
+        link.grpc.forget(id);
+        return Ok(Err(error));
+    }
+    link.grpc.endSending(id);
+    await writeOut(stream, mut link.grpc);
+    link.grpc.forget(id);
+    let size = sync.size;
+    return Ok(await Async.blocking(() => {
+        ensureDir(place);
+        let unpacked = runMapped("tar", ["-xpf", archive.view(), "-C", place][..]);
+        let _ = File.remove(archive.view());
+        return match (unpacked) {
+            Ok(_) => Ok(size),
+            Err(e) => Err(sentence(["the client's files cannot be unpacked: ", e.message.view()][..])),
+        };
+    }));
+}
+
+/// Adds a header with each of `values`. As the client reads them, those that are not ASCII are encoded.
+fn addSyncField(fields: borrow mut Vector<LabelEntry>, name: StringView, values: Slice<StringView>) {
+    var isPlain = true;
+    for (value in values) {
+        for (byte in value.bytes()) {
+            isPlain = isPlain && byte >= 0x20 && byte < 0x7F && byte != '%';
+        }
+    }
+    for (value in values) {
+        fields.push(LabelEntry {
+            key: String.from(name)!,
+            value: if (isPlain) String.from(value)! else urlEncode(value),
+        })!;
+    }
+    if (!isPlain) {
+        fields.push(LabelEntry { key: sentence([name, "-encoded"][..]), value: String.from("1")! })!;
+    }
+}
+
+/// The client's secret `id`. Null if it has none.
+async fn fetchSecret(
+    stream: borrow AsyncUnixStream,
+    events: borrow Channel<BuildEvent>,
+    link: borrow mut SessionLink,
+    id: StringView,
+) -> Result<Result<Vector<u8>?, String>, AsyncError> {
+    let call = link.grpc.open("/moby.buildkit.secrets.v1.Secrets/GetSecret", Vector<LabelEntry>.create()) ?? {
+        return Ok(Err(String.from("the client takes no more requests")!));
+    };
+    var request = ProtoWriter.create();
+    request.text(1, id);
+    link.grpc.send(call, request.bytes.view());
+    link.grpc.endSending(call);
+    var secret: Vector<u8>? = null;
+    loop {
+        await stepSession(stream, events, mut link)?;
+        if (link.hasLeft) {
+            return Ok(Err(String.from(CLIENT_LEFT)!));
+        }
+        if (link.grpc.nextMessage(call) is Some(message)) {
+            var value = Vector<u8>.create();
+            value.extend(protoBytes(message.view(), 1))!;
+            secret = Some(value);
+        }
+        let status = link.grpc.statusOf(call) ?? { continue; };
+        let why = String.from(link.grpc.messageOf(call))!;
+        link.grpc.forget(call);
+        if (status == GRPC_OK) {
+            return Ok(Ok(secret));
+        }
+        // A client without any secrets does not know the call.
+        if (status == GRPC_NOT_FOUND || status == GRPC_UNIMPLEMENTED) {
+            return Ok(Ok(null));
+        }
+        return Ok(Err(sentence(["the client cannot send the secret ", id, ": ", why.view()][..])));
+    }
+}
+
+// --- The build ---
+
+/// A build's news, as `docker build` shows them: steps, which it calls vertexes, and what they write.
+struct BuildProgress {
+    ref: String;
+    /// The steps so far.
+    count: u64;
+    /// The one that runs, or "".
+    digest: String;
+    name: String;
+    started: UnixTime;
+    isCached: bool;
+
+    fn create(ref: StringView) -> BuildProgress => BuildProgress {
+        ref: String.from(ref)!,
+        count: 0,
+        digest: String.create(),
+        name: String.create(),
+        started: Clock.now(),
+        isCached: false,
+    };
+
+    fn eventOf(borrow this, message: ProtoWriter) -> BuildEvent =>
+        BuildEvent.News(BuildNews { ref: String.from(this.ref.view())!, message: message.bytes });
+
+    fn addStep(borrow this, message: borrow mut ProtoWriter, isOver: bool, error: StringView) {
+        if (this.digest.length == 0) {
+            return;
+        }
+        var step = ProtoWriter.create();
+        step.text(1, this.digest.view());
+        step.text(3, this.name.view());
+        if (this.isCached) {
+            step.number(4, 1);
+        }
+        step.message(5, protoTime(this.started));
+        if (isOver) {
+            step.message(6, protoTime(Clock.now()));
+        }
+        if (error.length > 0) {
+            step.text(7, error);
+        }
+        message.message(1, step);
+    }
+
+    /// Ends the step that runs, and starts another one.
+    fn begin(borrow mut this, name: StringView) -> BuildEvent {
+        var message = ProtoWriter.create();
+        this.addStep(mut message, true, "");
+        this.count += 1;
+        var key = String.create();
+        key.add().text(this.ref.view()).text(" ").text(name).text(" ").number(this.count).done()!;
+        this.digest = digestText(Sha256.of(key.view().bytes()));
+        this.name = String.from(name)!;
+        this.started = Clock.now();
+        this.isCached = false;
+        this.addStep(mut message, false, "");
+        return this.eventOf(message);
+    }
+
+    /// Ends the step that runs.
+    fn end(borrow mut this, error: StringView) -> BuildEvent {
+        var message = ProtoWriter.create();
+        this.addStep(mut message, true, error);
+        this.digest = String.create();
+        return this.eventOf(message);
+    }
+
+    /// A line that the step that runs wrote.
+    fn log(borrow this, text: StringView, isError: bool) -> BuildEvent {
+        var message = ProtoWriter.create();
+        if (this.digest.length > 0) {
+            var line = ProtoWriter.create();
+            line.text(1, this.digest.view());
+            line.message(2, protoTime(Clock.now()));
+            line.number(3, if (isError) 2 else 1);
+            line.text(4, sentence([text, "\n"][..]).view());
+            message.message(3, line);
+        }
+        return this.eventOf(message);
+    }
+
+    fn warn(borrow this, text: StringView) -> BuildEvent {
+        var message = ProtoWriter.create();
+        var warning = ProtoWriter.create();
+        warning.text(1, this.digest.view());
+        warning.number(2, 1);
+        warning.text(3, text);
+        message.message(4, warning);
+        return this.eventOf(message);
+    }
+
+    /// The news in one line of what `ceedocker build` writes.
+    fn line(borrow mut this, text: StringView, isError: bool) -> BuildEvent {
+        if (!isError && text.startsWith("Step ") && text.indexOf(" : ") is Some(colon)) {
+            return this.begin(sentence(["[", text[5..colon], "] ", text[colon + 3..]][..]).view());
+        }
+        if (!isError && text == " ---> Using cache") {
+            this.isCached = true;
+            return this.eventOf(ProtoWriter.create());
+        }
+        if (!isError && text.startsWith("Successfully built ")) {
+            return this.eventOf(ProtoWriter.create());
+        }
+        return this.log(text, isError);
+    }
+}
+
+fn protoTime(time: UnixTime) -> ProtoWriter {
+    var out = ProtoWriter.create();
+    out.number(1, truncate<u64>(time.seconds));
+    out.number(2, time.nanoseconds as u64);
+    return out;
+}
+
+/// A line that a build wrote.
+enum BuildLine {
+    Output(String),
+    Error(String),
+    /// No more come from one of the two.
+    End,
+}
+
+fn sendBuildLines(from: ChildOutput, isError: bool, lines: Channel<BuildLine>) {
+    var output = from;
+    var pending = Vector<u8>.create();
+    var buf = [0u8; 8192];
+    loop {
+        let n = output.read(mut buf[..]).ok() ?? 0;
+        for (byte in buf[..n]) {
+            if (byte != '\n') {
+                pending.push(byte)!;
+                continue;
+            }
+            let text = bytesToString(pending.view());
+            pending.clear();
+            if (lines.send(if (isError) BuildLine.Error(text) else BuildLine.Output(text)).isErr()) {
+                return;
+            }
+        }
+        if (n == 0) {
+            if (pending.length > 0) {
+                let text = bytesToString(pending.view());
+                let _ = lines.send(if (isError) BuildLine.Error(text) else BuildLine.Output(text));
+            }
+            let _ = lines.send(BuildLine.End);
+            return;
+        }
+    }
+}
+
+/// Runs `ceedocker` with `words`, and tells `reply` how it goes on. It is stopped once `stop` is closed.
+fn runBuild(
+    ref: StringView,
+    words: borrow Vector<String>,
+    tags: borrow Vector<String>,
+    reply: borrow Channel<BuildEvent>,
+    stop: borrow Channel<bool>,
+) -> BuildOutcome {
+    let program = match (Process.executable()) {
+        Ok(path) => path,
+        Err(e) => { return failedBuild(ref, e.message()); }
+    };
+    var args = Vector<StringView>.create();
+    for (word in words.view()) {
+        args.push(word.view())!;
+    }
+    let options = ChildOptions.streams(ChildStream.Null, ChildStream.Piped, ChildStream.Piped);
+    var child = match (Process.spawn(program.view(), args, options)) {
+        Ok(started) => started,
+        Err(e) => { return failedBuild(ref, e.message()); }
+    };
+    let lines = Channel<BuildLine>.create(256)!;
+    var open = 0;
+    if (child.takeOutput() is Some(output)) {
+        let to = lines.clone();
+        if (Thread.service("build-output", move () => sendBuildLines(output, false, to)).isOk()) {
+            open += 1;
+        }
+    }
+    if (child.takeErrors() is Some(output)) {
+        let to = lines.clone();
+        if (Thread.service("build-output", move () => sendBuildLines(output, true, to)).isOk()) {
+            open += 1;
+        }
+    }
+    var progress = BuildProgress.create(ref);
+    let _ = reply.send(progress.begin("[internal] start the build"));
+    var error = String.create();
+    while (open > 0) {
+        if (stop.isClosed() || reply.isClosed()) {
+            let _ = child.terminate();
+            let _ = child.wait();
+            // The command of its `RUN` goes on until then.
+            BuildFolder.clearStopped(LinuxNativePaths.default().buildsDir().view());
+            return failedBuild(ref, CLIENT_LEFT);
+        }
+        match (lines.recvTimeout(100)) {
+            Ok(Some(BuildLine.Output(text))) => { let _ = reply.send(progress.line(text.view(), false)); }
+            Ok(Some(BuildLine.Error(text))) => {
+                // How `ceedocker` and Apple's `container` begin theirs.
+                if (text.view().startsWith("ceedocker: ")) {
+                    error = String.from(text.view()[11..])!;
+                } else if (text.view().startsWith("Error: ")) {
+                    error = String.from(text.view()[7..])!;
+                } else {
+                    let _ = reply.send(progress.line(text.view(), true));
+                    if (error.length > 0 && error.length < 4096) {
+                        error.add().text("\n").text(text.view()).done()!;
+                    }
+                }
+            }
+            Ok(Some(BuildLine.End)) => { open -= 1; }
+            Ok(null) => { open = 0; }
+            Err(_) => {}
+        }
+    }
+    let isGood = match (child.wait()) {
+        Ok(ChildExit.Status(code)) => code == 0,
+        _ => false,
+    };
+    if (!isGood) {
+        if (error.length == 0) {
+            error.append("the build failed")!;
+        }
+        let _ = reply.send(progress.end(error.view()));
+        return failedBuild(ref, error.view());
+    }
+    let _ = reply.send(progress.end(""));
+    return builtImage(ref, tags);
+}
+
+/// Gives a new image its other names, and says what the client wants to know of it.
+fn builtImage(ref: StringView, tags: borrow Vector<String>) -> BuildOutcome {
+    let backend = ActiveBackend.configured();
+    let first = tags[0].view();
+    for (tag in tags.view()[1..]) {
+        if (backend.tagImage(first, tag.view()) is Err(e)) {
+            return failedBuild(ref, e.message.view());
+        }
+    }
+    var outcome = failedBuild(ref, "");
+    // `docker build -q` shows it, for a `docker run`. Not all engines have an ID that they find an image by.
+    for (key in ["containerimage.digest", "containerimage.config.digest"]) {
+        outcome.response.push(LabelEntry { key: String.from(key)!, value: String.from(first)! })!;
+    }
+    outcome.response.push(LabelEntry { key: String.from("image.name")!, value: joinWords(tags, ",") })!;
+    return outcome;
+}
+
+// --- The control ---
+
+/// A build that a client asked for.
+struct ClientBuild {
+    ref: String;
+    sessionId: String;
+    /// From `Control/Solve`, which ends with the build. 0 before it came.
+    solve: u32;
+    /// From `LLBBridge/Solve`, which ends when the image is there. 0 if it did not come, or was answered.
+    frontend: u32;
+    /// From `Control/Status`, or 0.
+    status: u32;
+    settings: Vector<LabelEntry>;
+    tags: Vector<String>;
+    refusal: String;
+    /// The client has asked for the image, and not only for what CeeDocker can do.
+    isWanted: bool;
+    hasStarted: bool;
+    /// News for a client that did not ask for them yet.
+    news: Vector<Vector<u8>>;
+    outcome: BuildOutcome?;
+    /// Nothing more comes.
+    isOver: bool;
+}
+
+struct ControlLink {
+    grpc: GrpcConnection;
+    builds: Vector<ClientBuild>;
+    /// Of this machine.
+    platform: String;
+    reply: Channel<BuildEvent>;
+
+    /// The place of build `ref` in `builds`, where it is added if it is new.
+    fn buildAt(borrow mut this, ref: StringView) -> usize {
+        for (i in 0..this.builds.length) {
+            if (this.builds[i].ref.view() == ref) {
+                return i;
+            }
+        }
+        this.builds.push(ClientBuild {
+            ref: String.from(ref)!,
+            sessionId: String.create(),
+            solve: 0,
+            frontend: 0,
+            status: 0,
+            settings: Vector<LabelEntry>.create(),
+            tags: Vector<String>.create(),
+            refusal: String.create(),
+            isWanted: false,
+            hasStarted: false,
+            news: Vector<Vector<u8>>.create(),
+            outcome: null,
+            isOver: false,
+        })!;
+        return this.builds.length - 1;
+    }
+
+    /// Answers a call, or notes it until there is an answer. Returns a build that can start now.
+    fn answer(borrow mut this, request: borrow GrpcRequest) -> BuildJob? {
+        let id = request.id;
+        let message = request.message.view();
+        let ref = request.buildId.view();
+        match (request.path.view()) {
+            "/moby.buildkit.v1.Control/ListWorkers" => { this.say(id, listOfWorkers(this.platform.view())); }
+            "/moby.buildkit.v1.Control/Info" => {
+                var info = ProtoWriter.create();
+                info.message(1, builderVersion());
+                this.say(id, info);
+            }
+            "/moby.buildkit.v1.Control/Solve" => {
+                let i = this.buildAt(protoText(message, 1));
+                this.builds[i].solve = id;
+                this.builds[i].sessionId = String.from(protoText(message, 5))!;
+                this.takeExporters(i, message);
+                // An older client has no `LLBBridge/Solve`.
+                if (protoText(message, 6).length > 0) {
+                    this.builds[i].settings = protoMap(message, 7);
+                    this.builds[i].isWanted = true;
+                }
+                return this.start(i);
+            }
+            "/moby.buildkit.v1.Control/Status" => {
+                let i = this.buildAt(protoText(message, 1));
+                this.builds[i].status = id;
+                this.sendNews(i);
+            }
+            "/moby.buildkit.v1.frontend.LLBBridge/Ping" => { this.say(id, abilities()); }
+            "/moby.buildkit.v1.frontend.LLBBridge/Warn" => { this.say(id, ProtoWriter.create()); }
+            "/moby.buildkit.v1.frontend.LLBBridge/Solve" => {
+                let i = this.buildAt(ref);
+                if (this.builds[i].isWanted) {
+                    this.grpc.finish(id, GRPC_UNKNOWN, "CeeDocker builds one image at a time for a client");
+                    return null;
+                }
+                this.builds[i].frontend = id;
+                this.builds[i].settings = protoMap(message, 3);
+                this.builds[i].isWanted = true;
+                if (!protoText(message, 2).startsWith("dockerfile.v")) {
+                    this.builds[i].refusal = String.from(
+                        "CeeDocker can only build from a Dockerfile and a folder of the client, not from an address",
+                    )!;
+                }
+                return this.start(i);
+            }
+            "/moby.buildkit.v1.frontend.LLBBridge/Return" => {
+                let i = this.buildAt(ref);
+                this.say(id, ProtoWriter.create());
+                let error = protoBytes(message, 2);
+                if (error.length > 0) {
+                    this.endSolve(i, protoText(error, 2));
+                } else {
+                    this.endSolve(i, "");
+                }
+            }
+            _ => {
+                this.grpc.finish(id, GRPC_UNIMPLEMENTED, "CeeDocker does not have this part of BuildKit");
+            }
+        }
+        return null;
+    }
+
+    fn say(borrow mut this, id: u32, message: borrow ProtoWriter) {
+        this.grpc.send(id, message.bytes.view());
+        this.grpc.finish(id, GRPC_OK, "");
+    }
+
+    /// Reads from a `SolveRequest` where the image is to go.
+    fn takeExporters(borrow mut this, i: usize, message: Slice<u8>) {
+        for (field in (protoFields(message) ?? Vector<ProtoField>.create()).view()) {
+            if (field.id != 13) {
+                continue;
+            }
+            let exporter = field.bytes(message);
+            let kind = protoText(exporter, 1);
+            if (kind != "moby" && kind != "image") {
+                this.builds[i].refusal = String.from(
+                    "--output is not supported: CeeDocker keeps what it builds as an image",
+                )!;
+            }
+            let attributes = protoMap(exporter, 2);
+            for (name in settingOf(attributes, "name").split(",")) {
+                if (name.length > 0 && !hasText(this.builds[i].tags, name)) {
+                    this.builds[i].tags.push(String.from(name)!)!;
+                }
+            }
+        }
+    }
+
+    /// The build at `i`, once all is known of it.
+    fn start(borrow mut this, i: usize) -> BuildJob? {
+        if (this.builds[i].solve == 0 || !this.builds[i].isWanted || this.builds[i].hasStarted) {
+            return null;
+        }
+        this.builds[i].hasStarted = true;
+        if (this.builds[i].refusal.length == 0 && refusalOf(this.builds[i].settings) is Some(why)) {
+            this.builds[i].refusal = String.from(why)!;
+        }
+        let ref = String.from(this.builds[i].ref.view())!;
+        if (this.builds[i].refusal.length > 0) {
+            let refused = failedBuild(ref.view(), this.builds[i].refusal.view());
+            this.endBuild(refused);
+            return null;
+        }
+        let ignored = withoutEffect(this.builds[i].settings);
+        if (ignored.length > 0) {
+            var progress = BuildProgress.create(ref.view());
+            this.tell(progress.begin("[internal] read the options"));
+            let names = joinWords(ignored, ", ");
+            this.tell(
+                progress.warn(
+                    sentence(["CeeDocker does not support these, and builds without them: ", names.view()][..]).view(),
+                ),
+            );
+            this.tell(progress.end(""));
+        }
+        var tags = Vector<String>.create();
+        for (tag in this.builds[i].tags.view()) {
+            tags.push(String.from(tag.view())!)!;
+        }
+        if (tags.length == 0) {
+            var tag = String.create();
+            tag.add().text("ceedocker-local:").number(Clock.monotonicNanos()).done()!;
+            tags.push(tag)!;
+        }
+        return Some(BuildJob {
+            ref: ref,
+            sessionId: String.from(this.builds[i].sessionId.view())!,
+            settings: copyEntries(this.builds[i].settings),
+            tags: tags,
+            reply: this.reply.clone(),
+        });
+    }
+
+    /// Sends the client news of a build, or keeps them until it asks.
+    fn tell(borrow mut this, event: BuildEvent) {
+        match (event) {
+            BuildEvent.News(news) => {
+                let i = this.buildAt(news.ref.view());
+                if (!this.builds[i].isOver) {
+                    this.builds[i].news.push(news.message)!;
+                    this.sendNews(i);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn sendNews(borrow mut this, i: usize) {
+        let id = this.builds[i].status;
+        if (id == 0) {
+            return;
+        }
+        for (message in this.builds[i].news.view()) {
+            this.grpc.send(id, message.view());
+        }
+        this.builds[i].news.clear();
+        if (this.builds[i].isOver) {
+            this.grpc.finish(id, GRPC_OK, "");
+        }
+    }
+
+    /// The image is there, or cannot be. The client then ends the build with `LLBBridge/Return`.
+    fn endBuild(borrow mut this, outcome: BuildOutcome) {
+        let i = this.buildAt(outcome.ref.view());
+        let id = this.builds[i].frontend;
+        let ref = String.from(outcome.ref.view())!;
+        let error = String.from(outcome.error.view())!;
+        this.builds[i].outcome = Some(outcome);
+        if (id == 0) {
+            this.endSolve(i, error.view());
+            return;
+        }
+        if (error.length > 0) {
+            this.grpc.finish(id, GRPC_UNKNOWN, error.view());
+            return;
+        }
+        var place = ProtoWriter.create();
+        place.text(1, ref.view());
+        var result = ProtoWriter.create();
+        result.message(3, place);
+        var answer = ProtoWriter.create();
+        answer.message(3, result);
+        this.say(id, answer);
+    }
+
+    /// Answers `Control/Solve`, and with it ends the build at `i`.
+    fn endSolve(borrow mut this, i: usize, error: StringView) {
+        if (this.builds[i].isOver) {
+            return;
+        }
+        this.builds[i].isOver = true;
+        let id = this.builds[i].solve;
+        if (error.length > 0) {
+            this.grpc.finish(id, GRPC_UNKNOWN, error);
+        } else {
+            var answer = ProtoWriter.create();
+            if (borrow this.builds[i].outcome is Some(outcome)) {
+                for (entry in outcome.response.view()) {
+                    answer.entry(1, entry.key.view(), entry.value.view());
+                }
+            }
+            this.say(id, answer);
+        }
+        this.sendNews(i);
+    }
+}
+
+fn builderVersion() -> ProtoWriter {
+    var version = ProtoWriter.create();
+    version.text(1, "github.com/CeeSafe/CeeDocker");
+    version.text(2, "v0.16.0-ceedocker");
+    return version;
+}
+
+/// The one builder that there is.
+fn listOfWorkers(native: StringView) -> ProtoWriter {
+    var platform = ProtoWriter.create();
+    for (part in native.split("/")) {
+        if (part == "linux") {
+            platform.text(2, part);
+        } else if (part.startsWith("v")) {
+            platform.text(3, part);
+        } else {
+            platform.text(1, part);
+        }
+    }
+    var worker = ProtoWriter.create();
+    worker.text(1, "ceedocker");
+    worker.message(3, platform);
+    worker.message(5, builderVersion());
+    var list = ProtoWriter.create();
+    list.message(1, worker);
+    return list;
+}
+
+/// What `LLBBridge` can do here: `PongResponse`.
+fn abilities() -> ProtoWriter {
+    var pong = ProtoWriter.create();
+    for (name in ["solve.base", "solve.inlinereturn", "return", "returnmap", "proto.refarray", "gateway.warnings"]) {
+        var ability = ProtoWriter.create();
+        ability.text(1, name);
+        ability.number(2, 1);
+        pong.message(1, ability);
+    }
+    return pong;
+}
+
+/// Serves `/grpc` until the client leaves.
+public async fn serveBuildControl(stream: AsyncUnixStream) -> Result<void, AsyncError> {
+    await stream.write(UPGRADED.bytes())?;
+    let events = Channel<BuildEvent>.create(256)!;
+    let _ = await Async.race(
+        async () => await passOnEvents(borrow stream, borrow events),
+        async () => await answerControl(borrow stream, borrow events),
+    );
+    // Builds find out by it that nobody waits for them.
+    events.close();
+    let _ = stream.shutdownWrite();
+    return Ok();
+}
+
+async fn answerControl(
+    stream: borrow AsyncUnixStream,
+    events: borrow Channel<BuildEvent>,
+) -> Result<bool, AsyncError> {
+    var link = ControlLink {
+        grpc: GrpcConnection.create(false),
+        builds: Vector<ClientBuild>.create(),
+        platform: await Async.blocking(() => nativePlatform()),
+        reply: events.clone(),
+    };
+    loop {
+        await writeOut(stream, mut link.grpc);
+        let event = await events.recvAsync()? ?? { return Ok(true); };
+        match (event) {
+            BuildEvent.Bytes(bytes) => {
+                link.grpc.feed(bytes.view());
+                while (link.grpc.nextRequest() is Some(request)) {
+                    if (link.answer(request) is Some(job)) {
+                        await Async.blocking(() => startHandover(job));
+                    }
+                }
+                if (link.grpc.isBroken) {
+                    await writeOut(stream, mut link.grpc);
+                    return Ok(true);
+                }
+            }
+            BuildEvent.Left => { return Ok(true); }
+            BuildEvent.News(news) => { link.tell(BuildEvent.News(news)); }
+            BuildEvent.Over(outcome) => { link.endBuild(outcome); }
+            BuildEvent.Job(_) => {}
+        }
+    }
+}
+
+/// `text` for a part of an address: all but letters, digits and `-._~` as `%` and two digits.
+fn urlEncode(text: StringView) -> String {
+    var out = String.create();
+    let bytes = text.bytes();
+    for (i in 0..bytes.length) {
+        let byte = bytes[i];
+        let isPlain = byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9' ||
+            byte == '-' || byte == '.' || byte == '_' || byte == '~';
+        if (isPlain) {
+            out.append(text[i..i + 1])!;
+        } else {
+            out.append("%")!;
+            appendHexByte(mut out, byte);
+        }
+    }
+    return out;
+}
+
+fn sizeText(bytes: u64) -> String {
+    var out = String.create();
+    if (bytes < 1000) {
+        out.add().number(bytes).text("B").done()!;
+    } else if (bytes < 1000000) {
+        out.add().number(bytes / 1000).text(".").number(bytes % 1000 / 100).text("kB").done()!;
+    } else {
+        out.add().number(bytes / 1000000).text(".").number(bytes % 1000000 / 100000).text("MB").done()!;
+    }
+    return out;
+}

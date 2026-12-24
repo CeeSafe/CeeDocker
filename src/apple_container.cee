@@ -612,8 +612,7 @@ public struct AppleContainerBackend {
         for (a in buildArgs.view()) {
             args.push(a)!;
         }
-        let opts = ChildOptions.inherit();
-        return match (Process.runWith(this.binaryPath.view(), args, opts)) {
+        return match (runUntilStopped(this.binaryPath.view(), args)) {
             Ok(code) => Ok(code),
             Err(IoError.NotFound) => Err(
                 BackendError.of(
@@ -1575,4 +1574,33 @@ public fn withoutProgress(text: StringView) -> StringView {
     }
     let at = text.indexOf("\nError: ") ?? { return text; };
     return text[at + 1..];
+}
+
+/// Runs `program` with this one's streams. If this one is asked to end, both do: `program` would go on by itself.
+fn runUntilStopped(program: StringView, args: borrow Vector<StringView>) -> Result<i32, IoError> {
+    var child = Process.spawn(program, args, ChildOptions.inherit())?;
+    let signals = ProcessSignals.subscribe().ok();
+    loop {
+        if (child.poll()? is Some(exit)) {
+            return Ok(match (exit) {
+                ChildExit.Status(code) => code,
+                ChildExit.Signal(signal) => 128 + signal,
+            });
+        }
+        if (borrow signals is Some(requests) && requests.poll() is Some(request)) {
+            let _ = child.terminate();
+            for (_ in 0..100) {
+                if (child.poll()?.isSome()) {
+                    break;
+                }
+                Thread.sleep(50);
+            }
+            let _ = child.kill();
+            Process.exit(match (request) {
+                ProcessSignal.Interrupt => 130,
+                _ => 143,
+            });
+        }
+        Thread.sleep(20);
+    }
 }

@@ -146,7 +146,7 @@ a name such as `docker.io/library/alpine:3.22@linux/amd64`.
 
 `--secret id=NAME,src=FILE` or `id=NAME,env=VARIABLE` gives a `RUN --mount=type=secret,id=NAME` its value. It is never part of the
 image, unless the command writes it there. In a Compose file, use
-[`build.secrets`](compose.md#secrets-for-a-build). Builds over the Docker API cannot give secrets.
+[`build.secrets`](compose.md#secrets-for-a-build). Over the Docker API, use [`docker build --secret`](docker-api.md#builds).
 
 A `RUN --mount=type=cache` keeps its files from one build to the next, in `linux/build-cache/` of the
 [data folder](configuration.md). `ceedocker builder prune` empties the caches that no build is using.

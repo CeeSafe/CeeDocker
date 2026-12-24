@@ -11,6 +11,7 @@ CeeDocker is built from source. It is one program, `ceedocker`, for macOS and Li
 
 ```text
 <folder>/
+├── CeeSafe.Web/          github.com/CeeSafe/CeeSafe.Web
 ├── CeeSafeLibs/          github.com/CeeSafe/CeeSafeLibs
 └── CeeSafeApps/
     ├── CeeDocker/        this repository
