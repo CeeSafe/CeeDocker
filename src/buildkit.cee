@@ -971,6 +971,8 @@ struct ClientBuild {
     /// News for a client that did not ask for them yet.
     news: Vector<Vector<u8>>;
     outcome: BuildOutcome?;
+    /// How it ended, "" for well, if that came before `Control/Solve`: the client sends both at the same time.
+    earlyEnd: String?;
     /// Nothing more comes.
     isOver: bool;
 }
@@ -1002,6 +1004,7 @@ struct ControlLink {
             hasStarted: false,
             news: Vector<Vector<u8>>.create(),
             outcome: null,
+            earlyEnd: null,
             isOver: false,
         })!;
         return this.builds.length - 1;
@@ -1023,6 +1026,10 @@ struct ControlLink {
                 let i = this.buildAt(protoText(message, 1));
                 this.builds[i].solve = id;
                 this.builds[i].sessionId = String.from(protoText(message, 5))!;
+                if (this.builds[i].earlyEnd.take() is Some(error)) {
+                    this.endSolve(i, error.view());
+                    return null;
+                }
                 this.takeExporters(i, message);
                 // An older client has no `LLBBridge/Solve`.
                 if (protoText(message, 6).length > 0) {
@@ -1200,8 +1207,12 @@ struct ControlLink {
         if (this.builds[i].isOver) {
             return;
         }
-        this.builds[i].isOver = true;
         let id = this.builds[i].solve;
+        if (id == 0) {
+            this.builds[i].earlyEnd = Some(String.from(error)!);
+            return;
+        }
+        this.builds[i].isOver = true;
         if (error.length > 0) {
             this.grpc.finish(id, GRPC_UNKNOWN, error);
         } else {
