@@ -382,7 +382,8 @@ public interface RuntimeBackend {
     fn listImages(borrow this) -> Result<Vector<ImageInfo>, BackendError>;
     fn pullImage(borrow this, reference: StringView) -> Result<String, BackendError>;
     fn removeImage(borrow this, reference: StringView) -> Result<void, BackendError>;
-    fn pruneImages(borrow this) -> Result<String, BackendError>;
+    /// Removes the images without a name that no container uses, or with `all` also those with one.
+    fn pruneImages(borrow this, all: bool) -> Result<String, BackendError>;
 
     fn listNetworks(borrow this) -> Result<Vector<NetworkInfo>, BackendError>;
     fn createNetwork(borrow this, name: StringView) -> Result<void, BackendError>;

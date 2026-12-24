@@ -628,7 +628,8 @@ impl RuntimeBackend for CeeVmBackend {
             ),
         );
 
-    fn pruneImages(borrow this) -> Result<String, BackendError> => Ok(String.from("Nothing to prune for CeeVM")!);
+    fn pruneImages(borrow this, all: bool) -> Result<String, BackendError> =>
+        Ok(String.from("Nothing to prune for CeeVM")!);
 
     fn listNetworks(borrow this) -> Result<Vector<NetworkInfo>, BackendError> {
         var list = Vector<NetworkInfo>.create();

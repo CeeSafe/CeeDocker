@@ -324,10 +324,10 @@ public struct ActiveBackend {
         );
     }
 
-    public fn pruneImages(borrow this) -> Result<String, BackendError> =>
-        if (this.isShared) this.shared.pruneImages()
-            else if (this.isLinux) this.linux.pruneImages()
-            else this.apple.pruneImages();
+    public fn pruneImages(borrow this, all: bool) -> Result<String, BackendError> =>
+        if (this.isShared) this.shared.pruneImages(all)
+            else if (this.isLinux) this.linux.pruneImages(all)
+            else this.apple.pruneImages(all);
 
     public fn listNetworks(borrow this) -> Result<Vector<NetworkInfo>, BackendError> =>
         if (this.isShared) this.shared.listNetworks()

@@ -47,6 +47,7 @@ So `--privileged`, `--security-opt`, `--dns`, `--device` and `--ulimit`, among o
 
 - **`docker build`** and `docker buildx build` work as they are, with `--secret`: see [builds](#builds).
 - **`docker builder prune`** removes all that no build is using, and takes only the options `-a` and `-f`.
+- **`docker image prune`** removes images that were built without a name and that no container uses, and with `-a` all that no container uses. It takes no other filter.
 - **`docker volume prune`** removes the [volumes without a name](configuration.md#volumes-without-a-name) that no container uses. It does not take `-a` or `--filter`.
 - **`docker compose`:** not tested. Use [`ceedocker compose`](compose.md).
 - **`docker stats`:** real figures on `linux-native` and `shared-vm`; zeros on `apple-container`.
@@ -95,6 +96,10 @@ cannot give secrets.
 | `/volumes`; `/volumes/create`, `/volumes/prune`; `/volumes/{name}` | GET; POST; GET, DELETE |
 
 - `_ping` answers for the daemon, and does not say whether the engine runs.
-- Lists take `filters`. For containers these are `id`, `name`, `status` and `label`.
+- Lists take `filters`; one that is not named here is an error. All take `label`, and besides:
+  - containers: `id`, `name`, `status` and `health`
+  - images: `dangling` and `reference`
+  - networks: `id`, `name`, `driver` and `scope`
+  - volumes: `name` and `driver`
 - `logs` with `follow` goes on sending until the container ends or the client leaves.
 - `events` goes on sending until the client leaves, or until the time in `until`.

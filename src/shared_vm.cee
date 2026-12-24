@@ -576,7 +576,13 @@ public struct SharedVmBackend {
         return Ok(pruned);
     }
 
-    public fn pruneImages(borrow this) -> Result<String, BackendError> => this.call("POST", "/images/prune", "");
+    public fn pruneImages(borrow this, all: bool) -> Result<String, BackendError> =>
+        // {"dangling":["false"]}
+        this.call(
+            "POST",
+            if (all) "/images/prune?filters=%7B%22dangling%22%3A%5B%22false%22%5D%7D" else "/images/prune",
+            "",
+        );
 
     public fn listNetworks(borrow this) -> Result<Vector<NetworkInfo>, BackendError> {
         let raw = this.call("GET", "/networks", "")?;

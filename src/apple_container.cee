@@ -1034,10 +1034,13 @@ impl RuntimeBackend for AppleContainerBackend {
         return Ok();
     }
 
-    fn pruneImages(borrow this) -> Result<String, BackendError> {
+    fn pruneImages(borrow this, all: bool) -> Result<String, BackendError> {
         var args = Vector<StringView>.create();
         args.push("image")!;
         args.push("prune")!;
+        if (all) {
+            args.push("--all")!;
+        }
         return this.execChecked(args);
     }
 

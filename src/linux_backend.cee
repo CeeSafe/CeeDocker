@@ -2903,7 +2903,7 @@ impl RuntimeBackend for LinuxNativeBackend {
         return Ok();
     }
 
-    fn pruneImages(borrow this) -> Result<String, BackendError> {
+    fn pruneImages(borrow this, all: bool) -> Result<String, BackendError> {
         var used = Vector<String>.create();
         match (Directory.entries(this.paths.containersDir.view())) {
             Ok(entries) => {
@@ -2923,7 +2923,7 @@ impl RuntimeBackend for LinuxNativeBackend {
         var deleted: u64 = 0;
         var reclaimed: u64 = 0;
         for (img in imgs.view()) {
-            var inUse = false;
+            var inUse = !all && !isDangling(img.reference.view());
             for (u in used.view()) {
                 if (sameImageRef(u.view(), img.reference.view())) {
                     inUse = true;
