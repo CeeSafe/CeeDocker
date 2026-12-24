@@ -87,7 +87,11 @@ public fn readLinuxImageConfig(path: StringView) -> LinuxImageConfig? {
     read.env = jsonStrList(parsed, "env");
     read.workdir = jsonStr(parsed, "workdir");
     read.user = jsonStr(parsed, "user");
-    read.labels = jsonLabels(parsed, "labels");
+    read.labels = Vector<LabelEntry>.create();
+    // An earlier version wrote a label again for each new value.
+    for (label in jsonLabels(parsed, "labels").view()) {
+        setLabel(mut read.labels, label.key.view(), label.value.view());
+    }
     read.platform = jsonStr(parsed, "platform");
     readSettings(parsed, mut read);
     return Some(read);
@@ -161,7 +165,17 @@ public fn ociImageConfig(cfg: borrow LinuxImageConfig, diffIds: borrow Vector<St
     if (platformVariant(platform.view()).length > 0) {
         appendJsonKvString(mut out, "variant", platformVariant(platform.view()), true);
     }
-    out.append(",\"config\":{\"Env\":")!;
+    out.append(",\"config\":")!;
+    out.append(ociSettings(cfg).view())!;
+    out.append(",\"rootfs\":{\"type\":\"layers\",\"diff_ids\":")!;
+    appendJsonStrArray(mut out, diffIds);
+    out.append("}}")!;
+    return out;
+}
+
+/// The settings of an image as OCI and Docker write them, a JSON object.
+public fn ociSettings(cfg: borrow LinuxImageConfig) -> String {
+    var out = String.from("{\"Env\":")!;
     appendJsonStrArray(mut out, cfg.env);
     if (cfg.entrypoint.length > 0) {
         out.append(",\"Entrypoint\":")!;
@@ -177,22 +191,9 @@ public fn ociImageConfig(cfg: borrow LinuxImageConfig, diffIds: borrow Vector<St
     if (cfg.user.length > 0) {
         appendJsonKvString(mut out, "User", cfg.user.view(), true);
     }
-    // The last label of a name counts.
     var labels = Vector<LabelEntry>.create();
     for (label in cfg.labels.view()) {
-        var isNew = true;
-        for (i in 0..labels.length) {
-            if (labels[i].key.view() == label.key.view()) {
-                labels[i].value = String.from(label.value.view())!;
-                isNew = false;
-            }
-        }
-        if (isNew) {
-            labels.push(LabelEntry {
-                key: String.from(label.key.view())!,
-                value: String.from(label.value.view())!,
-            })!;
-        }
+        setLabel(mut labels, label.key.view(), label.value.view());
     }
     if (labels.length > 0) {
         out.append(",\"Labels\":{")!;
@@ -202,9 +203,7 @@ public fn ociImageConfig(cfg: borrow LinuxImageConfig, diffIds: borrow Vector<St
         out.append("}")!;
     }
     appendSettings(mut out, cfg);
-    out.append("},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":")!;
-    appendJsonStrArray(mut out, diffIds);
-    out.append("}}")!;
+    out.append("}")!;
     return out;
 }
 
@@ -822,7 +821,12 @@ public fn buildLinuxImageFromDockerfile(
         store.finish();
     }
     let saved = match (done) {
-        Ok(_) => saveBuiltImage(backend, mut state),
+        Ok(_) => {
+            for (label in options.labels.view()) {
+                setLabel(mut state.cfg.labels, label.key.view(), label.value.view());
+            }
+            saveBuiltImage(backend, mut state)
+        }
         Err(e) => Err(e),
     };
     folder.remove();
@@ -1044,10 +1048,7 @@ fn changeSettings(keyword: StringView, text: StringView, state: borrow mut Build
             if (keyword == "ENV") {
                 setEnv(mut state.cfg.env, pairText(pair).view());
             } else {
-                state.cfg.labels.push(LabelEntry {
-                    key: String.from(pair.key.view())!,
-                    value: String.from(pair.value.view())!,
-                })!;
+                setLabel(mut state.cfg.labels, pair.key.view(), pair.value.view());
             }
         }
     } else if (keyword == "WORKDIR") {

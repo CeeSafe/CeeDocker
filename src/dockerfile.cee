@@ -14,6 +14,8 @@ public struct BuildOptions {
     /// What the image is for, such as `linux/amd64`, or "" for this machine.
     public platform: String;
     public args: Vector<LabelEntry>;
+    /// Labels of the image, which come after those of the Dockerfile.
+    public labels: Vector<LabelEntry>;
     public secrets: Vector<BuildSecret>;
     /// A `--secret` that is wrong, or "".
     public wrongSecret: String;
@@ -27,6 +29,7 @@ public struct BuildOptions {
         target: String.create(),
         platform: String.create(),
         args: Vector<LabelEntry>.create(),
+        labels: Vector<LabelEntry>.create(),
         secrets: Vector<BuildSecret>.create(),
         wrongSecret: String.create(),
         noCache: false,
@@ -50,7 +53,8 @@ public struct BuildOptions {
             let eq = if (word.startsWith("--")) word.indexOf("=") ?? word.length else word.length;
             let name = word[..eq];
             if (name != "-t" && name != "--tag" && name != "-f" && name != "--file" && name != "--target" &&
-                name != "--build-arg" && name != "--platform" && name != "--secret") {
+                name != "--build-arg" &&
+                name != "--platform" && name != "--secret" && name != "-l" && name != "--label") {
                 continue;
             }
             var value: StringView = "";
@@ -68,6 +72,9 @@ public struct BuildOptions {
                 options.target = String.from(value)!;
             } else if (name == "--platform") {
                 options.platform = String.from(value)!;
+            } else if (name == "-l" || name == "--label") {
+                let at = value.indexOf("=") ?? value.length;
+                setLabel(mut options.labels, value[..at], if (at < value.length) value[at + 1..] else "");
             } else if (name == "--secret") {
                 match (BuildSecret.of(value)) {
                     Some(secret) => { options.secrets.push(secret)!; }
@@ -395,6 +402,17 @@ public struct BuildVariables {
 }
 
 /// The value of the last entry with this key.
+/// Gives the label `key` a value, in place of the one it has.
+fn setLabel(labels: borrow mut Vector<LabelEntry>, key: StringView, value: StringView) {
+    for (i in 0..labels.length) {
+        if (labels[i].key.view() == key) {
+            labels[i].value = String.from(value)!;
+            return;
+        }
+    }
+    labels.push(LabelEntry { key: String.from(key)!, value: String.from(value)! })!;
+}
+
 fn findEntry(entries: borrow Vector<LabelEntry>, key: StringView) -> String? {
     var found: String? = null;
     for (entry in entries.view()) {

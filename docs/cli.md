@@ -37,7 +37,7 @@
 | `ps [-a]` | Lists running containers, with their [health](configuration.md#health-checks); `-a` lists all |
 | `start\|stop\|kill NAME...` | Starts, stops or kills containers |
 | `rm [-f] [-v] NAME...` | Removes containers; `-f` also running ones, `-v` also their [volumes without a name](configuration.md#volumes-without-a-name) |
-| `logs [-n LINES] NAME` | Shows the last lines a container wrote: 200, unless you say |
+| `logs [-f] [-n LINES] NAME` | Shows the last lines a container wrote: 200, unless you say, or `-n all`. `-f` goes on until it ends; not with `ceevm`. |
 | `exec [OPTIONS] NAME CMD...` | Runs a command in a running container |
 | `inspect NAME` | Shows a container's details as JSON |
 | `rename OLD NEW` | Renames a stopped container. `linux-native` and `shared-vm` only. |
@@ -99,7 +99,7 @@ In a running container, `ceedocker exec -it NAME sh` works. `exec` also takes `-
 | `images` | Lists images |
 | `pull IMAGE` | Pulls an image. On `linux-native`, also takes the path of a `.tar` file system. |
 | `push IMAGE` | Pushes an image to its registry |
-| `build [-t TAG] [-f FILE] [--target STAGE] [--build-arg NAME=VALUE] [--platform OS/ARCH] [--secret id=NAME,src=FILE] [--no-cache] [FOLDER]` | Builds an image from a Dockerfile |
+| `build [-t TAG] [-f FILE] [--target STAGE] [--build-arg NAME=VALUE] [--label NAME=VALUE] [--platform OS/ARCH] [--secret id=NAME,src=FILE] [--no-cache] [FOLDER]` | Builds an image from a Dockerfile |
 | `builder prune` | Removes the steps and caches that builds keep for each other. Not on `apple-container`, where `container builder delete --force` does. |
 | `tag IMAGE NEW` | Gives an image another name |
 | `rmi IMAGE...` | Removes images. With `linux-native` and `shared-vm`, not one that a container or a running build uses |

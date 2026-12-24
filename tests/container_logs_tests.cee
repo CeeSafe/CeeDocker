@@ -68,3 +68,18 @@ fn restartsCountForOneContainer() -> Result<void, TestFailure> {
     Check.equalU64(trackers.length as u64, 2)?;
     return Ok();
 }
+
+@test
+fn theLogsCommandIsRead() -> Result<void, TestFailure> {
+    let plain = LogsCommand.of(["web"][..]);
+    Check.equalText(plain.name.view(), "web")?;
+    Check.isTrue(!plain.follow, "it does not follow")?;
+    Check.isTrue(plain.start is LogStart.Tail(200), "the last 200 lines")?;
+    let follow = LogsCommand.of(["-f", "-n", "5", "web"][..]);
+    Check.isTrue(follow.follow && follow.start is LogStart.Tail(5), "-f -n 5")?;
+    let all = LogsCommand.of(["web", "--follow", "--tail=all"][..]);
+    Check.isTrue(all.follow && all.start is LogStart.All, "options after the name")?;
+    Check.isTrue(LogsCommand.of(["--tail", "0", "web"][..]).start is LogStart.End, "--tail 0")?;
+    Check.equalText(LogsCommand.of(["--since", "web"][..]).unknown.view(), "--since")?;
+    return Ok();
+}

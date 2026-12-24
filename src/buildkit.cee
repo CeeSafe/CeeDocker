@@ -520,6 +520,9 @@ fn buildWords(settings: borrow Vector<LabelEntry>, tag: StringView, dockerfile: 
         } else if (key.startsWith("build-arg:") && !key.startsWith("build-arg:BUILDKIT_")) {
             words.push(String.from("--build-arg")!)!;
             words.push(sentence([key[10..], "=", setting.value.view()][..]))!;
+        } else if (key.startsWith("label:")) {
+            words.push(String.from("--label")!)!;
+            words.push(sentence([key[6..], "=", setting.value.view()][..]))!;
         }
     }
     return words;
@@ -553,8 +556,7 @@ fn withoutEffect(settings: borrow Vector<LabelEntry>) -> Vector<String> {
     var names = Vector<String>.create();
     for (setting in settings.view()) {
         let key = setting.key.view();
-        let name: StringView = if (key.startsWith("label:")) "--label"
-            else if (key == "add-hosts") "--add-host"
+        let name: StringView = if (key == "add-hosts") "--add-host"
             else if (key == "cgroup-parent" || key == "shm-size" || key == "ulimit") key
             else if (key == "force-network-mode") "--network"
             else if (key == "cache-from" || key == "cache-imports") "--cache-from"

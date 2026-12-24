@@ -54,6 +54,8 @@ So `--privileged`, `--security-opt`, `--dns`, `--device` and `--ulimit`, among o
 - **Exit codes** in `docker wait`, `ps -a` and `inspect` are those of the containers. With `apple-container`, that of a container that no client was attached to shows as 0.
 - **`docker events`:** found by looking twice a second, so a container that lives shorter than that may not show. Past events are not kept: with `--since` or `--until`, the containers that run now are shown as started.
 - **`docker logs`** takes `-f` and `--tail`. `--since`, `--until` and `-t` are passed over. What a container writes to standard error comes as standard output.
+- **`docker image inspect`** shows an image's name, size and settings, such as its labels, but not its layers.
+- **Labels of an image** are also those of its containers, but not on `apple-container`.
 - **`docker cp`** into a container takes up to 256 MB. `docker load` and build folders can have any size.
 - **`docker attach`** and terminals have more limits: see [limitations](limitations.md).
 
@@ -63,9 +65,9 @@ So `--privileged`, `--security-opt`, `--dns`, `--device` and `--ulimit`, among o
 needs, and builds with the [chosen engine](engines.md#building-images), not with BuildKit's own builder. `DOCKER_BUILDKIT=0` still works, but
 cannot give secrets.
 
-- **Work:** `-t`, `-f` (also a file outside of the folder, or `-`), `--build-arg`, `--target`, `--platform`, `--secret`, `--no-cache`, `-q`,
+- **Work:** `-t`, `-f` (also a file outside of the folder, or `-`), `--build-arg`, `--label`, `--target`, `--platform`, `--secret`, `--no-cache`, `-q`,
   `--iidfile`, `--push`, `.dockerignore`, and `docker buildx bake`.
-- **Say that they have no effect:** `--label`, `--add-host`, `--shm-size`, `--ulimit`, `--cgroup-parent`, `--network`, `--pull` and `--cache-from`.
+- **Say that they have no effect:** `--add-host`, `--shm-size`, `--ulimit`, `--cgroup-parent`, `--network`, `--pull` and `--cache-from`.
 - **Stop the build with an error:** an archive or an address instead of a folder, `--build-context`, `--output`, `--ssh` with a
   `RUN --mount=type=ssh`, `--check`, `--call`, `--network none`, and more than one platform.
 - The client is asked for each secret that a `RUN --mount=type=secret` of the Dockerfile names. The name cannot have a variable in it.

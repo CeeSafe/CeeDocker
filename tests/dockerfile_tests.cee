@@ -22,7 +22,7 @@ fn buildOptionsAreRead() -> Result<void, TestFailure> {
     var words = Vector<StringView>.create();
     for (word in [
         "--no-cache", "-t", "a:1", "--build-arg", "V=1=2", "--build-arg=W=", "--target", "dev", "--file=x/Dockerfile",
-        "--build-arg", "CEEDOCKER_TEST_NOT_SET", "ctx",
+        "--build-arg", "CEEDOCKER_TEST_NOT_SET", "--label", "a=1=2", "-l", "b", "--label=a=3", "ctx",
     ]) {
         words.push(word)!;
     }
@@ -34,6 +34,8 @@ fn buildOptionsAreRead() -> Result<void, TestFailure> {
     Check.equalU64(2, options.args.length as u64)?;
     Check.equalText("1=2", options.args[0].value.view())?;
     Check.equalText("", options.args[1].value.view())?;
+    Check.equalU64(2, options.labels.length as u64)?;
+    Check.equalText("a=3 b=", joinWords(texts([pairText(options.labels[0]).view(), pairText(options.labels[1]).view()][..]), " ").view())?;
     Check.isTrue(namesVariable(words, "CEEDOCKER_TEST_NOT_SET"), "an argument without a value")?;
     return Check.isTrue(!namesVariable(words, "V"), "an argument with a value");
 }
@@ -94,11 +96,11 @@ fn stagesAreFoundByNameOrNumber() -> Result<void, TestFailure> {
 
 @test
 fn buildArgumentsOfARequestAreRead() -> Result<void, TestFailure> {
-    let args = buildArgsOfQuery("t=x&buildargs=%7B%22A%22%3A%22b%20c%22%2C%22N%22%3Anull%7D");
+    let args = buildPairsOfQuery("t=x&buildargs=%7B%22A%22%3A%22b%20c%22%2C%22N%22%3Anull%7D", "buildargs");
     Check.equalU64(1, args.length as u64)?;
     Check.equalText("A", args[0].key.view())?;
     Check.equalText("b c", args[0].value.view())?;
-    return Check.equalU64(0, buildArgsOfQuery("t=x").length as u64);
+    return Check.equalU64(0, buildPairsOfQuery("t=x", "labels").length as u64);
 }
 
 /// The pairs of an `ENV` line, as `KEY=value|`.

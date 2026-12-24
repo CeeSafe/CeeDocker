@@ -174,13 +174,13 @@ fn appleImagesTellTheirHealthCheck() -> Result<void, TestFailure> {
     info.imageDigest = String.from(other)!;
     info.platformOs = String.from("linux")!;
     info.platformArch = String.from("arm64")!;
-    let image = imageConfigIn(root.view(), info) ?? LinuxImageConfig.empty();
+    let image = imageConfigIn(root.view(), info.imageDigest.view(), info.platformOs.view(), info.platformArch.view()) ?? LinuxImageConfig.empty();
     info.health.fillFrom(image.health, image.shell);
     Check.equalText("/bin/ash|-c|a|", joinedList(probeCommand(info.health)).view())?;
     info.platformArch = String.from("riscv64")!;
-    Check.isTrue(imageConfigIn(root.view(), info).isNull(), "no such platform")?;
+    Check.isTrue(imageConfigIn(root.view(), info.imageDigest.view(), info.platformOs.view(), info.platformArch.view()).isNull(), "no such platform")?;
     info.imageDigest = String.from("../../x")!;
-    return Check.isTrue(imageConfigIn(root.view(), info).isNull(), "no digest");
+    return Check.isTrue(imageConfigIn(root.view(), info.imageDigest.view(), info.platformOs.view(), info.platformArch.view()).isNull(), "no digest");
 }
 
 @test

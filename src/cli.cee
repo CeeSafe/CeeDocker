@@ -23,7 +23,7 @@ fn printUsage() {
                ceedocker inspect ID            inspect a container (JSON)
                ceedocker run [-d] [--rm] [--name N] [-p H:C] [-v S:D] [-e K=V] [--network NET] [--health-cmd CMD] IMAGE [CMD...]
                ceedocker start|stop|kill|rm [-f] [-v] ID
-               ceedocker logs [-n N] ID        fetch container logs
+               ceedocker logs [-f] [-n N] ID   fetch container logs
                ceedocker exec ID CMD...        run a command in a running container
                ceedocker images                list images
                ceedocker pull IMAGE            pull an image
@@ -746,25 +746,17 @@ fn dispatchCeeVm(command: StringView) -> i32 {
         return code;
     }
     if (command == "logs") {
-        var tail: u32 = 200;
-        var name: StringView = "";
-        let n = Process.argumentCount();
-        var i: usize = 2;
-        while (i < n) {
-            let a = Process.argument(i) ?? "";
-            if (a == "-n" && i + 1 < n) {
-                tail = parseU32(Process.argument(i + 1) ?? "200");
-                i += 2;
-            } else {
-                name = a;
-                i += 1;
-            }
-        }
-        if (name.length == 0) {
-            printUsage();
+        let asked = LogsCommand.given() ?? { return 1; };
+        if (asked.follow) {
+            Console.writeErrorLine("ceedocker: logs -f does not work with ceevm");
             return 1;
         }
-        return match (vm.containerLogs(name, tail)) {
+        let tail: u32 = match (asked.start) {
+            LogStart.All => 0,
+            LogStart.End => { return 0; }
+            LogStart.Tail(n) => saturatingTruncate<u32>(n),
+        };
+        return match (vm.containerLogs(asked.name.view(), tail)) {
             Ok(text) => { Console.write(text.view()); 0 }
             Err(e) => dieBackend(e),
         };
@@ -1247,30 +1239,9 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         return code;
     }
     if (command == "logs") {
-        var tail: u32 = 200;
-        var given: StringView = "";
-        let n = Process.argumentCount();
-        var i: usize = 2;
-        while (i < n) {
-            let a = Process.argument(i) ?? "";
-            if (a == "-n" && i + 1 < n) {
-                tail = parseU32(Process.argument(i + 1) ?? "200");
-                i += 2;
-            } else {
-                given = a;
-                i += 1;
-            }
-        }
-        if (given.length == 0) {
-            printUsage();
-            return 1;
-        }
-        let id = match (containerNamed(backend.paths, given)) {
-            Ok(name) => name,
-            Err(e) => { return dieBackend(e); }
-        };
-        return match (backend.containerLogs(id.view(), tail)) {
-            Ok(text) => { Console.write(text.view()); 0 }
+        let asked = LogsCommand.given() ?? { return 1; };
+        return match (containerNamed(backend.paths, asked.name.view())) {
+            Ok(id) => showLogs(id.view(), asked),
             Err(e) => dieBackend(e),
         };
     }
@@ -1788,28 +1759,8 @@ public fn dispatchCli(command: StringView) -> i32 {
         return code;
     }
     if (command == "logs") {
-        var tail: u32 = 200;
-        var id: StringView = "";
-        let n = Process.argumentCount();
-        var i: usize = 2;
-        while (i < n) {
-            let a = Process.argument(i) ?? "";
-            if (a == "-n" && i + 1 < n) {
-                tail = parseU32(Process.argument(i + 1) ?? "200");
-                i += 2;
-            } else {
-                id = a;
-                i += 1;
-            }
-        }
-        if (id.length == 0) {
-            printUsage();
-            return 1;
-        }
-        return match (backend.containerLogs(id, tail)) {
-            Ok(text) => { Console.write(text.view()); 0 }
-            Err(e) => dieBackend(e),
-        };
+        let asked = LogsCommand.given() ?? { return 1; };
+        return showLogs(asked.name.view(), asked);
     }
     if (command == "exec") {
         let n = Process.argumentCount();
