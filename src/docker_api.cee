@@ -359,6 +359,14 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
         out.append(",\"Healthcheck\":")!;
         appendHealthSettings(mut out, c.health);
     }
+    if (c.ports.length > 0) {
+        var keys = Vector<String>.create();
+        for (port in c.ports.view()) {
+            keys.push(portKey(port))!;
+        }
+        out.append(",\"ExposedPorts\":")!;
+        appendJsonSet(mut out, keys);
+    }
     out.append(",\"Env\":[")!;
     for (i in 0..c.env.length) {
         if (i > 0) {
@@ -381,6 +389,8 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
     appendJsonStrArray(mut out, c.host.capDrop);
     out.append(",\"ExtraHosts\":")!;
     appendJsonStrArray(mut out, c.host.extraHosts);
+    out.append(",\"PortBindings\":")!;
+    appendPortMap(mut out, c.ports.view(), "");
     out.append(",\"Binds\":[")!;
     var hasBind = false;
     for (i in 0..c.mounts.length) {
@@ -405,10 +415,52 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
     out.append("]}")!;
     out.append(",\"NetworkSettings\":{\"IPAddress\":")!;
     appendJsonString(mut out, stripCidr(c.ipAddress.view()));
+    out.append(",\"Ports\":")!;
+    // They are open only while it runs.
+    appendPortMap(mut out, if (c.isRunning()) c.ports.view() else c.ports.view()[..0], "0.0.0.0");
     out.append(",\"Networks\":{")!;
     appendNetworks(mut out, c);
     out.append("}}")!;
     appendMounts(mut out, c);
+    out.append("}")!;
+}
+
+/// `{"80/tcp":[{"HostIp":…,"HostPort":"8080"}]}`, with `anyIp` for a port on all addresses.
+fn appendPortMap(out: borrow mut String, ports: Slice<PortMapping>, anyIp: StringView) {
+    out.append("{")!;
+    var isFirst = true;
+    for (i in 0..ports.length) {
+        let key = portKey(ports[i]);
+        var isNew = true;
+        for (before in ports[..i]) {
+            isNew = isNew && portKey(before).view() != key.view();
+        }
+        if (!isNew) {
+            continue;
+        }
+        if (!isFirst) {
+            out.append(",")!;
+        }
+        isFirst = false;
+        appendJsonString(mut out, key.view());
+        out.append(":[")!;
+        for (j in i..ports.length) {
+            if (portKey(ports[j]).view() != key.view()) {
+                continue;
+            }
+            if (j > i) {
+                out.append(",")!;
+            }
+            let ip = if (ports[j].hostIp.length > 0) ports[j].hostIp.view() else anyIp;
+            var number = String.create();
+            number.add().number(ports[j].hostPort as u64).done()!;
+            out.append("{")!;
+            appendJsonKvString(mut out, "HostIp", ip, false);
+            appendJsonKvString(mut out, "HostPort", number.view(), true);
+            out.append("}")!;
+        }
+        out.append("]")!;
+    }
     out.append("}")!;
 }
 
@@ -571,6 +623,8 @@ fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, Str
                 }
                 null => {}
             }
+            spec.publishAll = jsonBool(hc, "PublishAllPorts");
+            spec.exposed = jsonKeys(parsed, "ExposedPorts");
             match (hc.get("PortBindings")) {
                 Some(pbVal) => {
                     match (pbVal.asObject()) {
@@ -591,7 +645,9 @@ fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, Str
                                         for (bnd in bindings.view()) {
                                             let hpStr = jsonStr(bnd, "HostPort");
                                             let hp = parseU16(hpStr.view());
-                                            if (cport > 0 && hp > 0) {
+                                            // Without a number a free one is chosen.
+                                            let isAny = hpStr.length == 0 || hpStr.view() == "0";
+                                            if (cport > 0 && (hp > 0 || isAny)) {
                                                 spec.ports.push(PortMapping {
                                                     hostIp: jsonStr(bnd, "HostIp"),
                                                     hostPort: hp,

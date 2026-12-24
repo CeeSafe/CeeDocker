@@ -123,8 +123,11 @@ fn portsMayNameAnAddress() -> Result<void, TestFailure> {
     Check.equalText("|53|53|udp", port("53:53/udp").view())?;
     Check.equalText("127.0.0.1|8080|80|tcp", port("127.0.0.1:8080:80").view())?;
     Check.equalText("[::1]|8080|80|tcp", port("[::1]:8080:80").view())?;
-    Check.equalText("none", port("80").view())?;
-    for (wrong in ["9000-9010:92", "8080:80-90", "99999:80", "80x:80", "127.0.0.1::80", ":80", "80:"]) {
+    for (open in ["80", "0:80", ":80"]) {
+        Check.equalText("|0|80|tcp", port(open).view())?;
+    }
+    Check.equalText("127.0.0.1|0|53|udp", port("127.0.0.1::53/udp").view())?;
+    for (wrong in ["9000-9010:92", "8080:80-90", "99999:80", "80x:80", "80:", "80-81", "x:80"]) {
         Check.equalText("none", port(wrong).view())?;
     }
     return Check.equalText("none", port("target: 80").view());
@@ -489,7 +492,7 @@ fn portsMayHaveTheLongForm() -> Result<void, TestFailure> {
         joinedList(ports).view(),
     )?;
     for (i in 0..ports.length) {
-        Check.isTrue(parsePortSpec(ports[i].view()).isSome() == (i < 4), "those with one port of the host")?;
+        Check.isTrue(parsePortSpec(ports[i].view()).isSome() == (i < 6), "but for a range and none")?;
     }
     return Check.equalU64(0, ignoredSettings(cf, "", true).length as u64);
 }

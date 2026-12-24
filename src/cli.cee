@@ -21,6 +21,7 @@ fn printUsage() {
         ceedocker setup [--use]         register docker context 'ceedocker'
                ceedocker ps [-a|--all]         list containers
                ceedocker inspect ID            inspect a container (JSON)
+               ceedocker port ID [PORT]        the published ports of a container
                ceedocker run [-d] [--rm] [--name N] [-p H:C] [-v S:D] [-e K=V] [--network NET] [--health-cmd CMD] IMAGE [CMD...]
                ceedocker start|stop|kill|rm [-f] [-v] ID
                ceedocker logs [-f] [-n N] ID   fetch container logs
@@ -434,7 +435,7 @@ fn cmdVolumes(backend: borrow AppleContainerBackend) -> i32 {
     return 0;
 }
 
-/// `[HOSTIP:]HOST:CONTAINER[/protocol]`.
+/// `[[HOSTIP:]HOST:]CONTAINER[/protocol]`. Without `HOST`, or with 0, `hostPort` is 0: a free one is to be chosen.
 public fn parsePortSpec(raw: StringView) -> PortMapping? {
     var proto: StringView = "tcp";
     var body = raw;
@@ -454,19 +455,23 @@ public fn parsePortSpec(raw: StringView) -> PortMapping? {
             last = Some(i);
         }
     }
-    let c = last ?? { return null; };
     var hostIp: StringView = "";
-    var host = body[..c];
+    var host: StringView = "";
+    var container = body;
+    if (last is Some(c)) {
+        host = body[..c];
+        container = body[c + 1..];
+    }
     match (before) {
         Some(b) => {
             hostIp = body[..b];
-            host = body[b + 1..c];
+            host = host[b + 1..];
         }
         null => {}
     }
     let hp = parseU16(host);
-    let cp = parseU16(body[c + 1..]);
-    if (hp == 0 || cp == 0) {
+    let cp = parseU16(container);
+    if (cp == 0 || hp == 0 && host.length > 0 && host != "0") {
         return null;
     }
     return Some(PortMapping {
@@ -1024,6 +1029,10 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
     if (command == "domains") {
         let active = ActiveBackend.configured();
         return cmdDomains(active);
+    }
+    if (command == "port") {
+        let active = ActiveBackend.configured();
+        return cmdPort(active);
     }
     if (command == "rename") {
         let given = Process.argument(2) ?? { printUsage(); return 1; };
@@ -1693,6 +1702,10 @@ public fn dispatchCli(command: StringView) -> i32 {
     if (command == "domains") {
         let active = ActiveBackend.configured();
         return cmdDomains(active);
+    }
+    if (command == "port") {
+        let active = ActiveBackend.configured();
+        return cmdPort(active);
     }
     if (command == "setup") {
         return cmdSetup();

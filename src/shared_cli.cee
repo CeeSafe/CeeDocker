@@ -40,7 +40,7 @@ public struct TerminalFlags {
 /// `-d`, `-i`, `-t` and their groups, such as `-dit`.
 fn isFlagGroup(option: StringView) -> bool {
     for (letter in option[1..].bytes()) {
-        if (letter != 'd' && letter != 'i' && letter != 't') {
+        if (letter != 'd' && letter != 'i' && letter != 't' && letter != 'P') {
             return false;
         }
     }
@@ -49,7 +49,8 @@ fn isFlagGroup(option: StringView) -> bool {
 
 fn takesValue(option: StringView) -> bool =>
     !isFlagGroup(option) && option.indexOf("=").isNull() && option != "--detach" && option != "--rm" &&
-        option != "--interactive" && option != "--tty";
+        option != "--interactive" && option != "--tty" && option != "--publish-all" && option != "--read-only" &&
+        option != "--no-healthcheck";
 
 /// Run this process's own command line in the VM and return its exit code.
 fn runInSharedVm(backend: borrow SharedVmBackend, command: StringView) -> i32 {
@@ -261,6 +262,9 @@ fn dispatchSharedVm(command: StringView) -> i32 {
     }
     if (command == "domains") {
         return cmdDomains(active);
+    }
+    if (command == "port") {
+        return cmdPort(active);
     }
     return runInSharedVm(backend, command);
 }

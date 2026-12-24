@@ -88,7 +88,7 @@ In a folder named `shop`, or with `name: shop` at the top, this makes the contai
 | `healthcheck` | `test`, `interval`, `timeout`, `retries`, `start_period`, `start_interval` and `disable`; see [health checks](#health-checks) |
 | `hostname` | Not on `apple-container`, where it is always the container's name |
 | `environment`, `env_file` | A variable without a value gets the one from your shell |
-| `ports` | `"[IP:]HOST:CONTAINER[/PROTO]"`, or the [long form](#ports-in-the-long-form). Ranges, and ports without one of the host, are not published, and `up` says so. |
+| `ports` | `"[[IP:]HOST:]CONTAINER[/PROTO]"`, or the [long form](#ports-in-the-long-form). Without `HOST` a [free port](cli.md#free-ports) is chosen. Ranges are not published, and `up` says so. |
 | `volumes` | `SOURCE:TARGET[:ro][,nocopy]`, where the source is a folder or a [volume](#volumes), or only a folder of the container for a [volume without a name](configuration.md#volumes-without-a-name). Relative folders start with `./` or `../`, those in your home folder with `~/`. A folder that is not there is made. Or the [long form](#volumes-in-the-long-form). |
 | `networks` | See [networks](#networks). Of their settings, only `aliases`. |
 | `secrets`, `configs` | See below |
@@ -207,9 +207,9 @@ services:
         protocol: tcp
 ```
 
-`target` is the port in the container and `published` the one on your machine. `host_ip` and `protocol` may be left out. `published` must be
-one port: Docker would choose a free one if it is missing or a range, but here the port is not published. `mode`, `name` and `app_protocol`
-change nothing.
+`target` is the port in the container and `published` the one on your machine. Only `target` is needed: without
+`published` a [free port](cli.md#free-ports) is chosen. `published` must be one port: with a range the port is not published. `mode`, `name`
+and `app_protocol` change nothing.
 
 ### Volumes in the long form
 

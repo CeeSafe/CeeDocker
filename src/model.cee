@@ -229,7 +229,12 @@ public struct CreateSpec {
     public user: String;
     /// "" for the container's name. Apple's `container` has no other.
     public hostname: String;
+    /// One without a `hostPort` gets a free one when the container is made.
     public ports: Vector<PortMapping>;
+    /// Whether to publish all that the image and `exposed` name.
+    public publishAll: bool;
+    /// Ports such as `80/tcp`.
+    public exposed: Vector<String>;
     public mounts: Vector<MountInfo>;
     /// Those folders of this machine among the sources of `mounts` that are made if they are not there.
     public newFolders: Vector<String>;
@@ -262,6 +267,8 @@ public struct CreateSpec {
         user: String.create(),
         hostname: String.create(),
         ports: Vector<PortMapping>.create(),
+        publishAll: false,
+        exposed: Vector<String>.create(),
         mounts: Vector<MountInfo>.create(),
         newFolders: Vector<String>.create(),
         labels: Vector<LabelEntry>.create(),
@@ -331,6 +338,8 @@ public struct CreateSpec {
             })!;
         }
         out.newFolders = copyWords(this.newFolders);
+        out.publishAll = this.publishAll;
+        out.exposed = copyWords(this.exposed);
         for (l in this.labels.view()) {
             out.labels.push(LabelEntry {
                 key: String.from(l.key.view())!,

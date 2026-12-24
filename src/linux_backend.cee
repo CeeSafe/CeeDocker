@@ -1945,6 +1945,15 @@ public struct LinuxNativeBackend {
             for (name in ofImage.view()) {
                 volumes.push(String.from(name.view())!)!;
             }
+            if (whole.publishAll) {
+                publishExposed(mut whole, image.ports);
+            }
+        }
+        if (whole.publishAll) {
+            publishExposed(mut whole, spec.exposed);
+        }
+        if (needsHostPort(whole)) {
+            chooseHostPorts(mut whole, this.listContainers(true)?)?;
         }
         let made = match (this.lookupImageRootfs(spec.image.view())) {
             Some(rootfs) => fillVolumes(this.paths, whole, volumes, rootfs.view()),

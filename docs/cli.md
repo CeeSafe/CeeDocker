@@ -40,6 +40,7 @@
 | `logs [-f] [-n LINES] NAME` | Shows the last lines a container wrote: 200, unless you say, or `-n all`. `-f` goes on until it ends; not with `ceevm`. |
 | `exec [OPTIONS] NAME CMD...` | Runs a command in a running container |
 | `inspect NAME` | Shows a container's details as JSON |
+| `port NAME [PORT[/PROTO]]` | Shows which ports of your machine lead to the container's |
 | `rename OLD NEW` | Renames a stopped container. `linux-native` and `shared-vm` only. |
 
 On `linux-native` and `shared-vm`, these commands also take a container's ID, as `ps` shows it, or at least the first four
@@ -53,7 +54,9 @@ characters of it. A container's name must be complete. On `apple-container` the 
 | `--rm` | Remove the container when it ends |
 | `--name NAME` | Its name |
 | `-e KEY[=VALUE]` | Set a variable. Without a value it gets the one from your shell; if there is none, the container does not have it, even if its image does. |
-| `-p [IP:]HOST:CONTAINER[/PROTO]` | Publish a port |
+| `-p [[IP:]HOST:]CONTAINER[/PROTO]` | Publish a port. Without `HOST` a [free one](#free-ports) is chosen. |
+| `-P`, `--publish-all` | Publish all ports that the image or `--expose` names, each on a [free port](#free-ports) |
+| `--expose PORT[/PROTO]` | One more port for `-P` |
 | `-v SOURCE:TARGET[:ro]` | Mount a [volume](configuration.md#volumes-with-a-name) or a folder. Give a folder as an absolute path. If it is not there when the container is made, it is made too; a later start needs it. `:nocopy` leaves an empty volume empty. |
 | `-v TARGET` | Give the folder a [new volume](configuration.md#volumes-without-a-name) |
 | `--mount type=TYPE,src=SOURCE,dst=TARGET[,readonly]` | The same as `-v`, but a folder must exist. For the types `bind`, `volume` and `tmpfs` (without `src`, but with `tmpfs-size` and `tmpfs-mode`) |
@@ -77,6 +80,21 @@ characters of it. A container's name must be complete. On `apple-container` the 
 You can also write `--option=value`. An option that is not here is an error.
 
 An image that you do not have is pulled first.
+
+### Free ports
+
+`-p 80` and `-P` leave it to the engine which port of your machine to use. It chooses one between 32768 and 49151 when the container is made,
+and `ceedocker port NAME` shows it:
+
+```sh
+ceedocker run -d --name web -p 80 nginx
+ceedocker port web        # 80/tcp -> 0.0.0.0:38211
+```
+
+The container keeps the port for as long as it exists, also over restarts, where Docker may choose another one.
+
+On `shared-vm` the engine cannot see which ports the programs of your Mac use. In the rare case that it chooses one of these, the start fails;
+run the command again.
 
 ### Interactive containers
 
