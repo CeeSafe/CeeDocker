@@ -356,7 +356,7 @@ public struct SharedVmBackend {
                 return Ok(list.remove(i));
             }
         }
-        return Err(BackendError.of(BackendErrorKind.NotFound, "Container not found"));
+        return Err(noSuchContainer(id));
     }
 
     fn runNew(borrow this, command: StringView, spec: borrow CreateSpec) -> Result<String, BackendError> {

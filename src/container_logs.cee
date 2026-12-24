@@ -82,6 +82,7 @@ fn containerLogBytes(
     if (readLog(path.view(), start) is Some(bytes)) {
         return Ok(bytes);
     }
+    let _ = backend.inspectContainer(id)?;
     let lines: u32 = match (start) {
         LogStart.All => 0,
         LogStart.End => { return Ok(Vector<u8>.create()); }

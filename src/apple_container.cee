@@ -806,7 +806,10 @@ impl RuntimeBackend for AppleContainerBackend {
         var args = Vector<StringView>.create();
         args.push("inspect")!;
         args.push(id)!;
-        let raw = this.execChecked(args)?;
+        let raw = match (this.execChecked(args)) {
+            Ok(raw) => raw,
+            Err(e) => { return Err(if (e.kind == BackendErrorKind.NotFound) noSuchContainer(id) else e); }
+        };
         let trimmed = raw.view().trim();
         let parsed = match (Json.parse(trimmed.bytes())) {
             Ok(v) => v,
@@ -817,7 +820,7 @@ impl RuntimeBackend for AppleContainerBackend {
         match (parsed.asArray()) {
             Some(arr) => {
                 if (arr.length == 0) {
-                    return Err(BackendError.of(BackendErrorKind.NotFound, "Container not found"));
+                    return Err(noSuchContainer(id));
                 }
                 var info = parseContainerObject(arr[0]);
                 this.addImageHealth(mut info);

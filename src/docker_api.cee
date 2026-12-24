@@ -1537,6 +1537,9 @@ public fn routeDockerApi(
                     Err(e) => HttpResponse.error(e),
                 };
             }
+            if (backend.inspectContainer(id.view()) is Err(e)) {
+                return HttpResponse.error(e);
+            }
             let emptyStats = String.from(
                 "{\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":0}},\"memory_stats\":{\"usage\":0,\"limit\":0}}",
             )!;
