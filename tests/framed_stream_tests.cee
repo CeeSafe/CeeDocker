@@ -1,4 +1,4 @@
-// What a client sends into the shared VM, in frames, and how the engine there reads it.
+// Connections into the shared VM in frames: what is sent, and how it is read.
 
 /// Sends `bytes` over the socket at `path`, closes it, and returns what a reader makes of it, with `|` after each read.
 async fn sendAndRead(path: StringView, bytes: Slice<u8>, framed: bool, room: usize) -> Result<String, AsyncError> {
@@ -11,10 +11,10 @@ async fn sendAndRead(path: StringView, bytes: Slice<u8>, framed: bool, room: usi
     await client.write(bytes)?;
     let _ = client.shutdownWrite();
     var said = String.create();
-    var input = InputReader.create(framed);
+    var input = FrameReader.create(framed);
     var buf = [0u8; 64];
     loop {
-        let n = await input.read(borrow server, mut buf[..room]);
+        let n = await input.read(borrow server, mut buf[..room])?;
         if (n == 0) {
             return Ok(said);
         }
@@ -34,9 +34,9 @@ fn readBack(name: StringView, bytes: Slice<u8>, framed: bool, room: usize) -> St
 
 @test
 fn framesAreReadUpToTheEmptyOne() -> Result<void, TestFailure> {
-    var sent = inputFrame("hello".bytes());
-    let _ = sent.extend(inputFrame("you".bytes()).view());
-    let _ = sent.extend(inputFrame("".bytes()).view());
+    var sent = frameOf("hello".bytes());
+    let _ = sent.extend(frameOf("you".bytes()).view());
+    let _ = sent.extend(frameOf("".bytes()).view());
     let _ = sent.extend("not input".bytes());
     Check.equalText("hello|you|", readBack("frames-a.sock", sent.view(), true, 64).view())?;
     // A frame may be longer than what is read at once.
@@ -45,7 +45,7 @@ fn framesAreReadUpToTheEmptyOne() -> Result<void, TestFailure> {
 
 @test
 fn aBrokenConnectionEndsTheInput() -> Result<void, TestFailure> {
-    let sent = inputFrame("hello".bytes());
+    let sent = frameOf("hello".bytes());
     Check.equalText("hel|", readBack("frames-c.sock", sent.view()[..7], true, 64).view())?;
     return Check.equalText("", readBack("frames-d.sock", sent.view()[..3], true, 64).view());
 }
@@ -60,7 +60,7 @@ fn inputWithoutFramesIsReadAsItIs() -> Result<void, TestFailure> => Check.equalT
 fn aFrameStartsWithItsLength() -> Result<void, TestFailure> {
     var bytes = Vector<u8>.create();
     bytes.resize(66051, 7)!;
-    let frame = inputFrame(bytes.view());
+    let frame = frameOf(bytes.view());
     Check.equalU64(66055, frame.length as u64)?;
     return Check.isTrue(frame[0] == 0 && frame[1] == 1 && frame[2] == 2 && frame[3] == 3, "66051 is 0x010203");
 }
@@ -68,15 +68,15 @@ fn aFrameStartsWithItsLength() -> Result<void, TestFailure> {
 @test
 fn theRequestAsksForFrames() -> Result<void, TestFailure> {
     let raw = "POST /exec/a/start HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}";
-    Check.isFalse(hasFramedInput(raw.bytes()), "not yet")?;
-    let request = askForFramedInput(raw.bytes());
+    Check.isFalse(hasFrames(raw.bytes()), "not yet")?;
+    let request = askForFrames(raw.bytes());
     Check.equalText(
-        "POST /exec/a/start HTTP/1.1\r\nX-CeeDocker-Framed-Input: 1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}",
+        "POST /exec/a/start HTTP/1.1\r\nX-CeeDocker-Frames: 1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}",
         StringView.fromUtf8(request.view()) ?? "",
     )?;
-    Check.isTrue(hasFramedInput(request.view()), "asked for")?;
+    Check.isTrue(hasFrames(request.view()), "asked for")?;
     return Check.isFalse(
-        hasFramedInput("HTTP/1.1 200 OK\r\n\r\nX-CeeDocker-Framed-Input: 1\r\n".bytes()),
+        hasFrames("HTTP/1.1 200 OK\r\n\r\nX-CeeDocker-Frames: 1\r\n".bytes()),
         "the body is not looked at",
     );
 }
@@ -98,4 +98,41 @@ fn aRequestSaysHowLongItIs() -> Result<void, TestFailure> {
         "a body in chunks",
     )?;
     return Check.isTrue(requestLength("POST /a HTTP/1.1\r\n".bytes()).isNull(), "half a head");
+}
+
+async fn readInPieces(path: StringView) -> Result<String, AsyncError> {
+    let listener = match (AsyncUnixListener.bind(path)) {
+        Ok(l) => l,
+        Err(e) => { return Err(AsyncError.Io(e)); }
+    };
+    let client = await AsyncUnixStream.connect(path)?;
+    let server = await listener.accept()?;
+    let sent = frameOf("hello".bytes());
+    var said = String.create();
+    var input = FrameReader.create(true);
+    var buf = [0u8; 64];
+    // Of the length, then of the frame, a part comes at a time, and the wait for more is given up.
+    for (cut in [2usize, 6, 9]) {
+        let from = if (cut == 2) 0 else if (cut == 6) 2usize else 6;
+        await client.write(sent.view()[from..cut])?;
+        for (_ in 0..2) {
+            let got: Result<usize, AsyncError> = await Async.timeout(
+                50,
+                AsyncError.TimedOut,
+                async () => await input.read(borrow server, mut buf[..]),
+            );
+            said.append(StringView.fromUtf8(buf[..got.ok() ?? 0]) ?? "?")!;
+            said.append("|")!;
+        }
+    }
+    return Ok(said);
+}
+
+@test
+fn aReadThatIsGivenUpLosesNothing() -> Result<void, TestFailure> {
+    ensureDir("out");
+    let _ = File.remove("out/frames-f.sock");
+    let said = Async.run(readInPieces("out/frames-f.sock")).ok() ?? String.from("failed")!;
+    let _ = File.remove("out/frames-f.sock");
+    return Check.equalText("||he||llo||", said.view());
 }

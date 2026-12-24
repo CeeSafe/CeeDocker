@@ -10,6 +10,9 @@ public const DEFAULT_DOMAIN_SUFFIX: StringView = "ceedocker.local";
 public const DEFAULT_PROXY_PORT: u16 = 8080;
 public const DEFAULT_HTTPS_PROXY_PORT: u16 = 8443;
 
+/// How many connections a proxy serves at the same time. A WebSocket's lasts as long as its page is open.
+const PROXY_CONNECTIONS: u32 = 512;
+
 public struct DomainRoute {
     public host: String;
     public containerId: String;
@@ -106,111 +109,6 @@ fn buildDirectoryJson(routes: borrow Vector<DomainRoute>) -> String {
     return out;
 }
 
-fn sendSimpleHttp(
-    stream: borrow AsyncTcpStream,
-    status: u16,
-    reason: StringView,
-    body: StringView,
-) -> Result<Vector<u8>, AsyncError> {
-    var out = String.create();
-    out.add().text("HTTP/1.1 ").number(status as u64).text(" ").text(reason).text("\r\n").done()!;
-    out.append("Content-Type: application/json\r\n")!;
-    out.add().text("Content-Length: ").number(body.length as u64).text("\r\n").done()!;
-    out.append("Connection: close\r\n\r\n")!;
-    out.append(body)!;
-    var bytes = Vector<u8>.create();
-    let _ = bytes.extend(out.view().bytes());
-    return Ok(bytes);
-}
-
-async fn handleProxyClient(client: AsyncTcpStream) -> Result<void, AsyncError> {
-    var req = Vector<u8>.create();
-    var buf = [0u8; 4096];
-    var headerEnd: usize? = null;
-    while (headerEnd.isNull() && req.length < 65536) {
-        let n = await client.read(mut buf[..])?;
-        if (n == 0) {
-            break;
-        }
-        let _ = req.extend(buf[..n]);
-        let view = StringView.fromUtf8(req.view()) ?? "";
-        match (view.indexOf("\r\n\r\n")) {
-            Some(idx) => { headerEnd = Some(idx); }
-            null => {}
-        }
-    }
-    let hdrEnd = headerEnd ?? { return Ok(); };
-    let headText = StringView.fromUtf8(req.view()[..hdrEnd]) ?? "";
-    let host = String.from(extractHostHeader(headText))!;
-
-    let routes = await Async.blocking(() => {
-        let b = ActiveBackend.configured();
-        return resolveDomainRoutes(b);
-    });
-
-    if (host.length == 0 || host.view() == "localhost" || host.view() == "127.0.0.1" ||
-        host.view() == DEFAULT_DOMAIN_SUFFIX) {
-        let body = buildDirectoryJson(routes);
-        let resp = sendSimpleHttp(client, 200, "OK", body.view())?;
-        await client.write(resp.view())?;
-        let _ = client.shutdownWrite();
-        return Ok();
-    }
-
-    var targetIp = String.create();
-    var targetPort: u16 = 80;
-    match (findRoute(routes, host.view())) {
-        Some(r) => {
-            targetIp = String.from(r.targetIp.view())!;
-            targetPort = r.targetPort;
-        }
-        null => {
-            var msg = String.create();
-            msg.append("{\"error\":\"no running container matches host\",\"host\":")!;
-            appendJsonString(mut msg, host.view());
-            msg.append("}")!;
-            let resp = sendSimpleHttp(client, 404, "Not Found", msg.view())?;
-            await client.write(resp.view())?;
-            let _ = client.shutdownWrite();
-            return Ok();
-        }
-    }
-
-    let upstream = match (await connectToContainer(targetIp.view(), targetPort)) {
-        Ok(u) => u,
-        Err(_) => {
-            var msg = String.create();
-            msg.append("{\"error\":\"upstream unreachable\",\"target\":")!;
-            var t = String.create();
-            t.add().text(targetIp.view()).text(":").number(targetPort as u64).done()!;
-            appendJsonString(mut msg, t.view());
-            msg.append("}")!;
-            let resp = sendSimpleHttp(client, 502, "Bad Gateway", msg.view())?;
-            await client.write(resp.view())?;
-            let _ = client.shutdownWrite();
-            return Ok();
-        }
-    };
-
-    // Rewrite Connection header to close for clean single-request relay; preserve everything else.
-    await writeToContainer(borrow upstream, req.view())?;
-    await endWriting(borrow upstream);
-
-    var respBuf = [0u8; 8192];
-    loop {
-        let n = match (await readFromContainer(borrow upstream, mut respBuf[..])) {
-            Ok(c) => c,
-            Err(_) => 0,
-        };
-        if (n == 0) {
-            break;
-        }
-        await client.write(respBuf[..n])?;
-    }
-    let _ = client.shutdownWrite();
-    return Ok();
-}
-
 async fn serveProxy(port: u16) -> Result<void, AsyncError> {
     let listener = match (AsyncTcpListener.bind("127.0.0.1", port)) {
         Ok(l) => l,
@@ -226,13 +124,13 @@ async fn serveProxy(port: u16) -> Result<void, AsyncError> {
         Console.writeLine($"ceedocker domains proxy listening on http://127.0.0.1:{port} (*.{DEFAULT_DOMAIN_SUFFIX})");
     });
     return await Async.tasks(
-        64,
+        PROXY_CONNECTIONS,
         AsyncError.Io(IoError.OutOfMemory),
         async (set) => {
             loop {
                 let client = await listener.accept()?;
                 let _ = await set.spawn(async move () => {
-                    let _ = await handleProxyClient(client);
+                    let _ = await serveProxyClient(ProxyClient.Plain(client));
                     return Ok();
                 });
             }
@@ -300,115 +198,6 @@ public fn stopProxyBackground() -> Result<void, String> {
     return Ok();
 }
 
-async fn handleHttpsClient(client: AsyncTcpStream, tlsCfg: borrow TlsConfig) -> Result<void, AsyncError> {
-    var tls = match (await TlsStream.acceptWithin(client, tlsCfg, 5000)) {
-        Ok(s) => s,
-        Err(_) => { return Ok(); }
-    };
-    var req = Vector<u8>.create();
-    var buf = [0u8; 4096];
-    var headerEnd: usize? = null;
-    while (headerEnd.isNull() && req.length < 65536) {
-        let n = match (await tls.read(mut buf[..])) {
-            Ok(c) => c,
-            Err(_) => 0,
-        };
-        if (n == 0) {
-            break;
-        }
-        let _ = req.extend(buf[..n]);
-        let view = StringView.fromUtf8(req.view()) ?? "";
-        match (view.indexOf("\r\n\r\n")) {
-            Some(idx) => { headerEnd = Some(idx); }
-            null => {}
-        }
-    }
-    let hdrEnd = headerEnd ?? {
-        let _ = await tls.shutdown();
-        return Ok();
-    };
-    let headText = StringView.fromUtf8(req.view()[..hdrEnd]) ?? "";
-    let host = String.from(extractHostHeader(headText))!;
-
-    let routes = await Async.blocking(() => {
-        let b = ActiveBackend.configured();
-        return resolveDomainRoutes(b);
-    });
-
-    if (host.length == 0 || host.view() == "localhost" || host.view() == "127.0.0.1" ||
-        host.view() == DEFAULT_DOMAIN_SUFFIX) {
-        let body = buildDirectoryJson(routes);
-        var out = String.create();
-        out.add().text("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ").number(
-            body.length as u64,
-        ).text("\r\nConnection: close\r\n\r\n").text(body.view()).done()!;
-        let _ = await tls.write(out.view().bytes());
-        let _ = await tls.shutdown();
-        return Ok();
-    }
-
-    var targetIp = String.create();
-    var targetPort: u16 = 80;
-    match (findRoute(routes, host.view())) {
-        Some(r) => {
-            targetIp = String.from(r.targetIp.view())!;
-            targetPort = r.targetPort;
-        }
-        null => {
-            var msg = String.create();
-            msg.append("{\"error\":\"no running container matches host\",\"host\":")!;
-            appendJsonString(mut msg, host.view());
-            msg.append("}")!;
-            var out = String.create();
-            out.add().text("HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: ").number(
-                msg.length as u64,
-            ).text("\r\nConnection: close\r\n\r\n").text(msg.view()).done()!;
-            let _ = await tls.write(out.view().bytes());
-            let _ = await tls.shutdown();
-            return Ok();
-        }
-    }
-
-    let upstream = match (await connectToContainer(targetIp.view(), targetPort)) {
-        Ok(u) => u,
-        Err(_) => {
-            var msg = String.create();
-            msg.append("{\"error\":\"upstream unreachable\",\"target\":")!;
-            var t = String.create();
-            t.add().text(targetIp.view()).text(":").number(targetPort as u64).done()!;
-            appendJsonString(mut msg, t.view());
-            msg.append("}")!;
-            var out = String.create();
-            out.add().text("HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: ").number(
-                msg.length as u64,
-            ).text("\r\nConnection: close\r\n\r\n").text(msg.view()).done()!;
-            let _ = await tls.write(out.view().bytes());
-            let _ = await tls.shutdown();
-            return Ok();
-        }
-    };
-
-    await writeToContainer(borrow upstream, req.view())?;
-    await endWriting(borrow upstream);
-
-    var respBuf = [0u8; 8192];
-    loop {
-        let n = match (await readFromContainer(borrow upstream, mut respBuf[..])) {
-            Ok(c) => c,
-            Err(_) => 0,
-        };
-        if (n == 0) {
-            break;
-        }
-        match (await tls.write(respBuf[..n])) {
-            Ok() => {}
-            Err(_) => { break; }
-        }
-    }
-    let _ = await tls.shutdown();
-    return Ok();
-}
-
 async fn serveHttpsProxy(port: u16, tlsCfg: TlsConfig) -> Result<void, AsyncError> {
     let listener = match (AsyncTcpListener.bind("127.0.0.1", port)) {
         Ok(l) => l,
@@ -426,14 +215,16 @@ async fn serveHttpsProxy(port: u16, tlsCfg: TlsConfig) -> Result<void, AsyncErro
         );
     });
     return await Async.tasks(
-        64,
+        PROXY_CONNECTIONS,
         AsyncError.Io(IoError.OutOfMemory),
         async (set) => {
             loop {
                 let client = await listener.accept()?;
                 let cfgClone = tlsCfg.clone();
                 let _ = await set.spawn(async move () => {
-                    let _ = await handleHttpsClient(client, cfgClone);
+                    if ((await TlsStream.acceptWithin(client, cfgClone, 5000)).ok() is Some(tls)) {
+                        let _ = await serveProxyClient(ProxyClient.Secure(tls));
+                    }
                     return Ok();
                 });
             }
@@ -727,6 +518,7 @@ public fn cmdDomains(backend: borrow ActiveBackend) -> i32 {
             return 1;
         }
         writeOwnPidFile(paths.proxyPidPath.view());
+        allowManyConnections();
         let rc = match (Async.run(serveProxy(port))) {
             Ok() => 0,
             Err(_) => 1,
@@ -831,6 +623,7 @@ public fn cmdDomains(backend: borrow ActiveBackend) -> i32 {
             return 1;
         }
         writeOwnPidFile(paths.httpsProxyPidPath.view());
+        allowManyConnections();
         let rc = match (Async.run(serveHttpsProxy(port, tlsCfg))) {
             Ok() => 0,
             Err(_) => 1,

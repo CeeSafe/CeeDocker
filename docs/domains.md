@@ -69,3 +69,8 @@ trusts**, so do not share it.
 | `domains dns-hint` | Shows Apple `container`'s own way to set up the names, which needs `sudo` |
 
 Both listen on `127.0.0.1` only.
+
+## What passes
+
+Everything a client and a container send each other, both ways at the same time: uploads of any size, answers that come bit by
+bit, and WebSockets. Each connection carries one request, and is closed after the answer, unless the request upgrades it.

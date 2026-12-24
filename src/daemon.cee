@@ -67,8 +67,8 @@ struct ParsedHttpRequest {
     /// The file the body is in instead, for an upload that may be large. Whoever has the request removes it.
     bodyPath: String;
     upgrade: bool;
-    /// What follows the request is in frames (see framed_input.cee).
-    framedInput: bool;
+    /// The connection goes on in frames (see framed_stream.cee), if it goes on.
+    framed: bool;
     /// Of a BuildKit client, or "".
     sessionId: String;
     problem: BodyProblem;
@@ -120,7 +120,7 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
             body: Vector<u8>.create(),
             bodyPath: String.create(),
             upgrade: false,
-            framedInput: false,
+            framed: false,
             sessionId: String.create(),
             problem: BodyProblem.None,
         });
@@ -131,7 +131,7 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
     var contentLength: u64 = 0;
     var chunked = false;
     var upgrade = false;
-    var framedInput = false;
+    var framed = false;
     var sessionId = String.create();
 
     var first = true;
@@ -165,8 +165,8 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
                 chunked = true;
             } else if (startsWithIgnoreCase(trimmed, "upgrade:") && containsIgnoreCase(trimmed, "tcp")) {
                 upgrade = true;
-            } else if (isFramedInputHeader(trimmed)) {
-                framedInput = true;
+            } else if (isFramesHeader(trimmed)) {
+                framed = true;
             } else if (startsWithIgnoreCase(trimmed, SESSION_HEADER)) {
                 sessionId = String.from(trimmed[SESSION_HEADER.length..].trim())!;
             }
@@ -179,7 +179,7 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
         body: Vector<u8>.create(),
         bodyPath: String.create(),
         upgrade: upgrade,
-        framedInput: framedInput,
+        framed: framed,
         sessionId: sessionId,
         problem: BodyProblem.None,
     };
@@ -805,18 +805,22 @@ fn superviseChild(
 
 /// Write a child's output to its client until the child ends. The output of a client that has gone is still taken:
 /// a full channel would stop the child.
-async fn relayOutput(stream: borrow AsyncUnixStream, outputCh: borrow Channel<Vector<u8>>) -> Result<bool, AsyncError> {
+async fn relayOutput(
+    stream: borrow AsyncUnixStream,
+    framed: bool,
+    outputCh: borrow Channel<Vector<u8>>,
+) -> Result<bool, AsyncError> {
     var clientGone = false;
     loop {
         let chunk = await outputCh.recvAsync()? ?? { return Ok(true); };
         if (!clientGone) {
-            clientGone = (await stream.write(chunk.view())).isErr();
+            clientGone = (await writeFramed(stream, framed, chunk.view())).isErr();
         }
     }
 }
 
-/// The answer to a client that gets a container's stdio over its connection, and may send input: in frames if `framed`
-/// (see framed_input.cee).
+/// The answer to a client that gets a container's stdio over its connection, and may send input, with frames if
+/// `framed` (see framed_stream.cee).
 fn upgradeHead(isTty: bool, framed: bool) -> String {
     var head = String.from("HTTP/1.1 101 UPGRADED\r\nContent-Type: ")!;
     head.append(
@@ -824,7 +828,7 @@ fn upgradeHead(isTty: bool, framed: bool) -> String {
     )!;
     head.append("\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nApi-Version: 1.45\r\n")!;
     if (framed) {
-        head.append(FRAMED_INPUT_LINE)!;
+        head.append(FRAMES_LINE)!;
     }
     head.append("\r\n")!;
     return head;
@@ -838,11 +842,11 @@ async fn relayInput(
     stdinCh: borrow Channel<Vector<u8>>,
 ) -> Result<bool, AsyncError> {
     var buf = [0u8; 4096];
-    var input = InputReader.create(framed);
+    var input = FrameReader.create(framed);
     // Without -i the channel stays open: a TTY's child must not see its input end.
     var open = isInteractive;
     while (open) {
-        let n = await input.read(stream, mut buf[..]);
+        let n = (await input.read(stream, mut buf[..])).ok() ?? 0;
         if (n == 0) {
             open = false;
         } else {
@@ -868,11 +872,11 @@ async fn relayExecStream(
     stdinCh: Channel<Vector<u8>>,
 ) {
     let _ = await Async.race(
-        async () => await relayOutput(stream, borrow outputCh),
+        async () => await relayOutput(stream, framed, borrow outputCh),
         async () => await relayInput(stream, framed, isInteractive, borrow stdinCh),
     );
     stdinCh.close();
-    let _ = stream.shutdownWrite();
+    await endAnswer(stream, framed);
 }
 
 async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView, framed: bool) -> Result<void, AsyncError> {
@@ -1037,7 +1041,7 @@ async fn handleAttachedRun(
     }
     if (!await Async.blocking(() => attachedStartRequested(token))) {
         await Async.blocking(() => dropAttachedRun(token));
-        let _ = stream.shutdownWrite();
+        await endAnswer(borrow stream, framed);
         return Ok();
     }
 
@@ -1258,11 +1262,12 @@ fn followContainer(
 /// no longer takes what is written.
 async fn attachOutput(
     stream: borrow AsyncUnixStream,
+    framed: bool,
     outputCh: borrow Channel<Vector<u8>>,
 ) -> Result<bool, AsyncError> {
     loop {
         let chunk = await outputCh.recvAsync()? ?? { return Ok(true); };
-        if ((await stream.write(chunk.view())).isErr()) {
+        if ((await writeFramed(stream, framed, chunk.view())).isErr()) {
             return Ok(true);
         }
     }
@@ -1279,9 +1284,9 @@ async fn attachInput(
     stdinCh: borrow Channel<Vector<u8>>,
 ) -> Result<bool, AsyncError> {
     var buf = [0u8; 4096];
-    var input = InputReader.create(framed);
+    var input = FrameReader.create(framed);
     loop {
-        let n = await input.read(stream, mut buf[..]);
+        let n = (await input.read(stream, mut buf[..])).ok() ?? 0;
         if (n == 0) {
             break;
         }
@@ -1337,12 +1342,12 @@ async fn handleRunningAttach(
                 },
             );
             let _ = await Async.race(
-                async () => await attachOutput(stream, borrow outputCh),
+                async () => await attachOutput(stream, framed, borrow outputCh),
                 async () => await attachInput(stream, framed, forward, forward && isTty, borrow stdinCh),
             );
             // Tells followContainer that nobody listens any more.
             stdinCh.close();
-            let _ = stream.shutdownWrite();
+            await endAnswer(borrow stream, framed);
             return Ok();
         },
     );
@@ -1930,20 +1935,20 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
         }
     }
     if (isDial(req.target.view())) {
-        return await serveDial(stream, req.target.view(), req.framedInput);
+        return await serveDial(stream, req.target.view(), req.framed);
     }
     if (req.upgrade && req.target.view().indexOf("/exec/").isSome() && req.target.view().indexOf("/start").isSome() &&
         !isDetachedStart(req.body.view())) {
-        return await handleExecUpgrade(stream, req.target.view(), req.framedInput);
+        return await handleExecUpgrade(stream, req.target.view(), req.framed);
     }
     if (req.method.view() == "POST") {
         if (req.upgrade && containerActionId(req.target.view(), "/attach") is Some(id)) {
             match (await Async.blocking(() => attachTarget(id.view()))) {
                 AttachTarget.Waiting(isTty) => {
-                    return await handleAttachedRun(stream, req.target.view(), id.view(), isTty, req.framedInput);
+                    return await handleAttachedRun(stream, req.target.view(), id.view(), isTty, req.framed);
                 }
                 AttachTarget.Running(isTty) => {
-                    return await handleRunningAttach(stream, req.target.view(), id.view(), isTty, req.framedInput);
+                    return await handleRunningAttach(stream, req.target.view(), id.view(), isTty, req.framed);
                 }
                 AttachTarget.Other => {}
             }
@@ -1998,6 +2003,11 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
     return Ok();
 }
 
+/// macOS lets a process have 256 files and connections open, unless it asks for more.
+public fn allowManyConnections() {
+    let _ = ProcessLimits.raiseOpenFiles(8192);
+}
+
 /// Serve `socketPath`, naming this process in `pidPath` once the socket is bound; an empty `pidPath` writes none. With
 /// `isRelay` the engine in the shared VM answers.
 async fn serveSocket(socketPath: StringView, pidPath: StringView, isRelay: bool) -> Result<void, AsyncError> {
@@ -2037,7 +2047,8 @@ async fn serveSocket(socketPath: StringView, pidPath: StringView, isRelay: bool)
         Console.writeLine($"ceedocker daemon listening on unix://{socketPath}");
     });
     return await Async.tasks(
-        if (isRelay) 512 else 64,
+        // In the shared VM, the connections of the domain proxies come on top of the relay's.
+        if (isRelay) 512 else if (isSharedVmGuest()) 2048 else 64,
         AsyncError.Io(IoError.OutOfMemory),
         async (set) => {
             loop {
@@ -2089,6 +2100,7 @@ public fn runDaemon(socketOverride: StringView) -> i32 {
         }
     });
 
+    allowManyConnections();
     let res = Async.run(serveSocket(sock, pidPath, isShared));
     if (pidPath.length > 0) {
         removeOwnPidFile(pidPath);

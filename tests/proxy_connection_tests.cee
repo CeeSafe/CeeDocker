@@ -1,0 +1,179 @@
+// What the domain proxies pass on to a container, and both directions of a connection at the same time.
+
+fn passedOn(request: StringView) -> String {
+    let end = findHeaderEnd(request.bytes())!;
+    return bytesToString(requestForContainer(request.bytes(), end).view());
+}
+
+@test
+fn aRequestIsToCloseItsConnection() -> Result<void, TestFailure> {
+    Check.equalText(
+        "POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        passedOn("POST /a HTTP/1.1\r\nHost: x\r\nconnection: keep-alive\r\nKeep-Alive: 5\r\nContent-Length: 2\r\n\r\n{}")
+            .view(),
+    )?;
+    return Check.equalText("GET / HTTP/1.1\r\nConnection: close\r\n\r\n", passedOn("GET / HTTP/1.1\r\n\r\n").view());
+}
+
+@test
+fn anUpgradeStaysAsItIs() -> Result<void, TestFailure> {
+    let request = "GET /ws HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+    return Check.equalText(request, passedOn(request).view());
+}
+
+@test
+fn aBodyNeedNotBeText() -> Result<void, TestFailure> {
+    var raw = Vector<u8>.create();
+    let _ = raw.extend("POST / HTTP/1.1\r\n\r\n".bytes());
+    raw.push(0xff)!;
+    raw.push(0)!;
+    let end = findHeaderEnd(raw.view())!;
+    let passed = requestForContainer(raw.view(), end);
+    let length = passed.length;
+    return Check.isTrue(passed[length - 2] == 0xff && passed[length - 1] == 0, "the body is kept");
+}
+
+/// What the container of a test does.
+enum Behaviour {
+    /// It sends back what it gets, as it comes.
+    Echo,
+    /// It answers at once, reads nothing, and closes.
+    Refuse,
+}
+
+const SENT: usize = 6000000;
+
+fn patternAt(i: usize) -> u8 => truncate<u8>(i % 251);
+
+async fn serveOnce(listener: borrow AsyncTcpListener, behaviour: Behaviour) -> Result<void, AsyncError> {
+    let stream = await listener.accept()?;
+    if (behaviour is Behaviour.Refuse) {
+        await stream.write("no".bytes())?;
+        let _ = stream.shutdownWrite();
+        return Ok();
+    }
+    var buf = Vector<u8>.create();
+    buf.resize(65536, 0)!;
+    loop {
+        let n = await stream.read(mut buf.viewMut()[..])?;
+        if (n == 0) {
+            let _ = stream.shutdownWrite();
+            return Ok();
+        }
+        await stream.write(buf.view()[..n])?;
+    }
+}
+
+async fn proxyOnce(listener: borrow AsyncTcpListener, port: u16) -> Result<void, AsyncError> {
+    var client = ProxyClient.Plain(await listener.accept()?);
+    let upstream = ContainerStream.Direct(await AsyncTcpStream.connect("127.0.0.1", port)?);
+    await carryBothWays(mut client, borrow upstream);
+    await endClient(mut client);
+    return Ok();
+}
+
+async fn sendPattern(stream: borrow AsyncTcpStream) -> Result<void, AsyncError> {
+    var chunk = Vector<u8>.create();
+    var at: usize = 0;
+    while (at < SENT) {
+        chunk.clear();
+        while (chunk.length < 60000 && at < SENT) {
+            chunk.push(patternAt(at))!;
+            at += 1;
+        }
+        // Refused: the container has closed.
+        if ((await stream.write(chunk.view())).isErr()) {
+            break;
+        }
+    }
+    let _ = stream.shutdownWrite();
+    return Ok();
+}
+
+/// Returns how much came back, or null if it was not what was sent.
+async fn countAnswer(stream: borrow AsyncTcpStream, isPattern: bool) -> Result<usize?, AsyncError> {
+    var buf = Vector<u8>.create();
+    buf.resize(65536, 0)!;
+    var count: usize = 0;
+    loop {
+        let n = await stream.read(mut buf.viewMut()[..])?;
+        if (n == 0) {
+            return Ok(Some(count));
+        }
+        for (i in 0..n) {
+            if (isPattern && buf[i] != patternAt(count + i)) {
+                return Ok(null);
+            }
+        }
+        count += n;
+    }
+}
+
+/// The container and the proxy.
+async fn serveBoth(
+    container: borrow AsyncTcpListener,
+    proxy: borrow AsyncTcpListener,
+    containerPort: u16,
+    behaviour: Behaviour,
+) -> Result<void, AsyncError> {
+    return await Async.all(
+        async () => await serveOnce(container, behaviour),
+        async () => await proxyOnce(proxy, containerPort),
+    );
+}
+
+/// The client: it sends and reads at the same time.
+async fn sendAndCount(proxyPort: u16, isPattern: bool) -> Result<usize?, AsyncError> {
+    let client = await AsyncTcpStream.connect("127.0.0.1", proxyPort)?;
+    var count: usize? = null;
+    let done: Result<void, AsyncError> = await Async.all(
+        async () => {
+            let _ = await sendPattern(borrow client)?;
+            return Ok();
+        },
+        async () => {
+            count = await countAnswer(borrow client, isPattern)?;
+            return Ok();
+        },
+    );
+    done?;
+    return Ok(count);
+}
+
+async fn runOnce(behaviour: Behaviour) -> Result<usize?, AsyncError> {
+    let container = AsyncTcpListener.bind("127.0.0.1", 0).ok()!;
+    let proxy = AsyncTcpListener.bind("127.0.0.1", 0).ok()!;
+    let containerPort = container.port().ok()!;
+    let proxyPort = proxy.port().ok()!;
+    let isPattern = behaviour is Behaviour.Echo;
+    var count: usize? = null;
+    let done: Result<void, AsyncError> = await Async.all(
+        async () => await serveBoth(borrow container, borrow proxy, containerPort, behaviour),
+        async () => {
+            count = await sendAndCount(proxyPort, isPattern)?;
+            return Ok();
+        },
+    );
+    done?;
+    return Ok(count);
+}
+
+async fn runInTime(behaviour: Behaviour) -> Result<usize?, AsyncError> => await Async.timeout(
+    20000,
+    AsyncError.TimedOut,
+    async () => await runOnce(behaviour),
+);
+
+fn countOf(behaviour: Behaviour) -> usize? => Async.run(runInTime(behaviour)).ok() ?? null;
+
+@test
+fn bothDirectionsPassAtTheSameTime() -> Result<void, TestFailure> => Check.isTrue(
+    countOf(Behaviour.Echo) == Some(SENT),
+    "all comes back as it was sent",
+);
+
+@test
+fn anAnswerBeforeTheRequestsEndCounts() -> Result<void, TestFailure> => Check.isTrue(
+    countOf(Behaviour.Refuse) == Some(2),
+    "the whole answer",
+);
