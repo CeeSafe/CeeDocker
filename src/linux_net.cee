@@ -97,6 +97,7 @@ fn subnetOctetUsed(paths: borrow LinuxNativePaths, octet: u32) -> bool {
 public fn createLinuxNetworkSpec(
     paths: borrow LinuxNativePaths,
     name: StringView,
+    labels: borrow Vector<LabelEntry>,
 ) -> Result<LinuxNetworkSpec, BackendError> {
     paths.ensureDirs();
     if (name == "host" || name == "none") {
@@ -127,6 +128,7 @@ public fn createLinuxNetworkSpec(
     appendJsonKvString(mut body, "subnet", spec.subnet.view(), true);
     appendJsonKvString(mut body, "gateway", spec.gateway.view(), true);
     appendJsonKvString(mut body, "mode", "bridge", true);
+    appendLabels(mut body, labels);
     body.append("}")!;
     return match (writeFileText(path.view(), body.view())) {
         Ok(_) => Ok(spec),

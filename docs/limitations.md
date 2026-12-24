@@ -15,7 +15,7 @@ What does not work, or not as you may expect. Limits that belong to one feature 
 
 ## `apple-container`
 
-- **Only [Compose](compose.md) services find other containers by name**, and only with Apple's `container` 1.0 or later. Elsewhere use IP addresses, or `shared-vm`.
+- **Only [Compose](compose.md) services find other containers by name**, also those of `docker compose`, and only with Apple's `container` 1.0 or later. Elsewhere use IP addresses, or `shared-vm`.
 - **`docker attach` cannot send input** to a container that is already running. Use `docker exec -it`.
 - **`docker stats` shows zeros.** Apple's `container` is not asked for its figures.
 - **`docker exec -d`** waits half a second for the command to fail. A later failure shows only in the exit code.

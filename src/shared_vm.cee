@@ -614,16 +614,26 @@ public struct SharedVmBackend {
         return Ok(list);
     }
 
-    fn createNamed(borrow this, target: StringView, name: StringView) -> Result<void, BackendError> {
+    fn createNamed(
+        borrow this,
+        target: StringView,
+        name: StringView,
+        labels: borrow Vector<LabelEntry>,
+    ) -> Result<void, BackendError> {
         var body = String.from("{")!;
         appendJsonKvString(mut body, "Name", name, false);
+        appendLabels(mut body, labels);
         body.append("}")!;
         let _ = this.call("POST", target, body.view())?;
         return Ok();
     }
 
-    public fn createNetwork(borrow this, name: StringView) -> Result<void, BackendError> =>
-        this.createNamed("/networks/create", name);
+    public fn createNetwork(
+        borrow this,
+        name: StringView,
+        labels: borrow Vector<LabelEntry>,
+    ) -> Result<void, BackendError> =>
+        this.createNamed("/networks/create", name, labels);
 
     public fn removeNetwork(borrow this, name: StringView) -> Result<void, BackendError> =>
         this.change("DELETE", "/networks/", name, "");
@@ -675,8 +685,13 @@ public struct SharedVmBackend {
         return Ok(list);
     }
 
-    public fn createVolume(borrow this, name: StringView, _sizeBytes: u64) -> Result<void, BackendError> =>
-        this.createNamed("/volumes/create", name);
+    public fn createVolume(
+        borrow this,
+        name: StringView,
+        _sizeBytes: u64,
+        labels: borrow Vector<LabelEntry>,
+    ) -> Result<void, BackendError> =>
+        this.createNamed("/volumes/create", name, labels);
 
     public fn removeVolume(borrow this, name: StringView) -> Result<void, BackendError> =>
         this.change("DELETE", "/volumes/", name, "");

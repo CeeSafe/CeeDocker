@@ -257,7 +257,9 @@ fn checkContainer(text: StringView, address: StringView) -> Result<void, TestFai
     Check.equalText("docker.io/library/ubuntu:latest", info.image.view())?;
     Check.equalU64(1, info.networks.length as u64)?;
     Check.equalU64(18098, info.ports[0].hostPort as u64)?;
-    return Check.equalText("volume", info.mounts[0].mountType.view());
+    // By its name, as on the other engines.
+    Check.equalText("bind", info.mounts[0].mountType.view())?;
+    return Check.equalText("fxv", info.mounts[0].source.view());
 }
 
 @test

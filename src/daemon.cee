@@ -1767,7 +1767,8 @@ fn restartContainerWithRecreateFallback(
             if (!retryRecreate) {
                 return Err(firstErr);
             }
-            if (isContainerManuallyStopped(id)) {
+            // Nor one that was removed since it was listed.
+            if (isContainerManuallyStopped(id) || backend.inspectContainer(id).isErr()) {
                 return Err(firstErr);
             }
             let _ = backend.stopContainer(id);
@@ -1915,7 +1916,10 @@ fn removeUpload(path: StringView) {
 /// See `withContainerName`.
 fn withNamedContainer(target: StringView) -> Result<String, BackendError> {
     let backend = ActiveBackend.configured();
-    return if (backend.isLinuxNative()) withContainerName(backend.linux.paths, target) else Ok(String.from(target)!);
+    return if (backend.isLinuxNative()) withContainerName(
+        backend.linux.paths,
+        target,
+    ) else Ok(withPresentName(backend, target));
 }
 
 async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {

@@ -1,9 +1,10 @@
 // Local metadata CeeDocker keeps itself in ~/.ceedocker/meta.db: container creation times (Apple `container` 0.5.0
 // does not report them), containers the user stopped (the restart supervisor skips them),
-// how their health checks go, and which volumes nobody named.
+// how their health checks go, which volumes nobody named, and the labels of volumes.
 // The database is the CeeSafe SQLite engine's (../sqlite). The CLI, the daemon and the desktop app all write it at
 // once; SQLite's file locks and transactions keep one process's change from losing another's.
 
+import json;
 import sqlite;
 
 /// How long a metadata statement waits for another process's lock, in milliseconds. SQLite's waiters do not queue: on a
@@ -48,6 +49,12 @@ const META_UPGRADE_5: StringView = """
     PRAGMA user_version = 5;
     """;
 
+/// Version 6 keeps the labels of volumes of `linux-native`, each as a JSON object with its `Name` and `Labels`.
+const META_UPGRADE_6: StringView = """
+    CREATE TABLE volume_labels(name TEXT PRIMARY KEY, labels TEXT NOT NULL);
+    PRAGMA user_version = 6;
+    """;
+
 public fn metaNowUnixSeconds() -> u64 {
     let t = Clock.now().seconds;
     return if (t > 0) truncate<u64>(t) else 0;
@@ -87,6 +94,9 @@ public struct MetaStore {
         }
         if (store.schemaVersion()? == 4) {
             store.upgrade(4, META_UPGRADE_5)?;
+        }
+        if (store.schemaVersion()? == 5) {
+            store.upgrade(5, META_UPGRADE_6)?;
         }
         return Ok(store);
     }
@@ -255,6 +265,39 @@ public struct MetaStore {
         let params = idParams(name)?;
         let _ = this.connection.execute("DELETE FROM anonymous_volume WHERE name = ?", borrow params)?;
         return Ok();
+    }
+
+    /// Notes the labels of volume `name`, or with none forgets those it had.
+    public fn setVolumeLabels(
+        borrow mut this,
+        name: StringView,
+        labels: borrow Vector<LabelEntry>,
+    ) -> Result<void, SqliteError> {
+        var params = idParams(name)?;
+        if (labels.length == 0) {
+            let _ = this.connection.execute("DELETE FROM volume_labels WHERE name = ?", borrow params)?;
+            return Ok();
+        }
+        var text = String.from("{\"Name\":")!;
+        appendJsonString(mut text, name);
+        appendLabels(mut text, labels);
+        text.append("}")!;
+        params.add(SqliteValue.text(text.view())?)?;
+        let _ = this.connection.execute("INSERT OR REPLACE INTO volume_labels VALUES (?, ?)", borrow params)?;
+        return Ok();
+    }
+
+    /// Those of all volumes, as a JSON list.
+    public fn volumeLabels(borrow mut this) -> Result<String, SqliteError> {
+        let none = Params.create();
+        let all = this.connection.scalar(
+            "SELECT '[' || COALESCE(GROUP_CONCAT(labels, ','), '') || ']' FROM volume_labels",
+            borrow none,
+        )?;
+        return match (all) {
+            Some(SqliteValue.Text(text)) => Ok(bytesToString(text.view().bytes())),
+            _ => Ok(String.create()),
+        };
     }
 
     public fn anonymousVolumes(borrow mut this) -> Result<Vector<String>, SqliteError> {
@@ -454,6 +497,44 @@ public fn forgetAnonymousVolume(name: StringView) {
     if (tryChangeAnonymousVolume(name, false) is Err(e)) {
         warnMeta("forgetting a volume", borrow e);
     }
+}
+
+fn tryNoteVolumeLabels(name: StringView, labels: borrow Vector<LabelEntry>) -> Result<void, SqliteError> {
+    var store = openMetaStore()?;
+    return store.setVolumeLabels(name, labels);
+}
+
+/// Notes the labels of a volume of `linux-native`; none for one that is gone.
+public fn noteVolumeLabels(name: StringView, labels: borrow Vector<LabelEntry>) {
+    if (tryNoteVolumeLabels(name, labels) is Err(e)) {
+        warnMeta("noting the labels of a volume", borrow e);
+    }
+}
+
+fn tryVolumeLabels() -> Result<String, SqliteError> {
+    var store = openMetaStore()?;
+    return store.volumeLabels();
+}
+
+/// What is noted of the labels of volumes, for `labelsOfVolume`.
+public fn volumeLabels() -> String => match (tryVolumeLabels()) {
+    Ok(text) => text,
+    Err(e) => {
+        warnMeta("reading the labels of volumes", borrow e);
+        String.create()
+    }
+};
+
+public fn labelsOfVolume(noted: StringView, name: StringView) -> Vector<LabelEntry> {
+    let none = Vector<LabelEntry>.create();
+    let parsed = Json.parse(noted.bytes()).ok() ?? { return none; };
+    let volumes = parsed.asArray() ?? { return none; };
+    for (volume in volumes.view()) {
+        if (jsonStr(volume, "Name").view() == name) {
+            return jsonLabels(volume, "Labels");
+        }
+    }
+    return none;
 }
 
 fn tryAnonymousVolumes() -> Result<Vector<String>, SqliteError> {

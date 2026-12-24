@@ -2984,6 +2984,7 @@ impl RuntimeBackend for LinuxNativeBackend {
                     var netName = String.from(fallbackName)!;
                     var subnet = String.from("-")!;
                     var gateway = String.from("-")!;
+                    var labels = Vector<LabelEntry>.create();
                     match (readFileText(path.view())) {
                         Ok(txt) => {
                             match (Json.parse(txt.view().bytes())) {
@@ -3000,6 +3001,7 @@ impl RuntimeBackend for LinuxNativeBackend {
                                     if (g.length > 0) {
                                         gateway = g;
                                     }
+                                    labels = jsonLabels(parsed, "Labels");
                                 }
                                 Err(_) => {}
                             }
@@ -3012,7 +3014,7 @@ impl RuntimeBackend for LinuxNativeBackend {
                         mode: String.from("bridge")!,
                         subnet: subnet,
                         gateway: gateway,
-                        labels: Vector<LabelEntry>.create(),
+                        labels: labels,
                     })!;
                 }
             }
@@ -3021,8 +3023,8 @@ impl RuntimeBackend for LinuxNativeBackend {
         return Ok(list);
     }
 
-    fn createNetwork(borrow this, name: StringView) -> Result<void, BackendError> {
-        let _ = createLinuxNetworkSpec(this.paths, name)?;
+    fn createNetwork(borrow this, name: StringView, labels: borrow Vector<LabelEntry>) -> Result<void, BackendError> {
+        let _ = createLinuxNetworkSpec(this.paths, name, labels)?;
         return Ok();
     }
 
@@ -3054,10 +3056,11 @@ impl RuntimeBackend for LinuxNativeBackend {
             Err(_) => { return Ok(list); }
         };
         let anonymous = anonymousVolumes();
+        let noted = volumeLabels();
         for (ent in entries.view()) {
             let vname = bytesToString(ent.name.bytes());
             let mp = joinPath(this.paths.volumesDir.view(), vname.view());
-            var labels = Vector<LabelEntry>.create();
+            var labels = labelsOfVolume(noted.view(), vname.view());
             if (containsName(anonymous, vname.view())) {
                 labels.push(LabelEntry { key: String.from(ANONYMOUS_VOLUME_LABEL)!, value: String.create() })!;
             }
@@ -3072,12 +3075,20 @@ impl RuntimeBackend for LinuxNativeBackend {
         return Ok(list);
     }
 
-    fn createVolume(borrow this, name: StringView, sizeBytes: u64) -> Result<void, BackendError> {
+    fn createVolume(
+        borrow this,
+        name: StringView,
+        sizeBytes: u64,
+        labels: borrow Vector<LabelEntry>,
+    ) -> Result<void, BackendError> {
         if (!isResourceName(name)) {
             return Err(BackendError.of(BackendErrorKind.InvalidInput, "invalid volume name"));
         }
         this.paths.ensureDirs();
         let mp = joinPath(this.paths.volumesDir.view(), name);
+        if (!fileExists(mp.view())) {
+            noteVolumeLabels(name, labels);
+        }
         ensureDir(mp.view());
         return Ok();
     }

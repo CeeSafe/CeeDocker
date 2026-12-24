@@ -386,11 +386,16 @@ public interface RuntimeBackend {
     fn pruneImages(borrow this, all: bool) -> Result<String, BackendError>;
 
     fn listNetworks(borrow this) -> Result<Vector<NetworkInfo>, BackendError>;
-    fn createNetwork(borrow this, name: StringView) -> Result<void, BackendError>;
+    fn createNetwork(borrow this, name: StringView, labels: borrow Vector<LabelEntry>) -> Result<void, BackendError>;
     fn removeNetwork(borrow this, name: StringView) -> Result<void, BackendError>;
 
     fn listVolumes(borrow this) -> Result<Vector<VolumeInfo>, BackendError>;
-    fn createVolume(borrow this, name: StringView, sizeBytes: u64) -> Result<void, BackendError>;
+    fn createVolume(
+        borrow this,
+        name: StringView,
+        sizeBytes: u64,
+        labels: borrow Vector<LabelEntry>,
+    ) -> Result<void, BackendError>;
     fn removeVolume(borrow this, name: StringView) -> Result<void, BackendError>;
 }
 

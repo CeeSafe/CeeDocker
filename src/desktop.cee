@@ -1939,7 +1939,7 @@ public fn runDesktopUi() -> i32 {
                     statusMsg = String.from("Creating volume…")!;
                     match (Thread.spawn(move () => {
                         let b = ActiveBackend.configured();
-                        return match (b.createVolume(vname.view(), 0)) {
+                        return match (b.createVolume(vname.view(), 0, Vector<LabelEntry>.create())) {
                             Ok(_) => ActionResult {
                                 ok: true,
                                 message: String.from("Volume created.")!,
@@ -1996,7 +1996,7 @@ public fn runDesktopUi() -> i32 {
                     statusMsg = String.from("Creating network…")!;
                     match (Thread.spawn(move () => {
                         let b = ActiveBackend.configured();
-                        return match (b.createNetwork(nname.view())) {
+                        return match (b.createNetwork(nname.view(), Vector<LabelEntry>.create())) {
                             Ok(_) => ActionResult {
                                 ok: true,
                                 message: String.from("Network created.")!,

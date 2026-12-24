@@ -72,18 +72,97 @@ public fn containerNamed(paths: borrow LinuxNativePaths, given: StringView) -> R
 
 /// The target of an API request with the container's name in place of its ID.
 public fn withContainerName(paths: borrow LinuxNativePaths, target: StringView) -> Result<String, BackendError> {
+    let (from, end) = nameInTarget(target);
+    if (from == end) {
+        return Ok(String.from(target)!);
+    }
+    let name = containerNamed(paths, target[from..end])?;
+    return Ok(sentence([target[..from], name.view(), target[end..]][..]));
+}
+
+/// Where the container's name or ID begins and ends in the target of a request; the same place twice if it has none.
+fn nameInTarget(target: StringView) -> (usize, usize) {
     let before = "/containers/";
-    let at = target.indexOf(before) ?? { return Ok(String.from(target)!); };
+    let at = target.indexOf(before) ?? { return (0, 0); };
     let query = target.indexOf("?") ?? target.length;
     // Only a version may come before it.
-    if (at > query || target[..at].lastIndexOf("/") is Some(slash) && slash > 0) {
-        return Ok(String.from(target)!);
+    let hasVersion = at > 2 && target.startsWith("/v") && target[2] >= '0' && target[2] <= '9';
+    if (at > query || at > 0 && !hasVersion || target[..at].lastIndexOf("/") is Some(slash) && slash > 0) {
+        return (0, 0);
     }
     let from = at + before.length;
     let rest = target[from..query];
-    let end = from + (rest.indexOf("/") ?? rest.length);
-    let name = containerNamed(paths, target[from..end])?;
-    return Ok(sentence([target[..from], name.view(), target[end..]][..]));
+    return (from, from + (rest.indexOf("/") ?? rest.length));
+}
+
+/// A container of `apple-container` that got another name. There the name is the ID, but a client goes on using the ID it
+/// was given: `docker compose` makes a container, renames it and then starts it.
+struct RenamedContainer {
+    before: String;
+    now: String;
+}
+
+static RENAMED: Mutex<Vector<RenamedContainer>> =
+    Mutex<Vector<RenamedContainer>>.constant(Vector<RenamedContainer>.empty());
+
+/// How many are remembered.
+const RENAMED_KEPT: usize = 1000;
+
+public fn noteRenamed(before: StringView, now: StringView) {
+    var guard = RENAMED.lock();
+    let all = guard.data();
+    var i: usize = 0;
+    while (i < all.length) {
+        if (all[i].before.view() == before || all[i].before.view() == now) {
+            let _ = all.remove(i);
+            continue;
+        }
+        if (all[i].now.view() == before) {
+            all[i].now = String.from(now)!;
+        }
+        i += 1;
+    }
+    if (all.length >= RENAMED_KEPT) {
+        let _ = all.remove(0);
+    }
+    all.push(RenamedContainer { before: String.from(before)!, now: String.from(now)! })!;
+}
+
+/// The name that the container once called `before` has now, or null if none was.
+fn renamedTo(before: StringView) -> String? {
+    var guard = RENAMED.lock();
+    for (one in guard.data().view()) {
+        if (one.before.view() == before) {
+            return Some(String.from(one.now.view())!);
+        }
+    }
+    return null;
+}
+
+/// `target` with a container's present name in place of the one it had, unless there is another of that name by now.
+public fn withPresentName(backend: borrow ActiveBackend, target: StringView) -> String {
+    let (from, end) = nameInTarget(target);
+    let now = renamedTo(target[from..end]) ?? { return String.from(target)!; };
+    if (backend.inspectContainer(target[from..end]).isOk()) {
+        return String.from(target)!;
+    }
+    return sentence([target[..from], now.view(), target[end..]][..]);
+}
+
+/// Removes container `id`. Until it is gone its restart policy must not act on it, or it would make it anew.
+public fn removeForGood(
+    backend: borrow ActiveBackend,
+    id: StringView,
+    force: bool,
+    withVolumes: bool,
+) -> Result<void, BackendError> {
+    let wasStopped = isContainerManuallyStopped(id);
+    markContainerStopped(id);
+    let removed = if (withVolumes) backend.removeWithVolumes(id, force) else backend.removeContainer(id, force);
+    if (removed.isOk() || !wasStopped) {
+        clearContainerStopped(id);
+    }
+    return removed;
 }
 
 /// In the words of Docker, which scripts look for.

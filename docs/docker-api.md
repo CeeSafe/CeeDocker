@@ -36,7 +36,7 @@ These have no support: `pause`, `unpause`, `update`, `commit`, `export`, `diff`,
 | `-v`, `--mount`, `--tmpfs` | Of `--mount`, the types `bind`, `volume` and `tmpfs`, without options for propagation and drivers. `-v` [without a source](configuration.md#volumes-without-a-name), gives the folder a new volume. |
 | `--read-only`, `--cap-add`, `--cap-drop`, `--add-host` | See [`run`](cli.md#options-of-run-and-create) |
 | `-p`, `-P`, `--expose` | Without a port of the host, as in `-p 80`, a [free one](cli.md#free-ports) is chosen. `docker port` and `docker inspect` show it. Only IPv4 is shown. |
-| `--network`, `--network-alias` | Several networks too. [`network connect`](cli.md#networks-and-volumes) adds others later. The first has the ports and the way to the internet. On `apple-container`, only the containers of Compose find others by name. |
+| `--network`, `--network-alias` | Several networks too. [`network connect`](cli.md#networks-and-volumes) adds others later. The first has the ports and the way to the internet. On `apple-container`, only the containers of Compose find others by name, also those of `docker compose`. |
 | `--memory`, `--cpus` | Parts of a CPU are rounded up |
 | `--health-cmd` and the other `--health-…`, `--no-healthcheck` | See [health checks](configuration.md#health-checks) |
 
@@ -49,9 +49,9 @@ So `--privileged`, `--security-opt`, `--dns`, `--device` and `--ulimit`, among o
 - **`docker builder prune`** removes all that no build is using, and takes only the options `-a` and `-f`.
 - **`docker image prune`** removes images that were built without a name and that no container uses, and with `-a` all that no container uses. It takes no other filter.
 - **`docker volume prune`** removes the [volumes without a name](configuration.md#volumes-without-a-name) that no container uses. It does not take `-a` or `--filter`.
-- **`docker compose`:** not tested. Use [`ceedocker compose`](compose.md).
+- **`docker compose`** works on `apple-container` and `shared-vm`: `up`, `down`, `run`, `exec`, `logs`, `cp`, `--build`, `--scale` and others were tried with version 5.8. [`ceedocker compose`](compose.md) needs no plugin. Use one of the two for a project, not both.
 - **`docker stats`:** real figures on `linux-native` and `shared-vm`; zeros on `apple-container`.
-- **Container IDs** are like Docker's on `linux-native` and `shared-vm`, so `docker rm -f $(docker ps -aq)` works. The start of an ID needs at least four characters. On `apple-container` the ID is the name, which `docker ps` cuts to 12 characters: use `--no-trunc` there.
+- **Container IDs** are like Docker's on `linux-native` and `shared-vm`, so `docker rm -f $(docker ps -aq)` works. The start of an ID needs at least four characters. On `apple-container` the ID is the name, which `docker ps` cuts to 12 characters: use `--no-trunc` there. A client that renames a container can go on using the old name as its ID until the daemon stops.
 - **Exit codes** in `docker wait`, `ps -a` and `inspect` are those of the containers. With `apple-container`, that of a container that no client was attached to shows as 0.
 - **`docker events`:** found by looking twice a second, so a container that lives shorter than that may not show. Past events are not kept: with `--since` or `--until`, the containers that run now are shown as started.
 - **`docker logs`** takes `-f`, `--tail`, `--since`, `--until` and `-t`. What a container writes to standard error comes as standard output.

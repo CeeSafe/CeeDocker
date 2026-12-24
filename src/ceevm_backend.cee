@@ -652,7 +652,7 @@ impl RuntimeBackend for CeeVmBackend {
         return Ok(list);
     }
 
-    fn createNetwork(borrow this, name: StringView) -> Result<void, BackendError> =>
+    fn createNetwork(borrow this, name: StringView, _labels: borrow Vector<LabelEntry>) -> Result<void, BackendError> =>
         Err(
             BackendError.of(
                 BackendErrorKind.Unsupported,
@@ -716,7 +716,12 @@ impl RuntimeBackend for CeeVmBackend {
         return Ok(list);
     }
 
-    fn createVolume(borrow this, name: StringView, sizeBytes: u64) -> Result<void, BackendError> {
+    fn createVolume(
+        borrow this,
+        name: StringView,
+        sizeBytes: u64,
+        _labels: borrow Vector<LabelEntry>,
+    ) -> Result<void, BackendError> {
         if (!isResourceName(name)) {
             return Err(BackendError.of(BackendErrorKind.InvalidInput, "invalid volume name"));
         }
