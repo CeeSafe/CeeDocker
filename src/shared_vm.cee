@@ -734,10 +734,31 @@ fn requireShared(path: StringView) -> Result<void, BackendError> {
     if (!path.startsWith("/") || isSharedPath(path)) {
         return Ok();
     }
-    var msg = String.from("the shared VM does not see ")!;
-    msg.append(path)!;
-    msg.append("; it sees your home folder, /tmp and what CEEDOCKER_SHARED_VM_FOLDERS names")!;
-    return Err(BackendError.of(BackendErrorKind.InvalidInput, msg.view()));
+    return Err(notSeenByVm(path));
+}
+
+public fn notSeenByVm(path: StringView) -> BackendError => BackendError.of(
+    BackendErrorKind.InvalidInput,
+    sentence(
+        [
+            "the shared VM does not see ", path,
+            "; it sees your home folder, /tmp and what CEEDOCKER_SHARED_VM_FOLDERS names",
+        ][..],
+    ).view(),
+);
+
+/// In the VM: whether `path`, which may not be there yet, is in a folder of the Mac.
+public fn isOnMac(path: StringView) -> bool {
+    var there = path;
+    while (there.length > 1 && !fileExists(there)) {
+        there = dirNameOf(there);
+    }
+    let found = Process.capture(
+        "findmnt",
+        commandWords(["-n", "-o", "FSTYPE", "-T", there][..]),
+        null,
+    ).ok() ?? { return false; };
+    return bytesToString(found.stdout.view()).view().trim() == "virtiofs";
 }
 
 /// CeeDocker's program for Linux: what CEEDOCKER_SHARED_VM_LINUX_BIN names, else the one beside this program, or in the

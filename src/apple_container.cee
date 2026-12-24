@@ -848,6 +848,7 @@ impl RuntimeBackend for AppleContainerBackend {
     }
 
     fn createContainer(borrow this, asked: borrow CreateSpec) -> Result<String, BackendError> {
+        makeHostFolders(asked)?;
         let spec = this.withNames(asked)?;
         prepareNames(this, spec)?;
         let args = this.buildContainerArgs("create", spec);
@@ -859,6 +860,7 @@ impl RuntimeBackend for AppleContainerBackend {
     }
 
     fn runContainer(borrow this, asked: borrow CreateSpec) -> Result<String, BackendError> {
+        makeHostFolders(asked)?;
         let spec = this.withNames(asked)?;
         prepareNames(this, spec)?;
         let args = this.buildContainerArgs("run", spec);
