@@ -1484,13 +1484,13 @@ public fn routeDockerApi(
             };
         }
         if (sub == "/logs" && method == "GET") {
-            let tail = parseU32(queryParam(query, "tail").view());
-            // Each of the two starts a process, so they run at once.
+            let tail = queryParam(query, "tail");
+            // Each of the two may start a process, so they run at once.
             var isTty: Result<bool, BackendError> = Ok(false);
-            var fetched: Result<String, BackendError> = Ok(String.create());
+            var fetched: Result<Vector<u8>, BackendError> = Ok(Vector<u8>.create());
             Thread.both(
                 () => { isTty = backend.inspectContainer(id.view()).map((info) => info.tty); },
-                () => { fetched = backend.containerLogs(id.view(), tail); },
+                () => { fetched = containerLogBytes(backend, id.view(), logStart(tail.view())); },
             );
             let rawStream = match (isTty) {
                 Ok(v) => v,
@@ -1501,9 +1501,9 @@ public fn routeDockerApi(
                 Err(e) => { return HttpResponse.error(e); }
             };
             if (rawStream) {
-                return HttpResponse.text(200, "OK", logs.view());
+                return HttpResponse.raw(200, "OK", "text/plain; charset=utf-8", logs);
             }
-            let framed = dockerMultiplexFrame(1, logs.view().bytes());
+            let framed = dockerMultiplexFrame(1, logs.view());
             return HttpResponse.raw(200, "OK", "application/vnd.docker.raw-stream", framed);
         }
         if (sub == "/wait" && method == "POST") {

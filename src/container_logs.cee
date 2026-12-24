@@ -1,0 +1,258 @@
+// What containers have written: `GET /containers/{id}/logs`, and the file that the engine keeps a container's output in.
+// The file is read as it is, in bytes. Apple's `container logs` drops blank lines and much of what is written fast when it
+// follows, and shows nothing of an output that is not UTF-8.
+
+/// Where in a log to begin.
+enum LogStart {
+    All,
+    /// With what is written from now on.
+    End,
+    /// With this many of its last lines.
+    Tail(u64),
+}
+
+/// What `tail` asks for in a request: a number of lines, or "all".
+fn logStart(tail: StringView) -> LogStart => match (tail.parseInt<u64>()) {
+    Some(n) => if (n == 0) LogStart.End else LogStart.Tail(n),
+    null => LogStart.All,
+};
+
+/// Where in `file` its last `lines` lines begin. A last line that has not ended counts too.
+fn tailOffset(file: borrow File, lines: u64) -> u64 {
+    let length = file.length().ok() ?? 0;
+    var buf = [0u8; 8192];
+    var end = length;
+    var seen: u64 = 0;
+    while (end > 0) {
+        let size: u64 = if (end < 8192) end else 8192;
+        let from = end - size;
+        let n = file.readAt(mut buf[..truncate<usize>(size)], from).ok() ?? 0;
+        if (n as u64 < size) {
+            return 0;
+        }
+        var i = n;
+        while (i > 0) {
+            i -= 1;
+            // The end of the last line does not begin another.
+            if (buf[i] == 10 && from + (i as u64) + 1 < length) {
+                seen += 1;
+                if (seen == lines) {
+                    return from + (i as u64) + 1;
+                }
+            }
+        }
+        end = from;
+    }
+    return 0;
+}
+
+fn logOffset(file: borrow File, start: LogStart) -> u64 => match (start) {
+    LogStart.All => 0,
+    LogStart.End => file.length().ok() ?? 0,
+    LogStart.Tail(lines) => tailOffset(file, lines),
+};
+
+/// What the file at `path` has from `start` on, or null if it cannot be read.
+fn readLog(path: StringView, start: LogStart) -> Vector<u8>? {
+    let file = File.open(path).ok() ?? { return null; };
+    var out = Vector<u8>.create();
+    var offset = logOffset(borrow file, start);
+    var buf = [0u8; 8192];
+    loop {
+        let n = file.readAt(mut buf[..], offset).ok() ?? { return null; };
+        if (n == 0) {
+            return Some(out);
+        }
+        let _ = out.extend(buf[..n]);
+        offset += n as u64;
+    }
+}
+
+/// The file with the output of container `id`; "" if it is not known.
+fn containerLogPath(backend: borrow ActiveBackend, id: StringView) -> String =>
+    if (backend.isLinuxNative()) backend.linux.paths.logPath(id) else backend.apple.logPath(id);
+
+/// What container `id` has written, from `start` on.
+fn containerLogBytes(
+    backend: borrow ActiveBackend,
+    id: StringView,
+    start: LogStart,
+) -> Result<Vector<u8>, BackendError> {
+    let path = containerLogPath(backend, id);
+    if (readLog(path.view(), start) is Some(bytes)) {
+        return Ok(bytes);
+    }
+    let lines: u32 = match (start) {
+        LogStart.All => 0,
+        LogStart.End => { return Ok(Vector<u8>.create()); }
+        LogStart.Tail(n) => saturatingTruncate<u32>(n),
+    };
+    let text = backend.containerLogs(id, lines)?;
+    var out = Vector<u8>.create();
+    let _ = out.extend(text.view().bytes());
+    return Ok(out);
+}
+
+/// Whether a container still runs, without asking more often than is cheap.
+struct LifeWatch {
+    /// Of its first process, on linux-native.
+    procDir: String;
+    /// How long ago Apple's `container` was asked, which starts a process.
+    sinceLook: u64;
+
+    fn of(backend: borrow ActiveBackend, id: StringView) -> LifeWatch {
+        var procDir = String.create();
+        if (backend.isLinuxNative()) {
+            procDir.add().text("/proc/").number(backend.linux.containerPid(id)).done()!;
+        }
+        return LifeWatch { procDir: procDir, sinceLook: 1000 };
+    }
+
+    fn isAlive(borrow mut this, backend: borrow ActiveBackend, id: StringView) -> bool {
+        if (this.procDir.length > 0) {
+            return fileExists(this.procDir.view());
+        }
+        if (this.sinceLook < 1000) {
+            return true;
+        }
+        this.sinceLook = 0;
+        return match (backend.inspectContainer(id)) {
+            Ok(info) => info.isRunning(),
+            Err(_) => false,
+        };
+    }
+}
+
+/// Send what the file at `path` has from `start` on, and what container `id` adds to it, until that ends or `stop` is
+/// closed. Each piece waits until the client has taken those before it. For `probes`, see `ATTACH_PROBE_MS`.
+fn followLog(
+    backend: borrow ActiveBackend,
+    id: StringView,
+    path: StringView,
+    isTty: bool,
+    probes: bool,
+    start: LogStart,
+    outputCh: borrow Channel<Vector<u8>>,
+    stop: borrow Channel<Vector<u8>>,
+) {
+    var life = LifeWatch.of(backend, id);
+    var log = File.open(path).ok();
+    var offset: u64 = 0;
+    if (borrow log is Some(f)) {
+        offset = logOffset(f, start);
+    }
+    var buf = [0u8; 8192];
+    var ended = false;
+    var quietFor: u64 = 0;
+    loop {
+        // Looked at before the read, so that what it wrote last is not missed.
+        let alive = !ended && life.isAlive(backend, id);
+        if (log.isNull()) {
+            log = File.open(path).ok();
+        }
+        if (borrow log is Some(f)) {
+            // Emptied for another run.
+            if ((f.length().ok() ?? offset) < offset) {
+                offset = 0;
+            }
+            loop {
+                let n = f.readAt(mut buf[..], offset).ok() ?? 0;
+                if (n == 0) {
+                    break;
+                }
+                offset += n as u64;
+                quietFor = 0;
+                if (!sendUnlessStopped(outputCh, stop, outputChunk(1, isTty, buf[..n]))) {
+                    return;
+                }
+            }
+        }
+        if (stop.isClosed() || ended) {
+            return;
+        }
+        if (!alive) {
+            // Once more, after what holds its output has written the rest.
+            ended = true;
+            Thread.sleep(if (backend.isLinuxNative()) 150 else 300);
+            continue;
+        }
+        Thread.sleep(40);
+        life.sinceLook += 40;
+        quietFor += 40;
+        if (quietFor >= ATTACH_PROBE_MS && probes) {
+            quietFor = 0;
+            let _ = outputCh.trySend(emptyFrame());
+        }
+    }
+}
+
+/// The container that a request asks to follow the output of, or null for any other request.
+fn followedLogs(method: StringView, target: StringView) -> String? {
+    if (method != "GET") {
+        return null;
+    }
+    let follow = queryParam(splitTargetQuery(target).query.view(), "follow");
+    return if (follow.view() == "1" || follow.view() == "true") containerActionId(target, "/logs") else null;
+}
+
+async fn logsOutput(
+    stream: borrow AsyncUnixStream,
+    outputCh: borrow Channel<Vector<u8>>,
+) -> Result<bool, AsyncError> {
+    loop {
+        let bytes = await outputCh.recvAsync()? ?? { return Ok(true); };
+        if ((await stream.write(httpChunk(bytes.view()).view())).isErr()) {
+            return Ok(false);
+        }
+    }
+}
+
+/// Serve `GET /containers/{id}/logs?follow=1`: what the container has written and goes on to write, until it ends or the
+/// client leaves. It comes in chunks, so that the client can tell its end from a broken connection.
+async fn handleFollowedLogs(
+    stream: AsyncUnixStream,
+    target: StringView,
+    id: StringView,
+    isTty: bool,
+) -> Result<void, AsyncError> {
+    let tail = queryParam(splitTargetQuery(target).query.view(), "tail");
+    var head = String.from("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.")!;
+    head.append(if (isTty) "raw-stream" else "multiplexed-stream")!;
+    head.append("\r\nTransfer-Encoding: chunked\r\nApi-Version: 1.45\r\nConnection: close\r\n\r\n")!;
+    await stream.write(head.view().bytes())?;
+
+    let outputCh = Channel<Vector<u8>>.create(64)!;
+    let stop = Channel<Vector<u8>>.create(1)!;
+    return await Async.tasks(
+        1,
+        AsyncError.Io(IoError.OutOfMemory),
+        async (set) => {
+            let runId = String.from(id)!;
+            let cOut = outputCh.clone();
+            let cStop = stop.clone();
+            let start = logStart(tail.view());
+            let _ = await set.spawn(
+                async move () => {
+                    await Async.blocking(
+                        move () => { followContainer(runId.view(), isTty, false, start, cOut, cStop); },
+                    );
+                    return Ok();
+                },
+            );
+            let done: Result<Raced<bool>, AsyncError> = await Async.race(
+                async () => await logsOutput(borrow stream, borrow outputCh),
+                async () => {
+                    let _ = await clientLeft(borrow stream)?;
+                    return Ok(false);
+                },
+            );
+            // Tells followContainer that nobody listens any more.
+            stop.close();
+            if ((done?).value) {
+                let _ = await stream.write("0\r\n\r\n".bytes());
+            }
+            let _ = stream.shutdownWrite();
+            return Ok();
+        },
+    );
+}

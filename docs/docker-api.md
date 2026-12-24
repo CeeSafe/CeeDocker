@@ -53,6 +53,7 @@ So `--privileged`, `--security-opt`, `--dns`, `--device` and `--ulimit`, among o
 - **Container IDs** are like Docker's on `linux-native` and `shared-vm`, so `docker rm -f $(docker ps -aq)` works. The start of an ID needs at least four characters. On `apple-container` the ID is the name, which `docker ps` cuts to 12 characters: use `--no-trunc` there.
 - **Exit codes** in `docker wait`, `ps -a` and `inspect` are those of the containers. With `apple-container`, that of a container that no client was attached to shows as 0.
 - **`docker events`:** found by looking twice a second, so a container that lives shorter than that may not show. Past events are not kept: with `--since` or `--until`, the containers that run now are shown as started.
+- **`docker logs`** takes `-f` and `--tail`. `--since`, `--until` and `-t` are passed over. What a container writes to standard error comes as standard output.
 - **`docker cp`** into a container takes up to 256 MB. `docker load` and build folders can have any size.
 - **`docker attach`** and terminals have more limits: see [limitations](limitations.md).
 
@@ -92,4 +93,5 @@ cannot give secrets.
 
 - `_ping` answers for the daemon, and does not say whether the engine runs.
 - Lists take `filters`. For containers these are `id`, `name`, `status` and `label`.
+- `logs` with `follow` goes on sending until the container ends or the client leaves.
 - `events` goes on sending until the client leaves, or until the time in `until`.

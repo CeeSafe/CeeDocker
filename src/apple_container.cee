@@ -109,23 +109,41 @@ public struct AppleContainerBackend {
 
     fn storedImageConfig(borrow this, info: borrow ContainerInfo) -> LinuxImageConfig? {
         let home = Environment.variable("HOME") ?? "";
-        let usual = joinPath(home, "Library/Application Support/com.apple.container/content");
-        if (imageConfigIn(usual.view(), info) is Some(found)) {
+        let usual = joinPath(home, USUAL_DATA_ROOT);
+        if (imageConfigIn(joinPath(usual.view(), "content").view(), info) is Some(found)) {
             return Some(found);
         }
-        let root = this.contentRoot();
-        return if (root.length > 0 && root.view() != usual.view()) imageConfigIn(root.view(), info) else null;
+        let root = this.dataRoot();
+        return if (root.length > 0 && root.view() != usual.view()) imageConfigIn(
+            joinPath(root.view(), "content").view(),
+            info,
+        ) else null;
     }
 
-    /// Where Apple's `container` keeps images, as it says itself while it runs. Asked once: that starts a process.
-    fn contentRoot(borrow this) -> String {
-        var guard = APPLE_CONTENT_ROOT.lock();
+    /// The file with the output of container `id`; "" if there is none where Apple's `container` 1.x keeps it.
+    public fn logPath(borrow this, id: StringView) -> String {
+        if (!isResourceName(id)) {
+            return String.create();
+        }
+        var inRoot = String.create();
+        inRoot.format($"containers/{id}/stdio.log");
+        let usual = joinPath(joinPath(Environment.variable("HOME") ?? "", USUAL_DATA_ROOT).view(), inRoot.view());
+        if (fileExists(usual.view())) {
+            return usual;
+        }
+        let root = this.dataRoot();
+        let path = if (root.length > 0) joinPath(root.view(), inRoot.view()) else String.create();
+        return if (fileExists(path.view())) path else String.create();
+    }
+
+    /// Where Apple's `container` keeps its data, as it says itself while it runs. Asked once: that starts a process.
+    fn dataRoot(borrow this) -> String {
+        var guard = APPLE_DATA_ROOT.lock();
         let known = guard.data();
         if (known.length > 0) {
             return String.from(known[0].view())!;
         }
-        let dataRoot = this.status().dataRoot;
-        let root = if (dataRoot.length > 0) joinPath(dataRoot.view(), "content") else String.create();
+        let root = this.status().dataRoot;
         if (root.length > 0) {
             known.push(String.from(root.view())!)!;
         }
@@ -1027,8 +1045,11 @@ const OPEN_STDIN_LABEL: StringView = "com.ceedocker.open-stdin";
 /// Marks a container made with `--rm`, which `container inspect` does not show. It is not shown among the labels.
 const AUTO_REMOVE_LABEL: StringView = "com.ceedocker.auto-remove";
 
-/// See `contentRoot`.
-static APPLE_CONTENT_ROOT: Mutex<Vector<String>> = Mutex<Vector<String>>.constant(Vector<String>.empty());
+/// Where that is, in the home folder, unless it was started with another.
+const USUAL_DATA_ROOT: StringView = "Library/Application Support/com.apple.container";
+
+/// See `dataRoot`.
+static APPLE_DATA_ROOT: Mutex<Vector<String>> = Mutex<Vector<String>>.constant(Vector<String>.empty());
 
 /// Holds a container's own health check, as JSON. It is not shown among the labels.
 const HEALTH_LABEL: StringView = "com.ceedocker.health";
