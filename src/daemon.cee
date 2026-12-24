@@ -1073,6 +1073,13 @@ async fn handleAttachedRun(
 /// frames, so a client that left one is found at the container's next output.
 const ATTACH_PROBE_MS: u64 = 2000;
 
+/// A frame of standard output with nothing in it, which clients pass over.
+fn emptyFrame() -> Vector<u8> {
+    var frame = Vector<u8>.create();
+    let _ = frame.extend([1u8, 0, 0, 0, 0, 0, 0, 0][..]);
+    return frame;
+}
+
 /// Send `chunk` to a client's stream, waiting while it is full. Returns false once `stop` is closed, which says that the
 /// client has gone and nothing takes what is sent.
 fn sendUnlessStopped(tx: borrow Channel<Vector<u8>>, stop: borrow Channel<Vector<u8>>, chunk: Vector<u8>) -> bool {
@@ -1104,65 +1111,21 @@ fn inputFileWorker(path: String, rx: Channel<Vector<u8>>) {
     }
 }
 
-/// Follow the log of linux-native container `id` until it ends or `stdinCh` is closed.
+/// Follow the log of linux-native container `id` until it ends or `stdinCh` is closed, and pass on what comes by that.
 fn followLinuxContainer(
-    linux: borrow LinuxNativeBackend,
+    backend: borrow ActiveBackend,
     id: StringView,
     isTty: bool,
-    withLogs: bool,
+    probes: bool,
+    start: LogStart,
     outputCh: borrow Channel<Vector<u8>>,
     stdinCh: Channel<Vector<u8>>,
 ) {
     let rx = stdinCh.clone();
-    let inputPath = linux.inputPath(id);
+    let inputPath = backend.linux.inputPath(id);
     let writer = Thread.spawn(move () => inputFileWorker(inputPath, rx));
-    var procDir = String.create();
-    procDir.add().text("/proc/").number(linux.containerPid(id)).done()!;
-    let logPath = linux.paths.logPath(id);
-    var log = File.open(logPath.view()).ok();
-    var offset: u64 = 0;
-    if (!withLogs && borrow log is Some(f)) {
-        offset = f.length().ok() ?? 0;
-    }
-    var buf = [0u8; 8192];
-    var ended = false;
-    var open = true;
-    var quietFor: u64 = 0;
-    while (open) {
-        // Looked at before the read, so that what it wrote last is not missed.
-        let alive = procDir.length > 6 && fileExists(procDir.view());
-        if (log.isNull()) {
-            log = File.open(logPath.view()).ok();
-        }
-        if (borrow log is Some(f)) {
-            loop {
-                let n = f.readAt(mut buf[..], offset).ok() ?? 0;
-                if (n == 0) {
-                    break;
-                }
-                offset += n as u64;
-                quietFor = 0;
-                if (!sendUnlessStopped(outputCh, borrow stdinCh, outputChunk(1, isTty, buf[..n]))) {
-                    open = false;
-                    break;
-                }
-            }
-        }
-        if (stdinCh.isClosed() || ended) {
-            open = false;
-        } else if (!alive) {
-            // Once more, after what holds its terminal has written the rest.
-            ended = true;
-            Thread.sleep(150);
-        } else {
-            Thread.sleep(40);
-            quietFor += 40;
-            if (quietFor >= ATTACH_PROBE_MS && !isTty) {
-                quietFor = 0;
-                let _ = outputCh.trySend(outputChunk(1, false, "".bytes()));
-            }
-        }
-    }
+    let logPath = containerLogPath(backend, id);
+    followLog(backend, id, logPath.view(), isTty, probes, start, outputCh, borrow stdinCh);
     stdinCh.close();
     match (writer) {
         Ok(t) => { t.join(); }
@@ -1170,21 +1133,30 @@ fn followLinuxContainer(
     }
 }
 
-/// Follow the log of container `id` of Apple's `container` until it ends or `stdinCh` is closed.
+/// Follow the log of container `id` of Apple's `container` until it ends or `stdinCh` is closed. Only where its file is not
+/// found, as `container logs --follow` loses some of the output.
 fn followAppleContainer(
     backend: borrow ActiveBackend,
     id: StringView,
     isTty: bool,
-    withLogs: bool,
+    probes: bool,
+    start: LogStart,
     outputCh: borrow Channel<Vector<u8>>,
     stdinCh: borrow Channel<Vector<u8>>,
 ) {
+    let lines: u64? = match (start) {
+        LogStart.All => null,
+        LogStart.End => Some(0),
+        LogStart.Tail(n) => Some(n),
+    };
+    var count = String.create();
     var args = Vector<StringView>.create();
     args.push("logs")!;
     args.push("--follow")!;
-    if (!withLogs) {
+    if (lines is Some(n)) {
+        count.add().number(n).done()!;
         args.push("-n")!;
-        args.push("0")!;
+        args.push(count.view())!;
     }
     args.push(id)!;
     var opts = ChildOptions.inherit();
@@ -1211,9 +1183,9 @@ fn followAppleContainer(
         Thread.sleep(50);
         sinceLook += 50;
         sinceProbe += 50;
-        if (sinceProbe >= ATTACH_PROBE_MS && !isTty) {
+        if (sinceProbe >= ATTACH_PROBE_MS && probes) {
             sinceProbe = 0;
-            let _ = outputCh.trySend(outputChunk(1, false, "".bytes()));
+            let _ = outputCh.trySend(emptyFrame());
         }
         // What the client types has nowhere to go.
         while (stdinCh.tryRecv() is Some(_typed)) {}
@@ -1245,15 +1217,28 @@ fn followAppleContainer(
 fn followContainer(
     id: StringView,
     isTty: bool,
-    withLogs: bool,
+    probes: bool,
+    start: LogStart,
     outputCh: Channel<Vector<u8>>,
     stdinCh: Channel<Vector<u8>>,
 ) {
     let backend = ActiveBackend.configured();
     if (backend.isLinuxNative()) {
-        followLinuxContainer(borrow backend.linux, id, isTty, withLogs, borrow outputCh, stdinCh);
+        followLinuxContainer(borrow backend, id, isTty, probes, start, borrow outputCh, stdinCh);
     } else {
-        followAppleContainer(borrow backend, id, isTty, withLogs, borrow outputCh, borrow stdinCh);
+        let logPath = containerLogPath(borrow backend, id);
+        if (fileExists(logPath.view())) {
+            // What the client types has nowhere to go.
+            let typed = stdinCh.clone();
+            let reader = Thread.spawn(move () => { while (typed.recv() is Some(_typed)) {} });
+            followLog(borrow backend, id, logPath.view(), isTty, probes, start, borrow outputCh, borrow stdinCh);
+            stdinCh.close();
+            if (reader is Ok(t)) {
+                t.join();
+            }
+        } else {
+            followAppleContainer(borrow backend, id, isTty, probes, start, borrow outputCh, borrow stdinCh);
+        }
     }
     outputCh.close();
 }
@@ -1336,7 +1321,14 @@ async fn handleRunningAttach(
             let _ = await set.spawn(
                 async move () => {
                     await Async.blocking(move () => {
-                        followContainer(runId.view(), isTty, withLogs, cOut, cIn);
+                        followContainer(
+                            runId.view(),
+                            isTty,
+                            !isTty,
+                            if (withLogs) LogStart.All else LogStart.End,
+                            cOut,
+                            cIn,
+                        );
                     });
                     return Ok();
                 },
@@ -1522,12 +1514,14 @@ fn formatHexLower(val: usize) -> String {
     return bytesToString(out.view());
 }
 
-fn encodeHttpChunk(data: StringView) -> Vector<u8> {
+fn encodeHttpChunk(data: StringView) -> Vector<u8> => httpChunk(data.bytes());
+
+fn httpChunk(data: Slice<u8>) -> Vector<u8> {
     var out = Vector<u8>.create();
     let hexLen = formatHexLower(data.length);
     let _ = out.extend(hexLen.view().bytes());
     let _ = out.extend("\r\n".bytes());
-    let _ = out.extend(data.bytes());
+    let _ = out.extend(data);
     let _ = out.extend("\r\n".bytes());
     return out;
 }
@@ -1709,9 +1703,30 @@ async fn pauseEvents() -> Result<bool, AsyncError> {
     return Ok(false);
 }
 
+/// How often the supervisor has started a container again.
 struct RestartTracker {
     id: String;
+    /// When the container was made, which tells it from an earlier one of its name.
+    created: u64;
+    /// How often a client had started it. As in Docker, that begins the count anew.
+    starts: u64;
     count: u64;
+}
+
+/// The index in `trackers` of container `id`'s, begun anew if it is not the same container or a client has started it.
+fn restartTracker(trackers: borrow mut Vector<RestartTracker>, id: StringView, created: u64, starts: u64) -> usize {
+    for (i in 0..trackers.length) {
+        if (trackers[i].id.view() == id) {
+            if (trackers[i].created != created || trackers[i].starts != starts) {
+                trackers[i].created = created;
+                trackers[i].starts = starts;
+                trackers[i].count = 0;
+            }
+            return i;
+        }
+    }
+    trackers.push(RestartTracker { id: String.from(id)!, created: created, starts: starts, count: 0 })!;
+    return trackers.length - 1;
 }
 
 fn parseRestartMaxRetries(policy: StringView) -> u64? {
@@ -1867,18 +1882,7 @@ fn superviseRestartPoliciesLoop() {
                 continue;
             }
             let limit = maxOpt ?? 0;
-            var tIdx: usize? = null;
-            for (i in 0..trackers.length) {
-                if (trackers[i].id.view() == c.id.view()) {
-                    tIdx = Some(i);
-                    break;
-                }
-            }
-            if (tIdx.isNull()) {
-                trackers.push(RestartTracker { id: String.from(c.id.view())!, count: 0 })!;
-                tIdx = Some(trackers.length - 1);
-            }
-            let ti = tIdx ?? 0;
+            let ti = restartTracker(mut trackers, c.id.view(), createdAt, containerStarts(c.id.view()));
             if (limit > 0 && trackers[ti].count >= limit) {
                 continue;
             }
@@ -1886,6 +1890,8 @@ fn superviseRestartPoliciesLoop() {
             match (restartContainerWithRecreateFallback(backend, c)) {
                 Ok(_) => {
                     trackers[ti].count += 1;
+                    // It may have been made anew, which is not another container to the user.
+                    trackers[ti].created = lookupContainerCreated(c.id.view());
                     Console.writeLine($"[restart-policy] restarted {c.id} ({policy})");
                 }
                 Err(e) => {
@@ -1961,6 +1967,13 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
     }
     if (isEventsRequest(req.method.view(), req.target.view())) {
         return await handleEventsStream(stream, req.target.view());
+    }
+    if (followedLogs(req.method.view(), req.target.view()) is Some(id)) {
+        let found = await Async.blocking(() => ActiveBackend.configured().inspectContainer(id.view()).ok());
+        // Otherwise the router answers, with what there is. A container that waits for its start is not followed either.
+        if (found is Some(info) && info.status.view() != "created" && info.status.view() != "stopped") {
+            return await handleFollowedLogs(stream, req.target.view(), id.view(), info.tty);
+        }
     }
     let refusal: HttpResponse? = match (req.problem) {
         BodyProblem.None => null,

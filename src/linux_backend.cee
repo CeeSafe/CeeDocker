@@ -2752,27 +2752,9 @@ impl RuntimeBackend for LinuxNativeBackend {
         if (this.isAutoRemove(id)) this.removeWithVolumes(id, force) else this.removeOnly(id, force);
 
     fn containerLogs(borrow this, id: StringView, tail: u32) -> Result<String, BackendError> {
-        let logFile = this.paths.logPath(id);
-        let text = match (readFileText(logFile.view())) {
-            Ok(s) => s,
-            Err(_) => { return Ok(String.create()); }
-        };
-        if (tail == 0) {
-            return Ok(text);
-        }
-        var lines = Vector<StringView>.create();
-        for (ln in text.view().split("\n")) {
-            lines.push(ln)!;
-        }
-        let start = if (lines.length > (tail as usize)) lines.length - (tail as usize) else 0;
-        var out = String.create();
-        for (i in start..lines.length) {
-            out.append(lines[i])!;
-            if (i + 1 < lines.length) {
-                out.append("\n")!;
-            }
-        }
-        return Ok(out);
+        let start = if (tail == 0) LogStart.All else LogStart.Tail(tail as u64);
+        let bytes = readLog(this.paths.logPath(id).view(), start) ?? Vector<u8>.create();
+        return Ok(bytesToString(bytes.view()));
     }
 
     fn execContainer(borrow this, id: StringView, cmd: borrow Vector<String>) -> Result<String, BackendError> {

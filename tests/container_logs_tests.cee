@@ -1,0 +1,70 @@
+// Where a container's log is read from, and which container a restart counts for.
+
+fn tailOf(text: StringView, tail: StringView) -> String {
+    let path = "out/container-logs-test.log";
+    writeFileText(path, text)!;
+    let bytes = readLog(path, logStart(tail)) ?? Vector<u8>.create();
+    return bytesToString(bytes.view());
+}
+
+@test
+fn aTailIsTheLastLines() -> Result<void, TestFailure> {
+    Check.equalText(tailOf("one\ntwo\nthree\n", "1").view(), "three\n")?;
+    Check.equalText(tailOf("one\ntwo\nthree\n", "2").view(), "two\nthree\n")?;
+    Check.equalText(tailOf("one\ntwo\nthree", "1").view(), "three")?;
+    Check.equalText(tailOf("one\n\n\n", "2").view(), "\n\n")?;
+    Check.equalText(tailOf("one\ntwo\n", "9").view(), "one\ntwo\n")?;
+    Check.equalText(tailOf("one\ntwo\n", "all").view(), "one\ntwo\n")?;
+    Check.equalText(tailOf("one\ntwo\n", "").view(), "one\ntwo\n")?;
+    Check.equalText(tailOf("one\ntwo\n", "0").view(), "")?;
+    Check.equalText(tailOf("", "3").view(), "")?;
+    return Ok();
+}
+
+@test
+fn aTailMayBeLongerThanOneRead() -> Result<void, TestFailure> {
+    var text = String.create();
+    for (i in 0..5000) {
+        text.add().text("line ").number(truncate<u64>(i)).text("\n").done()!;
+    }
+    let tail = tailOf(text.view(), "4000");
+    Check.isTrue(tail.view().startsWith("line 1000\n"), "begins with line 1000")?;
+    Check.isTrue(tail.view().endsWith("line 4999\n"), "ends with line 4999")?;
+    // A line end that is the last byte of one read and the first of the next.
+    var edge = String.from("first\n")!;
+    for (_ in 0..8191) {
+        edge.append("x")!;
+    }
+    edge.append("\n")!;
+    Check.equalU64(tailOf(edge.view(), "1").length as u64, 8192)?;
+    return Ok();
+}
+
+@test
+fn onlyAFollowedLogIsFollowed() -> Result<void, TestFailure> {
+    Check.equalText((followedLogs("GET", "/v1.45/containers/web/logs?follow=1&stdout=1") ?? String.create()).view(), "web")?;
+    Check.isTrue(followedLogs("GET", "/containers/web/logs?stdout=1").isNull(), "without follow")?;
+    Check.isTrue(followedLogs("GET", "/containers/web/logs?follow=0").isNull(), "follow=0")?;
+    Check.isTrue(followedLogs("GET", "/containers/web/json?follow=1").isNull(), "not of logs")?;
+    return Ok();
+}
+
+@test
+fn restartsCountForOneContainer() -> Result<void, TestFailure> {
+    var trackers = Vector<RestartTracker>.create();
+    let first = restartTracker(mut trackers, "web", 100, 1);
+    trackers[first].count = 2;
+    let same = restartTracker(mut trackers, "web", 100, 1);
+    Check.equalU64(trackers[same].count, 2)?;
+    let other = restartTracker(mut trackers, "db", 100, 1);
+    Check.equalU64(trackers[other].count, 0)?;
+    // Started by a client.
+    let started = restartTracker(mut trackers, "web", 100, 2);
+    Check.equalU64(trackers[started].count, 0)?;
+    trackers[started].count = 2;
+    // Another container of the same name.
+    let anew = restartTracker(mut trackers, "web", 160, 2);
+    Check.equalU64(trackers[anew].count, 0)?;
+    Check.equalU64(trackers.length as u64, 2)?;
+    return Ok();
+}
