@@ -282,7 +282,7 @@ async fn relayWithInput(
 ) -> Result<void, AsyncError> {
     var buf = [0u8; 8192];
     let inHead = if (length < raw.length as u64) truncate<usize>(length) else raw.length;
-    await engine.write(askForFramedInput(raw[..inHead]).view())?;
+    await engine.write(askForFrames(raw[..inHead]).view())?;
     var missing = length - inHead as u64;
     while (missing > 0) {
         let most = if (missing < buf.length as u64) truncate<usize>(missing) else buf.length;
@@ -294,37 +294,25 @@ async fn relayWithInput(
         missing -= n as u64;
     }
 
-    var reply = Vector<u8>.create();
-    while (findHeaderEnd(reply.view()).isNull() && reply.length < 65536) {
-        let n = (await engine.read(mut buf[..])).ok() ?? 0;
-        if (n == 0) {
-            break;
-        }
-        let _ = reply.extend(buf[..n]);
-    }
-    if (reply.length == 0) {
+    let head = await readHead(borrow engine);
+    if (head.length == 0) {
         return await answer(borrow client, HttpResponse.error(sharedVmNotRunning()));
     }
-    await client.write(reply.view())?;
-    let framed = hasFramedInput(reply.view());
-    if (inHead < raw.length) {
-        // Input that the client sent without waiting for the answer.
-        let early = raw[inHead..];
-        if (framed) {
-            await engine.write(inputFrame(early).view())?;
-        } else {
-            await engine.write(early)?;
-        }
+    await client.write(head.view())?;
+    let framed = hasFrames(head.view());
+    // Input that the client sent without waiting for the answer.
+    await writeFramed(borrow engine, framed, raw[inHead..])?;
+    if (framed) {
+        let _ = await Async.race(
+            async () => await copyFrames(borrow engine, borrow client),
+            async () => await copyInFrames(borrow client, borrow engine),
+        );
+    } else {
+        let _ = await Async.race(
+            async () => await copyUnix(borrow engine, borrow client),
+            async () => await copyInput(borrow client, borrow engine),
+        );
     }
-    let _ = await Async.race(
-        async () => await copyUnix(borrow engine, borrow client),
-        async () => {
-            if (framed) {
-                return await copyFramedInput(borrow client, borrow engine);
-            }
-            return await copyInput(borrow client, borrow engine);
-        },
-    );
     let _ = client.shutdownWrite();
     return Ok();
 }
@@ -369,13 +357,13 @@ async fn copyInput(from: borrow AsyncUnixStream, to: borrow AsyncUnixStream) -> 
     }
 }
 
-/// The same in frames (see framed_input.cee), with the connection to the engine left open.
-async fn copyFramedInput(from: borrow AsyncUnixStream, to: borrow AsyncUnixStream) -> Result<bool, AsyncError> {
+/// The same in frames (see framed_stream.cee), with the connection to the engine left open.
+async fn copyInFrames(from: borrow AsyncUnixStream, to: borrow AsyncUnixStream) -> Result<bool, AsyncError> {
     var buf = Vector<u8>.create();
     buf.resize(65536, 0)!;
     loop {
         let n = (await from.read(mut buf.viewMut()[..])).ok() ?? 0;
-        let sent = await to.write(inputFrame(buf.view()[..n]).view());
+        let sent = await to.write(frameOf(buf.view()[..n]).view());
         if (n == 0 || sent.isErr()) {
             break;
         }
@@ -385,12 +373,26 @@ async fn copyFramedInput(from: borrow AsyncUnixStream, to: borrow AsyncUnixStrea
     }
 }
 
+/// Pass on what comes in frames, up to the last.
+async fn copyFrames(from: borrow AsyncUnixStream, to: borrow AsyncUnixStream) -> Result<bool, AsyncError> {
+    var buf = Vector<u8>.create();
+    buf.resize(65536, 0)!;
+    var frames = FrameReader.create(true);
+    loop {
+        let n = await frames.read(from, mut buf.viewMut()[..])?;
+        if (n == 0) {
+            return Ok(true);
+        }
+        await to.write(buf.view()[..n])?;
+    }
+}
+
 // --- Inside the VM ---
 
 public fn isDial(target: StringView) -> bool => isSharedVmGuest() && target.startsWith(DIAL_TARGET);
 
-/// Connect a client of the engine's socket to `ip` and `port` in the VM, as `target` asks. What the client sends is in
-/// frames if `framed`.
+/// Connect a client of the engine's socket to `ip` and `port` in the VM, as `target` asks, with frames if
+/// `framed`.
 public async fn serveDial(client: AsyncUnixStream, target: StringView, framed: bool) -> Result<void, AsyncError> {
     let query = target[DIAL_TARGET.length..];
     let ip = queryParam(query, "ip");
@@ -404,35 +406,40 @@ public async fn serveDial(client: AsyncUnixStream, target: StringView, framed: b
     };
     var head = String.from("HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n")!;
     if (framed) {
-        head.append(FRAMED_INPUT_LINE)!;
+        head.append(FRAMES_LINE)!;
     }
     head.append("\r\n")!;
     await client.write(head.view().bytes())?;
-    return await Async.all(
-        async () => {
-            var buf = [0u8; 16384];
-            var input = InputReader.create(framed);
-            loop {
-                let n = await input.read(borrow client, mut buf[..]);
-                if (n == 0) {
-                    let _ = server.shutdownWrite();
-                    return Ok();
-                }
-                await server.write(buf[..n])?;
-            }
-        },
+    // The container's end is the connection's.
+    let _ = await Async.race(
         async () => {
             var buf = [0u8; 16384];
             loop {
                 let n = await server.read(mut buf[..])?;
                 if (n == 0) {
-                    let _ = client.shutdownWrite();
-                    return Ok();
+                    return Ok(true);
                 }
-                await client.write(buf[..n])?;
+                await writeFramed(borrow client, framed, buf[..n])?;
+            }
+        },
+        async () => {
+            var buf = [0u8; 16384];
+            var input = FrameReader.create(framed);
+            loop {
+                let n = (await input.read(borrow client, mut buf[..])).ok() ?? 0;
+                // A container that takes no more may still be answering.
+                if (n == 0 || (await server.write(buf[..n])).isErr()) {
+                    break;
+                }
+            }
+            let _ = server.shutdownWrite();
+            loop {
+                await Timer.sleep(3600000)?;
             }
         },
     );
+    await endAnswer(borrow client, framed);
+    return Ok();
 }
 
 // --- The domain proxies' way to a container ---
@@ -441,7 +448,7 @@ public async fn serveDial(client: AsyncUnixStream, target: StringView, framed: b
 public enum ContainerStream {
     Direct(AsyncTcpStream),
     Shared(AsyncUnixStream),
-    /// Through the shared VM, with what is written in frames.
+    /// Through the shared VM, in frames (see framed_stream.cee).
     Framed(AsyncUnixStream),
 }
 
@@ -458,40 +465,39 @@ public async fn connectToContainer(ip: StringView, port: u16) -> Result<Containe
     var request = String.create();
     request.add().text("POST ").text(DIAL_TARGET).text("ip=").text(ip).text("&port=").number(port as u64).text(
         " HTTP/1.1\r\nHost: localhost\r\n",
-    ).text(FRAMED_INPUT_LINE).text("\r\n").done()!;
+    ).text(FRAMES_LINE).text("\r\n").done()!;
     await stream.write(request.view().bytes())?;
-    var head = Vector<u8>.create();
-    var buf = [0u8; 1];
-    // To the end of the head and no further: the container's own bytes follow it.
-    while (findHeaderEnd(head.view()).isNull()) {
-        let n = await stream.read(mut buf[..])?;
-        if (n == 0 || head.length > 4096) {
-            return Err(AsyncError.Io(IoError.ConnectionRefused));
-        }
-        let _ = head.extend(buf[..n]);
-    }
+    let head = await readHead(borrow stream);
     if (replyStatus(head.view()) != 101) {
         return Err(AsyncError.Io(IoError.ConnectionRefused));
     }
-    return Ok(if (hasFramedInput(head.view())) ContainerStream.Framed(stream) else ContainerStream.Shared(stream));
+    return Ok(if (hasFrames(head.view())) ContainerStream.Framed(stream) else ContainerStream.Shared(stream));
 }
 
 public async fn writeToContainer(to: borrow ContainerStream, bytes: Slice<u8>) -> Result<void, AsyncError> {
     match (to) {
         ContainerStream.Direct(s) => { return await s.write(bytes); }
         ContainerStream.Shared(s) => { return await s.write(bytes); }
-        ContainerStream.Framed(s) => {
-            // An empty frame would end the input.
-            return if (bytes.length > 0) await s.write(inputFrame(bytes).view()) else Ok();
-        }
+        ContainerStream.Framed(s) => { return await writeFramed(s, true, bytes); }
     }
 }
 
-public async fn readFromContainer(from: borrow ContainerStream, into: SliceMut<u8>) -> Result<usize, AsyncError> {
+/// The state of reading from `from`, for `readFromContainer`.
+public fn readerOf(from: borrow ContainerStream) -> FrameReader => match (from) {
+    ContainerStream.Framed(_) => FrameReader.create(true),
+    _ => FrameReader.create(false),
+};
+
+/// Returns 0 at the end. A read that is cancelled may be made again.
+public async fn readFromContainer(
+    from: borrow ContainerStream,
+    reader: borrow mut FrameReader,
+    into: SliceMut<u8>,
+) -> Result<usize, AsyncError> {
     match (from) {
         ContainerStream.Direct(s) => { return await s.read(into); }
-        ContainerStream.Shared(s) => { return await s.read(into); }
-        ContainerStream.Framed(s) => { return await s.read(into); }
+        ContainerStream.Shared(s) => { return await reader.read(s, into); }
+        ContainerStream.Framed(s) => { return await reader.read(s, into); }
     }
 }
 
@@ -499,6 +505,6 @@ public async fn endWriting(to: borrow ContainerStream) {
     match (to) {
         ContainerStream.Direct(s) => { let _ = s.shutdownWrite(); }
         ContainerStream.Shared(s) => { let _ = s.shutdownWrite(); }
-        ContainerStream.Framed(s) => { let _ = await s.write(inputFrame("".bytes()).view()); }
+        ContainerStream.Framed(s) => { let _ = await s.write(frameOf("".bytes()).view()); }
     }
 }

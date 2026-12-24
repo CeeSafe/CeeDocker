@@ -52,7 +52,7 @@ flowchart TD
 | `apple_container.cee`, `apple_names.cee` | `apple-container`, and how its containers find each other |
 | `shared_vm.cee` | `shared-vm`: its image, start and stop, and calls to the engine in it |
 | `shared_relay.cee`, `shared_ports.cee`, `shared_cli.cee` | Its Docker API connections, published ports and commands |
-| `framed_input.cee` | What a client sends to a container in it, in frames, as Apple's socket loses output once the client closes its side |
+| `framed_stream.cee` | Connections to a container in it, in frames, as Apple's socket is not reliable about the end of one side |
 | `linux_backend.cee` | `linux-native`: containers, images and volumes |
 | `dockerfile.cee` | The options of a build, and the variables and stages of a Dockerfile |
 | `platform.cee` | Names of platforms, such as `linux/arm64` |
@@ -78,7 +78,7 @@ flowchart TD
 | `compose.cee` | The Compose commands |
 | `compose_file.cee`, `compose_vars.cee` | What is taken from a Compose file, which settings are not, and the variables |
 | `yaml.cee` | Reads YAML into a tree |
-| `proxy.cee` | Local domains and certificates |
+| `proxy.cee`, `proxy_connection.cee` | Local domains and certificates, and the connections to them |
 | `extras.cee` | `diag`, `import`, `share` and `k8s` |
 | `desktop.cee` | The desktop app |
 | `meta.cee`, `paths.cee`, `json_helpers.cee` | `meta.db`, file paths and JSON |

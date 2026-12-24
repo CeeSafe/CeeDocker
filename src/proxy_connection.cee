@@ -1,0 +1,257 @@
+// One connection of the domain proxies: to the container that the request names, with everything both sides send, at the
+// same time, until the container ends it. So uploads of any size, answers that begin before a request has ended, and
+// WebSockets pass. A connection carries one request, unless it is upgraded, as the next may name another container.
+
+import ceetls_tls;
+
+/// How much is read at once.
+const PROXY_CHUNK: usize = 16384;
+/// How many chunks may be on their way to the container before the client has to wait.
+const PROXY_WINDOW: usize = 8;
+const MAX_REQUEST_HEAD: usize = 65536;
+/// How long a client may take to close its side after the answer.
+const CLIENT_LINGER_MS: u64 = 2000;
+
+/// A client's connection, by HTTP or HTTPS.
+enum ProxyClient {
+    Plain(AsyncTcpStream),
+    Secure(TlsStream),
+}
+
+/// Returns 0 at the end, and if the connection broke. Null if the read was cancelled, which loses nothing.
+async fn readFromClient(client: borrow mut ProxyClient, into: SliceMut<u8>) -> usize? {
+    match (client) {
+        ProxyClient.Plain(s) => {
+            return match (await s.read(into)) {
+                Ok(n) => Some(n),
+                Err(AsyncError.Cancelled) => null,
+                Err(_) => Some(0),
+            };
+        }
+        ProxyClient.Secure(s) => {
+            return match (await s.read(into)) {
+                Ok(n) => Some(n),
+                Err(TlsError.Io(AsyncError.Cancelled)) => null,
+                Err(_) => Some(0),
+            };
+        }
+    }
+}
+
+/// Returns false if the client has gone.
+async fn writeToClient(client: borrow mut ProxyClient, bytes: Slice<u8>) -> bool {
+    match (client) {
+        ProxyClient.Plain(s) => { return (await s.write(bytes)).isOk(); }
+        ProxyClient.Secure(s) => { return (await s.write(bytes)).isOk(); }
+    }
+}
+
+/// End the answer. What the client still sends is read for a moment and dropped: closing a connection with something
+/// unread resets it, and the client may lose the answer.
+async fn endClient(client: borrow mut ProxyClient) {
+    match (client) {
+        ProxyClient.Plain(s) => { let _ = s.shutdownWrite(); }
+        ProxyClient.Secure(s) => { let _ = await s.shutdown(); }
+    }
+    let _ended: Result<bool, AsyncError> = await Async.timeout(
+        CLIENT_LINGER_MS,
+        AsyncError.TimedOut,
+        async () => {
+            var dropped = [0u8; 4096];
+            while ((await readFromClient(mut client, mut dropped[..]) ?? 0) > 0) {}
+            return Ok(true);
+        },
+    );
+}
+
+/// The request that starts with `raw`, whose head ends at `headEnd`, as the container gets it: it is to close the
+/// connection after its answer. A request to upgrade the connection stays as it is.
+public fn requestForContainer(raw: Slice<u8>, headEnd: usize) -> Vector<u8> {
+    var request = Vector<u8>.create();
+    let head = StringView.fromUtf8(raw[..headEnd]) ?? "";
+    var upgrades = false;
+    for (line in head.split("\r\n")) {
+        upgrades = upgrades || startsWithIgnoreCase(line, "upgrade:");
+    }
+    if (upgrades || head.length == 0) {
+        let _ = request.extend(raw);
+        return request;
+    }
+    for (line in head.split("\r\n")) {
+        if (startsWithIgnoreCase(line, "connection:") || startsWithIgnoreCase(line, "keep-alive:")) {
+            continue;
+        }
+        let _ = request.extend(line.bytes());
+        let _ = request.extend("\r\n".bytes());
+    }
+    let _ = request.extend("Connection: close\r\n".bytes());
+    let _ = request.extend(raw[headEnd + 2..]);
+    return request;
+}
+
+/// Serve one client of the proxies.
+async fn serveProxyClient(connection: ProxyClient) -> Result<void, AsyncError> {
+    var client = connection;
+    var raw = Vector<u8>.create();
+    var buf = [0u8; 4096];
+    while (findHeaderEnd(raw.view()).isNull() && raw.length < MAX_REQUEST_HEAD) {
+        let n = await readFromClient(mut client, mut buf[..]) ?? 0;
+        if (n == 0) {
+            break;
+        }
+        let _ = raw.extend(buf[..n]);
+    }
+    let headEnd = findHeaderEnd(raw.view()) ?? {
+        await endClient(mut client);
+        return Ok();
+    };
+    let host = String.from(extractHostHeader(StringView.fromUtf8(raw.view()[..headEnd]) ?? ""))!;
+    let routes = await Async.blocking(() => {
+        let b = ActiveBackend.configured();
+        return resolveDomainRoutes(b);
+    });
+    if (host.length == 0 || host.view() == "localhost" || host.view() == "127.0.0.1" ||
+        host.view() == DEFAULT_DOMAIN_SUFFIX) {
+        let body = buildDirectoryJson(routes);
+        return await answerProxyClient(mut client, "200 OK", body.view());
+    }
+
+    var targetIp = String.create();
+    var targetPort: u16 = 80;
+    match (findRoute(routes, host.view())) {
+        Some(r) => {
+            targetIp = String.from(r.targetIp.view())!;
+            targetPort = r.targetPort;
+        }
+        null => {
+            var msg = String.from("{\"error\":\"no running container matches host\",\"host\":")!;
+            appendJsonString(mut msg, host.view());
+            msg.append("}")!;
+            return await answerProxyClient(mut client, "404 Not Found", msg.view());
+        }
+    }
+    let upstream = match (await connectToContainer(targetIp.view(), targetPort)) {
+        Ok(u) => u,
+        Err(_) => {
+            var target = String.create();
+            target.add().text(targetIp.view()).text(":").number(targetPort as u64).done()!;
+            var msg = String.from("{\"error\":\"upstream unreachable\",\"target\":")!;
+            appendJsonString(mut msg, target.view());
+            msg.append("}")!;
+            return await answerProxyClient(mut client, "502 Bad Gateway", msg.view());
+        }
+    };
+    await writeToContainer(borrow upstream, requestForContainer(raw.view(), headEnd).view())?;
+
+    await carryBothWays(mut client, borrow upstream);
+    await endClient(mut client);
+    return Ok();
+}
+
+/// Carry what both sides send until the container has ended its side, or the client has gone.
+async fn carryBothWays(client: borrow mut ProxyClient, upstream: borrow ContainerStream) {
+    let toContainer = Channel<Vector<u8>>.create(PROXY_WINDOW)!;
+    let taken = Channel<bool>.create(PROXY_WINDOW)!;
+    let _ = await Async.race(
+        async () => await carryToContainer(upstream, borrow toContainer, borrow taken),
+        async () => await carryProxied(mut client, upstream, borrow toContainer, borrow taken),
+    );
+}
+
+async fn answerProxyClient(
+    client: borrow mut ProxyClient,
+    status: StringView,
+    body: StringView,
+) -> Result<void, AsyncError> {
+    var out = String.create();
+    out.add().text("HTTP/1.1 ").text(status).text("\r\nContent-Type: application/json\r\nContent-Length: ").number(
+        body.length as u64,
+    ).text("\r\nConnection: close\r\n\r\n").text(body).done()!;
+    let _ = await writeToClient(mut client, out.view().bytes());
+    await endClient(mut client);
+    return Ok();
+}
+
+/// Write to the container what comes over `chunks`, and say over `taken` when each is done with. Does not return: the
+/// container's end is the connection's.
+async fn carryToContainer(
+    upstream: borrow ContainerStream,
+    chunks: borrow Channel<Vector<u8>>,
+    taken: borrow Channel<bool>,
+) -> Result<bool, AsyncError> {
+    // A container may answer without reading the whole request, and close: its answer still counts, and the rest of the
+    // request is dropped.
+    var reads = true;
+    while (await chunks.recvAsync()? is Some(chunk)) {
+        reads = reads && (await writeToContainer(upstream, chunk.view())).isOk();
+        await taken.sendAsync(true)?;
+    }
+    await endWriting(upstream);
+    loop {
+        await Timer.sleep(3600000)?;
+    }
+}
+
+/// Carry both directions until the container has ended its own, or the client has gone. What the client sends goes by
+/// way of `toContainer`, so that a container that is slow to read does not hold up its answer. One task has to do all
+/// with the client, as a TLS connection cannot be read and written at the same time.
+async fn carryProxied(
+    client: borrow mut ProxyClient,
+    upstream: borrow ContainerStream,
+    toContainer: borrow Channel<Vector<u8>>,
+    taken: borrow Channel<bool>,
+) -> Result<bool, AsyncError> {
+    var fromClient = Vector<u8>.create();
+    fromClient.resize(PROXY_CHUNK, 0)!;
+    var fromContainer = Vector<u8>.create();
+    fromContainer.resize(PROXY_CHUNK, 0)!;
+    var reader = readerOf(upstream);
+    var room = PROXY_WINDOW;
+    var clientEnded = false;
+    loop {
+        // Both may finish, though the first cancels the other: each keeps its own result, so nothing is lost.
+        var sent: usize? = null;
+        var answered: usize? = null;
+        var freed = false;
+        let _raced: Result<Raced<bool>, AsyncError> = await Async.race(
+            async () => {
+                match (await readFromContainer(upstream, mut reader, mut fromContainer.viewMut()[..])) {
+                    Ok(n) => { answered = Some(n); }
+                    Err(AsyncError.Cancelled) => {}
+                    Err(_) => { answered = Some(0); }
+                }
+                return Ok(true);
+            },
+            async () => {
+                if (clientEnded || room == 0) {
+                    freed = await taken.recvAsync()?.isSome();
+                } else {
+                    sent = await readFromClient(mut client, mut fromClient.viewMut()[..]);
+                }
+                return Ok(true);
+            },
+        );
+        if (freed) {
+            room += 1;
+        }
+        while (taken.tryRecv() is Some(_)) {
+            room += 1;
+        }
+        if (sent is Some(n)) {
+            if (n == 0) {
+                clientEnded = true;
+                toContainer.close();
+            } else {
+                var chunk = Vector<u8>.create();
+                let _ = chunk.extend(fromClient.view()[..n]);
+                room -= 1;
+                await toContainer.sendAsync(chunk)?;
+            }
+        }
+        if (answered is Some(n)) {
+            if (n == 0 || !await writeToClient(mut client, fromContainer.view()[..n])) {
+                return Ok(true);
+            }
+        }
+    }
+}

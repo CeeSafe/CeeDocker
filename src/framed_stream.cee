@@ -1,0 +1,160 @@
+// A connection to a container by way of the shared VM's socket, with what both sides send in frames. Apple's `container`
+// carries that socket, and cannot be relied on for the end of one side: it drops what it still holds for the other side, or
+// does not pass the end on. So both of CeeDocker's ends keep the connection open, and say in the data itself where each
+// side ends. A frame is a length of four bytes, the highest first, and that many bytes; an empty frame is the end. This
+// Mac's side closes the connection, once it has the whole answer. The request asks for frames by a header, and the answer
+// has the same header if the engine in the VM knows them. Both heads and the request's body are not in frames.
+
+const FRAMES_HEADER: StringView = "x-ceedocker-frames:";
+
+/// The header as it is sent, with its line's end.
+public const FRAMES_LINE: StringView = "X-CeeDocker-Frames: 1\r\n";
+
+/// How long the VM's side waits for this Mac's to close the connection.
+const FRAMES_CLOSE_MS: u64 = 5000;
+
+public fn isFramesHeader(line: StringView) -> bool => startsWithIgnoreCase(line, FRAMES_HEADER);
+
+/// Whether the head of the request or answer that starts with `raw` has the header.
+public fn hasFrames(raw: Slice<u8>) -> bool {
+    let end = findHeaderEnd(raw) ?? { return false; };
+    let head = StringView.fromUtf8(raw[..end]) ?? { return false; };
+    for (line in head.split("\r\n")) {
+        if (isFramesHeader(line)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The request that starts with `raw`, with the header after its first line.
+public fn askForFrames(raw: Slice<u8>) -> Vector<u8> {
+    var at: usize = 0;
+    while (at < raw.length && raw[at] != '\n') {
+        at += 1;
+    }
+    let next = if (at < raw.length) at + 1 else at;
+    var request = Vector<u8>.create();
+    let _ = request.extend(raw[..next]);
+    let _ = request.extend(FRAMES_LINE.bytes());
+    let _ = request.extend(raw[next..]);
+    return request;
+}
+
+/// `bytes` as one frame; without any, the end.
+public fn frameOf(bytes: Slice<u8>) -> Vector<u8> {
+    let length = bytes.length as u64;
+    var frame = Vector<u8>.create();
+    for (shift in [24u64, 16, 8, 0]) {
+        frame.push(truncate<u8>(length >> shift))!;
+    }
+    let _ = frame.extend(bytes);
+    return frame;
+}
+
+/// Reads what the other side sends, in frames or as it is.
+public struct FrameReader {
+    framed: bool;
+    /// The length of the next frame, as far as it has come.
+    length: [u8; 4];
+    have: usize;
+    /// What is still to come of the frame that has begun.
+    left: u64;
+    ended: bool;
+
+    public fn create(framed: bool) -> FrameReader => FrameReader {
+        framed: framed,
+        length: [0u8; 4],
+        have: 0,
+        left: 0,
+        ended: false,
+    };
+
+    /// Returns how many bytes it has put into `into`, 0 at the end. A read that is cancelled may be made again.
+    public async fn read(
+        borrow mut this,
+        stream: borrow AsyncUnixStream,
+        into: SliceMut<u8>,
+    ) -> Result<usize, AsyncError> {
+        if (!this.framed) {
+            return await stream.read(into);
+        }
+        if (this.ended) {
+            return Ok(0);
+        }
+        if (this.left == 0) {
+            while (this.have < 4) {
+                let from = this.have;
+                let n = await stream.read(mut this.length[from..])?;
+                if (n == 0) {
+                    this.ended = true;
+                    return Ok(0);
+                }
+                this.have += n;
+            }
+            this.have = 0;
+            for (byte in this.length) {
+                this.left = this.left * 256 + byte as u64;
+            }
+            if (this.left == 0) {
+                this.ended = true;
+                return Ok(0);
+            }
+        }
+        let most = if (this.left < into.length as u64) truncate<usize>(this.left) else into.length;
+        let n = await stream.read(mut into[..most])?;
+        this.left -= n as u64;
+        this.ended = n == 0;
+        return Ok(n);
+    }
+}
+
+/// Write `bytes`, as a frame if `framed`.
+public async fn writeFramed(
+    stream: borrow AsyncUnixStream,
+    framed: bool,
+    bytes: Slice<u8>,
+) -> Result<void, AsyncError> {
+    if (!framed) {
+        return await stream.write(bytes);
+    }
+    // An empty frame would be the end.
+    return if (bytes.length > 0) await stream.write(frameOf(bytes).view()) else Ok();
+}
+
+/// End the answer, on the VM's side. With frames, what still comes is dropped until this Mac's side has closed.
+public async fn endAnswer(stream: borrow AsyncUnixStream, framed: bool) {
+    if (!framed) {
+        let _ = stream.shutdownWrite();
+        return;
+    }
+    let _ = await stream.write(frameOf("".bytes()).view());
+    let _closed: Result<bool, AsyncError> = await Async.timeout(
+        FRAMES_CLOSE_MS,
+        AsyncError.TimedOut,
+        async () => {
+            var dropped = [0u8; 8192];
+            while (await stream.read(mut dropped[..])? > 0) {}
+            return Ok(true);
+        },
+    );
+}
+
+/// The head of an answer, to its end and no further: a container's own bytes may follow it. Shorter if the connection ends.
+public async fn readHead(stream: borrow AsyncUnixStream) -> Vector<u8> {
+    var head = Vector<u8>.create();
+    var buf = [0u8; 1];
+    while (head.length < 65536) {
+        let n = (await stream.read(mut buf[..])).ok() ?? 0;
+        if (n == 0) {
+            break;
+        }
+        let _ = head.extend(buf[..n]);
+        // The end is looked for in the last four bytes only.
+        let last = if (head.length > 4) head.length - 4 else 0;
+        if (findHeaderEnd(head.view()[last..]).isSome()) {
+            break;
+        }
+    }
+    return head;
+}
