@@ -149,6 +149,19 @@ public struct AppleContainerBackend {
         return if (fileExists(path.view())) path else String.create();
     }
 
+    /// The folder with a folder for each container; "" if it is not known.
+    public fn containersDir(borrow this) -> String {
+        let usual = joinPath(
+            joinPath(Environment.variable("HOME") ?? "", USUAL_DATA_ROOT).view(),
+            "containers",
+        );
+        if (fileExists(usual.view())) {
+            return usual;
+        }
+        let root = this.dataRoot();
+        return if (root.length > 0) joinPath(root.view(), "containers") else String.create();
+    }
+
     /// Where Apple's `container` keeps its data, as it says itself while it runs. Asked once: that starts a process.
     fn dataRoot(borrow this) -> String {
         var guard = APPLE_DATA_ROOT.lock();

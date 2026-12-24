@@ -1493,13 +1493,13 @@ public fn routeDockerApi(
             };
         }
         if (sub == "/logs" && method == "GET") {
-            let tail = queryParam(query, "tail");
+            let ask = LogAsk.of(query);
             // Each of the two may start a process, so they run at once.
             var isTty: Result<bool, BackendError> = Ok(false);
             var fetched: Result<Vector<u8>, BackendError> = Ok(Vector<u8>.create());
             Thread.both(
                 () => { isTty = backend.inspectContainer(id.view()).map((info) => info.tty); },
-                () => { fetched = containerLogBytes(backend, id.view(), logStart(tail.view())); },
+                () => { fetched = containerLogBytes(backend, id.view(), ask); },
             );
             let rawStream = match (isTty) {
                 Ok(v) => v,

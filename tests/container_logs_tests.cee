@@ -3,7 +3,7 @@
 fn tailOf(text: StringView, tail: StringView) -> String {
     let path = "out/container-logs-test.log";
     writeFileText(path, text)!;
-    let bytes = readLog(path, logStart(tail)) ?? Vector<u8>.create();
+    let bytes = readLog(path, LogAsk.from(logStart(tail)), "") ?? Vector<u8>.create();
     return bytesToString(bytes.view());
 }
 
@@ -82,4 +82,103 @@ fn theLogsCommandIsRead() -> Result<void, TestFailure> {
     Check.isTrue(LogsCommand.of(["--tail", "0", "web"][..]).start is LogStart.End, "--tail 0")?;
     Check.equalText(LogsCommand.of(["--since", "web"][..]).unknown.view(), "--since")?;
     return Ok();
+}
+
+/// Of the log "one\ntwo\npart" and more, whose parts were written 10, 20 and 30 seconds after 1970.
+fn askedOf(query: StringView) -> String {
+    let path = "out/log-times-test.log";
+    let notes = "out/log-times-test.notes";
+    writeFileText(path, "one\ntwo\npartly\nlast\n")!;
+    let status = File.status(path)!;
+    var bytes = Vector<u8>.create();
+    appendNote(mut bytes, status.inode, birthOf(status));
+    appendNote(mut bytes, 4, 10000000000);
+    appendNote(mut bytes, 12, 20000000000);
+    appendNote(mut bytes, 20, 30000000005);
+    writeFileText(notes, "")!;
+    var file = File.create(notes)!;
+    file.write(bytes.view())!;
+    let found = readLog(path, LogAsk.of(query), notes) ?? { return String.from("no log")!; };
+    return bytesToString(found.view());
+}
+
+@test
+fn aTimeLeavesOutWhatIsBeforeOrAfterIt() -> Result<void, TestFailure> {
+    Check.equalText("one\ntwo\npartly\nlast\n", askedOf("since=10").view())?;
+    Check.equalText("two\npartly\nlast\n", askedOf("since=10.000000001").view())?;
+    // "partly" was begun at 20.
+    Check.equalText("last\n", askedOf("since=30.000000005").view())?;
+    Check.equalText("", askedOf("since=30.000000006").view())?;
+    Check.equalText("", askedOf("until=9.999999999").view())?;
+    Check.equalText("one\n", askedOf("until=10").view())?;
+    Check.equalText("one\ntwo\npartly\n", askedOf("until=30").view())?;
+    Check.equalText("one\ntwo\npartly\nlast\n", askedOf("until=31").view())?;
+    Check.equalText("two\npartly\n", askedOf("since=11&until=29").view())?;
+    Check.equalText("", askedOf("since=29&until=11").view())?;
+    Check.equalText("partly\n", askedOf("tail=2&until=20").view())?;
+    return Check.equalText("last\n", askedOf("tail=1&since=5").view());
+}
+
+@test
+fn linesGetTheirTimes() -> Result<void, TestFailure> {
+    Check.equalText(
+        "1970-01-01T00:00:10.000000000Z one\n1970-01-01T00:00:20.000000000Z two\n1970-01-01T00:00:20.000000000Z partly\n1970-01-01T00:00:30.000000005Z last\n",
+        askedOf("timestamps=1").view(),
+    )?;
+    Check.equalText("1970-01-01T00:00:30.000000005Z last\n", askedOf("timestamps=true&tail=1").view())?;
+    // A line that comes in two pieces has one time.
+    var timer = LineTimer.create();
+    var times = LogTimes.create();
+    times.last = 1700000000123456789;
+    var said = bytesToString(timer.add("a".bytes(), 0, times).view());
+    said.append(bytesToString(timer.add("b\n\nc".bytes(), 1, times).view()).view())!;
+    let time = "2023-11-14T22:13:20.123456789Z ";
+    return Check.equalText(sentence([time, "ab\n", time, "\n", time, "c"][..]).view(), said.view());
+}
+
+@test
+fn theTimeOfARequestIsRead() -> Result<void, TestFailure> {
+    Check.equalU64(1700000000500000000, requestedTime("1700000000.5"))?;
+    Check.equalU64(1700000000000000001, requestedTime("1700000000.000000001"))?;
+    Check.equalU64(0, requestedTime(""))?;
+    Check.equalU64(0, requestedTime("yesterday"))?;
+    Check.isTrue(followedLogs("GET", "/containers/web/logs?follow=1&until=5").isNull(), "until a time that has passed")?;
+    return Check.isTrue(followedLogs("GET", "/containers/web/logs?follow=1&until=9999999999").isSome(), "one to come");
+}
+
+@test
+fn theWatchNotesHowALogGrows() -> Result<void, TestFailure> {
+    let folder = "out/log-watch-test";
+    for (name in ["out/log-watch-test", "out/log-watch-test/web", "out/log-watch-notes"]) {
+        ensureDir(name);
+    }
+    let path = "out/log-watch-test/web/stdio.log";
+    let notes = "out/log-watch-notes/web";
+    writeFileText("out/log-watch-notes/gone", "x")!;
+    let _ = File.remove(notes);
+    let _ = File.remove(path);
+    var watch = LogWatch.create(folder, "out/log-watch-notes");
+    Check.isFalse(watch.look(), "no log yet")?;
+    Check.isFalse(fileExists("out/log-watch-notes/gone"), "the notes of a container that is gone")?;
+    writeFileText(path, "one\n")!;
+    Check.isTrue(watch.look() && !watch.look(), "it has grown once")?;
+    let first = LogTimes.read(path, notes);
+    Check.isTrue(first.ends.length == 1 && first.ends[0] == 4 && first.times[0] == first.last, "the first part")?;
+    Thread.sleep(20);
+    {
+        var file = File.openAppend(path)!;
+        file.write("two\n".bytes())!;
+    }
+    // One that starts later goes on with the notes.
+    watch = LogWatch.create(folder, "out/log-watch-notes");
+    Check.isTrue(watch.look(), "it has grown again")?;
+    let second = LogTimes.read(path, notes);
+    Check.isTrue(second.ends.length == 2 && second.ends[1] == 8, "the second part")?;
+    Check.isTrue(second.at(3) == first.last && second.at(4) == second.last && second.last > first.last, "their times")?;
+    // Emptied for another run.
+    File.openReadWrite(path)!.setLength(2)!;
+    Check.isTrue(LogTimes.read(path, notes).ends.length == 0, "notes on more than there is")?;
+    Check.isTrue(watch.look(), "another run")?;
+    let anew = LogTimes.read(path, notes);
+    return Check.isTrue(anew.ends.length == 1 && anew.ends[0] == 2, "its first part");
 }
