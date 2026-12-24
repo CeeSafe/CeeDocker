@@ -53,7 +53,8 @@ So `--privileged`, `--security-opt`, `--dns`, `--device` and `--ulimit`, among o
 - **Container IDs** are like Docker's on `linux-native` and `shared-vm`, so `docker rm -f $(docker ps -aq)` works. The start of an ID needs at least four characters. On `apple-container` the ID is the name, which `docker ps` cuts to 12 characters: use `--no-trunc` there.
 - **Exit codes** in `docker wait`, `ps -a` and `inspect` are those of the containers. With `apple-container`, that of a container that no client was attached to shows as 0.
 - **`docker events`:** found by looking twice a second, so a container that lives shorter than that may not show. Past events are not kept: with `--since` or `--until`, the containers that run now are shown as started.
-- **`docker logs`** takes `-f` and `--tail`. `--since`, `--until` and `-t` are passed over. What a container writes to standard error comes as standard output.
+- **`docker logs`** takes `-f`, `--tail`, `--since`, `--until` and `-t`. What a container writes to standard error comes as standard output.
+- **The times of `docker logs`** are noted by the daemon, which looks at the logs every quarter of a second, or every second when all are quiet. What was written between two looks has the time of the last of it. So does all that was written while the daemon was not running.
 - **`docker image inspect`** shows an image's name, size and settings, such as its labels, but not its layers.
 - **Labels of an image** are also those of its containers, but not on `apple-container`.
 - **`docker cp`** into a container takes up to 256 MB. `docker load` and build folders can have any size.

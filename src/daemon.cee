@@ -1119,7 +1119,7 @@ fn followLinuxContainer(
     id: StringView,
     isTty: bool,
     probes: bool,
-    start: LogStart,
+    ask: LogAsk,
     outputCh: borrow Channel<Vector<u8>>,
     stdinCh: Channel<Vector<u8>>,
 ) {
@@ -1127,7 +1127,7 @@ fn followLinuxContainer(
     let inputPath = backend.linux.inputPath(id);
     let writer = Thread.spawn(move () => inputFileWorker(inputPath, rx));
     let logPath = containerLogPath(backend, id);
-    followLog(backend, id, logPath.view(), isTty, probes, start, outputCh, borrow stdinCh);
+    followLog(backend, id, logPath.view(), isTty, probes, ask, outputCh, borrow stdinCh);
     stdinCh.close();
     match (writer) {
         Ok(t) => { t.join(); }
@@ -1142,11 +1142,11 @@ fn followAppleContainer(
     id: StringView,
     isTty: bool,
     probes: bool,
-    start: LogStart,
+    ask: LogAsk,
     outputCh: borrow Channel<Vector<u8>>,
     stdinCh: borrow Channel<Vector<u8>>,
 ) {
-    let lines: u64? = match (start) {
+    let lines: u64? = match (ask.start) {
         LogStart.All => null,
         LogStart.End => Some(0),
         LogStart.Tail(n) => Some(n),
@@ -1220,26 +1220,26 @@ fn followContainer(
     id: StringView,
     isTty: bool,
     probes: bool,
-    start: LogStart,
+    ask: LogAsk,
     outputCh: Channel<Vector<u8>>,
     stdinCh: Channel<Vector<u8>>,
 ) {
     let backend = ActiveBackend.configured();
     if (backend.isLinuxNative()) {
-        followLinuxContainer(borrow backend, id, isTty, probes, start, borrow outputCh, stdinCh);
+        followLinuxContainer(borrow backend, id, isTty, probes, ask, borrow outputCh, stdinCh);
     } else {
         let logPath = containerLogPath(borrow backend, id);
         if (fileExists(logPath.view())) {
             // What the client types has nowhere to go.
             let typed = stdinCh.clone();
             let reader = Thread.spawn(move () => { while (typed.recv() is Some(_typed)) {} });
-            followLog(borrow backend, id, logPath.view(), isTty, probes, start, borrow outputCh, borrow stdinCh);
+            followLog(borrow backend, id, logPath.view(), isTty, probes, ask, borrow outputCh, borrow stdinCh);
             stdinCh.close();
             if (reader is Ok(t)) {
                 t.join();
             }
         } else {
-            followAppleContainer(borrow backend, id, isTty, probes, start, borrow outputCh, borrow stdinCh);
+            followAppleContainer(borrow backend, id, isTty, probes, ask, borrow outputCh, borrow stdinCh);
         }
     }
     outputCh.close();
@@ -1327,7 +1327,7 @@ async fn handleRunningAttach(
                             runId.view(),
                             isTty,
                             !isTty,
-                            if (withLogs) LogStart.All else LogStart.End,
+                            LogAsk.from(if (withLogs) LogStart.All else LogStart.End),
                             cOut,
                             cIn,
                         );
@@ -1788,6 +1788,7 @@ fn superviseRestartPoliciesLoop() {
     let health = Channel<HealthNews>.create(16)!;
     let news = health.clone();
     let _ = Thread.service("health", move () => watchHealth(health));
+    let _ = Thread.service("log-times", move () => watchLogTimes());
     var anyChecked = false;
     var trackers = Vector<RestartTracker>.create();
     // Listing starts a process, so with nothing to supervise it is done about once a minute. A new container shows

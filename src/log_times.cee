@@ -1,0 +1,326 @@
+// When containers wrote what is in their logs, for `docker logs -t`, `--since` and `--until`. The runtimes write a log as
+// it comes, without times, so the daemon looks at the logs again and again, and notes how long each one is and when it was
+// last written to. What came between two looks has the time of the last of it.
+
+/// How often the logs are looked at while some grow, and a while after that.
+const BUSY_LOOK_MS: u64 = 250;
+const QUIET_LOOK_MS: u64 = 1000;
+const QUIET_AFTER_MS: u64 = 5000;
+
+/// The bytes of a note: two numbers.
+const NOTE_LENGTH: usize = 16;
+
+fn nanoseconds(time: UnixTime) -> u64 =>
+    if (time.seconds < 0) 0 else truncate<u64>(time.seconds) * 1000000000 + time.nanoseconds as u64;
+
+/// `nanos` since 1970 as Docker writes it before a line.
+fn logTimeText(nanos: u64) -> String {
+    var out = String.create();
+    let seconds = saturatingTruncate<i64>(nanos / 1000000000);
+    if (DateTime.fromSecondsSinceEpochAsUtc(seconds, 0) is Some(time)) {
+        out.append((time.formatted("%Y-%m-%dT%H:%M:%S").ok() ?? String.create()).view())!;
+    }
+    let rest = nanos % 1000000000;
+    out.format($".{rest:09}Z");
+    return out;
+}
+
+/// The time in a request, seconds since 1970 with up to nine digits after a point, in nanoseconds. 0 if there is none.
+fn requestedTime(text: StringView) -> u64 {
+    let point = text.indexOf(".") ?? text.length;
+    let seconds = text[..point].parseInt<u64>() ?? { return 0; };
+    if (seconds > 18000000000) {
+        return 18000000000 * 1000000000;
+    }
+    var nanos: u64 = 0;
+    var unit: u64 = 100000000;
+    if (point < text.length) {
+        for (b in text[point + 1..].bytes()) {
+            if (b < '0' || b > '9') {
+                break;
+            }
+            nanos += (b - '0') as u64 * unit;
+            unit /= 10;
+        }
+    }
+    return seconds * 1000000000 + nanos;
+}
+
+fn appendNote(out: borrow mut Vector<u8>, first: u64, second: u64) {
+    for (value in [first, second]) {
+        for (i in 0u32..8) {
+            out.push(truncate<u8>(value >> (8 * i)))!;
+        }
+    }
+}
+
+fn noteAt(bytes: Slice<u8>, place: usize) -> (u64, u64) {
+    var first: u64 = 0;
+    var second: u64 = 0;
+    for (i in 0..8) {
+        first = first << 8 | bytes[place + 7 - i] as u64;
+        second = second << 8 | bytes[place + 15 - i] as u64;
+    }
+    return (first, second);
+}
+
+fn readNotes(path: StringView) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    let file = File.open(path).ok() ?? { return out; };
+    out.resize(saturatingTruncate<usize>(file.length().ok() ?? 0), 0)!;
+    var have: usize = 0;
+    while (have < out.length) {
+        let n = file.readAt(mut out.viewMut()[have..], have as u64).ok() ?? 0;
+        if (n == 0) {
+            break;
+        }
+        have += n;
+    }
+    out.truncate(have);
+    return out;
+}
+
+/// Where the notes on the logs are: a file for each container, with its name. The first note in it tells which file is
+/// meant, by its number and when it was made; each other one has a length and the time when the log had it.
+fn logTimesDir() -> String => joinPath(CeeDockerPaths.default().root.view(), "log-times");
+
+/// When the parts of a log were written.
+struct LogTimes {
+    /// Where each part ends, and its time. Both only grow.
+    ends: Vector<u64>;
+    times: Vector<u64>;
+    /// Of what comes after them.
+    last: u64;
+
+    fn create() -> LogTimes =>
+        LogTimes { ends: Vector<u64>.create(), times: Vector<u64>.create(), last: 0 };
+
+    /// Those of the log at `path`, from the notes at `notesPath`.
+    fn read(path: StringView, notesPath: StringView) -> LogTimes {
+        var found = LogTimes.create();
+        let status = File.status(path).ok() ?? { return found; };
+        found.last = nanoseconds(status.modified);
+        let notes = readNotes(notesPath);
+        if (notes.length < NOTE_LENGTH) {
+            return found;
+        }
+        let (inode, born) = noteAt(notes.view(), 0);
+        if (inode != status.inode || born != birthOf(status)) {
+            return found;
+        }
+        var place = NOTE_LENGTH;
+        while (place + NOTE_LENGTH <= notes.length) {
+            let (end, time) = noteAt(notes.view(), place);
+            // Emptied since.
+            if (end > status.size) {
+                return LogTimes { ends: Vector<u64>.create(), times: Vector<u64>.create(), last: found.last };
+            }
+            found.ends.push(end)!;
+            found.times.push(time)!;
+            place += NOTE_LENGTH;
+        }
+        return found;
+    }
+
+    /// The first part for which `isPast` a certain place or time, or their number.
+    fn firstPart(borrow this, isPast: borrow fn(u64, u64) -> bool) -> usize {
+        var low: usize = 0;
+        var high = this.ends.length;
+        while (low < high) {
+            let middle = low + (high - low) / 2;
+            if (isPast(this.ends[middle], this.times[middle])) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        return low;
+    }
+
+    /// When the byte at `offset` was written.
+    fn at(borrow this, offset: u64) -> u64 {
+        let part = this.firstPart((end, _time) => end > offset);
+        return if (part < this.times.length) this.times[part] else this.last;
+    }
+
+    /// Where what was written at `time` or later begins, in a log of `length` bytes.
+    fn placeOf(borrow this, time: u64, length: u64) -> u64 {
+        let part = this.firstPart((_end, written) => written >= time);
+        if (part == this.ends.length && this.last < time) {
+            return length;
+        }
+        return if (part == 0) 0 else this.ends[part - 1];
+    }
+}
+
+fn birthOf(status: borrow FileStatus) -> u64 => if (status.created is Some(time)) nanoseconds(time) else 0;
+
+/// Puts the time before each line of a log that goes by.
+struct LineTimer {
+    isInLine: bool;
+    /// The last one, as text.
+    time: u64;
+    text: String;
+
+    fn create() -> LineTimer => LineTimer { isInLine: false, time: 0, text: String.create() };
+
+    /// `bytes`, which are at `offset` of the log, with the times.
+    fn add(borrow mut this, bytes: Slice<u8>, offset: u64, times: borrow LogTimes) -> Vector<u8> {
+        var out = Vector<u8>.create();
+        var from: usize = 0;
+        for (i in 0..bytes.length) {
+            if (!this.isInLine) {
+                out.extend(bytes[from..i])!;
+                from = i;
+                let time = times.at(offset + (i as u64));
+                if (time != this.time || this.text.length == 0) {
+                    this.time = time;
+                    this.text = logTimeText(time);
+                }
+                out.extend(this.text.view().bytes())!;
+                out.push(' ')!;
+            }
+            this.isInLine = bytes[i] != '\n';
+        }
+        out.extend(bytes[from..])!;
+        return out;
+    }
+}
+
+/// A log that the daemon keeps notes on.
+struct WatchedLog {
+    id: String;
+    inode: u64;
+    born: u64;
+    length: u64;
+    time: u64;
+}
+
+struct LogWatch {
+    /// The folder with a folder for each container, where its log is.
+    folder: String;
+    notes: String;
+    logs: Vector<WatchedLog>;
+
+    fn create(folder: StringView, notes: StringView) -> LogWatch => LogWatch {
+        folder: String.from(folder)!,
+        notes: String.from(notes)!,
+        logs: Vector<WatchedLog>.create(),
+    };
+
+    /// Looks at all logs. Returns whether one of them has grown.
+    fn look(borrow mut this) -> bool {
+        // Not to be taken for a folder without containers.
+        let names = Directory.list(this.folder.view()).ok() ?? { return false; };
+        var hasGrown = false;
+        var kept = Vector<WatchedLog>.create();
+        for (name in names.view()) {
+            let id = name.view();
+            let path = joinPath(joinPath(this.folder.view(), id).view(), "stdio.log");
+            let status = File.status(path.view()).ok() ?? { continue; };
+            var log = this.known(id, path.view(), status);
+            if (this.note(mut log, status)) {
+                hasGrown = true;
+            }
+            kept.push(log)!;
+        }
+        this.logs = kept;
+        for (name in (Directory.list(this.notes.view()).ok() ?? Vector<String>.create()).view()) {
+            var isKept = name.view() == LOG_WATCH_LOCK;
+            for (log in this.logs.view()) {
+                isKept = isKept || log.id.view() == name.view();
+            }
+            if (!isKept) {
+                let _ = File.remove(joinPath(this.notes.view(), name.view()).view());
+            }
+        }
+        return hasGrown;
+    }
+
+    /// What is known of the log at `path`, also from before the daemon started.
+    fn known(borrow this, id: StringView, path: StringView, status: borrow FileStatus) -> WatchedLog {
+        for (log in this.logs.view()) {
+            if (log.id.view() == id && log.inode == status.inode && log.born == birthOf(status)) {
+                return WatchedLog {
+                    id: String.from(id)!,
+                    inode: log.inode,
+                    born: log.born,
+                    length: log.length,
+                    time: log.time,
+                };
+            }
+        }
+        let times = LogTimes.read(path, joinPath(this.notes.view(), id).view());
+        let count = times.ends.length;
+        return WatchedLog {
+            id: String.from(id)!,
+            inode: status.inode,
+            born: birthOf(status),
+            length: if (count > 0) times.ends[count - 1] else 0,
+            time: if (count > 0) times.times[count - 1] else 0,
+        };
+    }
+
+    /// Notes what has come to `log`. Returns whether that is anything.
+    fn note(borrow this, log: borrow mut WatchedLog, status: borrow FileStatus) -> bool {
+        if (status.size < log.length) {
+            log.length = 0;
+            log.time = 0;
+        }
+        if (status.size == log.length) {
+            return false;
+        }
+        let written = nanoseconds(status.modified);
+        // The clock may have been set back.
+        let time = if (written > log.time) written else log.time;
+        let path = joinPath(this.notes.view(), log.id.view());
+        var bytes = Vector<u8>.create();
+        let isFirst = log.length == 0;
+        if (isFirst) {
+            appendNote(mut bytes, log.inode, log.born);
+        }
+        appendNote(mut bytes, status.size, time);
+        var file = (if (isFirst) File.create(path.view()) else File.openAppend(path.view())).ok() ?? { return false; };
+        if (file.write(bytes.view()).isErr()) {
+            // Without a part of it, those after it would be read wrongly.
+            let _ = File.remove(path.view());
+            log.length = 0;
+            return false;
+        }
+        log.length = status.size;
+        log.time = time;
+        return true;
+    }
+}
+
+const LOG_WATCH_LOCK: StringView = ".lock";
+
+/// Keeps the notes on the logs of all containers, for as long as the daemon runs. If there is another daemon, only one does.
+public fn watchLogTimes() {
+    let notes = logTimesDir();
+    ensureDir(notes.view());
+    let lock = File.openOrCreate(joinPath(notes.view(), LOG_WATCH_LOCK).view()).ok() ?? { return; };
+    while (lock.tryLock(FileLock.Exclusive, 0, 1).ok() != Some(true)) {
+        Thread.sleep(5000);
+    }
+    let backend = ActiveBackend.configured();
+    var folder = String.create();
+    loop {
+        folder = if (backend.isLinuxNative()) String.from(backend.linux.paths.containersDir.view())!
+            else backend.apple.containersDir();
+        if (folder.length > 0) {
+            break;
+        }
+        Thread.sleep(10000);
+    }
+    var watch = LogWatch.create(folder.view(), notes.view());
+    var quietFor: u64 = 0;
+    loop {
+        if (watch.look()) {
+            quietFor = 0;
+        }
+        let pause = if (quietFor < QUIET_AFTER_MS) BUSY_LOOK_MS else QUIET_LOOK_MS;
+        Thread.sleep(pause);
+        quietFor += pause;
+    }
+}

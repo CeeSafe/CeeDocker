@@ -2803,7 +2803,7 @@ impl RuntimeBackend for LinuxNativeBackend {
 
     fn containerLogs(borrow this, id: StringView, tail: u32) -> Result<String, BackendError> {
         let start = if (tail == 0) LogStart.All else LogStart.Tail(tail as u64);
-        let bytes = readLog(this.paths.logPath(id).view(), start) ?? Vector<u8>.create();
+        let bytes = readLog(this.paths.logPath(id).view(), LogAsk.from(start), "") ?? Vector<u8>.create();
         return Ok(bytesToString(bytes.view()));
     }
 

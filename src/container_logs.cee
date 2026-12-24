@@ -17,6 +17,34 @@ fn logStart(tail: StringView) -> LogStart => match (tail.parseInt<u64>()) {
     null => LogStart.All,
 };
 
+/// What a client wants of a log.
+struct LogAsk {
+    start: LogStart;
+    /// Only lines from this time on, and up to this one, in nanoseconds since 1970. 0 for all.
+    since: u64;
+    until: u64;
+    /// With the time before each line.
+    isTimed: bool;
+
+    fn from(start: LogStart) -> LogAsk => LogAsk { start: start, since: 0, until: 0, isTimed: false };
+
+    /// What the query of a request asks for.
+    fn of(query: StringView) -> LogAsk {
+        let timed = queryParam(query, "timestamps");
+        return LogAsk {
+            start: logStart(queryParam(query, "tail").view()),
+            since: requestedTime(queryParam(query, "since").view()),
+            until: requestedTime(queryParam(query, "until").view()),
+            isTimed: timed.view() == "1" || timed.view() == "true",
+        };
+    }
+
+    fn needsTimes(borrow this) -> bool => this.since > 0 || this.until > 0 || this.isTimed;
+
+    /// Whether the time up to which it wants the log has come.
+    fn isPast(borrow this) -> bool => this.until > 0 && nanoseconds(Clock.now()) > this.until;
+}
+
 /// Where in `file` its last `lines` lines begin. A last line that has not ended counts too.
 fn tailOffset(file: borrow File, lines: u64) -> u64 {
     let length = file.length().ok() ?? 0;
@@ -52,19 +80,64 @@ fn logOffset(file: borrow File, start: LogStart) -> u64 => match (start) {
     LogStart.Tail(lines) => tailOffset(file, lines),
 };
 
-/// What the file at `path` has from `start` on, or null if it cannot be read.
-fn readLog(path: StringView, start: LogStart) -> Vector<u8>? {
+/// Where the first line begins that does not begin before `offset`.
+fn lineStart(file: borrow File, offset: u64, length: u64) -> u64 {
+    if (offset == 0) {
+        return 0;
+    }
+    var buf = [0u8; 8192];
+    var at = offset - 1;
+    loop {
+        let n = file.readAt(mut buf[..], at).ok() ?? 0;
+        if (n == 0) {
+            return length;
+        }
+        for (i in 0..n) {
+            if (buf[i] == 10) {
+                return at + (i as u64) + 1;
+            }
+        }
+        at += n as u64;
+    }
+}
+
+/// Where in `file` begins and ends what `ask` is for. A line counts as written when its first byte was.
+fn logRange(file: borrow File, ask: borrow LogAsk, times: borrow LogTimes) -> (u64, u64) {
+    let length = file.length().ok() ?? 0;
+    var from = logOffset(file, ask.start);
+    var to = length;
+    if (ask.since > 0) {
+        let place = lineStart(file, times.placeOf(ask.since, length), length);
+        from = if (place > from) place else from;
+    }
+    if (ask.until > 0) {
+        to = lineStart(file, times.placeOf(ask.until + 1, length), length);
+    }
+    return (if (from < to) from else to, to);
+}
+
+/// What the file at `path` has of what `ask` is for, or null if it cannot be read. `notes` is where its times are.
+fn readLog(path: StringView, ask: borrow LogAsk, notes: StringView) -> Vector<u8>? {
     let file = File.open(path).ok() ?? { return null; };
+    let times = if (ask.needsTimes()) LogTimes.read(path, notes) else LogTimes.create();
     var out = Vector<u8>.create();
-    var offset = logOffset(borrow file, start);
+    let (from, to) = logRange(borrow file, ask, times);
+    var offset = from;
+    var timer = LineTimer.create();
     var buf = [0u8; 8192];
     loop {
-        let n = file.readAt(mut buf[..], offset).ok() ?? { return null; };
+        let left = to - offset;
+        let n = if (left == 0) 0 else file.readAt(mut buf[..], offset).ok() ?? { return null; };
         if (n == 0) {
             return Some(out);
         }
-        let _ = out.extend(buf[..n]);
-        offset += n as u64;
+        let size = if (n as u64 > left) truncate<usize>(left) else n;
+        if (ask.isTimed) {
+            let _ = out.extend(timer.add(buf[..size], offset, times).view());
+        } else {
+            let _ = out.extend(buf[..size]);
+        }
+        offset += size as u64;
     }
 }
 
@@ -72,18 +145,21 @@ fn readLog(path: StringView, start: LogStart) -> Vector<u8>? {
 fn containerLogPath(backend: borrow ActiveBackend, id: StringView) -> String =>
     if (backend.isLinuxNative()) backend.linux.paths.logPath(id) else backend.apple.logPath(id);
 
-/// What container `id` has written, from `start` on.
+/// Where the times of container `id`'s log are noted.
+fn logNotesPath(id: StringView) -> String => joinPath(logTimesDir().view(), id);
+
+/// What container `id` has written of what `ask` is for.
 fn containerLogBytes(
     backend: borrow ActiveBackend,
     id: StringView,
-    start: LogStart,
+    ask: borrow LogAsk,
 ) -> Result<Vector<u8>, BackendError> {
     let path = containerLogPath(backend, id);
-    if (readLog(path.view(), start) is Some(bytes)) {
+    if (readLog(path.view(), ask, logNotesPath(id).view()) is Some(bytes)) {
         return Ok(bytes);
     }
     let _ = backend.inspectContainer(id)?;
-    let lines: u32 = match (start) {
+    let lines: u32 = match (ask.start) {
         LogStart.All => 0,
         LogStart.End => { return Ok(Vector<u8>.create()); }
         LogStart.Tail(n) => saturatingTruncate<u32>(n),
@@ -124,30 +200,33 @@ struct LifeWatch {
     }
 }
 
-/// Send what the file at `path` has from `start` on, and what container `id` adds to it, until that ends or `stop` is
-/// closed. Each piece waits until the client has taken those before it. For `probes`, see `ATTACH_PROBE_MS`.
+/// Send what the file at `path` has of what `ask` is for, and what container `id` adds to it, until that ends, the time has
+/// come up to which `ask` wants it, or `stop` is closed. Each piece waits until the client has taken those before it. For `probes`, see `ATTACH_PROBE_MS`.
 fn followLog(
     backend: borrow ActiveBackend,
     id: StringView,
     path: StringView,
     isTty: bool,
     probes: bool,
-    start: LogStart,
+    ask: LogAsk,
     outputCh: borrow Channel<Vector<u8>>,
     stop: borrow Channel<Vector<u8>>,
 ) {
     var life = LifeWatch.of(backend, id);
     var log = File.open(path).ok();
     var offset: u64 = 0;
+    var times = if (ask.needsTimes()) LogTimes.read(path, logNotesPath(id).view()) else LogTimes.create();
+    var timer = LineTimer.create();
     if (borrow log is Some(f)) {
-        offset = logOffset(f, start);
+        let (from, _to) = logRange(f, ask, times);
+        offset = from;
     }
     var buf = [0u8; 8192];
     var ended = false;
     var quietFor: u64 = 0;
     loop {
         // Looked at before the read, so that what it wrote last is not missed.
-        let alive = !ended && life.isAlive(backend, id);
+        let alive = !ended && !ask.isPast() && life.isAlive(backend, id);
         if (log.isNull()) {
             log = File.open(path).ok();
         }
@@ -155,15 +234,25 @@ fn followLog(
             // Emptied for another run.
             if ((f.length().ok() ?? offset) < offset) {
                 offset = 0;
+                times = LogTimes.create();
             }
             loop {
                 let n = f.readAt(mut buf[..], offset).ok() ?? 0;
                 if (n == 0) {
                     break;
                 }
+                let place = offset;
                 offset += n as u64;
                 quietFor = 0;
-                if (!sendUnlessStopped(outputCh, stop, outputChunk(1, isTty, buf[..n]))) {
+                let chunk = if (ask.isTimed) {
+                    if (f.modified().ok() is Some(time)) {
+                        times.last = nanoseconds(time);
+                    }
+                    outputChunk(1, isTty, timer.add(buf[..n], place, times).view())
+                } else {
+                    outputChunk(1, isTty, buf[..n])
+                };
+                if (!sendUnlessStopped(outputCh, stop, chunk)) {
                     return;
                 }
             }
@@ -192,8 +281,11 @@ fn followedLogs(method: StringView, target: StringView) -> String? {
     if (method != "GET") {
         return null;
     }
-    let follow = queryParam(splitTargetQuery(target).query.view(), "follow");
-    return if (follow.view() == "1" || follow.view() == "true") containerActionId(target, "/logs") else null;
+    let parts = splitTargetQuery(target);
+    let follow = queryParam(parts.query.view(), "follow");
+    // There is nothing to wait for if it wants what was written up to a time that has passed.
+    let isFollowed = (follow.view() == "1" || follow.view() == "true") && !LogAsk.of(parts.query.view()).isPast();
+    return if (isFollowed) containerActionId(target, "/logs") else null;
 }
 
 /// Whether the container of `info` may still write something. One that waits for its start is not followed.
@@ -265,7 +357,7 @@ fn showLogs(id: StringView, command: borrow LogsCommand) -> i32 {
             return showFollowedLogs(id, command.start);
         }
     }
-    return match (containerLogBytes(borrow backend, id, command.start)) {
+    return match (containerLogBytes(borrow backend, id, LogAsk.from(command.start))) {
         Ok(bytes) => { Console.writeBytes(bytes.view()); 0 }
         Err(e) => dieBackend(e),
     };
@@ -278,7 +370,7 @@ fn showFollowedLogs(id: StringView, start: LogStart) -> i32 {
     let cOut = outputCh.clone();
     let cStop = stop.clone();
     // As with a terminal, so that it comes without Docker's frames.
-    let follower = Thread.spawn(move () => followContainer(runId.view(), true, false, start, cOut, cStop));
+    let follower = Thread.spawn(move () => followContainer(runId.view(), true, false, LogAsk.from(start), cOut, cStop));
     if (follower.isErr()) {
         Console.writeErrorLine("ceedocker: the log cannot be followed: no thread could be started");
         return 1;
@@ -313,7 +405,7 @@ async fn handleFollowedLogs(
     id: StringView,
     isTty: bool,
 ) -> Result<void, AsyncError> {
-    let tail = queryParam(splitTargetQuery(target).query.view(), "tail");
+    let query = splitTargetQuery(target).query;
     var head = String.from("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.")!;
     head.append(if (isTty) "raw-stream" else "multiplexed-stream")!;
     head.append("\r\nTransfer-Encoding: chunked\r\nApi-Version: 1.45\r\nConnection: close\r\n\r\n")!;
@@ -328,11 +420,11 @@ async fn handleFollowedLogs(
             let runId = String.from(id)!;
             let cOut = outputCh.clone();
             let cStop = stop.clone();
-            let start = logStart(tail.view());
+            let ask = LogAsk.of(query.view());
             let _ = await set.spawn(
                 async move () => {
                     await Async.blocking(
-                        move () => { followContainer(runId.view(), isTty, false, start, cOut, cStop); },
+                        move () => { followContainer(runId.view(), isTty, false, ask, cOut, cStop); },
                     );
                     return Ok();
                 },

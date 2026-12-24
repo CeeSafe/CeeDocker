@@ -98,6 +98,7 @@ Everything is under `~/.ceedocker`:
 | Path | What it is |
 |---|---|
 | `meta.db` | SQLite: when containers were made, which ones you stopped, their health, which volumes have no name of yours, the chosen engine |
+| `log-times/` | When containers wrote what is in their logs, for `docker logs -t`, `--since` and `--until` |
 | `run/` | `docker.sock`, and the process IDs of the daemon and proxies |
 | `logs/` | Logs of background programs |
 | `certs/` | Certificates and keys for local domains. Keep `ca.key` to yourself. |
