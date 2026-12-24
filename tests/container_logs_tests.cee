@@ -180,5 +180,19 @@ fn theWatchNotesHowALogGrows() -> Result<void, TestFailure> {
     Check.isTrue(LogTimes.read(path, notes).ends.length == 0, "notes on more than there is")?;
     Check.isTrue(watch.look(), "another run")?;
     let anew = LogTimes.read(path, notes);
-    return Check.isTrue(anew.ends.length == 1 && anew.ends[0] == 2, "its first part");
+    Check.isTrue(anew.ends.length == 1 && anew.ends[0] == 2, "its first part")?;
+    // One that has written just as much by now.
+    Thread.sleep(20);
+    writeFileText(path, "ab")!;
+    Check.isFalse(watch.look(), "the time alone may be ahead of the length")?;
+    Check.isTrue(watch.look() && !watch.look(), "as long as before, and seen twice")?;
+    let same = LogTimes.read(path, notes);
+    Check.isTrue(same.ends.length == 1 && same.times[0] == same.last && same.last > anew.last, "its time")?;
+    // One that has written more, of whose start the watch is told.
+    Thread.sleep(20);
+    writeFileText(path, "abcd")!;
+    let _ = File.remove(notes);
+    Check.isTrue(watch.look(), "a run with more")?;
+    let more = LogTimes.read(path, notes);
+    return Check.isTrue(more.ends.length == 1 && more.ends[0] == 4 && more.times[0] == more.last, "one part");
 }

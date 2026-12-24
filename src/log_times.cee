@@ -194,6 +194,8 @@ struct WatchedLog {
     born: u64;
     length: u64;
     time: u64;
+    /// When it was last written to without growing, or 0.
+    rewritten: u64;
 }
 
 struct LogWatch {
@@ -247,6 +249,7 @@ struct LogWatch {
                     born: log.born,
                     length: log.length,
                     time: log.time,
+                    rewritten: log.rewritten,
                 };
             }
         }
@@ -258,22 +261,31 @@ struct LogWatch {
             born: birthOf(status),
             length: if (count > 0) times.ends[count - 1] else 0,
             time: if (count > 0) times.times[count - 1] else 0,
+            rewritten: 0,
         };
     }
 
     /// Notes what has come to `log`. Returns whether that is anything.
     fn note(borrow this, log: borrow mut WatchedLog, status: borrow FileStatus) -> bool {
-        if (status.size < log.length) {
+        let written = nanoseconds(status.modified);
+        let path = joinPath(this.notes.view(), log.id.view());
+        // Emptied for another run, which may have written just as much or more by now.
+        var isAnew = status.size < log.length || log.length > 0 && !fileExists(path.view());
+        if (status.size == log.length && written > log.time) {
+            // Seen twice, as the system may set the time a moment before the length.
+            isAnew = isAnew || log.rewritten == written;
+            log.rewritten = written;
+        }
+        if (isAnew) {
             log.length = 0;
             log.time = 0;
+            log.rewritten = 0;
         }
         if (status.size == log.length) {
             return false;
         }
-        let written = nanoseconds(status.modified);
         // The clock may have been set back.
         let time = if (written > log.time) written else log.time;
-        let path = joinPath(this.notes.view(), log.id.view());
         var bytes = Vector<u8>.create();
         let isFirst = log.length == 0;
         if (isFirst) {
@@ -290,6 +302,13 @@ struct LogWatch {
         log.length = status.size;
         log.time = time;
         return true;
+    }
+}
+
+/// Tells the watch that the log of container `id` was emptied for another run.
+public fn forgetLogTimes(id: StringView) {
+    if (isResourceName(id)) {
+        let _ = File.remove(joinPath(logTimesDir().view(), id).view());
     }
 }
 
