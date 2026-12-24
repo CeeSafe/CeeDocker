@@ -224,7 +224,7 @@ fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut Compose
         } else if (key == "entrypoint") {
             svc.entrypoint = readCommand(key, value, mut ignored, mut vars);
         } else if (key == "ports") {
-            svc.ports = readTexts(key, value, mut ignored, mut vars);
+            svc.ports = readPorts(value, mut ignored, mut vars);
         } else if (key == "volumes") {
             readVolumes(mut svc, value, mut ignored, mut vars);
         } else if (key == "env_file") {
@@ -563,6 +563,71 @@ fn readNames(
 }
 
 /// The `volumes` of a service.
+fn readPorts(
+    node: borrow YamlNode,
+    ignored: borrow mut Vector<String>,
+    vars: borrow mut ComposeVariables,
+) -> Vector<String> {
+    if (node.kind != YamlKind.List) {
+        return readTexts("ports", node, mut ignored, mut vars);
+    }
+    var out = Vector<String>.create();
+    for (item in node.items.view()) {
+        if (item.kind == YamlKind.Text) {
+            out.push(vars.fill(item.text.view()))!;
+        } else if (item.kind == YamlKind.Map) {
+            out.push(readLongPort(item, mut ignored, mut vars))!;
+        } else if (item.kind == YamlKind.List) {
+            ignore(mut ignored, "ports (a list in the list)", "", "");
+        }
+    }
+    return out;
+}
+
+/// One of `ports` in the long form, written in the short one: `[IP:]HOST:CONTAINER[/PROTO]`, or without `HOST:` if it names
+/// no port of the host.
+fn readLongPort(
+    node: borrow YamlNode,
+    ignored: borrow mut Vector<String>,
+    vars: borrow mut ComposeVariables,
+) -> String {
+    var target = String.create();
+    var published = String.create();
+    var address = String.create();
+    var protocol = String.create();
+    for (i in 0..node.keys.length) {
+        let key = node.keys[i].view();
+        let text = vars.fill(node.items[i].text.view());
+        if (key == "target") {
+            target = text;
+        } else if (key == "published") {
+            published = text;
+        } else if (key == "host_ip") {
+            address = text;
+        } else if (key == "protocol") {
+            protocol = text;
+        } else if (key != "mode" && key != "name" && key != "app_protocol" && !key.startsWith("x-")) {
+            // `mode` is for Swarm, and the names are for people.
+            ignore(mut ignored, "ports", key, "");
+        }
+    }
+    var out = String.create();
+    if (address.length > 0) {
+        out.append(address.view())!;
+        out.append(":")!;
+    }
+    if (published.length > 0 || address.length > 0) {
+        out.append(published.view())!;
+        out.append(":")!;
+    }
+    out.append(target.view())!;
+    if (protocol.length > 0) {
+        out.append("/")!;
+        out.append(protocol.view())!;
+    }
+    return out;
+}
+
 fn readVolumes(
     svc: borrow mut ComposeService,
     node: borrow YamlNode,
@@ -664,10 +729,22 @@ fn readLongVolume(
         return Err(sentence(["the volume on '", target.view(), "' has type bind, but no source"][..]));
     }
     var mount = mountOfKind("bind", "/", target.view(), readOnly)?;
-    let isPath = source.view().startsWith("/") || source.view().startsWith("./") || source.view().startsWith("../");
+    let given = source.view();
+    let isPath = given.startsWith("/") || given.startsWith("./") || given.startsWith("../") || isInHome(given);
     // Of this type, `data` is a folder and not a volume.
     mount.source = if (isPath) source else sentence(["./", source.view()][..]);
     return Ok(mount);
+}
+
+/// Whether `path` is the caller's home folder, `~`, or in it.
+fn isInHome(path: StringView) -> bool => path == "~" || path.startsWith("~/");
+
+/// `path` with the caller's home folder in place of a `~` at its start.
+fn withHome(path: StringView) -> String {
+    if (isInHome(path) && callerVariable("HOME") is Some(home)) {
+        return if (path.length > 2) joinPath(home.view(), path[2..]) else home;
+    }
+    return String.from(path)!;
 }
 
 /// A file mode as Compose reads it: in octal if it begins with 0, else a decimal number.

@@ -284,7 +284,7 @@ fn resolveBindMountSource(baseDir: StringView, src: StringView) -> String {
         }
         return joinPath(dir.view(), rel);
     }
-    return String.from(src)!;
+    return withHome(src);
 }
 
 fn findComposeFile(overridePath: StringView) -> String? {
@@ -801,10 +801,7 @@ fn definedRef(
 
 /// The path of an entry's `file`, which has to exist. `~/` is the caller's home folder.
 fn refPath(kind: StringView, baseDir: StringView, def: borrow ComposeFileRef) -> Result<String, BackendError> {
-    var path = resolveRelativePath(baseDir, def.file.view());
-    if (def.file.view().startsWith("~/") && callerVariable("HOME") is Some(home)) {
-        path = joinPath(home.view(), def.file.view()[2..]);
-    }
+    let path = resolveRelativePath(baseDir, withHome(def.file.view()).view());
     if (!fileExists(path.view())) {
         var msg = String.create();
         msg.add().text(kind).text(" file not found: ").text(path.view()).done()!;

@@ -465,6 +465,60 @@ fn chosenName(option: StringView, dotEnv: StringView, yaml: StringView, folder: 
 }
 
 @test
+fn portsMayHaveTheLongForm() -> Result<void, TestFailure> {
+    let cf = read(
+        """
+        services:
+          web:
+            image: nginx
+            ports:
+              - target: 80
+                published: "8080"
+              - "1:1"
+              - { target: 53, published: 5353, protocol: udp, host_ip: 127.0.0.1 }
+              - { target: 443, published: 8443, host_ip: "::1", mode: ingress, app_protocol: https }
+              - { target: 90 }
+              - { target: 91, host_ip: 127.0.0.1 }
+              - { target: 92, published: "9000-9010" }
+              - { published: 93 }
+        """,
+    );
+    let ports = borrow cf.services[0].ports;
+    Check.equalText(
+        "8080:80|1:1|127.0.0.1:5353:53/udp|::1:8443:443|90|127.0.0.1::91|9000-9010:92|93:|",
+        joinedList(ports).view(),
+    )?;
+    for (i in 0..ports.length) {
+        Check.isTrue(parsePortSpec(ports[i].view()).isSome() == (i < 4), "those with one port of the host")?;
+    }
+    return Check.equalU64(0, ignoredSettings(cf, "", true).length as u64);
+}
+
+@test
+fn volumesMayBeInTheHomeFolder() -> Result<void, TestFailure> {
+    let cf = read(
+        """
+        services:
+          web:
+            image: nginx
+            volumes:
+              - ~/site:/a
+              - { type: bind, source: ~/conf, target: /b, bind: { create_host_path: true } }
+              - { type: bind, source: ~other, target: /c }
+        """,
+    );
+    let home = callerVariable("HOME")!;
+    let web = borrow cf.services[0];
+    let short = parseMountSpec(web.volumes[0].view())!;
+    Check.equalText(joinPath(home.view(), "site").view(), mountSourceName(cf, short.source.view()).view())?;
+    Check.equalText(joinPath(home.view(), "conf").view(), mountSourceName(cf, web.mounts[0].source.view()).view())?;
+    Check.equalText("~/conf|", joinedList(web.newFolders).view())?;
+    Check.equalText("./~other", web.mounts[1].source.view())?;
+    Check.equalText(home.view(), mountSourceName(cf, "~").view())?;
+    return Check.equalText(home.view(), mountSourceName(cf, "~/").view());
+}
+
+@test
 fn aProjectsNameComesFromTheFirstThatHasOne() -> Result<void, TestFailure> {
     let named = "name: shop\nservices: {}\n";
     Check.equalText("mine", chosenName("mine", "COMPOSE_PROJECT_NAME=env", named, "folder").view())?;
@@ -507,7 +561,7 @@ fn settingsWithoutEffectAreListed() -> Result<void, TestFailure> {
             <<: *common
             image: nginx
             expose: [80]
-            ports: [{ target: 80, published: 8080 }, "1:1"]
+            ports: [{ target: 80, published: 8080, mode: host, name: w, other: 1 }, "1:1"]
             networks: { front: { aliases: [w] } }
             depends_on:
               db: { condition: service_healthy, restart: true }
@@ -531,7 +585,7 @@ fn settingsWithoutEffectAreListed() -> Result<void, TestFailure> {
     Check.equalText("always", cf.services[0].restartPolicy.view())?;
     Check.equalText("db|job|", joinedList(cf.services[0].dependsOn).view())?;
     let file = "not supported, so without effect: volumes.data.driver, volumes.data.driver_opts, configs.c.content|";
-    let web = "web: not supported, so without effect: ports (long form), depends_on.db.restart, depends_on.job.condition, privileged|";
+    let web = "web: not supported, so without effect: ports.other, depends_on.db.restart, depends_on.job.condition, privileged|";
     var expected = String.from(file)!;
     expected.append(web)!;
     Check.equalText(expected.view(), joinedList(ignoredSettings(cf, "", true)).view())?;
