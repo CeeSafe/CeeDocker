@@ -108,8 +108,16 @@ fn runInSharedVm(backend: borrow SharedVmBackend, command: StringView) -> i32 {
     args.push(backend.name.view())!;
     args.push(SHARED_VM_PROGRAM)!;
     args.push(command)!;
-    for (word in words.view()) {
-        args.push(word)!;
+    // The VM has the time of UTC.
+    let sent = if (command == "logs") withoutLocalTimes(words.view()) else Vector<String>.create();
+    if (command == "logs") {
+        for (word in sent.view()) {
+            args.push(word.view())!;
+        }
+    } else {
+        for (word in words.view()) {
+            args.push(word)!;
+        }
     }
     let code = match (Process.run(backend.containerProgram(), args)) {
         Ok(status) => status,

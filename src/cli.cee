@@ -24,7 +24,7 @@ fn printUsage() {
                ceedocker port ID [PORT]        the published ports of a container
                ceedocker run [-d] [--rm] [--name N] [-p H:C] [-v S:D] [-e K=V] [--network NET] [--health-cmd CMD] IMAGE [CMD...]
                ceedocker start|stop|kill|rm [-f] [-v] ID
-               ceedocker logs [-f] [-n N] ID   fetch container logs
+               ceedocker logs [-f] [-t] [-n N] [--since TIME] [--until TIME] ID   fetch container logs
                ceedocker exec ID CMD...        run a command in a running container
                ceedocker images                list images
                ceedocker pull IMAGE            pull an image
@@ -775,11 +775,11 @@ fn dispatchCeeVm(command: StringView) -> i32 {
     }
     if (command == "logs") {
         let asked = LogsCommand.given() ?? { return 1; };
-        if (asked.follow) {
-            Console.writeErrorLine("ceedocker: logs -f does not work with ceevm");
+        if (asked.follow || asked.ask.needsTimes()) {
+            Console.writeErrorLine("ceedocker: logs takes only -n with ceevm");
             return 1;
         }
-        let tail: u32 = match (asked.start) {
+        let tail: u32 = match (asked.ask.start) {
             LogStart.All => 0,
             LogStart.End => { return 0; }
             LogStart.Tail(n) => saturatingTruncate<u32>(n),

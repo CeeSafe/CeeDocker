@@ -294,36 +294,79 @@ fn mayWrite(info: borrow ContainerInfo) -> bool => info.status.view() != "create
 /// The words after `ceedocker logs`.
 struct LogsCommand {
     name: String;
-    start: LogStart;
+    ask: LogAsk;
     follow: bool;
-    /// An option that it does not have, or "".
-    unknown: String;
+    /// What is wrong with it, or "".
+    problem: String;
 
     fn of(words: Slice<StringView>) -> LogsCommand {
         var command = LogsCommand {
             name: String.create(),
-            start: LogStart.Tail(200),
+            ask: LogAsk.from(LogStart.Tail(200)),
             follow: false,
-            unknown: String.create(),
+            problem: String.create(),
         };
+        var hasTail = false;
         var i: usize = 0;
         while (i < words.length) {
             let word = words[i];
             i += 1;
-            if ((word == "-n" || word == "--tail") && i < words.length) {
-                command.start = logStart(words[i]);
-                i += 1;
-            } else if (word.startsWith("--tail=")) {
-                command.start = logStart(word[7..]);
-            } else if (word == "-f" || word == "--follow") {
-                command.follow = true;
-            } else if (word.startsWith("-")) {
-                command.unknown = String.from(word)!;
-            } else {
+            if (!word.startsWith("-") || word.length == 1) {
                 command.name = String.from(word)!;
+                continue;
+            }
+            let equals = if (word.startsWith("--")) word.indexOf("=") else null;
+            let option = word[..equals ?? word.length];
+            if (option == "--follow" && equals.isNull()) {
+                command.follow = true;
+            } else if (option == "--timestamps" && equals.isNull()) {
+                command.ask.isTimed = true;
+            } else if (option == "--tail" || option == "--since" || option == "--until") {
+                let value = if (equals is Some(at)) word[at + 1..] else if (i < words.length) words[i] else "";
+                i += if (equals.isNull()) 1 else 0;
+                if (option == "--tail") {
+                    command.ask.start = logStart(value);
+                    hasTail = true;
+                } else {
+                    command.setTime(option, value);
+                }
+            } else if (word.startsWith("--")) {
+                command.problem = sentence(["logs has no option ", word][..]);
+            } else {
+                // Letters may be together, as in `-ft`. A value comes after them.
+                for (letter in word[1..].bytes()) {
+                    if (letter == 'f') {
+                        command.follow = true;
+                    } else if (letter == 't') {
+                        command.ask.isTimed = true;
+                    } else if (letter == 'n' && word.endsWith("n")) {
+                        command.ask.start = logStart(if (i < words.length) words[i] else "");
+                        i += 1;
+                        hasTail = true;
+                        break;
+                    } else {
+                        command.problem = sentence(["logs has no option ", word][..]);
+                    }
+                }
             }
         }
+        if (!hasTail && (command.ask.since > 0 || command.ask.until > 0)) {
+            // All of the time asked for.
+            command.ask.start = LogStart.All;
+        }
         return command;
+    }
+
+    fn setTime(borrow mut this, option: StringView, value: StringView) {
+        let time = givenTime(value, nanoseconds(Clock.now())) ?? {
+            this.problem = sentence([option, " needs a time, such as 10m or 2026-12-24T10:00, not '", value, "'"][..]);
+            return;
+        };
+        if (option == "--since") {
+            this.ask.since = time;
+        } else {
+            this.ask.until = time;
+        }
     }
 
     /// The command of this process. Null, having said why, if it is not one.
@@ -333,8 +376,8 @@ struct LogsCommand {
             words.push(Process.argument(i) ?? "")!;
         }
         let command = LogsCommand.of(words.view());
-        if (command.unknown.length > 0) {
-            Console.writeErrorLine($"ceedocker: logs has no option {command.unknown}");
+        if (command.problem.length > 0) {
+            Console.writeErrorLine($"ceedocker: {command.problem}");
             return null;
         }
         if (command.name.length == 0) {
@@ -348,29 +391,37 @@ struct LogsCommand {
 /// `ceedocker logs` for container `id`.
 fn showLogs(id: StringView, command: borrow LogsCommand) -> i32 {
     let backend = ActiveBackend.configured();
-    if (command.follow) {
+    let ask = borrow command.ask;
+    if (ask.needsTimes() && !fileExists(logNotesPath(id).view())) {
+        // On standard error, so that it does not get among the lines.
+        Console.writeErrorLine(
+            "ceedocker: no daemon noted when this was written, so all of it counts as written when the last of it was",
+        );
+    }
+    if (command.follow && !ask.isPast()) {
         let info = match (backend.inspectContainer(id)) {
             Ok(info) => info,
             Err(e) => { return dieBackend(e); }
         };
         if (mayWrite(info)) {
-            return showFollowedLogs(id, command.start);
+            return showFollowedLogs(id, ask);
         }
     }
-    return match (containerLogBytes(borrow backend, id, LogAsk.from(command.start))) {
+    return match (containerLogBytes(borrow backend, id, ask)) {
         Ok(bytes) => { Console.writeBytes(bytes.view()); 0 }
         Err(e) => dieBackend(e),
     };
 }
 
-fn showFollowedLogs(id: StringView, start: LogStart) -> i32 {
+fn showFollowedLogs(id: StringView, ask: borrow LogAsk) -> i32 {
+    let asked = LogAsk { start: ask.start, since: ask.since, until: ask.until, isTimed: ask.isTimed };
     let outputCh = Channel<Vector<u8>>.create(64)!;
     let stop = Channel<Vector<u8>>.create(1)!;
     let runId = String.from(id)!;
     let cOut = outputCh.clone();
     let cStop = stop.clone();
     // As with a terminal, so that it comes without Docker's frames.
-    let follower = Thread.spawn(move () => followContainer(runId.view(), true, false, LogAsk.from(start), cOut, cStop));
+    let follower = Thread.spawn(move () => followContainer(runId.view(), true, false, asked, cOut, cStop));
     if (follower.isErr()) {
         Console.writeErrorLine("ceedocker: the log cannot be followed: no thread could be started");
         return 1;

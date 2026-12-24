@@ -74,14 +74,44 @@ fn theLogsCommandIsRead() -> Result<void, TestFailure> {
     let plain = LogsCommand.of(["web"][..]);
     Check.equalText(plain.name.view(), "web")?;
     Check.isTrue(!plain.follow, "it does not follow")?;
-    Check.isTrue(plain.start is LogStart.Tail(200), "the last 200 lines")?;
+    Check.isTrue(plain.ask.start is LogStart.Tail(200), "the last 200 lines")?;
     let follow = LogsCommand.of(["-f", "-n", "5", "web"][..]);
-    Check.isTrue(follow.follow && follow.start is LogStart.Tail(5), "-f -n 5")?;
+    Check.isTrue(follow.follow && follow.ask.start is LogStart.Tail(5), "-f -n 5")?;
     let all = LogsCommand.of(["web", "--follow", "--tail=all"][..]);
-    Check.isTrue(all.follow && all.start is LogStart.All, "options after the name")?;
-    Check.isTrue(LogsCommand.of(["--tail", "0", "web"][..]).start is LogStart.End, "--tail 0")?;
-    Check.equalText(LogsCommand.of(["--since", "web"][..]).unknown.view(), "--since")?;
-    return Ok();
+    Check.isTrue(all.follow && all.ask.start is LogStart.All, "options after the name")?;
+    Check.isTrue(LogsCommand.of(["--tail", "0", "web"][..]).ask.start is LogStart.End, "--tail 0")?;
+    Check.equalText(LogsCommand.of(["--colour", "web"][..]).problem.view(), "logs has no option --colour")?;
+    Check.isTrue(LogsCommand.of(["-fx", "web"][..]).problem.length > 0, "-fx")?;
+    let timed = LogsCommand.of(["-ftn", "7", "--since=100", "--until", "200.5", "web"][..]);
+    Check.equalText("", timed.problem.view())?;
+    Check.isTrue(timed.follow && timed.ask.isTimed && timed.ask.start is LogStart.Tail(7), "-ftn 7")?;
+    Check.isTrue(timed.ask.since == 100000000000 && timed.ask.until == 200500000000, "from 100 to 200.5")?;
+    Check.isTrue(LogsCommand.of(["--since", "5m", "web"][..]).ask.start is LogStart.All, "all since then")?;
+    Check.isTrue(LogsCommand.of(["web", "--since"][..]).problem.length > 0, "no time")?;
+    return Check.isTrue(LogsCommand.of(["--since", "web"][..]).problem.length > 0, "not a time");
+}
+
+@test
+fn timesAreReadAsUsersGiveThem() -> Result<void, TestFailure> {
+    let now: u64 = 2000000000000000000;
+    let second: u64 = 1000000000;
+    Check.equalU64(now - 5400 * second, givenTime("1h30m", now) ?? 0)?;
+    Check.equalU64(100 * second + 5, givenTime("100.000000005", now) ?? 0)?;
+    Check.equalU64(1798106400 * second, givenTime("2026-12-24T10:00:00Z", now) ?? 0)?;
+    Check.equalU64(1798106400 * second, givenTime("2026-12-24T13:00+03:00", now) ?? 0)?;
+    Check.equalU64(1798106400 * second + second / 2, givenTime("2026-12-24T05:00:00.5-05:00", now) ?? 0)?;
+    for (wrong in ["", "-5m", "2026-12-24é", "é", "soon", "2026-13-01", "2026-12-24T", "2026-12-24T10:00X", "1.2.3", "5 m", "."]) {
+        Check.isTrue(givenTime(wrong, now).isNull(), wrong)?;
+    }
+    // By this machine's zone, whichever that is.
+    let offset = Clock.localOffset(UnixTime { seconds: 1798106400, nanoseconds: 0 });
+    let local = givenTime("2026-12-24T10:00", now) ?? 0;
+    Check.isTrue(truncate<i64>(local / second) == 1798106400 - offset as i64, "without a zone")?;
+    Check.equalU64(local, givenTime("2026-12-24 10:00:00", now) ?? 0)?;
+    let sent = withoutLocalTimes(["--since", "2026-12-24T10:00", "--until=5m", "2026-12-24"][..]);
+    Check.equalU64(local, givenTime(sent[1].view(), now) ?? 0)?;
+    Check.equalText("--until=5m", sent[2].view())?;
+    return Check.equalText("2026-12-24", sent[3].view());
 }
 
 /// Of the log "one\ntwo\npart" and more, whose parts were written 10, 20 and 30 seconds after 1970.
