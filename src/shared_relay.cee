@@ -55,8 +55,15 @@ public fn isDownload(method: StringView, path: StringView) -> bool {
         path.startsWith("/containers/") && (path.endsWith("/archive") || path.endsWith("/export"));
 }
 
-/// How long the answer that starts with `raw` is, with its head. Null if it does not say, or if the head is not complete.
-public fn replyLength(raw: Slice<u8>) -> u64? {
+/// Whether a client may send input to a container by this request, for as long as the connection lasts.
+public fn carriesInput(method: StringView, path: StringView) -> bool {
+    let isAttach = path.startsWith("/containers/") && path.endsWith("/attach");
+    let isExec = path.startsWith("/exec/") && path.endsWith("/start");
+    return method == "POST" && (isAttach || isExec);
+}
+
+/// How long the request or answer that starts with `raw` is, with its head. Null if it does not say, or if the head is not complete.
+public fn messageLength(raw: Slice<u8>) -> u64? {
     let end = findHeaderEnd(raw) ?? { return null; };
     let head = StringView.fromUtf8(raw[..end]) ?? { return null; };
     for (line in head.split("\r\n")) {
@@ -65,6 +72,18 @@ public fn replyLength(raw: Slice<u8>) -> u64? {
         }
     }
     return null;
+}
+
+/// The same of a request, which has no body if it does not say. Null for one in chunks.
+public fn requestLength(raw: Slice<u8>) -> u64? {
+    let end = findHeaderEnd(raw) ?? { return null; };
+    let head = StringView.fromUtf8(raw[..end]) ?? { return null; };
+    for (line in head.split("\r\n")) {
+        if (startsWithIgnoreCase(line, "transfer-encoding:")) {
+            return null;
+        }
+    }
+    return Some(messageLength(raw) ?? end as u64 + 4);
 }
 
 /// What a client has got of a download so far.
@@ -107,7 +126,7 @@ public struct Download {
     }
 
     /// Whether the answer ended where it said, or did not say where.
-    public fn isWhole(borrow this) -> bool => match (replyLength(this.head.view())) {
+    public fn isWhole(borrow this) -> bool => match (messageLength(this.head.view())) {
         Some(length) => this.position >= length,
         null => findHeaderEnd(this.head.view()).isSome(),
     };
@@ -206,6 +225,9 @@ public async fn relayToSharedVm(client: AsyncUnixStream) -> Result<void, AsyncEr
         Ok(e) => e,
         Err(_) => { return await answer(borrow client, HttpResponse.error(sharedVmNotRunning())); }
     };
+    if (carriesInput(line.method.view(), line.path.view()) && requestLength(head.view()) is Some(length)) {
+        return await relayWithInput(client, engine, head.view(), length);
+    }
     await engine.write(head.view())?;
 
     let started = startedContainer(line.method.view(), line.path.view());
@@ -250,6 +272,63 @@ public async fn relayToSharedVm(client: AsyncUnixStream) -> Result<void, AsyncEr
     return Ok();
 }
 
+/// Serve a client whose request, which starts with `raw` and is `length` bytes long, may go on with input for a container.
+/// Many clients close their side at once, as they have none.
+async fn relayWithInput(
+    client: AsyncUnixStream,
+    engine: AsyncUnixStream,
+    raw: Slice<u8>,
+    length: u64,
+) -> Result<void, AsyncError> {
+    var buf = [0u8; 8192];
+    let inHead = if (length < raw.length as u64) truncate<usize>(length) else raw.length;
+    await engine.write(askForFramedInput(raw[..inHead]).view())?;
+    var missing = length - inHead as u64;
+    while (missing > 0) {
+        let most = if (missing < buf.length as u64) truncate<usize>(missing) else buf.length;
+        let n = await client.read(mut buf[..most])?;
+        if (n == 0) {
+            return Ok();
+        }
+        await engine.write(buf[..n])?;
+        missing -= n as u64;
+    }
+
+    var reply = Vector<u8>.create();
+    while (findHeaderEnd(reply.view()).isNull() && reply.length < 65536) {
+        let n = (await engine.read(mut buf[..])).ok() ?? 0;
+        if (n == 0) {
+            break;
+        }
+        let _ = reply.extend(buf[..n]);
+    }
+    if (reply.length == 0) {
+        return await answer(borrow client, HttpResponse.error(sharedVmNotRunning()));
+    }
+    await client.write(reply.view())?;
+    let framed = hasFramedInput(reply.view());
+    if (inHead < raw.length) {
+        // Input that the client sent without waiting for the answer.
+        let early = raw[inHead..];
+        if (framed) {
+            await engine.write(inputFrame(early).view())?;
+        } else {
+            await engine.write(early)?;
+        }
+    }
+    let _ = await Async.race(
+        async () => await copyUnix(borrow engine, borrow client),
+        async () => {
+            if (framed) {
+                return await copyFramedInput(borrow client, borrow engine);
+            }
+            return await copyInput(borrow client, borrow engine);
+        },
+    );
+    let _ = client.shutdownWrite();
+    return Ok();
+}
+
 async fn answer(client: borrow AsyncUnixStream, response: HttpResponse) -> Result<void, AsyncError> {
     let payload = response.serialize(false);
     await client.write(payload.view())?;
@@ -280,10 +359,27 @@ async fn collectUnix(from: borrow AsyncUnixStream, into: borrow mut Vector<u8>) 
     }
 }
 
-/// Pass on what a client sends, and the end of it. Does not return then: the answer's end is the connection's.
+/// Pass on what a client sends, and the end of it. Does not return then, nor when the other side takes no more: the answer's
+/// end is the connection's, and some of it may still be on its way.
 async fn copyInput(from: borrow AsyncUnixStream, to: borrow AsyncUnixStream) -> Result<bool, AsyncError> {
-    let _ = await copyUnix(from, to)?;
+    let _ = await copyUnix(from, to);
     let _ = to.shutdownWrite();
+    loop {
+        await Timer.sleep(3600000)?;
+    }
+}
+
+/// The same in frames (see framed_input.cee), with the connection to the engine left open.
+async fn copyFramedInput(from: borrow AsyncUnixStream, to: borrow AsyncUnixStream) -> Result<bool, AsyncError> {
+    var buf = Vector<u8>.create();
+    buf.resize(65536, 0)!;
+    loop {
+        let n = (await from.read(mut buf.viewMut()[..])).ok() ?? 0;
+        let sent = await to.write(inputFrame(buf.view()[..n]).view());
+        if (n == 0 || sent.isErr()) {
+            break;
+        }
+    }
     loop {
         await Timer.sleep(3600000)?;
     }
@@ -293,8 +389,9 @@ async fn copyInput(from: borrow AsyncUnixStream, to: borrow AsyncUnixStream) -> 
 
 public fn isDial(target: StringView) -> bool => isSharedVmGuest() && target.startsWith(DIAL_TARGET);
 
-/// Connect a client of the engine's socket to `ip` and `port` in the VM, as `target` asks.
-public async fn serveDial(client: AsyncUnixStream, target: StringView) -> Result<void, AsyncError> {
+/// Connect a client of the engine's socket to `ip` and `port` in the VM, as `target` asks. What the client sends is in
+/// frames if `framed`.
+public async fn serveDial(client: AsyncUnixStream, target: StringView, framed: bool) -> Result<void, AsyncError> {
     let query = target[DIAL_TARGET.length..];
     let ip = queryParam(query, "ip");
     let port = parseU16(queryParam(query, "port").view());
@@ -305,12 +402,18 @@ public async fn serveDial(client: AsyncUnixStream, target: StringView) -> Result
             return await answer(borrow client, HttpResponse.error(failed));
         }
     };
-    await client.write("HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n".bytes())?;
+    var head = String.from("HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n")!;
+    if (framed) {
+        head.append(FRAMED_INPUT_LINE)!;
+    }
+    head.append("\r\n")!;
+    await client.write(head.view().bytes())?;
     return await Async.all(
         async () => {
             var buf = [0u8; 16384];
+            var input = InputReader.create(framed);
             loop {
-                let n = await client.read(mut buf[..])?;
+                let n = await input.read(borrow client, mut buf[..]);
                 if (n == 0) {
                     let _ = server.shutdownWrite();
                     return Ok();
@@ -338,6 +441,8 @@ public async fn serveDial(client: AsyncUnixStream, target: StringView) -> Result
 public enum ContainerStream {
     Direct(AsyncTcpStream),
     Shared(AsyncUnixStream),
+    /// Through the shared VM, with what is written in frames.
+    Framed(AsyncUnixStream),
 }
 
 /// Connect to a container's own address.
@@ -352,8 +457,8 @@ public async fn connectToContainer(ip: StringView, port: u16) -> Result<Containe
     let stream = await AsyncUnixStream.connect(socket.view())?;
     var request = String.create();
     request.add().text("POST ").text(DIAL_TARGET).text("ip=").text(ip).text("&port=").number(port as u64).text(
-        " HTTP/1.1\r\nHost: localhost\r\n\r\n",
-    ).done()!;
+        " HTTP/1.1\r\nHost: localhost\r\n",
+    ).text(FRAMED_INPUT_LINE).text("\r\n").done()!;
     await stream.write(request.view().bytes())?;
     var head = Vector<u8>.create();
     var buf = [0u8; 1];
@@ -368,13 +473,17 @@ public async fn connectToContainer(ip: StringView, port: u16) -> Result<Containe
     if (replyStatus(head.view()) != 101) {
         return Err(AsyncError.Io(IoError.ConnectionRefused));
     }
-    return Ok(ContainerStream.Shared(stream));
+    return Ok(if (hasFramedInput(head.view())) ContainerStream.Framed(stream) else ContainerStream.Shared(stream));
 }
 
 public async fn writeToContainer(to: borrow ContainerStream, bytes: Slice<u8>) -> Result<void, AsyncError> {
     match (to) {
         ContainerStream.Direct(s) => { return await s.write(bytes); }
         ContainerStream.Shared(s) => { return await s.write(bytes); }
+        ContainerStream.Framed(s) => {
+            // An empty frame would end the input.
+            return if (bytes.length > 0) await s.write(inputFrame(bytes).view()) else Ok();
+        }
     }
 }
 
@@ -382,12 +491,14 @@ public async fn readFromContainer(from: borrow ContainerStream, into: SliceMut<u
     match (from) {
         ContainerStream.Direct(s) => { return await s.read(into); }
         ContainerStream.Shared(s) => { return await s.read(into); }
+        ContainerStream.Framed(s) => { return await s.read(into); }
     }
 }
 
-public fn endWriting(to: borrow ContainerStream) {
+public async fn endWriting(to: borrow ContainerStream) {
     match (to) {
         ContainerStream.Direct(s) => { let _ = s.shutdownWrite(); }
         ContainerStream.Shared(s) => { let _ = s.shutdownWrite(); }
+        ContainerStream.Framed(s) => { let _ = await s.write(inputFrame("".bytes()).view()); }
     }
 }

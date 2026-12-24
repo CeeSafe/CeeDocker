@@ -67,6 +67,8 @@ struct ParsedHttpRequest {
     /// The file the body is in instead, for an upload that may be large. Whoever has the request removes it.
     bodyPath: String;
     upgrade: bool;
+    /// What follows the request is in frames (see framed_input.cee).
+    framedInput: bool;
     /// Of a BuildKit client, or "".
     sessionId: String;
     problem: BodyProblem;
@@ -118,6 +120,7 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
             body: Vector<u8>.create(),
             bodyPath: String.create(),
             upgrade: false,
+            framedInput: false,
             sessionId: String.create(),
             problem: BodyProblem.None,
         });
@@ -128,6 +131,7 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
     var contentLength: u64 = 0;
     var chunked = false;
     var upgrade = false;
+    var framedInput = false;
     var sessionId = String.create();
 
     var first = true;
@@ -161,6 +165,8 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
                 chunked = true;
             } else if (startsWithIgnoreCase(trimmed, "upgrade:") && containsIgnoreCase(trimmed, "tcp")) {
                 upgrade = true;
+            } else if (isFramedInputHeader(trimmed)) {
+                framedInput = true;
             } else if (startsWithIgnoreCase(trimmed, SESSION_HEADER)) {
                 sessionId = String.from(trimmed[SESSION_HEADER.length..].trim())!;
             }
@@ -173,6 +179,7 @@ async fn readHttpRequest(stream: borrow AsyncUnixStream) -> Result<ParsedHttpReq
         body: Vector<u8>.create(),
         bodyPath: String.create(),
         upgrade: upgrade,
+        framedInput: framedInput,
         sessionId: sessionId,
         problem: BodyProblem.None,
     };
@@ -808,17 +815,34 @@ async fn relayOutput(stream: borrow AsyncUnixStream, outputCh: borrow Channel<Ve
     }
 }
 
+/// The answer to a client that gets a container's stdio over its connection, and may send input: in frames if `framed`
+/// (see framed_input.cee).
+fn upgradeHead(isTty: bool, framed: bool) -> String {
+    var head = String.from("HTTP/1.1 101 UPGRADED\r\nContent-Type: ")!;
+    head.append(
+        if (isTty) "application/vnd.docker.raw-stream" else "application/vnd.docker.multiplexed-stream",
+    )!;
+    head.append("\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nApi-Version: 1.45\r\n")!;
+    if (framed) {
+        head.append(FRAMED_INPUT_LINE)!;
+    }
+    head.append("\r\n")!;
+    return head;
+}
+
 /// Pass what a client types to its child. Does not return: the child's end cancels it.
 async fn relayInput(
     stream: borrow AsyncUnixStream,
+    framed: bool,
     isInteractive: bool,
     stdinCh: borrow Channel<Vector<u8>>,
 ) -> Result<bool, AsyncError> {
     var buf = [0u8; 4096];
+    var input = InputReader.create(framed);
     // Without -i the channel stays open: a TTY's child must not see its input end.
     var open = isInteractive;
     while (open) {
-        let n = (await stream.read(mut buf[..])).ok() ?? 0;
+        let n = await input.read(stream, mut buf[..]);
         if (n == 0) {
             open = false;
         } else {
@@ -838,19 +862,20 @@ async fn relayInput(
 /// Carry a child's stdio between its client and the channels until the child ends.
 async fn relayExecStream(
     stream: borrow AsyncUnixStream,
+    framed: bool,
     isInteractive: bool,
     outputCh: Channel<Vector<u8>>,
     stdinCh: Channel<Vector<u8>>,
 ) {
     let _ = await Async.race(
         async () => await relayOutput(stream, borrow outputCh),
-        async () => await relayInput(stream, isInteractive, borrow stdinCh),
+        async () => await relayInput(stream, framed, isInteractive, borrow stdinCh),
     );
     stdinCh.close();
     let _ = stream.shutdownWrite();
 }
 
-async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Result<void, AsyncError> {
+async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView, framed: bool) -> Result<void, AsyncError> {
     var path = target;
     match (target.indexOf("?")) {
         Some(q) => { path = target[..q]; }
@@ -873,12 +898,7 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
     // Send 101 UPGRADED headers FIRST so the docker CLI proceeds to stream stdin immediately.
     let isTty = rec.tty;
     let isInteractive = rec.interactive;
-    let ctype = if (isTty) "application/vnd.docker.raw-stream" else "application/vnd.docker.multiplexed-stream";
-    var hdr = String.create();
-    hdr.append("HTTP/1.1 101 UPGRADED\r\nContent-Type: ")!;
-    hdr.append(ctype)!;
-    hdr.append("\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nApi-Version: 1.45\r\n\r\n")!;
-    await stream.write(hdr.view().bytes())?;
+    await stream.write(upgradeHead(isTty, framed).view().bytes())?;
 
     let outputCh = Channel<Vector<u8>>.create(64)!;
     let stdinCh = Channel<Vector<u8>>.create(64)!;
@@ -934,7 +954,7 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView) -> Resul
                     return Ok();
                 },
             );
-            await relayExecStream(stream, isInteractive, outputCh.clone(), stdinCh.clone());
+            await relayExecStream(stream, framed, isInteractive, outputCh.clone(), stdinCh.clone());
             return Ok();
         },
     );
@@ -992,18 +1012,14 @@ async fn handleAttachedRun(
     target: StringView,
     id: StringView,
     isTty: bool,
+    framed: bool,
 ) -> Result<void, AsyncError> {
     let parts = splitTargetQuery(target);
     let stdinParam = queryParam(parts.query.view(), "stdin");
     let isInteractive = stdinParam.view() == "1" || stdinParam.view() == "true";
     let token = await Async.blocking(() => registerAttachedRun(id));
 
-    let ctype = if (isTty) "application/vnd.docker.raw-stream" else "application/vnd.docker.multiplexed-stream";
-    var hdr = String.create();
-    hdr.append("HTTP/1.1 101 UPGRADED\r\nContent-Type: ")!;
-    hdr.append(ctype)!;
-    hdr.append("\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nApi-Version: 1.45\r\n\r\n")!;
-    match (await stream.write(hdr.view().bytes())) {
+    match (await stream.write(upgradeHead(isTty, framed).view().bytes())) {
         Ok(_) => {}
         Err(e) => {
             await Async.blocking(() => dropAttachedRun(token));
@@ -1042,7 +1058,7 @@ async fn handleAttachedRun(
                     return Ok();
                 },
             );
-            await relayExecStream(stream, isInteractive, outputCh.clone(), stdinCh.clone());
+            await relayExecStream(stream, framed, isInteractive, outputCh.clone(), stdinCh.clone());
             return Ok();
         },
     );
@@ -1257,13 +1273,15 @@ async fn attachOutput(
 /// returns true with `endsWithInput`.
 async fn attachInput(
     stream: borrow AsyncUnixStream,
+    framed: bool,
     forward: bool,
     endsWithInput: bool,
     stdinCh: borrow Channel<Vector<u8>>,
 ) -> Result<bool, AsyncError> {
     var buf = [0u8; 4096];
+    var input = InputReader.create(framed);
     loop {
-        let n = (await stream.read(mut buf[..])).ok() ?? 0;
+        let n = await input.read(stream, mut buf[..]);
         if (n == 0) {
             break;
         }
@@ -1291,6 +1309,7 @@ async fn handleRunningAttach(
     target: StringView,
     id: StringView,
     isTty: bool,
+    framed: bool,
 ) -> Result<void, AsyncError> {
     let parts = splitTargetQuery(target);
     let stdinParam = queryParam(parts.query.view(), "stdin");
@@ -1298,12 +1317,7 @@ async fn handleRunningAttach(
     let withLogs = logsParam.view() == "1" || logsParam.view() == "true";
     let forward = stdinParam.view() == "1" || stdinParam.view() == "true";
 
-    let ctype = if (isTty) "application/vnd.docker.raw-stream" else "application/vnd.docker.multiplexed-stream";
-    var hdr = String.create();
-    hdr.append("HTTP/1.1 101 UPGRADED\r\nContent-Type: ")!;
-    hdr.append(ctype)!;
-    hdr.append("\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nApi-Version: 1.45\r\n\r\n")!;
-    await stream.write(hdr.view().bytes())?;
+    await stream.write(upgradeHead(isTty, framed).view().bytes())?;
 
     let outputCh = Channel<Vector<u8>>.create(64)!;
     let stdinCh = Channel<Vector<u8>>.create(64)!;
@@ -1324,7 +1338,7 @@ async fn handleRunningAttach(
             );
             let _ = await Async.race(
                 async () => await attachOutput(stream, borrow outputCh),
-                async () => await attachInput(stream, forward, forward && isTty, borrow stdinCh),
+                async () => await attachInput(stream, framed, forward, forward && isTty, borrow stdinCh),
             );
             // Tells followContainer that nobody listens any more.
             stdinCh.close();
@@ -1916,20 +1930,20 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
         }
     }
     if (isDial(req.target.view())) {
-        return await serveDial(stream, req.target.view());
+        return await serveDial(stream, req.target.view(), req.framedInput);
     }
     if (req.upgrade && req.target.view().indexOf("/exec/").isSome() && req.target.view().indexOf("/start").isSome() &&
         !isDetachedStart(req.body.view())) {
-        return await handleExecUpgrade(stream, req.target.view());
+        return await handleExecUpgrade(stream, req.target.view(), req.framedInput);
     }
     if (req.method.view() == "POST") {
         if (req.upgrade && containerActionId(req.target.view(), "/attach") is Some(id)) {
             match (await Async.blocking(() => attachTarget(id.view()))) {
                 AttachTarget.Waiting(isTty) => {
-                    return await handleAttachedRun(stream, req.target.view(), id.view(), isTty);
+                    return await handleAttachedRun(stream, req.target.view(), id.view(), isTty, req.framedInput);
                 }
                 AttachTarget.Running(isTty) => {
-                    return await handleRunningAttach(stream, req.target.view(), id.view(), isTty);
+                    return await handleRunningAttach(stream, req.target.view(), id.view(), isTty, req.framedInput);
                 }
                 AttachTarget.Other => {}
             }

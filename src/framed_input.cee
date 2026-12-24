@@ -1,0 +1,90 @@
+// What a client sends over the shared VM's socket, in frames. Apple's `container` carries that socket, and once a client has
+// closed its sending side, it drops the part of the answer that it still holds. So this Mac's side keeps the connection
+// open, and says in the data itself where the input ends. A frame is a length of four bytes, the highest first, and that
+// many bytes; an empty frame is the end. The request asks for it by a header, and the answer has the same header if the
+// engine in the VM takes frames. Only what the client sends is in frames, not the answer.
+
+const FRAMED_INPUT_HEADER: StringView = "x-ceedocker-framed-input:";
+
+/// The header as it is sent, with its line's end.
+public const FRAMED_INPUT_LINE: StringView = "X-CeeDocker-Framed-Input: 1\r\n";
+
+public fn isFramedInputHeader(line: StringView) -> bool => startsWithIgnoreCase(line, FRAMED_INPUT_HEADER);
+
+/// Whether the head of the request or answer that starts with `raw` has the header.
+public fn hasFramedInput(raw: Slice<u8>) -> bool {
+    let end = findHeaderEnd(raw) ?? { return false; };
+    let head = StringView.fromUtf8(raw[..end]) ?? { return false; };
+    for (line in head.split("\r\n")) {
+        if (isFramedInputHeader(line)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The request that starts with `raw`, with the header after its first line.
+public fn askForFramedInput(raw: Slice<u8>) -> Vector<u8> {
+    var at: usize = 0;
+    while (at < raw.length && raw[at] != '\n') {
+        at += 1;
+    }
+    let next = if (at < raw.length) at + 1 else at;
+    var request = Vector<u8>.create();
+    let _ = request.extend(raw[..next]);
+    let _ = request.extend(FRAMED_INPUT_LINE.bytes());
+    let _ = request.extend(raw[next..]);
+    return request;
+}
+
+/// `bytes` as one frame; without any, the end of the input.
+public fn inputFrame(bytes: Slice<u8>) -> Vector<u8> {
+    let length = bytes.length as u64;
+    var frame = Vector<u8>.create();
+    for (shift in [24u64, 16, 8, 0]) {
+        frame.push(truncate<u8>(length >> shift))!;
+    }
+    let _ = frame.extend(bytes);
+    return frame;
+}
+
+/// Reads what a client sends, in frames or as it is.
+public struct InputReader {
+    framed: bool;
+    /// What is still to come of the frame that has begun.
+    left: u64;
+    ended: bool;
+
+    public fn create(framed: bool) -> InputReader => InputReader { framed: framed, left: 0, ended: false };
+
+    /// Returns how many bytes it has put into `into`: 0 at the end of the input, and if the connection broke.
+    public async fn read(borrow mut this, stream: borrow AsyncUnixStream, into: SliceMut<u8>) -> usize {
+        if (!this.framed) {
+            return (await stream.read(into)).ok() ?? 0;
+        }
+        if (this.ended) {
+            return 0;
+        }
+        if (this.left == 0) {
+            var length = [0u8; 4];
+            var have: usize = 0;
+            while (have < 4) {
+                let n = (await stream.read(mut length[have..])).ok() ?? 0;
+                if (n == 0) {
+                    this.ended = true;
+                    return 0;
+                }
+                have += n;
+            }
+            for (byte in length) {
+                this.left = this.left * 256 + byte as u64;
+            }
+        }
+        let most = if (this.left < into.length as u64) truncate<usize>(this.left) else into.length;
+        // An empty frame leaves nothing to read.
+        let n = if (most > 0) (await stream.read(mut into[..most])).ok() ?? 0 else 0;
+        this.left -= n as u64;
+        this.ended = n == 0;
+        return n;
+    }
+}

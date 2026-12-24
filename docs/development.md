@@ -52,6 +52,7 @@ flowchart TD
 | `apple_container.cee`, `apple_names.cee` | `apple-container`, and how its containers find each other |
 | `shared_vm.cee` | `shared-vm`: its image, start and stop, and calls to the engine in it |
 | `shared_relay.cee`, `shared_ports.cee`, `shared_cli.cee` | Its Docker API connections, published ports and commands |
+| `framed_input.cee` | What a client sends to a container in it, in frames, as Apple's socket loses output once the client closes its side |
 | `linux_backend.cee` | `linux-native`: containers, images and volumes |
 | `dockerfile.cee` | The options of a build, and the variables and stages of a Dockerfile |
 | `platform.cee` | Names of platforms, such as `linux/arm64` |
