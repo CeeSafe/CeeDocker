@@ -849,7 +849,10 @@ impl RuntimeBackend for AppleContainerBackend {
         let spec = this.withNames(asked)?;
         prepareNames(this, spec)?;
         let args = this.buildContainerArgs("run", spec);
-        let raw = this.execOwned(args)?;
+        let raw = match (this.execOwned(args)) {
+            Ok(said) => said,
+            Err(e) => { return Err(BackendError.of(e.kind, dockerStartError(e.message.view()).view())); }
+        };
         let outId = String.from(raw.view().trim())!;
         let metaId = if (spec.name.length > 0) spec.name.view() else outId.view();
         recordContainerCreated(metaId);
@@ -870,7 +873,7 @@ impl RuntimeBackend for AppleContainerBackend {
             }
             Err(e) => {
                 this.removeUnstarted(id);
-                return Err(e);
+                return Err(BackendError.of(e.kind, dockerStartError(e.message.view()).view()));
             }
         }
     }

@@ -50,6 +50,13 @@ fn dieBackend(err: borrow BackendError) -> i32 {
     return 1;
 }
 
+/// `dieBackend` for a container that could not run: Docker's exit codes if that is due to its command.
+fn dieRun(err: borrow BackendError) -> i32 {
+    let _ = dieBackend(err);
+    let code = runErrorCode(err.message.view());
+    return if (code == 125) 1 else code;
+}
+
 /// `dieBackend` for what was to be done to container `id`.
 fn dieContainer(id: StringView, err: BackendError) -> i32 {
     let backend = ActiveBackend.configured();
@@ -482,7 +489,7 @@ fn cmdRun(backend: borrow AppleContainerBackend) -> i32 {
             }
             return 0;
         }
-        Err(e) => { return dieBackend(e); }
+        Err(e) => { return dieRun(e); }
     }
 }
 
@@ -1178,7 +1185,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         }
         return match (backend.runContainer(spec)) {
             Ok(cid) => { Console.writeLine(cid.view()); 0 }
-            Err(e) => dieBackend(e),
+            Err(e) => dieRun(e),
         };
     }
     if (command == "start") {

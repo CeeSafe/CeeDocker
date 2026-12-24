@@ -1133,7 +1133,9 @@ public struct LinuxNativeBackend {
                         let logErr = readFileText(logFile.view()).ok() ?? String.create();
                         let said = logErr.view().trim();
                         let detail = if (said.length > 0) said else "OCI runtime create failed";
-                        problem = Some(BackendError.of(BackendErrorKind.CommandFailed, detail));
+                        problem = Some(
+                            BackendError.of(BackendErrorKind.CommandFailed, dockerStartError(detail).view()),
+                        );
                     }
                 }
                 Err(e) => { problem = Some(BackendError.of(BackendErrorKind.IoError, e.message())); }
@@ -1359,7 +1361,7 @@ public struct LinuxNativeBackend {
                     return Ok();
                 }
                 let reason = if (said.length > 0) said else "the runtime could not start the container";
-                return Err(BackendError.of(BackendErrorKind.CommandFailed, reason));
+                return Err(BackendError.of(BackendErrorKind.CommandFailed, dockerStartError(reason).view()));
             }
             Thread.sleep(2);
         }

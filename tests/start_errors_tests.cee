@@ -1,0 +1,54 @@
+// What the Docker client is told of a command that cannot start.
+
+/// Apple's words for a start that failed because of `cause`.
+fn byApple(cause: StringView) -> String => sentence(
+    [
+        "Error: failed to start process web in container web (cause: \"internalError: \"vmexec error: internalError: \"", cause,
+        "\"\"\")",
+    ][..],
+);
+
+fn posixCause(command: StringView, code: StringView) -> String => sentence(
+    ["failed to exec [", command, "] Error Domain=NSPOSIXErrorDomain Code=", code, " \"words\""][..],
+);
+
+fn isTold(expected: StringView, code: i64, said: StringView) -> Result<void, TestFailure> {
+    let error = dockerStartError(said);
+    Check.equalText(expected, error.view())?;
+    return Check.equalI64(code, runErrorCode(error.view()) as i64);
+}
+
+@test
+fn aMissingCommandIsNamed() -> Result<void, TestFailure> {
+    let inPath = "exec: \"nosuch\": executable file not found in $PATH";
+    let atPlace = "exec: \"/no such\": stat /no such: no such file or directory";
+    isTold(inPath, 127, "executable file `nosuch` not found in $PATH: No such file or directory")?;
+    isTold(atPlace, 127, "executable file `/no such` not found in $PATH: No such file or directory")?;
+    isTold(inPath, 127, byApple("failed to find target executable nosuch").view())?;
+    return isTold(atPlace, 127, byApple("failed to find target executable /no such").view());
+}
+
+@test
+fn aCommandThatCannotRunIsNotMissing() -> Result<void, TestFailure> {
+    isTold("exec: permission denied", 126, "open executable: Permission denied")?;
+    isTold("exec: permission denied", 126, "open executable: Operation not permitted")?;
+    isTold("exec: \"/etc\": permission denied", 126, byApple(posixCause("/etc", "13").view()).view())?;
+    isTold("exec: \"/a b\": exec format error", 126, byApple(posixCause("/a b, -x, y", "8").view()).view())?;
+    return isTold("exec: \"/s\": no such file or directory", 127, byApple(posixCause("/s", "2").view()).view());
+}
+
+@test
+fn otherErrorsStayAsTheyAre() -> Result<void, TestFailure> {
+    let others = [
+        "cannot stat `/no/such/src`: No such file or directory",
+        "There is no user or group in the container named nosuch",
+        "Error: path '/no/such/src' does not exist",
+        "my server: failed to find target executable x\"",
+        "",
+    ];
+    for (said in others[..]) {
+        isTold(said, 125, said)?;
+    }
+    let user = byApple("createProcess: noPasswdEntries");
+    return isTold(user.view(), 125, user.view());
+}

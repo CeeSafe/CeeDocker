@@ -1,0 +1,65 @@
+// Why the command of a new container could not start, in Docker's words. The Docker client knows only by these words
+// whether `docker run` exits with 127 (there is no such command), 126 (it cannot be run) or 125 (anything else).
+
+/// What `said` has between `before` and the next `after`.
+fn wordBetween<region r>(said: StringView<r>, before: StringView, after: StringView) -> StringView<r>? {
+    let from = (said.indexOf(before) ?? { return null; }) + before.length;
+    let end = said[from..].indexOf(after) ?? { return null; };
+    return Some(said[from..from + end]);
+}
+
+fn aboutCommand(command: StringView, why: StringView) -> String {
+    var out = String.create();
+    out.add().text("exec: \"").text(command).text("\": ").text(why).done()!;
+    return out;
+}
+
+fn missingCommand(command: StringView) -> String {
+    if (command.indexOf("/").isNull()) {
+        return aboutCommand(command, "executable file not found in $PATH");
+    }
+    return aboutCommand(command, sentence(["stat ", command, ": no such file or directory"][..]).view());
+}
+
+/// `said` by crun or by Apple's `container`, in Docker's words if it is about the command, else as it is.
+public fn dockerStartError(said: StringView) -> String {
+    if (wordBetween(said, "executable file `", "` not found") is Some(command)) {
+        return missingCommand(command);
+    }
+    if (said.startsWith("open executable: ")) {
+        // crun says this of a folder and of a file without the right, and does not name it.
+        return String.from("exec: permission denied")!;
+    }
+    if (!isAppleStartFailure(said)) {
+        return String.from(said)!;
+    }
+    if (wordBetween(said, "failed to find target executable ", "\"") is Some(command)) {
+        return missingCommand(command);
+    }
+    // With its arguments, after commas.
+    if (wordBetween(said, "failed to exec [", "] Error Domain=NSPOSIXErrorDomain Code=") is Some(line)) {
+        let command = line[..line.indexOf(", ") ?? line.length];
+        let code = wordBetween(said, "] Error Domain=NSPOSIXErrorDomain Code=", " ") ?? "";
+        return aboutCommand(
+            command,
+            match (code) {
+                // Of the program that a script names in its first line.
+                "2" => "no such file or directory",
+                "13" => "permission denied",
+                "8" => "exec format error",
+                _ => "it cannot be run",
+            },
+        );
+    }
+    return String.from(said)!;
+}
+
+/// The exit code of a `run` that ended with `error`, from `dockerStartError`.
+public fn runErrorCode(error: StringView) -> i32 {
+    if (!error.startsWith("exec: ")) {
+        return 125;
+    }
+    let isMissing = error.indexOf("executable file not found").isSome() ||
+        error.indexOf("no such file or directory").isSome();
+    return if (isMissing) 127 else 126;
+}
