@@ -395,7 +395,9 @@ echo "$CLOGS" | grep -q "SECRET_SMOKE_OK" || fail "compose secret mount"
 echo "$CLOGS" | grep -q "CONFIG_SMOKE_OK" || fail "compose config mount"
 "$BIN" exec "$( "$BIN" compose -f "$TMP/$PROJECT/compose.yml" ps | awk '/app/{print $1; exit}' )" cat /etc/smoke-app/app.conf | grep -q "CONFIG_SMOKE_OK" || fail "compose config absolute target path"
 echo "$CLOGS" | grep -q "DB_OK" || fail "compose depends_on db"
-echo "$CLOGS" | grep -q "^[0-9][0-9.]* .*$PROJECT-db .*database" || fail "compose services find each other by name and alias"
+echo "$CLOGS" | grep -q "^app  | [0-9][0-9.]* .*$PROJECT-db .*database" || fail "compose services find each other by name and alias"
+DLOGS=$("$BIN" compose -f "$TMP/$PROJECT/compose.yml" logs --no-log-prefix -n 1 db)
+echo "$DLOGS" | grep -q "^DB_OK$" || fail "compose logs of one service: $DLOGS"
 "$BIN" compose -f "$TMP/$PROJECT/compose.yml" restart >/dev/null
 "$BIN" compose -f "$TMP/$PROJECT/compose.yml" down >/dev/null
 "$BIN" networks | grep -q "${PROJECT}_inner" && fail "compose down removes the file's networks"
