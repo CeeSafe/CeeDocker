@@ -227,3 +227,22 @@ fn aNewContainerGoesOnWithVolumesWithoutAName() -> Result<void, TestFailure> {
     Check.equalU64(1, nameNewVolumes(mut spec).length as u64)?;
     return Check.equalU64(64, spec.mounts[1].source.length as u64);
 }
+
+@test
+fn onlyAShortMountMakesItsFolder() -> Result<void, TestFailure> {
+    var spec = CreateSpec.empty("image");
+    for (one in ["/a/b:/x", "data:/y:nocopy", "/z"]) {
+        addGivenMount(mut spec, parseMountSpec(one)!);
+    }
+    Check.equalU64(3, spec.mounts.length as u64)?;
+    Check.equalText("/a/b", joinWords(spec.copy().newFolders, " ").view())?;
+    let folder = "out/host-folders-test/a/b";
+    let _ = Directory.remove(folder);
+    spec.newFolders = Vector<String>.create();
+    spec.newFolders.push(String.from(folder)!)!;
+    Check.isTrue(makeHostFolders(spec).isOk() && fileExists(folder), "it is made")?;
+    Check.isTrue(makeHostFolders(spec).isOk(), "and may be there")?;
+    writeFileText("out/host-folders-test/file", "")!;
+    spec.newFolders[0] = String.from("out/host-folders-test/file/sub")!;
+    return Check.isTrue(makeHostFolders(spec).isErr(), "one in a file cannot be made");
+}

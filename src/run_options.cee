@@ -32,6 +32,35 @@ public fn parseMountSpec(raw: StringView) -> MountInfo? {
     });
 }
 
+/// Adds `mount`, from a `-v`, to `spec`. As in Docker, a folder of this machine is made if it is not there; `--mount` does not
+/// do that.
+public fn addGivenMount(spec: borrow mut CreateSpec, mount: MountInfo) {
+    if (mount.mountType.view() == "bind" && mount.source.view().startsWith("/")) {
+        spec.newFolders.push(String.from(mount.source.view())!)!;
+    }
+    spec.mounts.push(mount)!;
+}
+
+/// Makes the folders that the container of `spec` is to have and that are not there.
+public fn makeHostFolders(spec: borrow CreateSpec) -> Result<void, BackendError> {
+    for (one in spec.newFolders.view()) {
+        let folder = one.view();
+        if (fileExists(folder)) {
+            continue;
+        }
+        if (isSharedVmGuest() && !isOnMac(folder)) {
+            // It would be made in the VM, where nobody finds it.
+            return Err(notSeenByVm(folder));
+        }
+        ensureDir(folder);
+        if (!fileExists(folder)) {
+            let message = sentence(["cannot make the folder ", folder, ", which is to be mounted"][..]);
+            return Err(BackendError.of(BackendErrorKind.IoError, message.view()));
+        }
+    }
+    return Ok();
+}
+
 /// A mount on `folder` of a volume that is yet to be made.
 public fn newVolumeMount(folder: StringView) -> MountInfo => MountInfo {
     source: String.create(),
@@ -204,7 +233,7 @@ fn setRunOption(spec: borrow mut CreateSpec, option: StringView, value: StringVi
                 notAValue(option, value, "SOURCE:TARGET[:ro] or a folder, with absolute paths in the container"),
             );
         };
-        spec.mounts.push(mount)!;
+        addGivenMount(mut spec, mount);
     } else if (option == "--mount") {
         spec.mounts.push(parseMountOption(value)?)!;
     } else if (option == "--tmpfs") {

@@ -89,7 +89,7 @@ In a folder named `shop`, or with `name: shop` at the top, this makes the contai
 | `hostname` | Not on `apple-container`, where it is always the container's name |
 | `environment`, `env_file` | A variable without a value gets the one from your shell |
 | `ports` | `"[IP:]HOST:CONTAINER[/PROTO]"`. Other forms, such as ranges, are not published, and `up` says so. |
-| `volumes` | `SOURCE:TARGET[:ro][,nocopy]`, where the source is a folder or a [volume](#volumes), or only a folder of the container for a [volume without a name](configuration.md#volumes-without-a-name). Relative folders start with `./` or `../`. Or the [long form](#volumes-in-the-long-form). |
+| `volumes` | `SOURCE:TARGET[:ro][,nocopy]`, where the source is a folder or a [volume](#volumes), or only a folder of the container for a [volume without a name](configuration.md#volumes-without-a-name). Relative folders start with `./` or `../`. A folder that is not there is made. Or the [long form](#volumes-in-the-long-form). |
 | `networks` | See [networks](#networks). Of their settings, only `aliases`. |
 | `secrets`, `configs` | See below |
 | `restart` | `always`, `unless-stopped`, `on-failure[:N]`. Needs the [daemon](configuration.md#restart-policies). |
@@ -214,7 +214,7 @@ services:
           size: 64m
 ```
 
-- **`bind`:** a `source` such as `init` is a folder of the project too, not a volume. It must exist, unless you set `create_host_path: true` under `bind`.
+- **`bind`:** a `source` such as `init` is a folder of the project too, not a volume. Other than in the short form, it must exist, unless you set `create_host_path: true` under `bind`.
 - **`volume`:** without a `source` it is a [volume without a name](configuration.md#volumes-without-a-name). `nocopy: true` under `volume` leaves an empty one empty.
 - **`tmpfs`:** `size`, and `mode`, which is octal only if it begins with 0, as in `0700`.
 

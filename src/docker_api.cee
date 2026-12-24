@@ -562,7 +562,7 @@ fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, Str
                                 let mount = parseMountSpec(given) ?? {
                                     return Err(sentence(["invalid volume: ", given][..]));
                                 };
-                                spec.mounts.push(mount)!;
+                                addGivenMount(mut spec, mount);
                             }
                         }
                         null => {}

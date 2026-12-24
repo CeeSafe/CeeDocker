@@ -54,9 +54,9 @@ characters of it. A container's name must be complete. On `apple-container` the 
 | `--name NAME` | Its name |
 | `-e KEY[=VALUE]` | Set a variable. Without a value it gets the one from your shell; if there is none, the container does not have it, even if its image does. |
 | `-p [IP:]HOST:CONTAINER[/PROTO]` | Publish a port |
-| `-v SOURCE:TARGET[:ro]` | Mount a [volume](configuration.md#volumes-with-a-name) or a folder. Give a folder as an absolute path. `:nocopy` leaves an empty volume empty. |
+| `-v SOURCE:TARGET[:ro]` | Mount a [volume](configuration.md#volumes-with-a-name) or a folder. Give a folder as an absolute path. If it is not there when the container is made, it is made too; a later start needs it. `:nocopy` leaves an empty volume empty. |
 | `-v TARGET` | Give the folder a [new volume](configuration.md#volumes-without-a-name) |
-| `--mount type=TYPE,src=SOURCE,dst=TARGET[,readonly]` | The same as `-v`, for the types `bind`, `volume` and `tmpfs` (without `src`, but with `tmpfs-size` and `tmpfs-mode`) |
+| `--mount type=TYPE,src=SOURCE,dst=TARGET[,readonly]` | The same as `-v`, but a folder must exist. For the types `bind`, `volume` and `tmpfs` (without `src`, but with `tmpfs-size` and `tmpfs-mode`) |
 | `--tmpfs TARGET[:OPTIONS]` | A folder in memory, such as `/run:size=64m,mode=700`. Programs in it do not run without the option `exec`. |
 | `--read-only` | The container cannot change its own files, only what is mounted |
 | `--cap-add NAME`, `--cap-drop NAME` | Give or take a capability, such as `NET_RAW` for `ping`, or `ALL` |

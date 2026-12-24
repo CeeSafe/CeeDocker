@@ -1934,6 +1934,7 @@ public struct LinuxNativeBackend {
                 );
             }
         }
+        makeHostFolders(spec)?;
         let isNoted = fileExists(this.paths.notMadePath(cid.view()).view());
         let using = lockVolumes(this.paths, FileLock.Shared)?;
         var whole = spec.copy();

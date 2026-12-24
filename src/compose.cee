@@ -1134,7 +1134,7 @@ fn composeUp(
                     if (!isNewVolume(resolved)) {
                         resolved.source = mountSourceName(cf, resolved.source.view());
                     }
-                    spec.mounts.push(resolved)!;
+                    addGivenMount(mut spec, resolved);
                 }
                 null => {
                     Console.writeErrorLine(
@@ -1144,7 +1144,7 @@ fn composeUp(
             }
         }
         for (folder in svc.newFolders.view()) {
-            ensureDir(resolveBindMountSource(cf.baseDir.view(), folder.view()).view());
+            spec.newFolders.push(resolveBindMountSource(cf.baseDir.view(), folder.view()))!;
         }
         for (one in svc.mounts.view()) {
             let isAsGiven = one.mountType.view() == "tmpfs" || isNewVolume(one);

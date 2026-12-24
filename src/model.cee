@@ -231,6 +231,8 @@ public struct CreateSpec {
     public hostname: String;
     public ports: Vector<PortMapping>;
     public mounts: Vector<MountInfo>;
+    /// Those folders of this machine among the sources of `mounts` that are made if they are not there.
+    public newFolders: Vector<String>;
     public labels: Vector<LabelEntry>;
     /// The network its default route and its ports are on; "" for the engine's own.
     public network: String;
@@ -261,6 +263,7 @@ public struct CreateSpec {
         hostname: String.create(),
         ports: Vector<PortMapping>.create(),
         mounts: Vector<MountInfo>.create(),
+        newFolders: Vector<String>.create(),
         labels: Vector<LabelEntry>.create(),
         network: String.create(),
         aliases: Vector<String>.create(),
@@ -327,6 +330,7 @@ public struct CreateSpec {
                 noCopy: m.noCopy,
             })!;
         }
+        out.newFolders = copyWords(this.newFolders);
         for (l in this.labels.view()) {
             out.labels.push(LabelEntry {
                 key: String.from(l.key.view())!,
