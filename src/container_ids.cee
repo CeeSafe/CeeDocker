@@ -85,3 +85,30 @@ public fn withContainerName(paths: borrow LinuxNativePaths, target: StringView) 
     let name = containerNamed(paths, target[from..end])?;
     return Ok(sentence([target[..from], name.view(), target[end..]][..]));
 }
+
+/// In the words of Docker, which scripts look for.
+public fn noSuchContainer(id: StringView) -> BackendError {
+    let message = sentence(["No such container: ", id][..]);
+    return BackendError.of(BackendErrorKind.NotFound, message.view());
+}
+
+/// What to say of `e`, which came of doing something to container `id`: if there is none, that, and otherwise `e`.
+public fn aboutContainer(backend: borrow ActiveBackend, id: StringView, e: BackendError) -> BackendError {
+    if (backend.inspectContainer(id) is Err(why) && why.kind == BackendErrorKind.NotFound) {
+        // It was noted before the engine was asked to stop it.
+        clearContainerStopped(id);
+        return why;
+    }
+    return e;
+}
+
+/// The container that an API request is about, or null.
+fn containerOfRequest(method: StringView, target: StringView) -> String? {
+    let path = stripApiVersion(target[..target.indexOf("?") ?? target.length]);
+    if (!path.startsWith("/containers/")) {
+        return null;
+    }
+    let rest = path[12..];
+    let end = rest.indexOf("/") ?? { return if (method == "DELETE") Some(urlDecode(rest)) else null; };
+    return Some(urlDecode(rest[..end]));
+}

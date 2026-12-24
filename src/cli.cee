@@ -50,6 +50,22 @@ fn dieBackend(err: borrow BackendError) -> i32 {
     return 1;
 }
 
+/// `dieBackend` for what was to be done to container `id`.
+fn dieContainer(id: StringView, err: BackendError) -> i32 {
+    let backend = ActiveBackend.configured();
+    return dieBackend(aboutContainer(borrow backend, id, err));
+}
+
+/// The exit code of an `rm`, `code` until now, that could not remove container `id`. As in Docker, `rm -f` does not mind if
+/// there is none.
+fn diedRemoving(id: StringView, err: BackendError, force: bool, code: i32) -> i32 {
+    let backend = ActiveBackend.configured();
+    let why = aboutContainer(borrow backend, id, err);
+    let isGone = why.kind == BackendErrorKind.NotFound;
+    let died = dieBackend(why);
+    return if (force && isGone) code else died;
+}
+
 fn printEngineStatus(st: borrow EngineStatus, daemonUp: bool, sock: StringView, asJson: bool) {
     if (asJson) {
         var out = String.create();
@@ -1173,7 +1189,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             clearContainerStopped(id);
             match (backend.startContainer(id)) {
                 Ok(_) => { Console.writeLine(id); }
-                Err(e) => { code = dieBackend(e); }
+                Err(e) => { code = dieContainer(id, e); }
             }
         }
         return code;
@@ -1204,7 +1220,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             markContainerStopped(id);
             match (backend.stopContainer(id)) {
                 Ok(_) => { Console.writeLine(id); }
-                Err(e) => { code = dieBackend(e); }
+                Err(e) => { code = dieContainer(id, e); }
             }
         }
         return code;
@@ -1217,7 +1233,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             markContainerStopped(id);
             match (backend.killContainer(id, "KILL")) {
                 Ok(_) => { Console.writeLine(id); }
-                Err(e) => { code = dieBackend(e); }
+                Err(e) => { code = dieContainer(id, e); }
             }
         }
         return code;
@@ -1233,7 +1249,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
                 else backend.removeContainer(id, force);
             match (removed) {
                 Ok(_) => { Console.writeLine(id); }
-                Err(e) => { code = dieBackend(e); }
+                Err(e) => { code = diedRemoving(id, e, force, code); }
             }
         }
         return code;
@@ -1285,6 +1301,9 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             Err(e) => { return dieBackend(e); }
         };
         let id = named.view();
+        if (!fileExists(backend.paths.containerDir(id).view())) {
+            return dieBackend(noSuchContainer(id));
+        }
         // The runtime notes how the start went, as for the daemon's execs: its own exit code does not tell a command
         // that could not start from one that failed.
         var notes = String.create();
@@ -1692,8 +1711,8 @@ public fn dispatchCli(command: StringView) -> i32 {
             Ok(out) => {
                 Console.write(bytesToString(out.stdout.view()).view());
                 if (out.status != 0) {
-                    Console.writeError(bytesToString(out.stderr.view()).view());
-                    return 1;
+                    let said = bytesToString(out.stderr.view());
+                    return dieContainer(id, BackendError.of(BackendErrorKind.CommandFailed, said.view().trim()));
                 }
                 return 0;
             }
@@ -1714,7 +1733,7 @@ public fn dispatchCli(command: StringView) -> i32 {
             clearContainerStopped(id);
             match (backend.startContainer(id)) {
                 Ok(_) => { Console.writeLine(id); }
-                Err(e) => { code = dieBackend(e); }
+                Err(e) => { code = dieContainer(id, e); }
             }
         }
         return code;
@@ -1727,7 +1746,7 @@ public fn dispatchCli(command: StringView) -> i32 {
             markContainerStopped(id);
             match (backend.stopContainer(id)) {
                 Ok(_) => { Console.writeLine(id); }
-                Err(e) => { code = dieBackend(e); }
+                Err(e) => { code = dieContainer(id, e); }
             }
         }
         return code;
@@ -1740,7 +1759,7 @@ public fn dispatchCli(command: StringView) -> i32 {
             markContainerStopped(id);
             match (backend.killContainer(id, "")) {
                 Ok(_) => { Console.writeLine(id); }
-                Err(e) => { code = dieBackend(e); }
+                Err(e) => { code = dieContainer(id, e); }
             }
         }
         return code;
@@ -1751,9 +1770,10 @@ public fn dispatchCli(command: StringView) -> i32 {
         for (name in names.view()) {
             let id = name.view();
             clearContainerStopped(id);
-            match (backend.removeContainer(id, hasFlag("-f") || hasFlag("--force"))) {
+            let force = hasFlag("-f") || hasFlag("--force");
+            match (backend.removeContainer(id, force)) {
                 Ok(_) => { Console.writeLine(id); }
-                Err(e) => { code = dieBackend(e); }
+                Err(e) => { code = diedRemoving(id, e, force, code); }
             }
         }
         return code;

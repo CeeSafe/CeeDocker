@@ -1999,7 +1999,7 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
     let emptyStdin = Vector<u8>.create();
     let resp = await Async.blocking(move () => {
         let backend = ActiveBackend.configured();
-        let answer = routeDockerApiBytes(
+        var answer = routeDockerApiBytes(
             backend,
             req.method.view(),
             req.target.view(),
@@ -2007,6 +2007,13 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
             req.bodyPath.view(),
             emptyStdin.view(),
         );
+        if (answer.status >= 400 && containerOfRequest(req.method.view(), req.target.view()) is Some(id)) {
+            if (backend.inspectContainer(id.view()) is Err(e) && e.kind == BackendErrorKind.NotFound) {
+                // Noted before the engine was asked to stop it.
+                clearContainerStopped(id.view());
+                answer = HttpResponse.error(e);
+            }
+        }
         removeUpload(req.bodyPath.view());
         return answer;
     });

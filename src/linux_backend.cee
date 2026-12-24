@@ -324,10 +324,23 @@ fn isRootlessProcess() -> bool {
     return answer;
 }
 
+/// Its own number for each name, as far as four bytes go: the place of its lock in a file.
+fn placeOfName(name: StringView) -> u64 {
+    var place: u64 = 0;
+    for (b in Sha256.of(name.bytes())[..4]) {
+        place = place * 256 + (b as u64);
+    }
+    return place;
+}
+
 struct NewContainer {
     id: String;
     /// The names of the volumes that were made for it.
     volumes: Vector<String>;
+    /// Whether its folder was there before, with the volumes of the container that it replaces.
+    isNoted: bool;
+    /// From `lockContainerName`: until it is started, nothing tells another process that it is there.
+    making: File;
 }
 
 /// Runs container $1 of the bundle $7 by the runtime $6, in a session of its own, and has this program ($0) note the end of
@@ -515,12 +528,14 @@ public struct LinuxNativeBackend {
     /// Waits until nobody else saves or removes the image `name`. That lasts as long as the file.
     public fn lockImage(borrow this, name: StringView) -> Result<File, BackendError> {
         this.paths.ensureDirs();
-        // Its own number for each image, as far as four bytes go. 0 is for the index.
-        var place: u64 = 0;
-        for (b in Sha256.of(safeImageDirName(name).view().bytes())[..4]) {
-            place = place * 256 + (b as u64);
-        }
-        return lockedFile(this.paths.imageLocks().view(), place + 1);
+        // 0 is for the index.
+        return lockedFile(this.paths.imageLocks().view(), placeOfName(safeImageDirName(name).view()) + 1);
+    }
+
+    /// Waits until nobody else makes a container called `id`. That lasts as long as the file.
+    fn lockContainerName(borrow this, id: StringView) -> Result<File, BackendError> {
+        this.paths.ensureDirs();
+        return lockedFile(joinPath(this.paths.root.view(), "containers.lock").view(), placeOfName(id));
     }
 
     /// Replaces the line of image `name` in the index with `line`, or removes it if that is "".
@@ -1049,6 +1064,11 @@ public struct LinuxNativeBackend {
         let entries = Directory.entries(this.paths.containersDir.view()).ok() ?? { return; };
         for (ent in entries.view()) {
             let id = bytesToString(ent.name.bytes());
+            if (fileExists(this.paths.notMadePath(id.view()).view())) {
+                // No container, only a note of volumes. An earlier version showed it as one that had ended.
+                let _ = File.remove(this.paths.exitCodePath(id.view()).view());
+                continue;
+            }
             var isListed = false;
             for (c in listed.view()) {
                 if (c.id.view() == id.view()) {
@@ -1887,6 +1907,7 @@ public struct LinuxNativeBackend {
                 ),
             );
         }
+        let making = this.lockContainerName(cid.view())?;
         // Checked before the bundle is prepared, which would write over the other container's files.
         if (this.inspectContainer(cid.view()).isOk()) {
             var msg = String.from("the container name '")!;
@@ -1911,6 +1932,7 @@ public struct LinuxNativeBackend {
                 );
             }
         }
+        let isNoted = fileExists(this.paths.notMadePath(cid.view()).view());
         let using = lockVolumes(this.paths, FileLock.Shared)?;
         var whole = spec.copy();
         putOuterMountsFirst(mut whole);
@@ -1931,9 +1953,34 @@ public struct LinuxNativeBackend {
             for (name in volumes.view()) {
                 removeVolumeFolder(this.paths, name.view());
             }
+            this.forgetUnmade(cid.view(), whole.ports, isNoted);
             return Err(e);
         }
-        return Ok(NewContainer { id: cid, volumes: volumes });
+        return Ok(NewContainer { id: cid, volumes: volumes, isNoted: isNoted, making: making });
+    }
+
+    /// Leaves container `id`, which could not be made or started, as if it had never been made. Its folder goes too, unless it
+    /// `isNoted`: then it has the volumes of the one before it, for the next try.
+    fn forgetUnmade(borrow this, id: StringView, ports: borrow Vector<PortMapping>, isNoted: bool) {
+        this.takeDown(id, ports);
+        if (isNoted) {
+            let _ = writeFileText(this.paths.notMadePath(id).view(), "");
+            let _ = File.remove(this.paths.exitCodePath(id).view());
+            return;
+        }
+        var args = Vector<StringView>.create();
+        args.push("state")!;
+        args.push(id)!;
+        if (this.execRuntime(args) is Ok(state) && state.status == 0) {
+            // Another process has made one of this name at the same time.
+            return;
+        }
+        let folder = this.paths.containerDir(id);
+        var rmArgs = Vector<StringView>.create();
+        rmArgs.push("-rf")!;
+        rmArgs.push(folder.view())!;
+        let _ = captureMapped("rm", rmArgs);
+        removeContainerCreated(id);
     }
 
     /// See `ActiveBackend.replaceContainer`.
@@ -1978,7 +2025,11 @@ public struct LinuxNativeBackend {
                 running = info.isRunning();
                 ports = info.ports;
             }
-            Err(_) => {}
+            Err(e) => {
+                if (e.kind == BackendErrorKind.NotFound && !fileExists(this.paths.containerDir(id).view())) {
+                    return Err(e);
+                }
+            }
         }
         if (!running) {
             this.awaitExitCode(id);
@@ -2660,7 +2711,7 @@ impl RuntimeBackend for LinuxNativeBackend {
                 }
             }
             if (!fileExists(this.paths.containerDir(id).view())) {
-                return Err(BackendError.of(BackendErrorKind.NotFound, "Container not found"));
+                return Err(noSuchContainer(id));
             }
         }
         var list = this.listContainers(true)?;
@@ -2670,7 +2721,7 @@ impl RuntimeBackend for LinuxNativeBackend {
                 return Ok(c);
             }
         }
-        return Err(BackendError.of(BackendErrorKind.NotFound, "Container not found"));
+        return Err(noSuchContainer(id));
     }
 
     fn createContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> =>
@@ -2681,10 +2732,7 @@ impl RuntimeBackend for LinuxNativeBackend {
         let made = this.newContainer(spec, true)?;
         let id = made.id.view();
         if (this.startDetached(id, this.hasTerminal(id), false) is Err(e)) {
-            // As if it had never been made. Its folder stays, as it may note volumes of the one before it.
-            this.takeDown(id, spec.ports);
-            let _ = writeFileText(this.paths.notMadePath(id).view(), "");
-            let _ = File.remove(this.paths.exitCodePath(id).view());
+            this.forgetUnmade(id, spec.ports, made.isNoted);
             for (name in made.volumes.view()) {
                 removeVolumeFolder(this.paths, name.view());
             }

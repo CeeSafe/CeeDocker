@@ -94,3 +94,16 @@ fn aVariableWithoutAValueIsTheCallers() -> Result<void, TestFailure> {
     Check.isTrue(takesVariable(words, "A") && takesVariable(words, "B"), "taken")?;
     return Check.isFalse(takesVariable(words, "C") || takesVariable(words, "i"), "not taken");
 }
+
+@test
+fn aRequestNamesItsContainer() -> Result<void, TestFailure> {
+    let none = String.from("-")!;
+    let of = (method: StringView, target: StringView) => containerOfRequest(method, target) ?? String.from("-")!;
+    Check.equalText("web", of("POST", "/v1.45/containers/web/stop?t=1").view())?;
+    Check.equalText("a b", of("GET", "/containers/a%20b/json").view())?;
+    Check.equalText("web", of("DELETE", "/containers/web?force=1").view())?;
+    for (target in ["/containers/json?all=1", "/containers/create?name=web", "/images/web/json", "/containers/prune"]) {
+        Check.equalText(none.view(), of("POST", target).view())?;
+    }
+    return Check.equalText("No such container: web", noSuchContainer("web").message.view());
+}
