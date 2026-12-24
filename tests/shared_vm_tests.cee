@@ -92,8 +92,8 @@ fn downloadsGoOnAfterACut() -> Result<void, TestFailure> {
 
     let answer: StringView = "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n0123456789";
     let bytes = answer.bytes();
-    Check.isTrue(replyLength(bytes) == Some(bytes.length as u64), "its length")?;
-    Check.isTrue(replyLength("HTTP/1.1 200 OK\r\n\r\n".bytes()).isNull(), "an answer without a length")?;
+    Check.isTrue(messageLength(bytes) == Some(bytes.length as u64), "its length")?;
+    Check.isTrue(messageLength("HTTP/1.1 200 OK\r\n\r\n".bytes()).isNull(), "an answer without a length")?;
     var download = Download.create();
     Check.isTrue(!download.isWhole(), "nothing yet")?;
     Check.isTrue(download.take(bytes[..20]) == Some(0usize), "the beginning")?;

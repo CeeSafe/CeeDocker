@@ -194,7 +194,7 @@ async fn handleProxyClient(client: AsyncTcpStream) -> Result<void, AsyncError> {
 
     // Rewrite Connection header to close for clean single-request relay; preserve everything else.
     await writeToContainer(borrow upstream, req.view())?;
-    endWriting(borrow upstream);
+    await endWriting(borrow upstream);
 
     var respBuf = [0u8; 8192];
     loop {
@@ -389,7 +389,7 @@ async fn handleHttpsClient(client: AsyncTcpStream, tlsCfg: borrow TlsConfig) -> 
     };
 
     await writeToContainer(borrow upstream, req.view())?;
-    endWriting(borrow upstream);
+    await endWriting(borrow upstream);
 
     var respBuf = [0u8; 8192];
     loop {
