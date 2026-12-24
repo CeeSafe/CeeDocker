@@ -53,6 +53,7 @@ flowchart TD
 | `shared_vm.cee` | `shared-vm`: its image, start and stop, and calls to the engine in it |
 | `shared_relay.cee`, `shared_ports.cee`, `shared_cli.cee` | Its Docker API connections, published ports and commands |
 | `framed_stream.cee` | Connections to a container in it, in frames, as Apple's socket is not reliable about the end of one side |
+| `broken_connections.cee` | What a client is told when such a connection breaks |
 | `linux_backend.cee` | `linux-native`: containers, images and volumes |
 | `dockerfile.cee` | The options of a build, and the variables and stages of a Dockerfile |
 | `platform.cee` | Names of platforms, such as `linux/arm64` |

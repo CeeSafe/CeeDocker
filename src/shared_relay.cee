@@ -8,10 +8,11 @@ struct RequestLine {
     method: String;
     /// Without the API version and the query.
     path: String;
+    query: String;
 }
 
 fn parseRequestLine(raw: Slice<u8>) -> RequestLine {
-    var line = RequestLine { method: String.create(), path: String.create() };
+    var line = RequestLine { method: String.create(), path: String.create(), query: String.create() };
     let end = findHeaderEnd(raw) ?? raw.length;
     let head = StringView.fromUtf8(raw[..end]) ?? "";
     let first = head[..head.indexOf("\r\n") ?? head.length];
@@ -21,6 +22,7 @@ fn parseRequestLine(raw: Slice<u8>) -> RequestLine {
             line.method = String.from(word)!;
         } else if (i == 1) {
             line.path = String.from(stripApiVersion(word[..word.indexOf("?") ?? word.length]))!;
+            line.query = String.from(splitTargetQuery(word).query.view())!;
         }
         i += 1;
     }
@@ -221,21 +223,31 @@ public async fn relayToSharedVm(client: AsyncUnixStream) -> Result<void, AsyncEr
         let _ = client.shutdownWrite();
         return Ok();
     }
+    if (line.method.view() == "GET" && nameBetween(line.path.view(), "/exec/", "/json") is Some(exec)) {
+        if (await Async.blocking(() => takeBrokenExec(exec))) {
+            return await answer(borrow client, HttpResponse.error(brokenConnection()));
+        }
+    }
     let engine = match (await AsyncUnixStream.connect(socket.view())) {
         Ok(e) => e,
         Err(_) => { return await answer(borrow client, HttpResponse.error(sharedVmNotRunning())); }
     };
     if (carriesInput(line.method.view(), line.path.view()) && requestLength(head.view()) is Some(length)) {
-        return await relayWithInput(client, engine, head.view(), length);
+        return await relayWithInput(client, engine, line.path.view(), head.view(), length);
     }
     await engine.write(head.view())?;
 
+    // That of `docker run` or `docker start -a` for its own container: anyone else may wait for it too.
+    let condition = queryParam(line.query.view(), "condition");
+    let forNextRun = condition.view() == "next-exit" || condition.view() == "removed";
+    if (forNextRun && nameBetween(line.path.view(), "/containers/", "/wait") is Some(name)) {
+        if (await Async.blocking(() => terminalSignal(name)) is Some(broken)) {
+            return await relayWait(client, engine, broken);
+        }
+    }
     let started = startedContainer(line.method.view(), line.path.view());
     if (started.isNull() && !endsContainer(line.method.view(), line.path.view())) {
-        let _ = await Async.race(
-            async () => await copyUnix(borrow engine, borrow client),
-            async () => await copyInput(borrow client, borrow engine),
-        );
+        let _ = await copyBothWays(borrow engine, borrow client);
         let _ = client.shutdownWrite();
         return Ok();
     }
@@ -277,6 +289,7 @@ public async fn relayToSharedVm(client: AsyncUnixStream) -> Result<void, AsyncEr
 async fn relayWithInput(
     client: AsyncUnixStream,
     engine: AsyncUnixStream,
+    path: StringView,
     raw: Slice<u8>,
     length: u64,
 ) -> Result<void, AsyncError> {
@@ -298,23 +311,84 @@ async fn relayWithInput(
     if (head.length == 0) {
         return await answer(borrow client, HttpResponse.error(sharedVmNotRunning()));
     }
-    await client.write(head.view())?;
     let framed = hasFrames(head.view());
+    let isTty = (StringView.fromUtf8(head.view()) ?? "").indexOf("vnd.docker.raw-stream").isSome();
+    // Before the client has the answer, as it waits for the container's end only then.
+    let container = nameBetween(path, "/containers/", "/attach");
+    var terminal: u64? = null;
+    if (framed && isTty && container is Some(name)) {
+        terminal = Some(await Async.blocking(() => noteTerminal(name)));
+    }
+    if ((await client.write(head.view())).isErr()) {
+        if (terminal is Some(number)) {
+            await Async.blocking(() => forgetTerminal(number, false));
+        }
+        return Ok();
+    }
     // Input that the client sent without waiting for the answer.
-    await writeFramed(borrow engine, framed, raw[inHead..])?;
+    let _ = await writeFramed(borrow engine, framed, raw[inHead..]);
     if (framed) {
+        var isBroken = false;
         let _ = await Async.race(
-            async () => await copyFrames(borrow engine, borrow client),
+            async () => {
+                isBroken = !await copyFrames(borrow engine, borrow client)?;
+                return Ok(true);
+            },
             async () => await copyInFrames(borrow client, borrow engine),
         );
+        if (isBroken) {
+            // First, so that it is known when the client asks.
+            if (nameBetween(path, "/exec/", "/start") is Some(exec)) {
+                await Async.blocking(() => noteBrokenExec(exec));
+            }
+            let _ = await client.write(brokenStreamEnd(isTty).view());
+        }
+        if (terminal is Some(number)) {
+            await Async.blocking(() => forgetTerminal(number, isBroken));
+        }
     } else {
-        let _ = await Async.race(
-            async () => await copyUnix(borrow engine, borrow client),
-            async () => await copyInput(borrow client, borrow engine),
-        );
+        let _ = await copyBothWays(borrow engine, borrow client);
     }
     let _ = client.shutdownWrite();
     return Ok();
+}
+
+/// Serve a client that waits for the end of a container that it has a terminal on. Once the terminal's connection breaks, it is
+/// told so: the container may never end, as nobody can type any more. `broken` closes then.
+async fn relayWait(
+    client: AsyncUnixStream,
+    engine: AsyncUnixStream,
+    broken: Channel<bool>,
+) -> Result<void, AsyncError> {
+    let head = await readHead(borrow engine);
+    if (head.length == 0) {
+        return await answer(borrow client, HttpResponse.error(sharedVmNotRunning()));
+    }
+    await client.write(head.view())?;
+    var isBroken = false;
+    let _ = await Async.race(
+        async () => await copyBothWays(borrow engine, borrow client),
+        async () => {
+            let _ = await broken.recvAsync()?;
+            isBroken = true;
+            return Ok(true);
+        },
+    );
+    if (isBroken) {
+        let _ = await client.write(encodeHttpChunk(brokenWaitAnswer().view()).view());
+        let _ = await client.write("0\r\n\r\n".bytes());
+    }
+    let _ = client.shutdownWrite();
+    return Ok();
+}
+
+/// Carry an answer to its end, and meanwhile what the client sends.
+async fn copyBothWays(engine: borrow AsyncUnixStream, client: borrow AsyncUnixStream) -> Result<bool, AsyncError> {
+    let _ = await Async.race(
+        async () => await copyUnix(engine, client),
+        async () => await copyInput(client, engine),
+    );
+    return Ok(true);
 }
 
 async fn answer(client: borrow AsyncUnixStream, response: HttpResponse) -> Result<void, AsyncError> {
@@ -373,17 +447,27 @@ async fn copyInFrames(from: borrow AsyncUnixStream, to: borrow AsyncUnixStream) 
     }
 }
 
-/// Pass on what comes in frames, up to the last.
+/// Pass on what comes in frames, up to the last. Returns false if the connection broke before that. Only whole frames
+/// are passed on: each has a whole frame of Docker's in it, so that a message may follow.
 async fn copyFrames(from: borrow AsyncUnixStream, to: borrow AsyncUnixStream) -> Result<bool, AsyncError> {
     var buf = Vector<u8>.create();
     buf.resize(65536, 0)!;
     var frames = FrameReader.create(true);
+    var part = Vector<u8>.create();
     loop {
-        let n = await frames.read(from, mut buf.viewMut()[..])?;
+        let n = match (await frames.read(from, mut buf.viewMut()[..])) {
+            Ok(n) => n,
+            Err(AsyncError.Cancelled) => { return Err(AsyncError.Cancelled); }
+            Err(_) => 0,
+        };
         if (n == 0) {
-            return Ok(true);
+            return Ok(frames.isWhole());
         }
-        await to.write(buf.view()[..n])?;
+        let _ = part.extend(buf.view()[..n]);
+        if (!frames.isWithinFrame()) {
+            await to.write(part.view())?;
+            part.clear();
+        }
     }
 }
 

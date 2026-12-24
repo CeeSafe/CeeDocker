@@ -67,7 +67,7 @@ async fn serveOnce(listener: borrow AsyncTcpListener, behaviour: Behaviour) -> R
 async fn proxyOnce(listener: borrow AsyncTcpListener, port: u16) -> Result<void, AsyncError> {
     var client = ProxyClient.Plain(await listener.accept()?);
     let upstream = ContainerStream.Direct(await AsyncTcpStream.connect("127.0.0.1", port)?);
-    await carryBothWays(mut client, borrow upstream);
+    let _ = await carryBothWays(mut client, borrow upstream);
     await endClient(mut client);
     return Ok();
 }
