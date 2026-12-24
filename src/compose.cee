@@ -352,6 +352,19 @@ fn mountSourceName(cf: borrow ComposeFile, source: StringView) -> String =>
         resolveBindMountSource(cf.baseDir.view(), source)
     };
 
+/// Adds the volume of `mount`, if it is one with a name, to `names`, each once.
+fn addVolumeName(names: borrow mut Vector<String>, mount: borrow MountInfo) {
+    if (mount.mountType.view() == "tmpfs" || !isResourceName(mount.source.view())) {
+        return;
+    }
+    for (other in names.view()) {
+        if (other.view() == mount.source.view()) {
+            return;
+        }
+    }
+    names.push(String.from(mount.source.view())!)!;
+}
+
 /// The file's names for the volumes that the services to start use, each once.
 fn usedVolumes(cf: borrow ComposeFile, activeProfile: StringView) -> Vector<String> {
     var out = Vector<String>.create();
@@ -361,13 +374,10 @@ fn usedVolumes(cf: borrow ComposeFile, activeProfile: StringView) -> Vector<Stri
         }
         for (v in svc.volumes.view()) {
             let mount = parseMountSpec(v.view()) ?? { continue; };
-            var isListed = !isResourceName(mount.source.view());
-            for (other in out.view()) {
-                isListed = isListed || other.view() == mount.source.view();
-            }
-            if (!isListed) {
-                out.push(mount.source)!;
-            }
+            addVolumeName(mut out, mount);
+        }
+        for (mount in svc.mounts.view()) {
+            addVolumeName(mut out, mount);
         }
     }
     return out;
@@ -1021,6 +1031,19 @@ fn composeUp(
     for (line in ignored.view()) {
         Console.writeErrorLine($"ceedocker compose: warning: {line}");
     }
+    // Before anything starts: without its volume, a service could write its data to nowhere.
+    var hasProblem = false;
+    for (svc in cf.services.view()) {
+        if (serviceMatchesProfile(svc, activeProfile)) {
+            for (problem in svc.mountProblems.view()) {
+                Console.writeErrorLine($"ceedocker compose: {svc.name}: {problem}");
+                hasProblem = true;
+            }
+        }
+    }
+    if (hasProblem) {
+        return 1;
+    }
     // Before the others are pulled: a service may use the image that another one builds.
     if (rebuild && composeBuild(backend, cf, Some(activeProfile), false) != 0) {
         return 1;
@@ -1120,6 +1143,19 @@ fn composeUp(
                 }
             }
         }
+        for (folder in svc.newFolders.view()) {
+            ensureDir(resolveBindMountSource(cf.baseDir.view(), folder.view()).view());
+        }
+        for (one in svc.mounts.view()) {
+            let isAsGiven = one.mountType.view() == "tmpfs" || isNewVolume(one);
+            spec.mounts.push(MountInfo {
+                source: if (isAsGiven) String.from(one.source.view())! else mountSourceName(cf, one.source.view()),
+                destination: String.from(one.destination.view())!,
+                mountType: String.from(one.mountType.view())!,
+                readOnly: one.readOnly,
+                noCopy: one.noCopy,
+            })!;
+        }
         var pendingCopies = Vector<PendingFileCopy>.create();
         match (stageComposeMounts(backend, cf, svc, true, mut spec.mounts, mut pendingCopies)) {
             Ok(_) => {}
@@ -1161,6 +1197,7 @@ fn composeUp(
             Console.writeErrorLine($"ceedocker compose: {svc.name}: {message}");
             return 1;
         }
+        putOuterMountsFirst(mut spec);
         for (entry in svc.extraHosts.view()) {
             match (parseExtraHost(entry.view())) {
                 Ok(known) => { spec.host.extraHosts.push(known)!; }

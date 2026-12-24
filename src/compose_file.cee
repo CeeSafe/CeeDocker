@@ -42,6 +42,12 @@ struct ComposeService {
     workdir: String;
     ports: Vector<String>;
     volumes: Vector<String>;
+    /// Those of `volumes` in the long form. Their sources are as the file has them.
+    mounts: Vector<MountInfo>;
+    /// Folders of this machine that are to be made for them.
+    newFolders: Vector<String>;
+    /// What is wrong with them.
+    mountProblems: Vector<String>;
     env: Vector<String>;
     envFiles: Vector<String>;
     extraHosts: Vector<String>;
@@ -95,6 +101,9 @@ fn emptyService(name: StringView) -> ComposeService => ComposeService {
     workdir: String.create(),
     ports: Vector<String>.create(),
     volumes: Vector<String>.create(),
+    mounts: Vector<MountInfo>.create(),
+    newFolders: Vector<String>.create(),
+    mountProblems: Vector<String>.create(),
     env: Vector<String>.create(),
     envFiles: Vector<String>.create(),
     extraHosts: Vector<String>.create(),
@@ -217,7 +226,7 @@ fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut Compose
         } else if (key == "ports") {
             svc.ports = readTexts(key, value, mut ignored, mut vars);
         } else if (key == "volumes") {
-            svc.volumes = readTexts(key, value, mut ignored, mut vars);
+            readVolumes(mut svc, value, mut ignored, mut vars);
         } else if (key == "env_file") {
             svc.envFiles = readTexts(key, value, mut ignored, mut vars);
         } else if (key == "profiles") {
@@ -551,6 +560,131 @@ fn readNames(
         }
     }
     return out;
+}
+
+/// The `volumes` of a service.
+fn readVolumes(
+    svc: borrow mut ComposeService,
+    node: borrow YamlNode,
+    ignored: borrow mut Vector<String>,
+    vars: borrow mut ComposeVariables,
+) {
+    if (node.kind != YamlKind.List) {
+        svc.volumes = readTexts("volumes", node, mut ignored, mut vars);
+        return;
+    }
+    for (item in node.items.view()) {
+        if (item.kind == YamlKind.Text) {
+            svc.volumes.push(vars.fill(item.text.view()))!;
+        } else if (item.kind == YamlKind.Map) {
+            var makesFolder = false;
+            match (readLongVolume(item, mut makesFolder, mut ignored, mut vars)) {
+                Ok(mount) => {
+                    if (makesFolder) {
+                        svc.newFolders.push(String.from(mount.source.view())!)!;
+                    }
+                    svc.mounts.push(mount)!;
+                }
+                Err(problem) => { svc.mountProblems.push(problem)!; }
+            }
+        } else if (item.kind == YamlKind.List) {
+            svc.mountProblems.push(String.from("an item of volumes is a list")!)!;
+        }
+    }
+}
+
+/// One of `volumes` in the long form. `makesFolder` is set if its source is to be made.
+fn readLongVolume(
+    node: borrow YamlNode,
+    makesFolder: borrow mut bool,
+    ignored: borrow mut Vector<String>,
+    vars: borrow mut ComposeVariables,
+) -> Result<MountInfo, String> {
+    var kind = String.create();
+    var source = String.create();
+    var target = String.create();
+    var tmpfs = String.create();
+    var readOnly = false;
+    var noCopy = false;
+    for (i in 0..node.keys.length) {
+        let key = node.keys[i].view();
+        let value = borrow node.items[i];
+        if (key == "type") {
+            kind = vars.fill(value.text.view());
+        } else if (key == "source") {
+            source = vars.fill(value.text.view());
+        } else if (key == "target") {
+            target = vars.fill(value.text.view());
+        } else if (key == "read_only") {
+            readOnly = vars.fill(value.text.view()).view() == "true";
+        } else if (key == "bind" || key == "volume" || key == "tmpfs") {
+            for (k in 0..value.keys.length) {
+                let part = value.keys[k].view();
+                let text = vars.fill(value.items[k].text.view());
+                if (key == "bind" && part == "create_host_path") {
+                    makesFolder = text.view() == "true";
+                } else if (key == "volume" && part == "nocopy") {
+                    noCopy = text.view() == "true";
+                } else if (key == "tmpfs" && part == "size") {
+                    let size = parseMemoryBytes(text.view());
+                    if (size == 0) {
+                        return Err(sentence(["'", text.view(), "' is not a size for a tmpfs"][..]));
+                    }
+                    tmpfs.format($",size={size}");
+                } else if (key == "tmpfs" && part == "mode") {
+                    let mode = yamlMode(text.view()) ?? {
+                        return Err(sentence(["'", text.view(), "' is not a mode for a tmpfs"][..]));
+                    };
+                    tmpfs.append(",mode=")!;
+                    tmpfs.append(octal(mode).view())!;
+                } else {
+                    ignore(mut ignored, "volumes", key, part);
+                }
+            }
+        } else if (key != "consistency" && !key.startsWith("x-")) {
+            // `consistency` never did anything but on Docker Desktop.
+            ignore(mut ignored, "volumes", key, "");
+        }
+    }
+    if (kind.length == 0) {
+        return Err(sentence(["the volume on '", target.view(), "' has no type: bind, volume or tmpfs"][..]));
+    }
+    if (kind.view() == "tmpfs") {
+        var mount = tmpfsMount(target.view(), tmpfs.view())?;
+        mount.readOnly = readOnly;
+        return Ok(mount);
+    }
+    if (kind.view() != "bind") {
+        makesFolder = false;
+        var mount = mountOfKind(kind.view(), source.view(), target.view(), readOnly)?;
+        mount.noCopy = noCopy;
+        return Ok(mount);
+    }
+    if (source.length == 0) {
+        return Err(sentence(["the volume on '", target.view(), "' has type bind, but no source"][..]));
+    }
+    var mount = mountOfKind("bind", "/", target.view(), readOnly)?;
+    let isPath = source.view().startsWith("/") || source.view().startsWith("./") || source.view().startsWith("../");
+    // Of this type, `data` is a folder and not a volume.
+    mount.source = if (isPath) source else sentence(["./", source.view()][..]);
+    return Ok(mount);
+}
+
+/// A file mode as Compose reads it: in octal if it begins with 0, else a decimal number.
+fn yamlMode(text: StringView) -> u64? {
+    let digits = if (text.startsWith("0o")) text[2..] else text;
+    if (digits.length == text.length && !text.startsWith("0")) {
+        let mode = text.parseInt<u64>()?;
+        return if (mode <= 0o7777) Some(mode) else null;
+    }
+    var mode: u64 = 0;
+    for (digit in digits.bytes()) {
+        if (digit < '0' || digit > '7' || mode > 0o777) {
+            return null;
+        }
+        mode = mode * 8 + (digit - '0') as u64;
+    }
+    return if (digits.length > 0) Some(mode) else null;
 }
 
 fn readMountRefs(
