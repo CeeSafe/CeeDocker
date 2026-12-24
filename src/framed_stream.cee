@@ -61,6 +61,8 @@ public struct FrameReader {
     /// What is still to come of the frame that has begun.
     left: u64;
     ended: bool;
+    /// The other side has said that it has ended.
+    whole: bool;
 
     public fn create(framed: bool) -> FrameReader => FrameReader {
         framed: framed,
@@ -68,7 +70,14 @@ public struct FrameReader {
         have: 0,
         left: 0,
         ended: false,
+        whole: !framed,
     };
+
+    /// Whether what has come by the end is all that was sent, and the connection did not break. Without frames, nobody can say.
+    public fn isWhole(borrow this) -> bool => this.whole;
+
+    /// Whether more of the last frame is still to come.
+    public fn isWithinFrame(borrow this) -> bool => this.left > 0;
 
     /// Returns how many bytes it has put into `into`, 0 at the end. A read that is cancelled may be made again.
     public async fn read(
@@ -98,6 +107,7 @@ public struct FrameReader {
             }
             if (this.left == 0) {
                 this.ended = true;
+                this.whole = true;
                 return Ok(0);
             }
         }

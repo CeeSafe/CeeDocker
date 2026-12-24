@@ -40,7 +40,8 @@ Version 1.8.0 has none of these problems:
 - **Files changed on the Mac (`shared-vm`):** for up to a second, a container that is already running may see a file as it was when it last looked: cut to its old length, or missing. Builds, Compose and new containers see it as it is.
 - **Connections that break (`shared-vm`):** when the Mac is busy, Apple's `container` 1.8.0 now and then closes a connection to the VM that is in use
   ([apple/containerization#911](https://github.com/apple/containerization/pull/911)). `docker save` and `docker cp` from a container go on where they stopped.
-  Other commands, such as `docker load`, `docker build` and `docker logs -f`, end with an error or too early: run them again.
+  Other commands end with an error: run them again. `docker run`, `exec`, `attach` and `start -a` say that the connection broke, and the container goes on
+  without them: `docker logs` has the rest of its output, unless it was started with `--rm` and has ended.
 - **`docker run` without `-d` needs the daemon to stay up**, as the container belongs to it. Containers with `-d` do not.
 - **`docker attach` can send input** only to a container started with `-dt`.
 - **A container started again gets a new IP address.** It keeps its files.

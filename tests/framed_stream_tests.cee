@@ -16,6 +16,7 @@ async fn sendAndRead(path: StringView, bytes: Slice<u8>, framed: bool, room: usi
     loop {
         let n = await input.read(borrow server, mut buf[..room])?;
         if (n == 0) {
+            said.append(if (input.isWhole()) "" else "cut")!;
             return Ok(said);
         }
         said.append(StringView.fromUtf8(buf[..n]) ?? "?")!;
@@ -46,8 +47,8 @@ fn framesAreReadUpToTheEmptyOne() -> Result<void, TestFailure> {
 @test
 fn aBrokenConnectionEndsTheInput() -> Result<void, TestFailure> {
     let sent = frameOf("hello".bytes());
-    Check.equalText("hel|", readBack("frames-c.sock", sent.view()[..7], true, 64).view())?;
-    return Check.equalText("", readBack("frames-d.sock", sent.view()[..3], true, 64).view());
+    Check.equalText("hel|cut", readBack("frames-c.sock", sent.view()[..7], true, 64).view())?;
+    return Check.equalText("cut", readBack("frames-d.sock", sent.view()[..3], true, 64).view());
 }
 
 @test

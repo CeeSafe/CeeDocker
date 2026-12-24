@@ -1,0 +1,42 @@
+// What a client is told when its connection to a container in the shared VM breaks.
+
+@test
+fn aBrokenStreamEndsWithAnErrorFrame() -> Result<void, TestFailure> {
+    let end = brokenStreamEnd(false);
+    let length = end[6] as usize * 256 + end[7] as usize;
+    Check.isTrue(end[0] == 3 && length == end.length - 8, "Docker's frame for an error of the daemon")?;
+    let onTerminal = brokenStreamEnd(true);
+    return Check.isTrue(bytesToString(onTerminal.view()).view().startsWith("\r\nceedocker: the connection"), "a line");
+}
+
+@test
+fn aTerminalsClientIsFound() -> Result<void, TestFailure> {
+    Check.isTrue(terminalSignal("term-a").isNull(), "nobody is attached")?;
+    let first = noteTerminal("term-a");
+    let second = noteTerminal("term-a");
+    let signal = terminalSignal("term-a")!;
+    forgetTerminal(first, true);
+    Check.isFalse(signal.isClosed(), "the newest still has its connection")?;
+    forgetTerminal(second, true);
+    Check.isTrue(signal.isClosed(), "its connection broke")?;
+    Check.isTrue(terminalSignal("term-a").isNull(), "both are forgotten")?;
+    let third = noteTerminal("term-a");
+    let quiet = terminalSignal("term-a")!;
+    forgetTerminal(third, false);
+    return Check.isFalse(quiet.isClosed(), "it ended as it should");
+}
+
+@test
+fn aBrokenExecIsToldOnce() -> Result<void, TestFailure> {
+    noteBrokenExec("exec-a");
+    Check.isFalse(takeBrokenExec("exec-b"), "another")?;
+    Check.isTrue(takeBrokenExec("exec-a"), "broken")?;
+    return Check.isFalse(takeBrokenExec("exec-a"), "told already");
+}
+
+@test
+fn aWaitIsAnsweredWithTheReason() -> Result<void, TestFailure> {
+    let answer = brokenWaitAnswer();
+    Check.isTrue(answer.view().startsWith("{\"StatusCode\":125,\"Error\":{\"Message\":\"the connection"), "the reason")?;
+    return Check.isTrue(answer.view().endsWith("\"}}\n"), "a whole object");
+}

@@ -1,0 +1,123 @@
+// Connections into the shared VM that break while a client is attached to a container: Apple's `container` can close one that
+// is in use. The container goes on, but its client has lost the rest of the output, and would take that for the end. So
+// this Mac's side tells it. Without a terminal, Docker's protocol has a frame for that, which makes the client fail. With
+// one there is no such frame: the message goes to the terminal, and the request the client learns the exit code from fails.
+
+const BROKEN_CONNECTION: StringView =
+    "the connection to the shared VM broke, so the output is not complete, and what was started may still be running";
+
+/// The kind of a frame of Docker's streams that carries the daemon's own error.
+const STREAM_ERROR: u8 = 3;
+
+/// The exit code of `docker run` for a failure that is not the container's own.
+const BROKEN_CODE: u64 = 125;
+
+/// How many execs with a broken connection are kept for their clients to ask about.
+const BROKEN_EXECS_KEPT: usize = 64;
+
+/// A client on a terminal, attached to a container.
+struct AttachedTerminal {
+    number: u64;
+    container: String;
+    /// Closed when its connection breaks.
+    broken: Channel<bool>;
+}
+
+static NEXT_ATTACHED_TERMINAL: AtomicU64 = AtomicU64.constant(1);
+
+static ATTACHED_TERMINALS: Mutex<Vector<AttachedTerminal>> =
+    Mutex<Vector<AttachedTerminal>>.constant(Vector<AttachedTerminal>.empty());
+
+static BROKEN_EXECS: Mutex<Vector<String>> = Mutex<Vector<String>>.constant(Vector<String>.empty());
+
+/// What a client gets as the last of a container's output when the connection has broken.
+public fn brokenStreamEnd(isTty: bool) -> Vector<u8> {
+    var said = String.create();
+    if (isTty) {
+        said.append("\r\nceedocker: ")!;
+    }
+    said.append(BROKEN_CONNECTION)!;
+    if (isTty) {
+        said.append("\r\n")!;
+        var bytes = Vector<u8>.create();
+        let _ = bytes.extend(said.view().bytes());
+        return bytes;
+    }
+    return dockerMultiplexFrame(STREAM_ERROR, said.view().bytes());
+}
+
+/// The answer to a client that waits for the end of a container whose terminal it has lost.
+public fn brokenWaitAnswer() -> String {
+    var answer = String.create();
+    answer.add().text("{\"StatusCode\":").number(BROKEN_CODE).text(",\"Error\":{").done()!;
+    appendJsonKvString(mut answer, "Message", BROKEN_CONNECTION, false);
+    answer.append("}}\n")!;
+    return answer;
+}
+
+/// Note that a client on a terminal is attached to `container`, as the client names it. Returns the note's number.
+public fn noteTerminal(container: StringView) -> u64 {
+    let number = NEXT_ATTACHED_TERMINAL.fetchAdd(1);
+    var guard = ATTACHED_TERMINALS.lock();
+    guard.data().push(AttachedTerminal {
+        number: number,
+        container: String.from(container)!,
+        broken: Channel<bool>.create(1)!,
+    })!;
+    return number;
+}
+
+/// Take back note `number`. With `isBroken`, whoever waits for the container's end for that terminal learns of it.
+public fn forgetTerminal(number: u64, isBroken: bool) {
+    var guard = ATTACHED_TERMINALS.lock();
+    let all = guard.data();
+    for (i in 0..all.length) {
+        if (all[i].number == number) {
+            if (isBroken) {
+                all[i].broken.close();
+            }
+            let _ = all.remove(i);
+            return;
+        }
+    }
+}
+
+/// A channel that closes when the connection of the terminal that is attached to `container` breaks; null without one.
+public fn terminalSignal(container: StringView) -> Channel<bool>? {
+    var guard = ATTACHED_TERMINALS.lock();
+    let all = guard.data();
+    // The newest: an earlier client may still be attached.
+    var i = all.length;
+    while (i > 0) {
+        i -= 1;
+        if (all[i].container.view() == container) {
+            return Some(all[i].broken.clone());
+        }
+    }
+    return null;
+}
+
+/// Note that exec `id` has lost its client.
+public fn noteBrokenExec(id: StringView) {
+    var guard = BROKEN_EXECS.lock();
+    let all = guard.data();
+    if (all.length >= BROKEN_EXECS_KEPT) {
+        let _ = all.remove(0);
+    }
+    all.push(String.from(id)!)!;
+}
+
+/// Whether exec `id` has lost its client. True once: the client asks once.
+public fn takeBrokenExec(id: StringView) -> bool {
+    var guard = BROKEN_EXECS.lock();
+    let all = guard.data();
+    for (i in 0..all.length) {
+        if (all[i].view() == id) {
+            let _ = all.remove(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+public fn brokenConnection() -> BackendError => BackendError.of(BackendErrorKind.CommandFailed, BROKEN_CONNECTION);

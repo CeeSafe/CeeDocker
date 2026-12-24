@@ -143,19 +143,44 @@ async fn serveProxyClient(connection: ProxyClient) -> Result<void, AsyncError> {
     };
     await writeToContainer(borrow upstream, requestForContainer(raw.view(), headEnd).view())?;
 
-    await carryBothWays(mut client, borrow upstream);
-    await endClient(mut client);
+    match (await carryBothWays(mut client, borrow upstream)) {
+        ProxiedEnd.Whole => { await endClient(mut client); }
+        ProxiedEnd.Unanswered => {
+            return await answerProxyClient(
+                mut client,
+                "502 Bad Gateway",
+                "{\"error\":\"the connection to the container broke before it answered\"}",
+            );
+        }
+        // Closed without the words that end an HTTPS connection, so that the client can tell.
+        ProxiedEnd.Broken => {}
+    }
     return Ok();
 }
 
+/// How a connection to a container ended.
+enum ProxiedEnd {
+    /// The container ended it, or the client has gone.
+    Whole,
+    /// It broke before anything of the answer had come.
+    Unanswered,
+    /// It broke within the answer.
+    Broken,
+}
+
 /// Carry what both sides send until the container has ended its side, or the client has gone.
-async fn carryBothWays(client: borrow mut ProxyClient, upstream: borrow ContainerStream) {
+async fn carryBothWays(client: borrow mut ProxyClient, upstream: borrow ContainerStream) -> ProxiedEnd {
+    var end = ProxiedEnd.Whole;
     let toContainer = Channel<Vector<u8>>.create(PROXY_WINDOW)!;
     let taken = Channel<bool>.create(PROXY_WINDOW)!;
     let _ = await Async.race(
         async () => await carryToContainer(upstream, borrow toContainer, borrow taken),
-        async () => await carryProxied(mut client, upstream, borrow toContainer, borrow taken),
+        async () => {
+            end = await carryProxied(mut client, upstream, borrow toContainer, borrow taken)?;
+            return Ok(true);
+        },
     );
+    return end;
 }
 
 async fn answerProxyClient(
@@ -200,7 +225,7 @@ async fn carryProxied(
     upstream: borrow ContainerStream,
     toContainer: borrow Channel<Vector<u8>>,
     taken: borrow Channel<bool>,
-) -> Result<bool, AsyncError> {
+) -> Result<ProxiedEnd, AsyncError> {
     var fromClient = Vector<u8>.create();
     fromClient.resize(PROXY_CHUNK, 0)!;
     var fromContainer = Vector<u8>.create();
@@ -208,6 +233,8 @@ async fn carryProxied(
     var reader = readerOf(upstream);
     var room = PROXY_WINDOW;
     var clientEnded = false;
+    var hasAnswer = false;
+    var isBroken = false;
     loop {
         // Both may finish, though the first cancels the other: each keeps its own result, so nothing is lost.
         var sent: usize? = null;
@@ -218,7 +245,10 @@ async fn carryProxied(
                 match (await readFromContainer(upstream, mut reader, mut fromContainer.viewMut()[..])) {
                     Ok(n) => { answered = Some(n); }
                     Err(AsyncError.Cancelled) => {}
-                    Err(_) => { answered = Some(0); }
+                    Err(_) => {
+                        answered = Some(0);
+                        isBroken = true;
+                    }
                 }
                 return Ok(true);
             },
@@ -249,8 +279,15 @@ async fn carryProxied(
             }
         }
         if (answered is Some(n)) {
-            if (n == 0 || !await writeToClient(mut client, fromContainer.view()[..n])) {
-                return Ok(true);
+            if (n == 0) {
+                if (reader.isWhole() && !isBroken) {
+                    return Ok(ProxiedEnd.Whole);
+                }
+                return Ok(if (hasAnswer) ProxiedEnd.Broken else ProxiedEnd.Unanswered);
+            }
+            hasAnswer = true;
+            if (!await writeToClient(mut client, fromContainer.view()[..n])) {
+                return Ok(ProxiedEnd.Whole);
             }
         }
     }
