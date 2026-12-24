@@ -788,13 +788,126 @@ fn matchesLabelFilters(filtersObj: borrow JsonValue, labels: borrow Vector<Label
     return true;
 }
 
+/// What is wrong with `filters`, if it is no JSON object or has a filter that is not among `known`. Such a filter must not
+/// be passed over: a client may delete all that it is told of.
+fn filterProblem(filters: StringView, known: StringView) -> String? {
+    if (filters.length == 0) {
+        return null;
+    }
+    let parsed = Json.parse(filters.bytes()).ok() ?? { return Some(String.from("invalid filters")!); };
+    let members = parsed.asObject() ?? { return Some(String.from("invalid filters")!); };
+    for (member in members.members()) {
+        if (!isAmong(known, member.key.view())) {
+            return Some(sentence(["the filter '", member.key.view(), "' is not supported here"][..]));
+        }
+    }
+    return null;
+}
+
+/// The name of an image that was built without one.
+const UNNAMED_IMAGE: StringView = "ceedocker-local:";
+
+public fn isDangling(reference: StringView) -> bool =>
+    reference.length == 0 || reference.contains("<none>") || baseNameOf(reference).startsWith(UNNAMED_IMAGE);
+
+/// Whether `filters` of a prune are those of `docker image prune -a`. Without them only images without a name go.
+fn asksForAllUnused(filters: StringView) -> bool {
+    let parsed = Json.parse(filters.bytes()).ok() ?? { return false; };
+    return parsed.get("dangling").isSome() && !wantsDangling(parsed);
+}
+
+fn wantsDangling(filters: borrow JsonValue) -> bool =>
+    matchesFilterValues(filters, "dangling", "true", false) || matchesFilterValues(filters, "dangling", "1", false);
+
+fn imageMatchesFilters(reference: StringView, labels: borrow Vector<LabelEntry>, filtersJson: StringView) -> bool {
+    if (filtersJson.length == 0) {
+        return true;
+    }
+    let parsed = Json.parse(filtersJson.bytes()).ok() ?? { return false; };
+    if (parsed.get("dangling").isSome() && wantsDangling(parsed) != isDangling(reference)) {
+        return false;
+    }
+    if (parsed.get("reference") is Some(patterns)) {
+        var isNamed = false;
+        for (pattern in filterValues(patterns).view()) {
+            isNamed = isNamed || referenceMatches(reference, pattern.view());
+        }
+        if (!isNamed) {
+            return false;
+        }
+    }
+    return matchesLabelFilters(parsed, labels);
+}
+
+/// `["a"]`, or `{"a":true}` as older clients send it.
+fn filterValues(given: borrow JsonValue) -> Vector<String> {
+    var out = Vector<String>.create();
+    if (given.asArray() is Some(items)) {
+        for (item in items.view()) {
+            out.push(String.from(item.asStr() ?? "")!)!;
+        }
+    } else if (given.asObject() is Some(members)) {
+        for (member in members.members()) {
+            if (member.value.asBool() ?? true) {
+                out.push(String.from(member.key.view())!)!;
+            }
+        }
+    }
+    return out;
+}
+
+/// Whether `pattern`, a name with or without a tag, stands for `reference`. `*` is any text without a slash.
+fn referenceMatches(reference: StringView, pattern: StringView) -> bool {
+    let full = canonicalImageRef(reference);
+    let isTagged = baseNameOf(pattern).contains(":");
+    if (!pattern.contains("*")) {
+        if (isTagged) {
+            return sameImageRef(reference, pattern);
+        }
+        let wanted = canonicalImageRef(pattern);
+        return withoutTag(full.view()) == withoutTag(wanted.view());
+    }
+    var short = full.view();
+    for (prefix in ["docker.io/library/", "docker.io/"]) {
+        if (short.startsWith(prefix)) {
+            short = short[prefix.length..];
+            break;
+        }
+    }
+    let name = if (isTagged) short else withoutTag(short);
+    return starMatches(name, pattern) || starMatches(if (isTagged) full.view() else withoutTag(full.view()), pattern);
+}
+
+fn withoutTag(reference: StringView) -> StringView {
+    let at = reference.lastIndexOf(":") ?? { return reference; };
+    return if (reference[at..].contains("/")) reference else reference[..at];
+}
+
+fn starMatches(text: StringView, pattern: StringView) -> bool {
+    let star = pattern.indexOf("*") ?? { return text == pattern; };
+    if (!text.startsWith(pattern[..star])) {
+        return false;
+    }
+    let rest = pattern[star + 1..];
+    var at = star;
+    loop {
+        if (starMatches(text[at..], rest)) {
+            return true;
+        }
+        if (at >= text.length || text[at] == '/') {
+            return false;
+        }
+        at += 1;
+    }
+}
+
 fn containerMatchesFilters(c: borrow ContainerInfo, filtersJson: StringView) -> bool {
     if (filtersJson.length == 0) {
         return true;
     }
     let parsed = match (Json.parse(filtersJson.bytes())) {
         Ok(v) => v,
-        Err(_) => { return true; }
+        Err(_) => { return false; }
     };
     if (!matchesFilterValues(parsed, "id", c.fullId(), true)) {
         return false;
@@ -820,12 +933,14 @@ fn networkMatchesFilters(n: borrow NetworkInfo, filtersJson: StringView) -> bool
     }
     let parsed = match (Json.parse(filtersJson.bytes())) {
         Ok(v) => v,
-        Err(_) => { return true; }
+        Err(_) => { return false; }
     };
     if (!matchesFilterValues(parsed, "id", n.id.view(), true)) {
         return false;
     }
-    if (!matchesFilterValues(parsed, "name", n.id.view(), true)) {
+    if (!matchesFilterValues(parsed, "name", n.id.view(), true) ||
+        !matchesFilterValues(parsed, "driver", n.mode.view(), false) ||
+        !matchesFilterValues(parsed, "scope", "local", false)) {
         return false;
     }
     return matchesLabelFilters(parsed, n.labels);
@@ -850,9 +965,10 @@ fn volumeMatchesFilters(v: borrow VolumeInfo, filtersJson: StringView) -> bool {
     }
     let parsed = match (Json.parse(filtersJson.bytes())) {
         Ok(val) => val,
-        Err(_) => { return true; }
+        Err(_) => { return false; }
     };
-    if (!matchesFilterValues(parsed, "name", v.name.view(), true)) {
+    if (!matchesFilterValues(parsed, "name", v.name.view(), true) ||
+        !matchesFilterValues(parsed, "driver", v.driver.view(), false)) {
         return false;
     }
     return matchesLabelFilters(parsed, v.labels);
@@ -1421,6 +1537,9 @@ public fn routeDockerApi(
     if (cleanPath == "/containers/json" && method == "GET") {
         let all = isTruthy(queryParam(query, "all").view());
         let filtersRaw = queryParam(query, "filters");
+        if (filterProblem(filtersRaw.view(), " id name status health label ") is Some(problem)) {
+            return HttpResponse.badRequest(problem.view());
+        }
         let list = match (backend.listContainers(all)) {
             Ok(v) => v,
             Err(e) => { return HttpResponse.error(e); }
@@ -1725,17 +1844,27 @@ public fn routeDockerApi(
 
     // GET /images/json
     if (cleanPath == "/images/json" && method == "GET") {
+        let filtersRaw = queryParam(query, "filters");
+        if (filterProblem(filtersRaw.view(), " dangling label reference ") is Some(problem)) {
+            return HttpResponse.badRequest(problem.view());
+        }
         let imgs = match (backend.listImages()) {
             Ok(v) => v,
             Err(e) => { return HttpResponse.error(e); }
         };
         var b = String.create();
         b.append("[")!;
+        var wrote = false;
         for (i in 0..imgs.length) {
-            if (i > 0) {
+            let img = borrow imgs[i];
+            let settings = backend.imageConfig(img) ?? LinuxImageConfig.empty();
+            if (!imageMatchesFilters(img.reference.view(), settings.labels, filtersRaw.view())) {
+                continue;
+            }
+            if (wrote) {
                 b.append(",")!;
             }
-            let img = borrow imgs[i];
+            wrote = true;
             b.append("{")!;
             appendJsonKvString(mut b, "Id", img.digest.view(), false);
             b.append(",\"RepoTags\":[")!;
@@ -1744,7 +1873,11 @@ public fn routeDockerApi(
             appendJsonKvU64(mut b, "Created", 0, true);
             appendJsonKvU64(mut b, "Size", img.sizeBytes, true);
             appendJsonKvU64(mut b, "VirtualSize", img.sizeBytes, true);
-            b.append("}")!;
+            b.append(",\"Labels\":{")!;
+            for (l in 0..settings.labels.length) {
+                appendJsonKvString(mut b, settings.labels[l].key.view(), settings.labels[l].value.view(), l > 0);
+            }
+            b.append("}}")!;
         }
         b.append("]")!;
         return HttpResponse.json(200, "OK", b);
@@ -1797,8 +1930,12 @@ public fn routeDockerApi(
 
     // POST /images/prune
     if (cleanPath == "/images/prune" && method == "POST") {
+        let filtersRaw = queryParam(query, "filters");
+        if (filterProblem(filtersRaw.view(), " dangling ") is Some(problem)) {
+            return HttpResponse.badRequest(problem.view());
+        }
         let before = backend.listImages().ok() ?? Vector<ImageInfo>.create();
-        match (backend.pruneImages()) {
+        match (backend.pruneImages(asksForAllUnused(filtersRaw.view()))) {
             Ok(_) => {}
             Err(e) => { return HttpResponse.error(e); }
         }
@@ -1961,6 +2098,9 @@ public fn routeDockerApi(
     // GET /networks
     if (cleanPath == "/networks" && method == "GET") {
         let filtersRaw = queryParam(query, "filters");
+        if (filterProblem(filtersRaw.view(), " id name driver scope label ") is Some(problem)) {
+            return HttpResponse.badRequest(problem.view());
+        }
         let nets = match (backend.listNetworks()) {
             Ok(v) => v,
             Err(e) => { return HttpResponse.error(e); }
@@ -2072,6 +2212,9 @@ public fn routeDockerApi(
     // GET /volumes
     if (cleanPath == "/volumes" && method == "GET") {
         let filtersRaw = queryParam(query, "filters");
+        if (filterProblem(filtersRaw.view(), " name driver label ") is Some(problem)) {
+            return HttpResponse.badRequest(problem.view());
+        }
         let vols = match (backend.listVolumes()) {
             Ok(v) => v,
             Err(e) => { return HttpResponse.error(e); }

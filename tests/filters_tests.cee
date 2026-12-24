@@ -1,0 +1,53 @@
+fn withLabel(key: StringView, value: StringView) -> Vector<LabelEntry> {
+    var labels = Vector<LabelEntry>.create();
+    labels.push(LabelEntry { key: String.from(key)!, value: String.from(value)! })!;
+    return labels;
+}
+
+/// `docker compose down --rmi local` deletes all images it is told of.
+@test
+fn imagesOfOtherProjectsAreNotListed() -> Result<void, TestFailure> {
+    let mine = withLabel("com.docker.compose.project", "shop");
+    let none = Vector<LabelEntry>.create();
+    for (filters in [
+        """{"label":["com.docker.compose.project=shop"]}""",
+        """{"label":{"com.docker.compose.project=shop":true}}""",
+    ]) {
+        Check.isTrue(imageMatchesFilters("shop-web:latest", mine, filters), filters)?;
+        Check.isFalse(imageMatchesFilters("ubuntu:latest", none, filters), filters)?;
+    }
+    let both = """{"dangling":["true"],"label":["com.docker.compose.project=shop"]}""";
+    Check.isFalse(imageMatchesFilters("shop-web:latest", mine, both), "it has a name")?;
+    Check.isTrue(imageMatchesFilters("ceedocker-local:123", mine, both), "it has none")?;
+    Check.isFalse(imageMatchesFilters("ceedocker-local:123", none, both), "another's")?;
+    Check.isFalse(imageMatchesFilters("ubuntu:latest", none, "no JSON"), "what cannot be read")?;
+    return Check.isTrue(imageMatchesFilters("ubuntu:latest", none, ""), "no filter");
+}
+
+@test
+fn imagesAreFoundByTheirName() -> Result<void, TestFailure> {
+    for (pattern in ["ubuntu", "ubuntu:24.04", "docker.io/library/ubuntu", "ubu*", "ubuntu:*", "*:24.04", "*ubuntu*"]) {
+        Check.isTrue(referenceMatches("docker.io/library/ubuntu:24.04", pattern), pattern)?;
+    }
+    for (pattern in ["ubuntu:latest", "ubunt", "*/ubuntu", "u*x", ""]) {
+        Check.isFalse(referenceMatches("docker.io/library/ubuntu:24.04", pattern), pattern)?;
+    }
+    Check.isTrue(referenceMatches("localhost:5000/a/b:1", "localhost:5000/a/b"), "a port is no tag")?;
+    return Check.isTrue(referenceMatches("localhost:5000/a/b:1", "localhost:5000/*/b"), "a folder");
+}
+
+@test
+fn anUnknownFilterIsAnError() -> Result<void, TestFailure> {
+    Check.isTrue(filterProblem("", " label ").isNull() && filterProblem("{}", " label ").isNull(), "none")?;
+    Check.isTrue(filterProblem("""{"label":["a"]}""", " id label ").isNull(), "a known one")?;
+    Check.equalText("the filter 'ancestor' is not supported here", (filterProblem("""{"ancestor":["a"]}""", " id label ") ?? String.create()).view())?;
+    return Check.isTrue(filterProblem("[", " label ").isSome() && filterProblem("[]", " label ").isSome(), "no JSON object");
+}
+
+@test
+fn pruneLeavesImagesWithAName() -> Result<void, TestFailure> {
+    Check.isFalse(asksForAllUnused("") || asksForAllUnused("{}"), "without filters")?;
+    Check.isFalse(asksForAllUnused("""{"dangling":{"true":true}}"""), "docker image prune")?;
+    Check.isTrue(asksForAllUnused("""{"dangling":{"false":true}}""") && asksForAllUnused("""{"dangling":["0"]}"""), "docker image prune -a")?;
+    return Check.isTrue(isDangling("ceedocker-local:1") && isDangling("docker.io/library/ceedocker-local:1") && !isDangling("ubuntu:latest"), "names");
+}
