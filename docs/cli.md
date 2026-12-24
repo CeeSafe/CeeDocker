@@ -83,8 +83,10 @@ An image that you do not have is pulled first.
 **For a shell in a new container, or its exit code, use the Docker client.** `ceedocker run` without `-d` is not
 `docker run`:
 
-- On `apple-container` it shows the output only when the container has ended, and exits with 1 for any failure.
+- On `apple-container` it shows the output only when the container has ended, and exits with 1 for a failure.
 - On `linux-native` and `shared-vm` it always runs the container in the background, and prints its name.
+
+If the command cannot start, it exits as `docker run` does: with 127 if there is no such command, or with 126.
 
 ```sh
 docker --context ceedocker run -it --rm alpine sh

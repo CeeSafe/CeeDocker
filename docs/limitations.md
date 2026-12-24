@@ -36,6 +36,8 @@ Version 1.8.0 has none of these problems:
 
 ## `linux-native` and `shared-vm`
 
+- **A script whose interpreter is missing,** or a file that is no program, exits with 1, as `crun` finds that out only after
+  the start. In Docker, `docker run` exits with 127 for a missing interpreter.
 - **`ping` does not work** in containers without `--cap-add NET_RAW`.
 - **Files changed on the Mac (`shared-vm`):** for up to a second, a container that is already running may see a file as it was when it last looked: cut to its old length, or missing. Builds, Compose and new containers see it as it is.
 - **Connections that break (`shared-vm`):** when the Mac is busy, Apple's `container` 1.8.0 now and then closes a connection to the VM that is in use

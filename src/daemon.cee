@@ -663,7 +663,9 @@ fn runAttached(
     let holdInput = isInteractive || isTty;
     if (!backend.isLinuxNative()) {
         let spawned = spawnAttachedStart(id, isTty, isInteractive);
-        let code = superviseChild(spawned, isTty, holdInput, "", borrow outputCh, stdinCh).code;
+        let end = superviseChild(spawned, isTty, holdInput, "", borrow outputCh, stdinCh);
+        let isUnstarted = end.code != 0 && isAppleStartFailure(end.said.view());
+        let code = if (isUnstarted) runErrorCode(dockerStartError(end.said.view()).view()) as i64 else end.code;
         closeTerminal(id);
         if (code != 0) {
             backend.apple.removeUnstarted(id);
