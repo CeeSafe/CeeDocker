@@ -2,7 +2,7 @@
 name = "ceedocker"
 version = "0.1.0"
 kind = "executable"
-ceesafec = "=0.95.121"
+ceesafec = "=0.95.123"
 out-of-memory = "panic"
 
 [target.macos]
