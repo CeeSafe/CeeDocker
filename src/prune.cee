@@ -1,0 +1,151 @@
+// `docker container prune` and `docker network prune`, which `docker system prune` asks for too.
+
+import json;
+
+/// How long a container that was not started yet counts as new.
+const NEW_SECONDS: u64 = 10;
+
+/// What a prune removed.
+struct Pruned {
+    names: Vector<String>;
+    bytes: u64;
+}
+
+/// Containers that CeeDocker or Apple's `container` made for themselves: the shared VM and the builder.
+fn isSystemContainer(c: borrow ContainerInfo) -> bool =>
+    c.id.view() == "buildkit" || c.primaryLabel("com.ceedocker.system").length > 0;
+
+/// Whether `labels` have what the filters `label` ask for and nothing of what `label!` does.
+fn matchesPruneLabels(filters: borrow JsonValue, labels: borrow Vector<LabelEntry>) -> bool {
+    if (!matchesLabelFilters(filters, labels)) {
+        return false;
+    }
+    if (filters.get("label!") is Some(unwanted)) {
+        for (one in filterValues(unwanted).view()) {
+            if (labelMatchesExpr(labels, one.view())) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// The time in the filter `until`, in seconds since 1970, or null without one.
+fn untilFilter(filters: borrow JsonValue, now: u64) -> Result<u64?, BackendError> {
+    let given = filters.get("until") ?? { return Ok(null); };
+    let values = filterValues(given);
+    if (values.length == 1) {
+        if (givenTime(values[0].view(), now * 1000000000) is Some(time)) {
+            return Ok(Some(time / 1000000000));
+        }
+    }
+    return Err(
+        BackendError.of(BackendErrorKind.InvalidInput, "the filter 'until' takes one time, such as 24h or 2026-01-31"),
+    );
+}
+
+fn parsePruneFilters(text: StringView, known: StringView) -> Result<JsonValue, BackendError> {
+    if (filterProblem(text, known) is Some(problem)) {
+        return Err(BackendError.of(BackendErrorKind.InvalidInput, problem.view()));
+    }
+    return match (Json.parse((if (text.length > 0) text else "{}").bytes())) {
+        Ok(filters) => Ok(filters),
+        Err(_) => Err(BackendError.of(BackendErrorKind.InvalidInput, "invalid filters")),
+    };
+}
+
+/// Whether a prune may remove `c`, whose restart policy starts it again or not. One made with `--rm` goes by itself.
+fn isLeftover(c: borrow ContainerInfo, startsAgain: bool) -> bool =>
+    (c.status.view() == "stopped" || c.status.view() == "created") && !isSystemContainer(c) && !c.autoRemove &&
+        !startsAgain;
+
+/// Removes the containers that do not run and that `filters` match. Their volumes stay, as in Docker.
+fn pruneContainers(backend: borrow ActiveBackend, filters: StringView) -> Result<Pruned, BackendError> {
+    let wanted = parsePruneFilters(filters, " until label label! ")?;
+    let until = untilFilter(wanted, metaNowUnixSeconds())?;
+    var pruned = Pruned { names: Vector<String>.create(), bytes: 0 };
+    for (c in backend.listContainers(true)?.view()) {
+        let id = c.id.view();
+        if (!isLeftover(c, startsAgain(backend, c)) || !matchesPruneLabels(wanted, c.labels)) {
+            continue;
+        }
+        let created = lookupContainerCreated(id);
+        // `docker run` makes a container and then starts it.
+        if (c.status.view() == "created" && metaNowUnixSeconds() < created + NEW_SECONDS) {
+            continue;
+        }
+        if (until is Some(time)) {
+            if (created == 0 || created >= time) {
+                continue;
+            }
+        }
+        var size: u64 = 0;
+        if (backend.isLinuxNative()) {
+            // Another client may just start it.
+            if (holdsRun(backend.linux, id)) {
+                continue;
+            }
+            size = backend.linux.ownFilesSize(id);
+        }
+        // Not by force: one that runs by now stays.
+        if (backend.removeContainer(id, false).isOk()) {
+            pruned.names.push(String.from(c.fullId())!)!;
+            pruned.bytes += size;
+        }
+    }
+    return Ok(pruned);
+}
+
+fn isBuiltInNetwork(network: borrow NetworkInfo) -> bool {
+    for (label in network.labels.view()) {
+        if (label.key.view() == "com.apple.container.resource.role" && label.value.view() == "builtin") {
+            return true;
+        }
+    }
+    let name = network.id.view();
+    return isOwnNetwork(name) || name == "host" || name == "none";
+}
+
+/// Whether one of `containers` is on the network `name`. One that is stopped needs it for its next start.
+fn isNetworkUsed(containers: borrow Vector<ContainerInfo>, name: StringView) -> bool {
+    for (c in containers.view()) {
+        for (join in c.networks.view()) {
+            if (join.name.view() == name) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Removes the networks that no container is on, running or not, and that `filters` match.
+fn pruneNetworks(backend: borrow ActiveBackend, filters: StringView) -> Result<Pruned, BackendError> {
+    let wanted = parsePruneFilters(filters, " label label! ")?;
+    var pruned = Pruned { names: Vector<String>.create(), bytes: 0 };
+    let networks = backend.listNetworks()?;
+    // After the networks: a container that is new by then is on one of them, or on a newer one.
+    let containers = backend.listContainers(true)?;
+    for (network in networks.view()) {
+        let name = network.id.view();
+        if (isBuiltInNetwork(network) || isNetworkUsed(containers, name) || !matchesPruneLabels(
+            wanted,
+            network.labels,
+        )) {
+            continue;
+        }
+        if (backend.removeNetwork(name).isOk()) {
+            pruned.names.push(String.from(name)!)!;
+        }
+    }
+    return Ok(pruned);
+}
+
+/// The answer of the Docker API, with the names in the field `key`.
+fn prunedJson(pruned: borrow Pruned, key: StringView) -> String {
+    var out = String.from("{")!;
+    appendJsonString(mut out, key);
+    out.append(":")!;
+    appendJsonStrArray(mut out, pruned.names);
+    out.add().text(",\"SpaceReclaimed\":").number(pruned.bytes).text("}").done()!;
+    return out;
+}

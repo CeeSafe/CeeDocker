@@ -161,9 +161,6 @@ fn navButton(ui: borrow mut Ui, id: StringView, label: StringView, active: bool,
     return clicked;
 }
 
-fn isSystemContainer(c: borrow ContainerInfo) -> bool =>
-    c.id.view() == "buildkit" || c.primaryLabel("com.ceedocker.system").length > 0;
-
 fn visibleContainerCount(snap: borrow RuntimeSnapshot, showSystem: bool) -> usize {
     if (showSystem) {
         return snap.containers.length;

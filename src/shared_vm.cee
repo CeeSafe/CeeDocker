@@ -596,8 +596,8 @@ public struct SharedVmBackend {
                     id: jsonStr(item, "Id"),
                     state: String.from("running")!,
                     mode: jsonStr(item, "Driver"),
-                    subnet: String.create(),
-                    gateway: String.create(),
+                    subnet: String.from("-")!,
+                    gateway: String.from("-")!,
                     labels: Vector<LabelEntry>.create(),
                 };
                 if (item.get("IPAM") is Some(ipam)) {

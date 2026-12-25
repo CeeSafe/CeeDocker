@@ -683,6 +683,13 @@ public struct LinuxNativeBackend {
     }
 
     /// The size to show for the image with its files at `rootfs`.
+    /// The size of what container `id` wrote, without its image.
+    fn ownFilesSize(borrow this, id: StringView) -> u64 {
+        let folder = this.paths.containerDir(id);
+        let upper = joinPath(folder.view(), "upper");
+        return dirSizeBytes(if (fileExists(upper.view())) upper.view() else folder.view());
+    }
+
     public fn imageSize(borrow this, rootfs: StringView) -> u64 =>
         if (layersOfImage(rootfs) is Some(layers)) sizeOfLayers(this.paths, layers) else dirSizeBytes(rootfs);
 

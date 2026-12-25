@@ -43,6 +43,7 @@ cleanup() {
     wait "$DPID" "$PPID_HTTP" "$PPID_HTTPS" 2>/dev/null
     "$BIN" stop "$C_CLI" "$C_NEW" "$C_OLD" >/dev/null 2>&1
     "$BIN" rm -f "$C_CLI" "$C_NEW" "$C_OLD" >/dev/null 2>&1
+    "$BIN" rm -f "$C_OLD-end" >/dev/null 2>&1
     "$BIN" rm -f "$C_FG" >/dev/null 2>&1
     "$BIN" rm -f "$C_HEALTH" >/dev/null 2>&1
     "$BIN" rm -f -v "$C_VOLUME" >/dev/null 2>&1
@@ -51,6 +52,7 @@ cleanup() {
     "$BIN" volume rm "$VOL" >/dev/null 2>&1
     "$BIN" network rm "$NET" >/dev/null 2>&1
     "$BIN" network rm "$NET-b" >/dev/null 2>&1
+    "$BIN" network rm "$NET-old" >/dev/null 2>&1
     "$BIN" rmi "$IMG_BUILD" >/dev/null 2>&1
     "$BIN" rmi "$IMG_SECRET" >/dev/null 2>&1
     "$BIN" rmi "$IMG_HEALTH" >/dev/null 2>&1
@@ -139,6 +141,15 @@ docker -H "unix://$SOCK" ps -a --filter "label=com.docker.compose.project=no-suc
 docker -H "unix://$SOCK" ps -a --filter ancestor=ubuntu | grep -q "$C_OLD" || fail "ancestor filter by name"
 docker -H "unix://$SOCK" ps -a --filter "ancestor=$(docker -H "unix://$SOCK" image inspect -f '{{.Id}}' ubuntu)" | grep -q "$C_OLD" || fail "ancestor filter by ID"
 docker -H "unix://$SOCK" image inspect "$(docker -H "unix://$SOCK" image inspect -f '{{.Id}}' ubuntu | cut -c8-17)" >/dev/null || fail "inspect by the beginning of an ID"
+# Only what has a label of this test: there may be others that do not run.
+docker -H "unix://$SOCK" network create --label "smoke=$TAG" "$NET-old" >/dev/null || fail "network create"
+docker -H "unix://$SOCK" network ls | grep -q "$NET-old" || fail "network ls"
+docker -H "unix://$SOCK" run --name "$C_OLD-end" --label "smoke=$TAG" --network "$NET-old" docker.io/library/ubuntu:latest true || fail "run for prune"
+docker -H "unix://$SOCK" network prune -f --filter "label=smoke=$TAG" | grep -q "$NET-old" && fail "network prune of a network in use"
+docker -H "unix://$SOCK" container prune -f --filter "label=smoke=$TAG" >/dev/null || fail "container prune"
+docker -H "unix://$SOCK" ps -a --no-trunc | grep -q "$C_OLD-end" && fail "container prune leaves the container"
+docker -H "unix://$SOCK" ps -a --no-trunc | grep -q "$C_OLD" || fail "container prune takes one without the label"
+docker -H "unix://$SOCK" network prune -f --filter "label=smoke=$TAG" | grep -q "$NET-old" || fail "network prune"
 docker -H "unix://$SOCK" ps -a --filter ancestor=nosuch | grep -q "$C_OLD" && fail "ancestor filter negative"
 docker -H "unix://$SOCK" rename "$C_OLD" "$C_NEW" >/dev/null
 docker -H "unix://$SOCK" inspect --format '{{.Name}}' "$C_NEW" | grep -q "/$C_NEW" || fail "rename inspect"
