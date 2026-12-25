@@ -51,6 +51,7 @@ flowchart TD
 | `model.cee`, `backends.cee` | The types all engines share, the `RuntimeBackend` interface, and the choice of engine |
 | `apple_container.cee`, `apple_names.cee` | `apple-container`, and how its containers find each other |
 | `free_ports.cee` | The choice of a free port, and `ceedocker port` |
+| `port_claims.cee` | The published ports on `linux-native`, which a container has while it runs |
 | `shared_vm.cee` | `shared-vm`: its image, start and stop, and calls to the engine in it |
 | `shared_relay.cee`, `shared_ports.cee`, `shared_cli.cee` | Its Docker API connections, published ports and commands |
 | `framed_stream.cee` | Connections to a container in it, in frames, as Apple's socket is not reliable about the end of one side |

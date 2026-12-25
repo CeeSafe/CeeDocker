@@ -70,7 +70,7 @@ ceedocker engine restart             # the first start also builds the VM's imag
 - **Isolation is weaker.** Containers share the VM's kernel, as in Docker on Linux.
 - **Only some of your folders can be mounted:** your home folder, `/tmp` and `/private/var/folders`. Name others in `CEEDOCKER_SHARED_VM_FOLDERS`, separated by `:`, and restart the engine. A container gets only what you mount into it, but the VM itself can write to all of these folders.
 - **Files in Mac folders belong to root**, and `chown` on them has no effect. A database that checks the owner of its data folder needs a volume.
-- **Published TCP ports** are opened on your Mac before the start returns. If a port is taken, the start fails. UDP ports are not opened.
+- **Published TCP ports** are opened on your Mac before the start returns. If a port is taken, by a program or by another container that runs, the start fails. Two containers cannot have one port at different addresses. UDP ports are not opened.
 - **Commands run inside the VM**, in the same folder as on your Mac.
 - **`engine stop` stops the VM and every container in it**, but not Apple's `container`. After the next `engine start`, containers with a restart policy run again; start the others yourself.
 

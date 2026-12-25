@@ -490,6 +490,14 @@ if "$BIN" doctor --json | grep -Eq '"backend":"(shared-vm|linux-native)"'; then
     docker -H "unix://$SOCK" rm -f "$C_VOLUME" >/dev/null
     docker -H "unix://$SOCK" run --rm -v "$C_VOLUME:/kept" "$IMG_VOLUME" cat /kept/f | grep -q MINE || fail "a volume with files stays as it is"
     docker -H "unix://$SOCK" volume rm "$C_VOLUME" >/dev/null || fail "volume rm"
+    # A port is for one container that runs, and one that has ended does not keep it.
+    docker -H "unix://$SOCK" run -d --name "$C_VOLUME" -p 127.0.0.1::80 docker.io/library/ubuntu:latest sleep 600 >/dev/null || fail "run with a port"
+    PORT=$(docker -H "unix://$SOCK" port "$C_VOLUME" 80/tcp)
+    docker -H "unix://$SOCK" run --name "$C_HEALTH" -p "$PORT:80" docker.io/library/ubuntu:latest true 2>&1 | grep -q "port is already allocated" ||
+        fail "two containers on one port"
+    docker -H "unix://$SOCK" stop -t 1 "$C_VOLUME" >/dev/null
+    docker -H "unix://$SOCK" start "$C_HEALTH" >/dev/null || fail "the port of a container that has ended"
+    docker -H "unix://$SOCK" rm -f "$C_VOLUME" "$C_HEALTH" >/dev/null
 fi
 pass "built-in compose, builds of one tag at once, and volumes of images"
 

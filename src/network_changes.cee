@@ -18,6 +18,8 @@ struct NetworkState {
     live: String;
     /// An ended container gets its interfaces when it starts again.
     hasEnded: bool;
+    /// Only then it has its ports.
+    isRunning: bool;
     ports: Vector<PortMapping>;
     service: String;
     hostname: String;
@@ -54,7 +56,7 @@ public fn connectContainer(
             ensureContainerResolvConf(backend.paths.rootfsPath(state.id.view()).view());
         }
         let none = Vector<PortMapping>.create();
-        let ports = if (isFirst) borrow state.ports else borrow none;
+        let ports = if (isFirst && state.isRunning) borrow state.ports else borrow none;
         if (attachNetwork(backend.paths, state.cniId.view(), mut added, state.live.view(), isFirst, ports) is Err(e)) {
             leaveNetwork(backend.paths, state, added, isFirst);
             return Err(e);
@@ -82,12 +84,13 @@ public fn disconnectContainer(
     // What is noted has to be right, even if the next network cannot take over.
     var problem: BackendError? = null;
     if (at == 0 && state.networks.length > 0 && !state.hasEnded && state.live.length > 0) {
+        let none = Vector<PortMapping>.create();
         problem = makeNetworkFirst(
             backend.paths,
             state.cniId.view(),
             state.networks[0],
             state.live.view(),
-            state.ports,
+            if (state.isRunning) borrow state.ports else borrow none,
         ).err();
     }
     noteNetworkState(backend, state, before)?;
@@ -176,6 +179,7 @@ fn networkState(backend: borrow LinuxNativeBackend, id: StringView) -> Result<Ne
         cniId: cniId,
         live: live,
         hasEnded: info.status.view() == "stopped",
+        isRunning: info.isRunning(),
         ports: info.ports,
         service: service,
         hostname: info.hostname,

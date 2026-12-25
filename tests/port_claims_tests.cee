@@ -1,0 +1,33 @@
+// Which published ports are in each other's way.
+
+import json;
+
+fn mapping(ip: StringView, port: u16, protocol: StringView) -> PortMapping => PortMapping {
+    hostIp: String.from(ip)!,
+    hostPort: port,
+    containerPort: 80,
+    protocol: String.from(protocol)!,
+};
+
+@test
+fn onePortIsForOneContainer() -> Result<void, TestFailure> {
+    let every = mapping("", 8080, "");
+    Check.isTrue(isSamePlace(every, mapping("0.0.0.0", 8080, "tcp"), false), "no address, no protocol")?;
+    Check.isTrue(isSamePlace(every, mapping("127.0.0.1", 8080, "tcp"), false), "one address of all")?;
+    Check.isTrue(!isSamePlace(every, mapping("", 8081, "tcp"), false), "another port")?;
+    Check.isTrue(!isSamePlace(every, mapping("", 8080, "udp"), false), "another protocol")?;
+    let local = mapping("127.0.0.1", 8080, "tcp");
+    let other = mapping("192.168.1.2", 8080, "tcp");
+    Check.isTrue(!isSamePlace(local, other, false), "another address")?;
+    Check.isTrue(isSamePlace(local, other, true), "another address in the shared VM")?;
+    return Check.isTrue(!isSamePlace(mapping("", 0, ""), mapping("", 0, ""), true), "no port of this machine");
+}
+
+@test
+fn theNotedPortsAreRead() -> Result<void, TestFailure> {
+    let text = "{\"ports\":[{\"hostIp\":\"127.0.0.1\",\"hostPort\":8080,\"containerPort\":80,\"protocol\":\"udp\"}]}";
+    let meta = Json.parse(text.bytes()).ok() ?? { return Check.isTrue(false, "it is JSON"); };
+    let ports = portsInMeta(meta);
+    Check.isTrue(ports.length == 1 && isSamePlace(ports[0], mapping("127.0.0.1", 8080, "udp"), false), "the port")?;
+    return Check.isTrue(sharedPort(ports, portsInMeta(meta), false) == Some(0usize), "shared");
+}

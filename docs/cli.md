@@ -91,6 +91,9 @@ ceedocker run -d --name web -p 80 nginx
 ceedocker port web        # 80/tcp -> 0.0.0.0:38211
 ```
 
+Two containers can be made with the same port, but only one of them can run: the start of the other fails with
+`port is already allocated`.
+
 The container keeps the port for as long as it exists, also over restarts, where Docker may choose another one.
 
 On `shared-vm` the engine cannot see which ports the programs of your Mac use. In the rare case that it chooses one of these, the start fails;
