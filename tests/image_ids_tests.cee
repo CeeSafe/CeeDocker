@@ -9,6 +9,7 @@ fn imagesHere() -> Vector<ImageInfo> {
             digest: String.from(words[space + 1..])!,
             mediaType: String.create(),
             sizeBytes: 0,
+            created: 0,
         })!;
     }
     return images;

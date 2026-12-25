@@ -68,6 +68,7 @@ fn image(name: StringView, id: StringView) -> ImageInfo => ImageInfo {
     digest: String.from(id)!,
     mediaType: String.create(),
     sizeBytes: 0,
+    created: 0,
 };
 
 @test

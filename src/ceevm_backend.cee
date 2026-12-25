@@ -607,6 +607,7 @@ impl RuntimeBackend for CeeVmBackend {
                 digest: String.from("ceevm-vm")!,
                 mediaType: String.from("application/vnd.ceevm.vm")!,
                 sizeBytes: vm.memoryBytes,
+                created: 0,
             })!;
         }
         return Ok(imgs);
@@ -640,6 +641,7 @@ impl RuntimeBackend for CeeVmBackend {
             subnet: String.from("user-mode")!,
             gateway: String.from("-")!,
             labels: Vector<LabelEntry>.create(),
+            created: 0,
         })!;
         list.push(NetworkInfo {
             id: String.from("ceevm-shared")!,
@@ -648,6 +650,7 @@ impl RuntimeBackend for CeeVmBackend {
             subnet: String.from("vmnet")!,
             gateway: String.from("-")!,
             labels: Vector<LabelEntry>.create(),
+            created: 0,
         })!;
         return Ok(list);
     }

@@ -1,0 +1,46 @@
+// When images and networks were made.
+
+import json;
+
+@test
+fn datesOfAppleImagesAndNetworks() -> Result<void, TestFailure> {
+    let images = parseImageList(
+        """[{"configuration":{"creationDate":"2026-11-05T17:59:40Z","name":"a"}},{"configuration":{"name":"b"}}]""",
+    ).ok()!;
+    Check.equalU64(1793901580, images[0].created)?;
+    Check.equalU64(0, images[1].created)?;
+    let networks = parseNetworkList(
+        """[{"id":"n","configuration":{"creationDate":"2026-12-21T13:54:28Z"}},{"id":"m"}]""",
+    ).ok()!;
+    Check.equalU64(1797861268, networks[0].created)?;
+    var out = String.create();
+    appendNetworkJson(mut out, networks[0]);
+    Check.isTrue(out.view().contains("\"Created\":\"2026-12-21T13:54:28.000000000Z\""), out.view())?;
+    out = String.create();
+    appendNetworkJson(mut out, networks[1]);
+    return Check.isTrue(!out.view().contains("Created"), "no date");
+}
+
+@test
+fn theIndexHasTheDateOfAnImage() -> Result<void, TestFailure> {
+    let new = storedImageOf("app:1\tlocal-build\t70\t/x/rootfs\t1700000000\n") ?? { return Check.isTrue(false, "new"); };
+    Check.isTrue(new.size == 70 && new.rootfs.view() == "/x/rootfs" && new.created == Some(1700000000u64), "new")?;
+    let old = storedImageOf("app:1\tlocal-build\t70\t/x/rootfs") ?? { return Check.isTrue(false, "old"); };
+    Check.isTrue(old.rootfs.view() == "/x/rootfs" && old.created.isNull(), "of an earlier version")?;
+    return Check.isTrue(storedImageOf("").isNull(), "an empty line");
+}
+
+@test
+fn aPushedImageKeepsItsDate() -> Result<void, TestFailure> {
+    var settings = LinuxImageConfig.empty();
+    let none = ociImageConfig(settings, Vector<String>.create());
+    Check.isTrue(!none.view().contains("created"), "no date")?;
+    settings.created = 1700000000;
+    let text = ociImageConfig(settings, Vector<String>.create());
+    let read = parseOciImageConfig(text.view()) ?? LinuxImageConfig.empty();
+    Check.equalU64(1700000000, read.created)?;
+    // The ID of an image is from this file.
+    writeLinuxImageConfig("out/test-dated.json", settings);
+    let stored = readFileText("out/test-dated.json").ok() ?? String.create();
+    return Check.isTrue(stored.length > 0 && !stored.view().contains("1700000000"), "not in the settings");
+}

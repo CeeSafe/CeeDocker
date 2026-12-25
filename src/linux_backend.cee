@@ -413,6 +413,36 @@ struct StoredImage {
     name: String;
     digest: String;
     rootfs: String;
+    size: u64;
+    /// In seconds since 1970. Null in the line of an earlier version.
+    created: u64?;
+}
+
+/// The image in a line of the index, or null if it is none.
+fn storedImageOf(line: StringView) -> StoredImage? {
+    var image = StoredImage {
+        name: String.create(),
+        digest: String.create(),
+        rootfs: String.create(),
+        size: 0,
+        created: null,
+    };
+    var place: usize = 0;
+    for (part in line.trim().split("\t")) {
+        if (place == 0) {
+            image.name = String.from(part)!;
+        } else if (place == 1) {
+            image.digest = String.from(part)!;
+        } else if (place == 2) {
+            image.size = parseU64Simple(part);
+        } else if (place == 3) {
+            image.rootfs = String.from(part)!;
+        } else if (place == 4) {
+            image.created = Some(parseU64Simple(part));
+        }
+        place += 1;
+    }
+    return if (image.name.length > 0) Some(image) else null;
 }
 
 public struct LinuxNativeBackend {
@@ -477,19 +507,7 @@ public struct LinuxNativeBackend {
         let content = readFileText(this.paths.imagesIndex.view()).ok() ?? { return null; };
         var found: StoredImage? = null;
         for (rawLine in content.view().split("\n")) {
-            let line = rawLine.trim();
-            var img = StoredImage { name: String.create(), digest: String.create(), rootfs: String.create() };
-            var idx: usize = 0;
-            for (part in line.split("\t")) {
-                if (idx == 0) {
-                    img.name = String.from(part)!;
-                } else if (idx == 1) {
-                    img.digest = String.from(part)!;
-                } else if (idx == 3) {
-                    img.rootfs = String.from(part)!;
-                }
-                idx += 1;
-            }
+            let img = storedImageOf(rawLine) ?? { continue; };
             if (img.rootfs.length == 0) {
                 continue;
             }
@@ -534,6 +552,15 @@ public struct LinuxNativeBackend {
         var id = String.from("sha256:")!;
         id.append(StepKey.create(files.view(), settings.view()).finish().view())!;
         return id;
+    }
+
+    /// When `image` was made, in seconds since 1970, or 0 if nobody knows it.
+    fn imageCreated(borrow this, image: borrow StoredImage) -> u64 {
+        if (image.created is Some(time)) {
+            return time;
+        }
+        let settings = loadLinuxImageConfig(this.paths, image.name.view()) ?? LinuxImageConfig.empty();
+        return if (settings.created > 0) settings.created else changedAt(dirNameOf(image.rootfs.view()));
     }
 
     /// Where the ID of the image that container `id` was made from is.
@@ -693,10 +720,18 @@ public struct LinuxNativeBackend {
     public fn imageSize(borrow this, rootfs: StringView) -> u64 =>
         if (layersOfImage(rootfs) is Some(layers)) sizeOfLayers(this.paths, layers) else dirSizeBytes(rootfs);
 
-    public fn recordImage(borrow this, reference: StringView, digest: StringView, sizeBytes: u64, rootfs: StringView) {
+    /// `created` is in seconds since 1970.
+    public fn recordImage(
+        borrow this,
+        reference: StringView,
+        digest: StringView,
+        sizeBytes: u64,
+        rootfs: StringView,
+        created: u64,
+    ) {
         var line = String.create();
         line.add().text(reference).text("\t").text(digest).text("\t").number(sizeBytes).text("\t").text(rootfs)
-            .text("\n").done()!;
+            .text("\t").number(created).text("\n").done()!;
         let _ = this.changeIndex(reference, line.view());
     }
 
@@ -2178,6 +2213,7 @@ public struct LinuxNativeBackend {
             this.imageId(source).view(),
             this.imageSize(dstRootfs.view()),
             dstRootfs.view(),
+            this.imageCreated(source),
         );
         let _ = using.unlock(2, 1);
         this.retireRootfs(dstOld.view(), dstRootfs.view());
@@ -2191,7 +2227,10 @@ public struct LinuxNativeBackend {
         let folder = this.imageFolder(reference) ?? {
             return Err(BackendError.of(BackendErrorKind.NotFound, "Image not found"));
         };
-        let settings = loadLinuxImageConfig(this.paths, this.imageName(reference).view()) ?? LinuxImageConfig.empty();
+        var settings = loadLinuxImageConfig(this.paths, this.imageName(reference).view()) ?? LinuxImageConfig.empty();
+        if (this.findImage(reference) is Some(stored)) {
+            settings.created = this.imageCreated(stored);
+        }
         if (layersOfImage(folder.view()) is Some(layers)) {
             ensureDir(dir);
             if (writeLayeredLayout(this.paths, layers, settings, dir).isOk()) {
@@ -2530,7 +2569,7 @@ public struct LinuxNativeBackend {
             let _ = cleanupDir(dirNameOf(rootfs.view()));
             return Err(e);
         }
-        this.recordImage(reference, "local-tar", this.imageSize(rootfs.view()), rootfs.view());
+        this.recordImage(reference, "local-tar", this.imageSize(rootfs.view()), rootfs.view(), metaNowUnixSeconds());
         let _ = making.unlock(0, 1);
         this.retireRootfs(old.view(), rootfs.view());
         return Ok(rootfs);
@@ -2648,7 +2687,8 @@ public struct LinuxNativeBackend {
         // What a local build under the same name left.
         let _ = File.remove(linuxImageConfigPath(this.paths, name).view());
         let shownDigest = if (digest.length > 0) digest.view() else "oci-unpacked";
-        this.recordImage(name, shownDigest, this.imageSize(rootfs.view()), rootfs.view());
+        let pulled = loadLinuxImageConfig(this.paths, name) ?? LinuxImageConfig.empty();
+        this.recordImage(name, shownDigest, this.imageSize(rootfs.view()), rootfs.view(), pulled.created);
         let _ = making.unlock(0, 1);
         if (oldRootfs.length > 0) {
             this.retireRootfs(oldRootfs.view(), rootfs.view());
@@ -2904,33 +2944,14 @@ impl RuntimeBackend for LinuxNativeBackend {
         var list = Vector<ImageInfo>.create();
         let content = readFileText(this.paths.imagesIndex.view()).ok() ?? { return Ok(list); };
         for (rawLine in content.view().split("\n")) {
-            let line = rawLine.trim();
-            if (line.length == 0) {
-                continue;
-            }
-            var idx: usize = 0;
-            var image = StoredImage { name: String.create(), digest: String.create(), rootfs: String.create() };
-            var sizeBytes: u64 = 0;
-            for (part in line.split("\t")) {
-                if (idx == 0) {
-                    image.name = String.from(part)!;
-                } else if (idx == 1) {
-                    image.digest = String.from(part)!;
-                } else if (idx == 2) {
-                    sizeBytes = parseU64Simple(part);
-                } else if (idx == 3) {
-                    image.rootfs = String.from(part)!;
-                }
-                idx += 1;
-            }
-            if (image.name.length > 0) {
-                list.push(ImageInfo {
-                    digest: this.imageId(image),
-                    reference: image.name,
-                    mediaType: String.from("application/vnd.oci.image.index.v1+json")!,
-                    sizeBytes: sizeBytes,
-                })!;
-            }
+            let image = storedImageOf(rawLine) ?? { continue; };
+            list.push(ImageInfo {
+                digest: this.imageId(image),
+                created: this.imageCreated(image),
+                sizeBytes: image.size,
+                reference: image.name,
+                mediaType: String.from("application/vnd.oci.image.index.v1+json")!,
+            })!;
         }
         return Ok(list);
     }
@@ -3022,6 +3043,7 @@ impl RuntimeBackend for LinuxNativeBackend {
             subnet: String.from("10.88.0.0/16")!,
             gateway: String.from("10.88.0.1")!,
             labels: Vector<LabelEntry>.create(),
+            created: 0,
         })!;
         list.push(NetworkInfo {
             id: String.from("host")!,
@@ -3030,6 +3052,7 @@ impl RuntimeBackend for LinuxNativeBackend {
             subnet: String.from("-")!,
             gateway: String.from("-")!,
             labels: Vector<LabelEntry>.create(),
+            created: 0,
         })!;
         list.push(NetworkInfo {
             id: String.from("none")!,
@@ -3038,6 +3061,7 @@ impl RuntimeBackend for LinuxNativeBackend {
             subnet: String.from("-")!,
             gateway: String.from("-")!,
             labels: Vector<LabelEntry>.create(),
+            created: 0,
         })!;
         match (Directory.entries(this.paths.networksDir.view())) {
             Ok(entries) => {
@@ -3054,6 +3078,7 @@ impl RuntimeBackend for LinuxNativeBackend {
                     var subnet = String.from("-")!;
                     var gateway = String.from("-")!;
                     var labels = Vector<LabelEntry>.create();
+                    var created: u64 = 0;
                     match (readFileText(path.view())) {
                         Ok(txt) => {
                             match (Json.parse(txt.view().bytes())) {
@@ -3071,6 +3096,7 @@ impl RuntimeBackend for LinuxNativeBackend {
                                         gateway = g;
                                     }
                                     labels = jsonLabels(parsed, "Labels");
+                                    created = jsonU64(parsed, "created");
                                 }
                                 Err(_) => {}
                             }
@@ -3084,6 +3110,8 @@ impl RuntimeBackend for LinuxNativeBackend {
                         subnet: subnet,
                         gateway: gateway,
                         labels: labels,
+                        // An earlier version did not note it.
+                        created: if (created > 0) created else changedAt(path.view()),
                     })!;
                 }
             }

@@ -190,6 +190,8 @@ public struct ImageInfo {
     public digest: String;
     public mediaType: String;
     public sizeBytes: u64;
+    /// In seconds since 1970, or 0 if nobody knows it.
+    public created: u64;
 
     public fn shortId(borrow this) -> StringView {
         let d = this.digest.view();
@@ -206,6 +208,8 @@ public struct NetworkInfo {
     public subnet: String;
     public gateway: String;
     public labels: Vector<LabelEntry>;
+    /// In seconds since 1970, or 0 if nobody knows it.
+    public created: u64;
 }
 
 /// A persistent volume record.

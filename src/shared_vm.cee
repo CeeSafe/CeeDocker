@@ -511,6 +511,7 @@ public struct SharedVmBackend {
                         digest: jsonStr(item, "Id"),
                         mediaType: String.create(),
                         sizeBytes: jsonU64(item, "Size"),
+                        created: jsonU64(item, "Created"),
                     })!;
                 }
             }
@@ -607,6 +608,7 @@ public struct SharedVmBackend {
                     subnet: String.from("-")!,
                     gateway: String.from("-")!,
                     labels: Vector<LabelEntry>.create(),
+                    created: secondsOf(jsonStr(item, "Created").view()),
                 };
                 if (item.get("IPAM") is Some(ipam)) {
                     if (ipam.get("Config") is Some(configs)) {

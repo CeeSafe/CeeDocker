@@ -1004,6 +1004,13 @@ fn containerMatchesFilters(
     return matchesLabelFilters(parsed, c.labels);
 }
 
+/// `created` is in seconds since 1970, or 0 for nothing.
+fn appendCreated(out: borrow mut String, created: u64) {
+    if (created > 0) {
+        appendJsonKvString(mut out, "Created", logTimeText(created * 1000000000).view(), true);
+    }
+}
+
 /// Docker's client refuses a subnet or an address that is none.
 fn appendNetworkJson(out: borrow mut String, n: borrow NetworkInfo) {
     out.append("{")!;
@@ -1011,6 +1018,7 @@ fn appendNetworkJson(out: borrow mut String, n: borrow NetworkInfo) {
     appendJsonKvString(mut out, "Id", n.id.view(), true);
     appendJsonKvString(mut out, "Driver", if (n.mode.length > 0) n.mode.view() else "nat", true);
     appendJsonKvString(mut out, "Scope", "local", true);
+    appendCreated(mut out, n.created);
     out.append(",\"IPAM\":{\"Config\":[")!;
     if (n.subnet.view().contains("/")) {
         out.append("{")!;
@@ -2001,7 +2009,7 @@ public fn routeDockerApi(
             appendJsonKvString(mut b, "Id", img.digest.view(), false);
             b.append(",\"RepoTags\":")!;
             appendJsonStrArray(mut b, names);
-            appendJsonKvU64(mut b, "Created", 0, true);
+            appendJsonKvU64(mut b, "Created", img.created, true);
             appendJsonKvU64(mut b, "Size", img.sizeBytes, true);
             appendJsonKvU64(mut b, "VirtualSize", img.sizeBytes, true);
             b.append(",\"Labels\":{")!;
@@ -2059,8 +2067,10 @@ public fn routeDockerApi(
     // POST /images/prune
     if (cleanPath == "/images/prune" && method == "POST") {
         let filtersRaw = queryParam(query, "filters");
-        if (filterProblem(filtersRaw.view(), " dangling ") is Some(problem)) {
-            return HttpResponse.badRequest(problem.view());
+        match (pruneImagesBy(backend, filtersRaw.view())) {
+            Ok(null) => {}
+            Ok(Some(pruned)) => { return HttpResponse.json(200, "OK", prunedImagesJson(pruned)); }
+            Err(e) => { return HttpResponse.error(e); }
         }
         let before = backend.listImages().ok() ?? Vector<ImageInfo>.create();
         match (backend.pruneImages(asksForAllUnused(filtersRaw.view()))) {
@@ -2213,6 +2223,7 @@ public fn routeDockerApi(
                 }
                 b.append(",\"RepoTags\":")!;
                 appendJsonStrArray(mut b, namesOfImage(imgs, all, img.digest.view()));
+                appendCreated(mut b, img.created);
                 appendJsonKvString(mut b, "Os", "linux", true);
                 appendJsonKvString(mut b, "Architecture", "arm64", true);
                 appendJsonKvU64(mut b, "Size", img.sizeBytes, true);

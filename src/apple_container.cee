@@ -1563,6 +1563,7 @@ public fn parseImageList(raw: StringView) -> Result<Vector<ImageInfo>, BackendEr
                     digest: String.create(),
                     mediaType: String.create(),
                     sizeBytes: 0,
+                    created: secondsOf(jsonStr(made, "creationDate").view()),
                 };
                 match (made.get("descriptor")) {
                     Some(desc) => {
@@ -1603,9 +1604,11 @@ public fn parseNetworkList(raw: StringView) -> Result<Vector<NetworkInfo>, Backe
                     subnet: String.create(),
                     gateway: String.create(),
                     labels: Vector<LabelEntry>.create(),
+                    created: 0,
                 };
                 match (item.get("config") ?? item.get("configuration")) {
                     Some(cfg) => {
+                        net.created = secondsOf(jsonStr(cfg, "creationDate").view());
                         net.mode = jsonStr(cfg, "mode");
                         match (cfg.get("labels")) {
                             Some(lblVal) => {

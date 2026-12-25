@@ -13,6 +13,18 @@ const NOTE_LENGTH: usize = 16;
 fn nanoseconds(time: UnixTime) -> u64 =>
     if (time.seconds < 0) 0 else truncate<u64>(time.seconds) * 1000000000 + time.nanoseconds as u64;
 
+/// The time `text`, written as RFC 3339 has it, in seconds since 1970, or 0.
+fn secondsOf(text: StringView) -> u64 => match (UnixTime.parseRfc3339(text)) {
+    Some(time) => nanoseconds(time) / 1000000000,
+    null => 0,
+};
+
+/// When the file or folder `path` was last changed, in seconds since 1970, or 0.
+fn changedAt(path: StringView) -> u64 => match (File.status(path)) {
+    Ok(status) => nanoseconds(status.modified) / 1000000000,
+    Err(_) => 0,
+};
+
 /// `nanos` since 1970 as Docker writes it before a line.
 fn logTimeText(nanos: u64) -> String {
     var out = String.create();

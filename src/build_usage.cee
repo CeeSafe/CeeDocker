@@ -50,7 +50,11 @@ fn pruneAskOfQuery(query: StringView, now: u64) -> Result<BuildPruneAsk, Backend
         }
     }
     var ask = BuildPruneAsk.all();
-    let wanted = parsePruneFilters(queryParam(query, "filters").view(), " until ")?;
+    let wanted = parsePruneFilters(queryParam(query, "filters").view(), " until label label! ")?;
+    if (wanted.get("label").isSome()) {
+        // No step has a label. `docker system prune` sends its filters here too.
+        return Ok(BuildPruneAsk { keep: 0, before: 0 });
+    }
     if (untilFilter(wanted, now)? is Some(time)) {
         ask.before = time * 1000000;
     }
