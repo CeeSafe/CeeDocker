@@ -1,0 +1,83 @@
+// What `docker container prune` and `docker network prune` may remove.
+
+import json;
+
+fn given(id: StringView, status: StringView, label: StringView) -> ContainerInfo {
+    var c = parseContainerObject(Json.parse("{}".bytes()).ok()!);
+    c.id = String.from(id)!;
+    c.status = String.from(status)!;
+    if (label.indexOf("=") is Some(at)) {
+        c.labels.push(LabelEntry { key: String.from(label[..at])!, value: String.from(label[at + 1..])! })!;
+    }
+    return c;
+}
+
+@test
+fn onlyLeftoverContainersGo() -> Result<void, TestFailure> {
+    Check.isTrue(isLeftover(given("web", "stopped", ""), false), "a stopped one")?;
+    Check.isTrue(isLeftover(given("web", "created", ""), false), "one that never ran")?;
+    Check.isTrue(!isLeftover(given("web", "running", ""), false), "a running one")?;
+    Check.isTrue(!isLeftover(given("web", "unknown", ""), false), "one that nothing is known of")?;
+    Check.isTrue(!isLeftover(given("web", "stopped", ""), true), "one that starts again")?;
+    Check.isTrue(!isLeftover(given("buildkit", "stopped", ""), false), "Apple's builder")?;
+    Check.isTrue(!isLeftover(given("vm", "stopped", "com.ceedocker.system=shared-vm"), false), "the shared VM")?;
+    var own = given("web", "stopped", "");
+    own.autoRemove = true;
+    return Check.isTrue(!isLeftover(own, false), "one made with --rm");
+}
+
+fn matches(filters: StringView, label: StringView) -> bool =>
+    matchesPruneLabels(parsePruneFilters(filters, " until label label! ").ok()!, given("web", "stopped", label).labels);
+
+@test
+fn pruneFiltersAreFollowed() -> Result<void, TestFailure> {
+    Check.isTrue(matches("", "a=b") && matches("{}", ""), "no filter")?;
+    Check.isTrue(matches("""{"label":{"a=b":true}}""", "a=b"), "a label")?;
+    Check.isTrue(!matches("""{"label":{"a=b":true}}""", "a=c"), "another value")?;
+    Check.isTrue(!matches("""{"label!":{"a":true}}""", "a=c"), "a label that is not to be there")?;
+    Check.isTrue(matches("""{"label!":["x"]}""", "a=c"), "one that is not there")?;
+    Check.isTrue(parsePruneFilters("""{"name":["x"]}""", " until label label! ").isErr(), "an unknown filter")?;
+    let hours = untilFilter(parsePruneFilters("""{"until":{"2h":true}}""", " until ").ok()!, 10000);
+    Check.isTrue((hours.ok() ?? null) == Some(2800u64), "two hours ago")?;
+    let none = untilFilter(parsePruneFilters("", " until ").ok()!, 10000);
+    Check.isTrue(none.isOk() && (none.ok() ?? null).isNull(), "no time")?;
+    let wrong = untilFilter(parsePruneFilters("""{"until":["soon"]}""", " until ").ok()!, 10000);
+    return Check.isTrue(wrong.isErr(), "no time at all");
+}
+
+@test
+fn networksInUseStay() -> Result<void, TestFailure> {
+    var all = Vector<ContainerInfo>.create();
+    var stopped = given("web", "stopped", "");
+    stopped.networks.push(NetworkJoin.named("front"))!;
+    all.push(stopped)!;
+    Check.isTrue(isNetworkUsed(all, "front") && !isNetworkUsed(all, "back"), "also of one that is stopped")?;
+    let own = parseNetworkList(
+        """[{"id":"n","configuration":{"labels":{"com.apple.container.resource.role":"builtin"}}},{"id":"m"},{"id":"host"}]""",
+    ).ok()!;
+    Check.isTrue(isBuiltInNetwork(own[0]) && !isBuiltInNetwork(own[1]) && isBuiltInNetwork(own[2]), "built in")?;
+    let pruned = Pruned { names: Vector<String>.create(), bytes: 7 };
+    return Check.equalText("""{"NetworksDeleted":[],"SpaceReclaimed":7}""", prunedJson(pruned, "NetworksDeleted").view());
+}
+
+fn described(id: StringView, subnet: StringView, gateway: StringView) -> String {
+    var out = String.create();
+    let network = NetworkInfo {
+        id: String.from(id)!,
+        state: String.create(),
+        mode: String.from(id)!,
+        subnet: String.from(subnet)!,
+        gateway: String.from(gateway)!,
+        labels: Vector<LabelEntry>.create(),
+    };
+    appendNetworkJson(mut out, network);
+    return out;
+}
+
+@test
+fn aNetworkWithoutASubnetNamesNone() -> Result<void, TestFailure> {
+    let own = described("front", "10.88.1.0/24", "10.88.1.1");
+    Check.isTrue(own.view().contains("""[{"Subnet":"10.88.1.0/24","Gateway":"10.88.1.1"}]"""), own.view())?;
+    let host = described("host", "-", "-");
+    return Check.isTrue(host.view().contains("""{"Config":[]}"""), host.view());
+}

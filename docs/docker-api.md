@@ -16,15 +16,15 @@ your home folder.
 
 | Area | Docker commands |
 |---|---|
-| Containers | `run`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `rename`, `ps`, `port`, `inspect`, `wait` |
+| Containers | `run`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `rename`, `ps`, `port`, `inspect`, `wait`, `container prune` |
 | Input and output | `logs`, `attach`, `exec`, `cp`, `top`, `stats`, `events` |
 | Images | `images`, `pull`, `push`, `build`, `tag`, `rmi`, `save`, `load`, `image prune`, `builder prune` |
-| Networks, volumes | `ls`, `create`, `inspect`, `rm`; `network connect`, `network disconnect`; `volume prune` |
-| Engine | `version`, `info` |
+| Networks, volumes | `ls`, `create`, `inspect`, `rm`; `network connect`, `network disconnect`; `network prune`, `volume prune` |
+| Engine | `version`, `info`, `system prune` |
 
 ## What does not
 
-These have no support: `pause`, `unpause`, `update`, `commit`, `export`, `diff`, and `prune` for anything but images, builds and volumes.
+These have no support: `pause`, `unpause`, `update`, `commit`, `export` and `diff`.
 
 `docker run` warns about options that have no effect, and starts the container all the same. These work:
 
@@ -46,9 +46,12 @@ So `--privileged`, `--security-opt`, `--dns`, `--device` and `--ulimit`, among o
 ## Notes
 
 - **`docker build`** and `docker buildx build` work as they are, with `--secret`: see [builds](#builds).
-- **`docker builder prune`** removes all that no build is using, and takes only the options `-a` and `-f`.
+- **`docker builder prune`** removes all that no build is using, and takes only the options `-a` and `-f`. If Docker's `buildx` plugin is installed, use `ceedocker builder prune`: the plugin asks in a way that has no support. On `apple-container` it removes nothing.
 - **`docker image prune`** removes images that were built without a name and that no container uses, and with `-a` all that no container uses. It takes no other filter.
 - **`docker volume prune`** removes the [volumes without a name](configuration.md#volumes-without-a-name) that no container uses. It does not take `-a` or `--filter`.
+- **`docker container prune`** removes the containers that do not run, but not their volumes. It takes the filters `until`, `label` and `label!`. These stay: containers that their restart policy starts again, those that were made in the last 10 seconds and not started yet, and what CeeDocker and Apple's `container` made for themselves.
+- **`docker network prune`** removes the networks that no container is on. Unlike in Docker, a stopped container keeps its networks. It takes the filters `label` and `label!`.
+- **`docker system prune`** does all of these, with `--volumes` also for volumes. With `--filter` it stops with an error after the containers, as not all of them take one.
 - **`docker compose`** works on `apple-container` and `shared-vm`: `up`, `down`, `run`, `exec`, `logs`, `cp`, `--build`, `--scale` and others were tried with version 5.8. [`ceedocker compose`](compose.md) needs no plugin. Use one of the two for a project, not both.
 - **`docker stats`:** real figures on `linux-native` and `shared-vm`; zeros on `apple-container`.
 - **Container IDs** are like Docker's on `linux-native` and `shared-vm`, so `docker rm -f $(docker ps -aq)` works. The start of an ID needs at least four characters. On `apple-container` the ID is the name, which `docker ps` cuts to 12 characters: use `--no-trunc` there. A client that renames a container can go on using the old name as its ID until the daemon stops.
@@ -85,6 +88,7 @@ cannot give secrets.
 | `/_ping`, `/version`, `/info`, `/events` | GET |
 | `/containers/json`, `/containers/create` | GET; POST |
 | `/containers/{id}` | DELETE |
+| `/containers/prune` | POST |
 | `/containers/{id}/json`, `logs`, `top`, `stats` | GET |
 | `/containers/{id}/start`, `stop`, `restart`, `kill`, `wait`, `rename`, `attach`, `resize`, `exec` | POST |
 | `/containers/{id}/archive` | HEAD, GET, PUT |
@@ -92,7 +96,7 @@ cannot give secrets.
 | `/build`; `/session`, `/grpc` (BuildKit) | POST |
 | `/images/json`, `/images/create`, `/images/load`, `/images/prune` | GET; POST for the others |
 | `/images/{name}`; `json`, `get`; `tag`, `push` | DELETE; GET; POST |
-| `/networks`, `/networks/create`, `/networks/{id}`; `connect`, `disconnect` | GET; POST; GET, DELETE; POST |
+| `/networks`; `/networks/create`, `/networks/prune`; `/networks/{id}`; `connect`, `disconnect` | GET; POST; GET, DELETE; POST |
 | `/volumes`; `/volumes/create`, `/volumes/prune`; `/volumes/{name}` | GET; POST; GET, DELETE |
 
 - `_ping` answers for the daemon, and does not say whether the engine runs.

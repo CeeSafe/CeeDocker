@@ -1753,6 +1753,17 @@ fn parseRestartMaxRetries(policy: StringView) -> u64? {
 fn restartsAfter(policy: StringView, exitCode: i64?) -> bool =>
     !policy.startsWith("on-failure") || exitCode != Some(0i64);
 
+/// Whether its restart policy starts container `c` again, which has ended. How often it did so already does not count.
+fn startsAgain(backend: borrow ActiveBackend, c: borrow ContainerInfo) -> bool {
+    let policy = c.primaryLabel("com.ceedocker.restart");
+    if (c.status.view() != "stopped" || policy.length == 0 || parseRestartMaxRetries(policy).isNull() ||
+        isContainerManuallyStopped(c.id.view())) {
+        return false;
+    }
+    let exitCode: i64? = if (backend.isLinuxNative()) backend.linux.recordedExitCode(c.id.view()) else null;
+    return restartsAfter(policy, exitCode);
+}
+
 fn restartContainerWithRecreateFallback(
     backend: borrow ActiveBackend,
     info: borrow ContainerInfo,
@@ -1882,11 +1893,7 @@ fn superviseRestartPoliciesLoop() {
             if (createdAt > 0 && nowSec >= createdAt && nowSec - createdAt < 5) {
                 continue;
             }
-            if (isContainerManuallyStopped(c.id.view())) {
-                continue;
-            }
-            let exitCode: i64? = if (backend.isLinuxNative()) backend.linux.recordedExitCode(c.id.view()) else null;
-            if (!restartsAfter(policy, exitCode)) {
+            if (!startsAgain(backend, c)) {
                 continue;
             }
             let limit = maxOpt ?? 0;

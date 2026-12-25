@@ -1004,6 +1004,27 @@ fn containerMatchesFilters(
     return matchesLabelFilters(parsed, c.labels);
 }
 
+/// Docker's client refuses a subnet or an address that is none.
+fn appendNetworkJson(out: borrow mut String, n: borrow NetworkInfo) {
+    out.append("{")!;
+    appendJsonKvString(mut out, "Name", n.id.view(), false);
+    appendJsonKvString(mut out, "Id", n.id.view(), true);
+    appendJsonKvString(mut out, "Driver", if (n.mode.length > 0) n.mode.view() else "nat", true);
+    appendJsonKvString(mut out, "Scope", "local", true);
+    out.append(",\"IPAM\":{\"Config\":[")!;
+    if (n.subnet.view().contains("/")) {
+        out.append("{")!;
+        appendJsonKvString(mut out, "Subnet", n.subnet.view(), false);
+        if (n.gateway.length > 0 && n.gateway.view() != "-") {
+            appendJsonKvString(mut out, "Gateway", n.gateway.view(), true);
+        }
+        out.append("}")!;
+    }
+    out.append("]}")!;
+    appendLabels(mut out, n.labels);
+    out.append("}")!;
+}
+
 fn networkMatchesFilters(n: borrow NetworkInfo, filtersJson: StringView) -> bool {
     if (filtersJson.length == 0) {
         return true;
@@ -2027,6 +2048,8 @@ public fn routeDockerApi(
         }
         let pruned = match (backend.pruneBuilds()) {
             Ok(p) => p,
+            // Apple's builder keeps its own. `docker system prune` asks for this last, and is not to fail for it.
+            Err(e) if (e.kind == BackendErrorKind.Unsupported) => BuildPrune.create(),
             Err(e) => { return HttpResponse.error(e); }
         };
         var out = String.from("{\"CachesDeleted\":[")!;
@@ -2239,15 +2262,7 @@ public fn routeDockerApi(
             if (wrote) {
                 b.append(",")!;
             }
-            b.append("{")!;
-            appendJsonKvString(mut b, "Name", n.id.view(), false);
-            appendJsonKvString(mut b, "Id", n.id.view(), true);
-            appendJsonKvString(mut b, "Driver", if (n.mode.length > 0) n.mode.view() else "nat", true);
-            appendJsonKvString(mut b, "Scope", "local", true);
-            b.append(",\"IPAM\":{\"Config\":[{")!;
-            appendJsonKvString(mut b, "Subnet", n.subnet.view(), false);
-            appendJsonKvString(mut b, "Gateway", n.gateway.view(), true);
-            b.append("}]}}")!;
+            appendNetworkJson(mut b, n);
             wrote = true;
         }
         b.append("]")!;
@@ -2308,17 +2323,7 @@ public fn routeDockerApi(
         for (n in nets.view()) {
             if (n.id.view() == netId.view()) {
                 var b = String.create();
-                b.append("{")!;
-                appendJsonKvString(mut b, "Name", n.id.view(), false);
-                appendJsonKvString(mut b, "Id", n.id.view(), true);
-                appendJsonKvString(mut b, "Driver", if (n.mode.length > 0) n.mode.view() else "nat", true);
-                appendJsonKvString(mut b, "Scope", "local", true);
-                b.append(",\"IPAM\":{\"Config\":[{")!;
-                appendJsonKvString(mut b, "Subnet", n.subnet.view(), false);
-                appendJsonKvString(mut b, "Gateway", n.gateway.view(), true);
-                b.append("}]}")!;
-                appendLabels(mut b, n.labels);
-                b.append("}")!;
+                appendNetworkJson(mut b, n);
                 return HttpResponse.json(200, "OK", b);
             }
         }
@@ -2330,6 +2335,23 @@ public fn routeDockerApi(
         let netId = urlDecode(cleanPath[10..]);
         return match (backend.removeNetwork(netId.view())) {
             Ok(_) => HttpResponse.empty(204, "No Content"),
+            Err(e) => HttpResponse.error(e),
+        };
+    }
+
+    // POST /containers/prune, POST /networks/prune
+    if (method == "POST" && (cleanPath == "/containers/prune" || cleanPath == "/networks/prune")) {
+        let isOfContainers = cleanPath == "/containers/prune";
+        let filters = queryParam(query, "filters");
+        let done = if (isOfContainers) pruneContainers(
+            backend,
+            filters.view(),
+        ) else pruneNetworks(backend, filters.view());
+        return match (done) {
+            Ok(pruned) => {
+                let key = if (isOfContainers) "ContainersDeleted" else "NetworksDeleted";
+                HttpResponse.json(200, "OK", prunedJson(pruned, key))
+            }
             Err(e) => HttpResponse.error(e),
         };
     }
@@ -2395,6 +2417,8 @@ public fn routeDockerApi(
         }
         let pruned = match (backend.pruneVolumes()) {
             Ok(p) => p,
+            // There are none without a name. `docker system prune --volumes` asks for this among others.
+            Err(e) if (e.kind == BackendErrorKind.Unsupported) => VolumePrune.create(),
             Err(e) => { return HttpResponse.error(e); }
         };
         var out = String.from("{\"VolumesDeleted\":[")!;
