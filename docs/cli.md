@@ -125,12 +125,17 @@ In a running container, `ceedocker exec -it NAME sh` works. `exec` also takes `-
 | `build [-t TAG] [-f FILE] [--target STAGE] [--build-arg NAME=VALUE] [--label NAME=VALUE] [--platform OS/ARCH] [--secret id=NAME,src=FILE] [--no-cache] [FOLDER]` | Builds an image from a Dockerfile |
 | `builder prune` | Removes the steps and caches that builds keep for each other. Not on `apple-container`, where `container builder delete --force` does. |
 | `tag IMAGE NEW` | Gives an image another name |
-| `rmi IMAGE...` | Removes images. With `linux-native` and `shared-vm`, not one that a container or a running build uses |
+| `rmi [-f] IMAGE...` | Removes images, or one name of an image that has several. By its [ID](#image-ids), an image with several names is only removed with `-f`. With `linux-native` and `shared-vm`, not one that a container or a running build uses |
 | `save -o FILE.tar IMAGE` | Saves an image to a file |
 | `load -i FILE.tar [-t TAG]` | Loads an image from a file |
 
 - On `apple-container`, `build` passes all options on to `container build`. On the other engines it takes only those shown; see [what the builder supports](engines.md#building-images).
 - On `linux-native` and `shared-vm`, a saved file holds the image's files but not its name or settings. Give `load` the name with `-t`.
+
+### Image IDs
+
+`run`, `create`, `tag`, `push`, `save` and `rmi` also take an image's ID as `images` shows it, or its first characters, at least four. If an
+image has that text as its name, the name counts. `push` needs a name if the image has several.
 
 ## Logs
 

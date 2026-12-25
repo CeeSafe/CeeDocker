@@ -922,6 +922,22 @@ fn namesOfImage(images: borrow Vector<ImageInfo>, places: borrow Vector<usize>, 
     return names;
 }
 
+fn removedJson(removed: borrow RemovedImage) -> String {
+    var out = String.from("[")!;
+    for (i in 0..removed.names.length) {
+        out.append(if (i > 0) ",{" else "{")!;
+        appendJsonKvString(mut out, "Untagged", removed.names[i].view(), false);
+        out.append("}")!;
+    }
+    if (removed.id.length > 0) {
+        out.append(",{")!;
+        appendJsonKvString(mut out, "Deleted", removed.id.view(), false);
+        out.append("}")!;
+    }
+    out.append("]")!;
+    return out;
+}
+
 /// Docker's client leaves out a name without a tag.
 fn withTag(reference: StringView) -> String {
     var out = String.from(reference)!;
@@ -929,13 +945,6 @@ fn withTag(reference: StringView) -> String {
         out.append(":latest")!;
     }
     return out;
-}
-
-/// Whether `text` is the beginning of the image ID `id`, with `sha256:` before it or not.
-fn beginsImageId(id: StringView, text: StringView) -> bool {
-    let bare = if (id.startsWith("sha256:")) id[7..] else id;
-    let wanted = if (text.startsWith("sha256:")) text[7..] else text;
-    return wanted.length > 0 && bare.startsWith(wanted);
 }
 
 /// Whether `c` was made from the image that `wanted` names: a name, which without a tag means `latest`, or the beginning of an ID.
@@ -1376,10 +1385,14 @@ public fn routeDockerApiBytes(
         if (isSaveByName && names != 1) {
             return HttpResponse.error(BackendError.of(BackendErrorKind.InvalidInput, "name one image to save"));
         }
+        let toSave = match (imageNamed(backend, imgRef.view())) {
+            Ok(named) => named,
+            Err(e) => { return HttpResponse.error(e); }
+        };
         let nanos = Clock.monotonicNanos();
         var tmpTar = String.create();
         tmpTar.add().text(tempRoot()).text("/ceedocker-save-").number(nanos).text(".tar").done()!;
-        match (backend.saveImage(imgRef.view(), tmpTar.view())) {
+        match (backend.saveImage(toSave.view(), tmpTar.view())) {
             Ok(_) => {}
             Err(e) => { return HttpResponse.error(e); }
         }
@@ -1644,6 +1657,10 @@ public fn routeDockerApi(
         var spec = match (parseCreateSpec(name.view(), body)) {
             Ok(s) => s,
             Err(msg) => { return HttpResponse.badRequest(msg.view()); }
+        };
+        spec.image = match (imageNamed(backend, spec.image.view())) {
+            Ok(named) => named,
+            Err(e) => { return HttpResponse.error(e); }
         };
         if (platform.length > 0) {
             spec.platform = platform;
@@ -2125,7 +2142,10 @@ public fn routeDockerApi(
 
     // POST /images/{name}/tag?repo=...&tag=...
     if (method == "POST" && nameBetween(cleanPath, "/images/", "/tag") is Some(name)) {
-        let srcRef = urlDecode(name);
+        let srcRef = match (imageNamed(backend, urlDecode(name).view())) {
+            Ok(named) => named,
+            Err(e) => { return HttpResponse.error(e); }
+        };
         let repo = queryParam(query, "repo");
         let tag = queryParam(query, "tag");
         if (repo.length == 0) {
@@ -2156,9 +2176,16 @@ public fn routeDockerApi(
             Ok(v) => v,
             Err(e) => { return HttpResponse.error(e); }
         };
+        let byId = match (namesByImageId(imgs, imgRef.view())) {
+            Ok(names) => names,
+            Err(e) => { return HttpResponse.error(e); }
+        };
+        let wanted = match (borrow byId) {
+            Some(names) => names[0].view(),
+            null => imgRef.view(),
+        };
         for (img in imgs.view()) {
-            if (sameImageRef(img.reference.view(), imgRef.view()) || img.digest.view() == imgRef.view() ||
-                img.shortId() == imgRef.view()) {
+            if (sameImageRef(img.reference.view(), wanted)) {
                 var b = String.create();
                 b.append("{")!;
                 appendJsonKvString(mut b, "Id", img.digest.view(), false);
@@ -2185,8 +2212,8 @@ public fn routeDockerApi(
     // DELETE /images/{name}
     if (cleanPath.startsWith("/images/") && method == "DELETE") {
         let imgRef = urlDecode(cleanPath[8..]);
-        return match (backend.removeImage(imgRef.view())) {
-            Ok(_) => HttpResponse.json(200, "OK", String.from("[]")!),
+        return match (removeImageGiven(backend, imgRef.view(), isTruthy(queryParam(query, "force").view()))) {
+            Ok(removed) => HttpResponse.json(200, "OK", removedJson(removed)),
             Err(e) => HttpResponse.error(e),
         };
     }
