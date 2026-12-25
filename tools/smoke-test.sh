@@ -502,6 +502,16 @@ if "$BIN" doctor --json | grep -Eq '"backend":"(shared-vm|linux-native)"'; then
     docker -H "unix://$SOCK" stop -t 1 "$C_VOLUME" >/dev/null
     docker -H "unix://$SOCK" start "$C_HEALTH" >/dev/null || fail "the port of a container that has ended"
     docker -H "unix://$SOCK" rm -f "$C_VOLUME" "$C_HEALTH" >/dev/null
+    # A UDP port, with an answer longer than one packet.
+    docker -H "unix://$SOCK" run -d --name "$C_VOLUME" -p 127.0.0.1::53/udp docker.io/library/ubuntu:latest perl -MIO::Socket::INET -e \
+        '$s = IO::Socket::INET->new(LocalPort => 53, Proto => "udp") or die; while (1) { $s->recv($d, 9); $s->send($d x 1000); }' \
+        >/dev/null || fail "run with a UDP port"
+    PORT=$(docker -H "unix://$SOCK" port "$C_VOLUME" 53/udp)
+    [ "$(perl -MIO::Socket::INET -e '
+        $s = IO::Socket::INET->new(PeerAddr => $ARGV[0], Proto => "udp") or die;
+        for (1 .. 10) { $s->send("four"); eval { local $SIG{ALRM} = sub { die }; alarm 1; $s->recv($d, 9000); alarm 0; }; last if $d; sleep 1; }
+        print length $d;' "$PORT")" = 4000 ] || fail "a published UDP port"
+    docker -H "unix://$SOCK" rm -f "$C_VOLUME" >/dev/null
 fi
 pass "built-in compose, builds of one tag at once, and volumes of images"
 

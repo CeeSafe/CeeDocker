@@ -248,6 +248,34 @@ public fn removeLinuxNetworkDevices(spec: borrow LinuxNetworkSpec) {
     let _ = Process.capture("rm", rm, null);
 }
 
+/// The device of the default route in `routes`, the text of `/proc/net/route`.
+public fn defaultRouteDevice(routes: StringView) -> StringView? {
+    for (line in routes.split("\n")) {
+        var device: StringView = "";
+        var i: usize = 0;
+        for (word in line.split("\t")) {
+            if (i == 0) {
+                device = word;
+            } else if (i == 1 && word.trim() == "00000000") {
+                return Some(device.trim());
+            }
+            i += 1;
+        }
+    }
+    return null;
+}
+
+/// The longest packet that this machine's own connection takes, if it is less than the 1500 bytes that containers have
+/// otherwise. A container that does not know it loses the first longer datagram to each address.
+fn smallHostMtu() -> u64? {
+    let routes = readFileText("/proc/net/route").ok() ?? { return null; };
+    let device = defaultRouteDevice(routes.view()) ?? { return null; };
+    var path = String.create();
+    path.add().text("/sys/class/net/").text(device).text("/mtu").done()!;
+    let mtu = parseU64Simple((readFileText(path.view()).ok() ?? String.create()).view().trim());
+    return if (mtu >= 576 && mtu < 1500) Some(mtu) else null;
+}
+
 /// The bridge plugin's configuration. With `perContainerMasq` it adds a firewall chain of its own for each container,
 /// as containers made before CeeDocker kept one rule for each network did; `DEL` must name the same choice as `ADD`.
 /// Only the first of a container's networks has its default route.
@@ -259,6 +287,9 @@ fn cniBridgeConfigJson(spec: borrow LinuxNetworkSpec, perContainerMasq: bool, is
     appendJsonKvString(mut out, "bridge", spec.bridge.view(), true);
     appendJsonKvBool(mut out, "isGateway", true, true);
     appendJsonKvBool(mut out, "ipMasq", perContainerMasq, true);
+    if (smallHostMtu() is Some(mtu)) {
+        appendJsonKvU64(mut out, "mtu", mtu, true);
+    }
     out.append(",\"ipam\":{\"type\":\"host-local\",")!;
     appendJsonKvString(mut out, "subnet", spec.subnet.view(), false);
     if (spec.bridge.view() == "ceedocker0") {

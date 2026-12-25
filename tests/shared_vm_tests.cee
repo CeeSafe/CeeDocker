@@ -25,11 +25,14 @@ fn containersAreReadFromTheApi() -> Result<void, TestFailure> {
 }
 
 @test
-fn onlyRunningContainersTcpPortsAreOpened() -> Result<void, TestFailure> {
+fn onlyRunningContainersPortsAreOpened() -> Result<void, TestFailure> {
     let list = parseApiContainers(CONTAINERS).ok()!;
     let ports = publishedPorts(list);
-    Check.isTrue(ports.length == 1, "one port")?;
+    Check.isTrue(ports.length == 2, "two ports")?;
     Check.equalU64(8080, ports[0].port as u64)?;
+    Check.isTrue(!ports[0].isUdp, "the first is TCP")?;
+    Check.equalU64(5353, ports[1].port as u64)?;
+    Check.isTrue(ports[1].isUdp, "the second is UDP")?;
     return Check.equalText("web", ports[0].containerId.view());
 }
 
@@ -123,4 +126,39 @@ fn optionsWithoutAValueDoNotHideTheTerminal() -> Result<void, TestFailure> {
         Check.isTrue(flags.interactive && flags.tty, option)?;
     }
     return Ok();
+}
+
+@test
+fn theDeviceOfTheDefaultRouteIsFound() -> Result<void, TestFailure> {
+    let head = "Iface\tDestination\tGateway \tFlags\n";
+    let local = "ceedocker0\t0000580A\t00000000\t0001\n";
+    var text = String.from(head)!;
+    text.append(local)!;
+    Check.isTrue(defaultRouteDevice(text.view()).isNull(), "no default route")?;
+    text.append("eth0\t00000000\t0140A8C0\t0003\n")!;
+    return Check.equalText("eth0", defaultRouteDevice(text.view()) ?? "none");
+}
+
+@test
+fn addressesOfUdpClientsAreCompared() -> Result<void, TestFailure> {
+    let one = SocketAddresses.parseIp("127.0.0.1", 53)!;
+    Check.isTrue(sameEndpoint(one, SocketAddresses.parseIp("127.0.0.1", 53)!), "the same")?;
+    Check.isTrue(!sameEndpoint(one, SocketAddresses.parseIp("127.0.0.1", 54)!), "another port")?;
+    Check.isTrue(!sameEndpoint(one, SocketAddresses.parseIp("127.0.0.2", 53)!), "another address")?;
+    return Check.isTrue(!sameEndpoint(one, SocketAddresses.parseIp("::1", 53)!), "IPv6");
+}
+
+@test
+fn portProblemsAreReadAsTheyWereWritten() -> Result<void, TestFailure> {
+    var problems = Vector<PortProblem>.create();
+    for (id in ["web", "db"]) {
+        problems.push(PortProblem {
+            containerId: String.from(id)!,
+            message: String.from("port 0.0.0.0:80 cannot be opened on this Mac: Address already in use")!,
+        })!;
+    }
+    let text = describeProblems(problems);
+    let read = problemsIn(text.view());
+    Check.isTrue(read.length == 2 && read[1].containerId.view() == "db", "two problems")?;
+    return Check.equalText(text.view(), describeProblems(read).view());
 }
