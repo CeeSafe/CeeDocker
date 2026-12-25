@@ -38,10 +38,5 @@ fn theWordsOfComposeLogsAreRead() -> Result<void, TestFailure> {
     let some = LogsCommand.ofCompose(["-ft", "web", "--no-log-prefix", "db", "--no-color"][..]);
     Check.equalText("", some.problem.view())?;
     Check.isTrue(some.follow && some.ask.isTimed && !some.hasPrefix && some.names.length == 2, "options and services")?;
-    Check.isTrue(LogsCommand.of(["--no-log-prefix", "web"][..]).problem.length > 0, "only with Compose")?;
-    let (command, place) = composeSubcommand(["-f", "logs", "--profile", "x", "-p=a", "logs", "-f"][..]);
-    Check.equalText("logs", command)?;
-    Check.equalU64(5, place as u64)?;
-    let (none, end) = composeSubcommand(["-f"][..]);
-    return Check.isTrue(none.length == 0 && end == 1, "no command");
+    return Check.isTrue(LogsCommand.of(["--no-log-prefix", "web"][..]).problem.length > 0, "only with Compose");
 }

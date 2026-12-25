@@ -105,8 +105,8 @@ fn runInSharedVm(backend: borrow SharedVmBackend, command: StringView) -> i32 {
         args.push("-e")!;
         args.push(setting.view())!;
     }
-    let (composeCommand, _place) = composeSubcommand(words.view());
-    let isLogs = command == "logs" || command == "compose" && composeCommand == "logs";
+    let isLogs = command == "logs" ||
+        command == "compose" && ComposeCommand.of(words.view()).name.view() == "logs";
     let endsWithInput = sentence([ENDS_WITH_INPUT, "=1"][..]);
     if (isLogs) {
         args.push("-i")!;

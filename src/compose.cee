@@ -365,11 +365,11 @@ fn addVolumeName(names: borrow mut Vector<String>, mount: borrow MountInfo) {
     names.push(String.from(mount.source.view())!)!;
 }
 
-/// The file's names for the volumes that the services to start use, each once.
-fn usedVolumes(cf: borrow ComposeFile, activeProfile: StringView) -> Vector<String> {
+/// The file's names for the volumes that the services to start use, or with null all services, each once.
+fn usedVolumes(cf: borrow ComposeFile, activeProfile: StringView?) -> Vector<String> {
     var out = Vector<String>.create();
     for (svc in cf.services.view()) {
-        if (!serviceMatchesProfile(svc, activeProfile)) {
+        if (activeProfile is Some(active) && !serviceMatchesProfile(svc, active)) {
             continue;
         }
         for (v in svc.volumes.view()) {
@@ -378,6 +378,27 @@ fn usedVolumes(cf: borrow ComposeFile, activeProfile: StringView) -> Vector<Stri
         }
         for (mount in svc.mounts.view()) {
             addVolumeName(mut out, mount);
+        }
+    }
+    return out;
+}
+
+/// The volumes that belong to the project alone, as `ownNetworks`.
+fn ownVolumes(cf: borrow ComposeFile) -> Vector<String> {
+    var keys = usedVolumes(cf, null);
+    for (volume in cf.volumes.view()) {
+        if (!containsName(keys, volume.key.view())) {
+            keys.push(String.from(volume.key.view())!)!;
+        }
+    }
+    var out = Vector<String>.create();
+    for (key in keys.view()) {
+        let isOwn = match (findResource(cf.volumes, key.view())) {
+            Some(i) => !cf.volumes[i].external && cf.volumes[i].name.length == 0,
+            null => true,
+        };
+        if (isOwn) {
+            out.push(resourceName(cf, cf.volumes, key.view()))!;
         }
     }
     return out;
@@ -404,7 +425,7 @@ fn makeVolumes(
     cf: borrow ComposeFile,
     activeProfile: StringView,
 ) -> Result<void, BackendError> {
-    let used = usedVolumes(cf, activeProfile);
+    let used = usedVolumes(cf, Some(activeProfile));
     if (used.length == 0) {
         return Ok();
     }
@@ -662,6 +683,11 @@ fn buildComposeService(
 }
 
 fn serviceMatchesProfile(svc: borrow ComposeService, activeProfile: StringView) -> bool {
+    match (svc.choice) {
+        ServiceChoice.Yes => { return true; }
+        ServiceChoice.No => { return false; }
+        ServiceChoice.ByProfile => {}
+    }
     if (svc.profiles.length == 0) {
         return true;
     }
@@ -1242,41 +1268,76 @@ fn composeUp(
     return 0;
 }
 
-fn composeStop(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
-    let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
-    for (c in all.view()) {
-        if (c.primaryLabel("com.docker.compose.project") == cf.project.view() && c.isRunning()) {
+/// The project's containers that `command` is for. Null, having said why, if that is not known.
+fn projectContainers(
+    backend: borrow ActiveBackend,
+    cf: borrow ComposeFile,
+    command: borrow ComposeCommand,
+) -> Vector<ContainerInfo>? {
+    var found = match (backend.listContainers(true)) {
+        Ok(all) => all,
+        Err(e) => {
+            Console.writeErrorLine($"ceedocker compose: {e.message}");
+            return null;
+        }
+    };
+    var i: usize = 0;
+    while (i < found.length) {
+        if (found[i].primaryLabel("com.docker.compose.project") == cf.project.view() &&
+            command.isFor(found[i].primaryLabel("com.docker.compose.service"))) {
+            i += 1;
+        } else {
+            let _ = found.remove(i);
+        }
+    }
+    return Some(found);
+}
+
+fn composeStop(backend: borrow ActiveBackend, cf: borrow ComposeFile, command: borrow ComposeCommand) -> i32 {
+    let containers = projectContainers(backend, cf, command) ?? { return 1; };
+    var code: i32 = 0;
+    for (c in containers.view()) {
+        if (c.isRunning()) {
             markContainerStopped(c.id.view());
             match (backend.stopContainer(c.id.view())) {
                 Ok(_) => { Console.writeLine($"[-] Container {c.id} stopped"); }
-                Err(e) => { Console.writeErrorLine($"ceedocker compose: {c.id}: {e.message}"); }
+                Err(e) => {
+                    Console.writeErrorLine($"ceedocker compose: {c.id}: {e.message}");
+                    code = 1;
+                }
             }
         }
     }
-    return 0;
+    return code;
 }
 
-fn composeRestart(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
+fn composeRestart(backend: borrow ActiveBackend, cf: borrow ComposeFile, command: borrow ComposeCommand) -> i32 {
     // Apple container 0.5.0 can reject immediate start after stop while shuttingDown;
     // recreate cleanly in topological depends_on order without rebuilding images.
-    let rc = composeUp(backend, cf, false, "");
-    if (rc == 0) {
+    let rc = composeUp(backend, cf, false, command.profile.view());
+    if (rc == 0 && command.services.length == 0) {
         Console.writeLine($"[+] Project {cf.project} restarted");
     }
     return rc;
 }
 
-fn composeDown(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
-    let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
-    for (c in all.view()) {
-        if (c.primaryLabel("com.docker.compose.project") == cf.project.view()) {
-            markContainerStopped(c.id.view());
-            let _ = backend.stopContainer(c.id.view());
-            match (removeForGood(backend, c.id.view(), true, false)) {
-                Ok(_) => { Console.writeLine($"[-] Container {c.id} removed"); }
-                Err(e) => { Console.writeErrorLine($"ceedocker compose: {c.id}: {e.message}"); }
+fn composeDown(backend: borrow ActiveBackend, cf: borrow ComposeFile, command: borrow ComposeCommand) -> i32 {
+    let containers = projectContainers(backend, cf, command) ?? { return 1; };
+    var code: i32 = 0;
+    for (c in containers.view()) {
+        markContainerStopped(c.id.view());
+        let _ = backend.stopContainer(c.id.view());
+        match (removeForGood(backend, c.id.view(), true, command.withVolumes)) {
+            Ok(_) => { Console.writeLine($"[-] Container {c.id} removed"); }
+            Err(e) => {
+                Console.writeErrorLine($"ceedocker compose: {c.id}: {e.message}");
+                code = 1;
             }
         }
+    }
+    if (command.services.length > 0) {
+        // The others still use the rest.
+        return code;
     }
     let existingNets = backend.listNetworks().ok() ?? Vector<NetworkInfo>.create();
     let own = ownNetworks(cf);
@@ -1285,10 +1346,16 @@ fn composeDown(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
             if (n.id.view() == name.view()) {
                 match (backend.removeNetwork(name.view())) {
                     Ok(_) => { Console.writeLine($"[-] Network {name} removed"); }
-                    Err(e) => { Console.writeErrorLine($"ceedocker compose: network {name}: {e.message}"); }
+                    Err(e) => {
+                        Console.writeErrorLine($"ceedocker compose: network {name}: {e.message}");
+                        code = 1;
+                    }
                 }
             }
         }
+    }
+    if (command.withVolumes && !removeOwnVolumes(backend, cf)) {
+        code = 1;
     }
     let stageDir = composeStageRoot(cf.project.view());
     if (fileExists(stageDir.view())) {
@@ -1297,20 +1364,49 @@ fn composeDown(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
         rmArgs.push(stageDir.view())!;
         let _ = Process.capture("rm", rmArgs, null);
     }
-    return 0;
+    return code;
 }
 
-fn composePs(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
-    let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
-    Console.writeLine("NAME                   SERVICE        STATUS     IP               IMAGE");
-    for (c in all.view()) {
-        if (c.primaryLabel("com.docker.compose.project") == cf.project.view()) {
-            let nm = padRight(c.name.view(), 22);
-            let sv = padRight(c.primaryLabel("com.docker.compose.service"), 14);
-            let st = padRight(c.status.view(), 10);
-            let ip = padRight(if (c.ipAddress.length > 0) c.ipAddress.view() else "-", 16);
-            Console.writeLine($"{nm} {sv} {st} {ip} {c.image}");
+/// Removes the volumes of the project alone, and names those that are kept. Returns whether all went well.
+fn removeOwnVolumes(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> bool {
+    let present = match (backend.listVolumes()) {
+        Ok(volumes) => volumes,
+        Err(e) => {
+            Console.writeErrorLine($"ceedocker compose: {e.message}");
+            return false;
         }
+    };
+    var isDone = true;
+    let own = ownVolumes(cf);
+    for (name in own.view()) {
+        if (!hasVolume(present, name.view())) {
+            continue;
+        }
+        match (backend.removeVolume(name.view())) {
+            Ok(_) => { Console.writeLine($"[-] Volume {name} removed"); }
+            Err(e) => {
+                Console.writeErrorLine($"ceedocker compose: volume {name}: {e.message}");
+                isDone = false;
+            }
+        }
+    }
+    for (volume in cf.volumes.view()) {
+        if (!volume.external && volume.name.length > 0 && hasVolume(present, volume.name.view())) {
+            Console.writeLine($"[ ] Volume {volume.name} kept: with a `name`, others may use it too");
+        }
+    }
+    return isDone;
+}
+
+fn composePs(backend: borrow ActiveBackend, cf: borrow ComposeFile, command: borrow ComposeCommand) -> i32 {
+    let containers = projectContainers(backend, cf, command) ?? { return 1; };
+    Console.writeLine("NAME                   SERVICE        STATUS     IP               IMAGE");
+    for (c in containers.view()) {
+        let nm = padRight(c.name.view(), 22);
+        let sv = padRight(c.primaryLabel("com.docker.compose.service"), 14);
+        let st = padRight(c.status.view(), 10);
+        let ip = padRight(if (c.ipAddress.length > 0) c.ipAddress.view() else "-", 16);
+        Console.writeLine($"{nm} {sv} {st} {ip} {c.image}");
     }
     return 0;
 }
@@ -1335,7 +1431,11 @@ fn composeBuild(
     let order = composeStartOrder(cf);
     for (i in order.view()) {
         let svc = borrow cf.services[i];
-        if (svc.buildContext.length == 0 || profile is Some(active) && !serviceMatchesProfile(svc, active)) {
+        if (svc.buildContext.length == 0 || svc.choice is ServiceChoice.No ||
+            profile is Some(active) && !serviceMatchesProfile(
+                svc,
+                active,
+            )) {
             continue;
         }
         let image = imageOf(cf, svc);
@@ -1409,52 +1509,22 @@ fn composeExec(backend: borrow ActiveBackend, cf: borrow ComposeFile, startIdx: 
 }
 
 public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
-    var fileOverride = String.create();
-    var projectOption = String.create();
-    var activeProfile = String.create();
-    var noCache = false;
-    var sub = String.create();
-    var subEndIdx: usize = 2;
-    let n = Process.argumentCount();
-    var i: usize = 2;
-    while (i < n) {
-        let a = Process.argument(i) ?? "";
-        if ((a == "-f" || a == "--file") && i + 1 < n) {
-            fileOverride = String.from(Process.argument(i + 1) ?? "")!;
-            i += 2;
-        } else if (a == "--profile" && i + 1 < n) {
-            activeProfile = String.from(Process.argument(i + 1) ?? "")!;
-            i += 2;
-        } else if ((a == "-p" || a == "--project-name") && i + 1 < n) {
-            projectOption = String.from(Process.argument(i + 1) ?? "")!;
-            i += 2;
-        } else if (a.startsWith("--project-name=")) {
-            projectOption = String.from(a[15..])!;
-            i += 1;
-        } else if (a == "--no-cache") {
-            noCache = true;
-            i += 1;
-        } else if (a == "-d" || a == "--detach") {
-            i += 1;
-        } else if (sub.length == 0) {
-            sub = String.from(a)!;
-            subEndIdx = i + 1;
-            i += 1;
-            if (a == "exec" || a == "logs") {
-                // The rest is the command's, which has or may have options of the same name.
-                break;
-            }
-        } else {
-            i += 1;
-        }
+    var words = Vector<StringView>.create();
+    for (i in 2..Process.argumentCount()) {
+        words.push(Process.argument(i) ?? "")!;
     }
-    if (sub.length == 0) {
+    let command = ComposeCommand.of(words.view());
+    if (command.problem.length > 0) {
+        Console.writeErrorLine($"ceedocker compose: {command.problem}");
+        return 1;
+    }
+    if (command.name.length == 0) {
         Console.writeLine(
-            "usage: ceedocker compose [-f compose.yml] [-p NAME] <up|build|exec|stop|restart|down|ps|logs>",
+            "usage: ceedocker compose [-f compose.yml] [-p NAME] <up|build|exec|stop|restart|down|ps|logs> [SERVICE...]",
         );
         return 1;
     }
-    let path = findComposeFile(fileOverride.view()) ?? {
+    let path = findComposeFile(command.file.view()) ?? {
         Console.writeErrorLine("ceedocker compose: no compose.yml / docker-compose.yml found");
         return 1;
     };
@@ -1472,17 +1542,17 @@ public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
         vars.addDotEnv(dotEnv.view());
     }
     let folder = inferProjectName(path.view());
-    let isNamedByFile = projectOption.length == 0 && (vars.lookUp(
+    let isNamedByFile = command.project.length == 0 && (vars.lookUp(
         PROJECT_NAME_VARIABLE,
     ) ?? String.create()).length == 0;
-    let project = match (chooseProjectName(projectOption.view(), yaml.view(), folder.view(), mut vars)) {
+    let project = match (chooseProjectName(command.project.view(), yaml.view(), folder.view(), mut vars)) {
         Ok(name) => name,
         Err(problem) => {
             Console.writeErrorLine($"ceedocker compose: {path}: {problem}");
             return 1;
         }
     };
-    let cf = parseComposeYaml(project.view(), baseDir, yaml.view(), mut vars);
+    var cf = parseComposeYaml(project.view(), baseDir, yaml.view(), mut vars);
     if (vars.problem.length > 0) {
         Console.writeErrorLine($"ceedocker compose: {path}: {vars.problem}");
         return 1;
@@ -1491,33 +1561,34 @@ public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
         Console.writeErrorLine($"ceedocker compose: {path}: {problem}");
         return 1;
     }
-    if (isNamedByFile && project.view() != folder.view() && sub.view() != "build") {
-        warnOfOldName(backend, cf, folder.view(), sub.view() == "up" || sub.view() == "restart");
+    if (unknownService(cf, command.services) is Some(name)) {
+        Console.writeErrorLine($"ceedocker compose: no such service: {name}");
+        return 1;
     }
-    if (sub.view() == "up") {
-        return composeUp(backend, cf, true, activeProfile.view());
+    let name = command.name.view();
+    if (isNamedByFile && project.view() != folder.view() && name != "build") {
+        warnOfOldName(backend, cf, folder.view(), name == "up" || name == "restart");
     }
-    if (sub.view() == "build") {
-        return composeBuild(backend, cf, null, noCache);
+    if (command.services.length > 0 && (name == "up" || name == "build" || name == "restart")) {
+        var running = Vector<String>.create();
+        if (name == "up" && !command.noDeps) {
+            let containers = projectContainers(backend, cf, ComposeCommand.of([][..])) ?? { return 1; };
+            for (c in containers.view()) {
+                if (c.isRunning()) {
+                    running.push(String.from(c.primaryLabel("com.docker.compose.service"))!)!;
+                }
+            }
+        }
+        chooseServices(mut cf, command.services, name != "up" || command.noDeps, running);
     }
-    if (sub.view() == "exec") {
-        return composeExec(backend, cf, subEndIdx);
-    }
-    if (sub.view() == "stop") {
-        return composeStop(backend, cf);
-    }
-    if (sub.view() == "restart") {
-        return composeRestart(backend, cf);
-    }
-    if (sub.view() == "down") {
-        return composeDown(backend, cf);
-    }
-    if (sub.view() == "ps") {
-        return composePs(backend, cf);
-    }
-    if (sub.view() == "logs") {
-        return composeLogs(backend, cf, subEndIdx);
-    }
-    Console.writeLine("usage: ceedocker compose [-f compose.yml] [-p NAME] <up|build|exec|stop|restart|down|ps|logs>");
-    return 1;
+    return match (name) {
+        "up" => composeUp(backend, cf, true, command.profile.view()),
+        "build" => composeBuild(backend, cf, null, command.noCache),
+        "exec" => composeExec(backend, cf, 2 + command.rest),
+        "stop" => composeStop(backend, cf, command),
+        "restart" => composeRestart(backend, cf, command),
+        "down" => composeDown(backend, cf, command),
+        "ps" => composePs(backend, cf, command),
+        _ => composeLogs(backend, cf, 2 + command.rest),
+    };
 }

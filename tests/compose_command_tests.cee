@@ -1,0 +1,106 @@
+// The words of `ceedocker compose`, and the services that a command is for.
+
+fn problemOf(words: Slice<StringView>) -> String => ComposeCommand.of(words).problem;
+
+@test
+fn optionsComeBeforeAndAfterTheCommand() -> Result<void, TestFailure> {
+    let command = ComposeCommand.of(["-f", "up", "--profile=x", "stop", "-p", "shop", "web", "db"][..]);
+    Check.equalText("", command.problem.view())?;
+    Check.equalText("up", command.file.view())?;
+    Check.equalText("x", command.profile.view())?;
+    Check.equalText("shop", command.project.view())?;
+    Check.equalText("stop", command.name.view())?;
+    Check.isTrue(command.services.length == 2 && command.isFor("db") && !command.isFor("cache"), "two services")?;
+    return Check.isTrue(ComposeCommand.of(["stop"][..]).isFor("cache"), "without names, all");
+}
+
+@test
+fn logsAndExecKeepTheirWords() -> Result<void, TestFailure> {
+    let logs = ComposeCommand.of(["-f", "logs", "logs", "-f", "web"][..]);
+    Check.equalText("", logs.problem.view())?;
+    Check.isTrue(logs.name.view() == "logs" && logs.rest == 3 && logs.services.length == 0, "logs")?;
+    let exec = ComposeCommand.of(["exec", "web", "down", "-v"][..]);
+    return Check.isTrue(exec.name.view() == "exec" && exec.rest == 1 && !exec.withVolumes, "exec");
+}
+
+@test
+fn whatACommandDoesNotHaveIsAnError() -> Result<void, TestFailure> {
+    Check.equalText("stop has no option -t", problemOf(["stop", "-t", "5"][..]).view())?;
+    Check.equalText("compose has no option -d", problemOf(["-d", "up"][..]).view())?;
+    Check.equalText("up has no option -v", problemOf(["up", "-v"][..]).view())?;
+    Check.equalText("there is no command 'pause'", problemOf(["pause", "web"][..]).view())?;
+    Check.equalText("--profile needs a value", problemOf(["up", "--profile"][..]).view())?;
+    Check.isTrue(problemOf(["down", "-v", "web"][..]).length > 0, "down -v web")?;
+    Check.isTrue(ComposeCommand.of(["down", "--volumes"][..]).withVolumes, "down --volumes")?;
+    Check.isTrue(!ComposeCommand.of(["down", "--remove-orphans"][..]).withVolumes, "down keeps volumes")?;
+    Check.equalText("", problemOf(["up", "-d", "--build", "--no-deps", "web"][..]).view())?;
+    Check.equalText("", problemOf(["ps", "-a"][..]).view())?;
+    return Check.isTrue(ComposeCommand.of([][..]).name.length == 0, "nothing");
+}
+
+fn chosen(names: Slice<StringView>, noDeps: bool, running: Slice<StringView>) -> String {
+    var vars = ComposeVariables.create();
+    var cf = parseComposeYaml(
+        "p",
+        "/x",
+        """
+        services:
+          web: {image: a, depends_on: [api]}
+          api: {image: a, depends_on: [db, web]}
+          db: {image: a, profiles: [data]}
+          other: {image: a}
+        """,
+        mut vars,
+    );
+    var asked = Vector<String>.create();
+    for (name in names) {
+        asked.push(String.from(name)!)!;
+    }
+    var up = Vector<String>.create();
+    for (name in running) {
+        up.push(String.from(name)!)!;
+    }
+    chooseServices(mut cf, asked, noDeps, up);
+    var out = String.create();
+    for (service in cf.services.view()) {
+        if (serviceMatchesProfile(service, "")) {
+            out.append(service.name.view())!;
+            out.append(" ")!;
+        }
+    }
+    return out;
+}
+
+@test
+fn aServiceBringsThoseItNeeds() -> Result<void, TestFailure> {
+    Check.equalText("web api db ", chosen(["web"][..], false, [][..]).view())?;
+    Check.equalText("web ", chosen(["web"][..], true, [][..]).view())?;
+    Check.equalText("other ", chosen(["other"][..], false, [][..]).view())?;
+    // What runs stays, but for the ones that were named.
+    Check.equalText("web api ", chosen(["web"][..], false, ["db"][..]).view())?;
+    Check.equalText("web ", chosen(["web"][..], false, ["api", "web"][..]).view())?;
+    return Check.equalText("web db ", chosen(["web", "db"][..], false, ["api", "db"][..]).view());
+}
+
+@test
+fn onlyTheProjectsVolumesAreItsOwn() -> Result<void, TestFailure> {
+    var vars = ComposeVariables.create();
+    let cf = parseComposeYaml(
+        "p",
+        "/x",
+        """
+        services:
+          web: {image: a, volumes: ["data:/d", "./here:/h", "/abs:/a", "shared:/s", "theirs:/t", "/anon"]}
+          tool: {image: a, profiles: [x], volumes: ["tools:/t"]}
+        volumes:
+          data:
+          tools:
+          unused:
+          shared: {name: company}
+          theirs: {external: true}
+        """,
+        mut vars,
+    );
+    Check.equalText("", vars.problem.view())?;
+    return Check.equalText("p_data p_tools p_unused", joinWords(ownVolumes(cf), " ").view());
+}
