@@ -112,6 +112,13 @@ public struct AppleContainerBackend {
         }
     }
 
+    /// Adds when a container that is stopped ended, or that it never ran.
+    fn addEnd(borrow this, info: borrow mut ContainerInfo) {
+        if (info.status.view() == "stopped" && isResourceName(info.id.view())) {
+            readEnd(joinPath(this.containersDir().view(), info.id.view()).view(), mut info);
+        }
+    }
+
     /// The settings of the image with `digest`, for the platform `os`/`arch`.
     public fn storedImageConfig(
         borrow this,
@@ -864,6 +871,7 @@ impl RuntimeBackend for AppleContainerBackend {
                 for (item in arr.view()) {
                     var info = parseContainerObject(item);
                     this.addImageHealth(mut info);
+                    this.addEnd(mut info);
                     if (all || info.isRunning()) {
                         list.push(info)!;
                     }
@@ -896,11 +904,13 @@ impl RuntimeBackend for AppleContainerBackend {
                 }
                 var info = parseContainerObject(arr[0]);
                 this.addImageHealth(mut info);
+                this.addEnd(mut info);
                 return Ok(info);
             }
             null => {
                 var info = parseContainerObject(parsed);
                 this.addImageHealth(mut info);
+                this.addEnd(mut info);
                 return Ok(info);
             }
         }
@@ -1236,6 +1246,20 @@ public fn joinWords(words: borrow Vector<String>, between: StringView) -> String
     return out;
 }
 
+/// What the files in `folder` tell of a container that is stopped. The engine calls it so before its first start too, and
+/// forgets when it was started once it restarts itself. The log of the container's VM is there from the first start on, and is last
+/// written when the container ends.
+fn readEnd(folder: StringView, info: borrow mut ContainerInfo) {
+    let ended = changedAt(joinPath(folder, "vminitd.log").view());
+    if (ended > 0) {
+        info.finished = if (ended >= info.started) ended else 0;
+    } else if (info.started == 0 && fileExists(joinPath(folder, "runtime-configuration.json").view()) && !fileExists(
+        joinPath(folder, "config.json").view(),
+    )) {
+        info.status = String.from("created")!;
+    }
+}
+
 public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
     var info = ContainerInfo {
         uid: String.create(),
@@ -1245,6 +1269,10 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
         imageDigest: String.create(),
         status: jsonStr(obj, "status"),
         command: String.create(),
+        words: Vector<String>.create(),
+        created: 0,
+        started: 0,
+        finished: 0,
         initExecutable: String.create(),
         initArgs: Vector<String>.create(),
         workingDir: String.create(),
@@ -1274,6 +1302,7 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
         info.status = jsonStr(live, "state");
     }
     info.run = jsonStr(live, "startedDate");
+    info.started = secondsOf(info.run.view());
 
     // Attached runtime networks (carry IP addresses when running)
     match (live.get("networks")) {
@@ -1325,6 +1354,7 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
                 null => {}
             }
 
+            info.created = secondsOf(jsonStr(cfg, "creationDate").view());
             match (cfg.get("platform")) {
                 Some(plat) => {
                     info.platformOs = jsonStr(plat, "os");
@@ -1337,7 +1367,7 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
                 Some(proc) => {
                     let exe = jsonStr(proc, "executable");
                     info.initExecutable = String.from(exe.view())!;
-                    var cmd = exe;
+                    info.words.push(exe)!;
                     match (proc.get("arguments")) {
                         Some(argsVal) => {
                             match (argsVal.asArray()) {
@@ -1345,12 +1375,7 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
                                     for (a in args.view()) {
                                         let s = a.asStr() ?? "";
                                         info.initArgs.push(String.from(s)!)!;
-                                        if (s.length > 0) {
-                                            if (cmd.length > 0) {
-                                                cmd.append(" ")!;
-                                            }
-                                            cmd.append(s)!;
-                                        }
+                                        info.words.push(String.from(s)!)!;
                                     }
                                 }
                                 null => {}
@@ -1358,7 +1383,7 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
                         }
                         null => {}
                     }
-                    info.command = cmd;
+                    info.command = shownCommand(info.words);
                     info.workingDir = jsonStr(proc, "workingDirectory");
                     info.user = parseProcessUser(proc);
                     info.tty = jsonBool(proc, "terminal");

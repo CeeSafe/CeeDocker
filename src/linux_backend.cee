@@ -185,6 +185,10 @@ public fn parseOciRuntimeListJson(rawJson: StringView, all: bool) -> Result<Vect
                     imageDigest: String.create(),
                     status: status,
                     command: String.create(),
+                    words: Vector<String>.create(),
+                    created: 0,
+                    started: 0,
+                    finished: 0,
                     initExecutable: String.create(),
                     initArgs: Vector<String>.create(),
                     workingDir: String.create(),
@@ -847,9 +851,13 @@ public struct LinuxNativeBackend {
         info.openStdin = jsonBool(parsed, "openStdin");
         info.autoRemove = jsonBool(parsed, "autoRemove");
         info.initExecutable = jsonStr(parsed, "entrypoint");
+        info.created = jsonU64(parsed, "created");
         if (info.status.view() == "stopped") {
             info.exitCode = this.recordedExitCode(info.id.view()) ?? 0;
+            info.finished = changedAt(this.paths.exitCodePath(info.id.view()).view());
         }
+        // Its runtime writes this file when a run begins.
+        info.started = changedAt(this.paths.pidFilePath(info.id.view()).view());
         info.host = HostSettings {
             capAdd: jsonTexts(parsed, "capAdd"),
             capDrop: jsonTexts(parsed, "capDrop"),
@@ -930,11 +938,15 @@ public struct LinuxNativeBackend {
         }
     }
 
-    /// Add the labels a container took from its image, which only `runc list` shows: they are the annotations of its
-    /// configuration.
-    fn addConfiguredLabels(borrow this, info: borrow mut ContainerInfo) {
+    /// Add its command, and the labels a container took from its image, which only `runc list` shows: they are the annotations
+    /// of its configuration.
+    fn addConfigured(borrow this, info: borrow mut ContainerInfo) {
         let raw = readFileText(this.paths.configJsonPath(info.id.view()).view()).ok() ?? { return; };
         let parsed = Json.parse(raw.view().bytes()).ok() ?? { return; };
+        if (parsed.get("process") is Some(process)) {
+            info.words = jsonTexts(process, "args");
+            info.command = shownCommand(info.words);
+        }
         let annotations = parsed.get("annotations") ?? { return; };
         let members = annotations.asObject() ?? { return; };
         for (mem in members.members()) {
@@ -2798,7 +2810,7 @@ impl RuntimeBackend for LinuxNativeBackend {
         }
         for (i in 0..list.length) {
             this.enrichFromMeta(mut list[i]);
-            this.addConfiguredLabels(mut list[i]);
+            this.addConfigured(mut list[i]);
         }
         return Ok(list);
     }
@@ -2819,7 +2831,7 @@ impl RuntimeBackend for LinuxNativeBackend {
                     Some(info) => {
                         var found = info;
                         this.enrichFromMeta(mut found);
-                        this.addConfiguredLabels(mut found);
+                        this.addConfigured(mut found);
                         return Ok(found);
                     }
                     None => {}

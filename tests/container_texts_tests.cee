@@ -1,0 +1,77 @@
+// The columns of `docker ps`.
+
+import json;
+
+fn sayDuration(seconds: u64) -> String => durationText(seconds);
+
+@test
+fn durationsAreInTheWordsOfDocker() -> Result<void, TestFailure> {
+    Check.equalText("Less than a second", sayDuration(0).view())?;
+    Check.equalText("1 second", sayDuration(1).view())?;
+    Check.equalText("59 seconds", sayDuration(59).view())?;
+    Check.equalText("About a minute", sayDuration(119).view())?;
+    Check.equalText("2 minutes", sayDuration(120).view())?;
+    Check.equalText("59 minutes", sayDuration(3599).view())?;
+    Check.equalText("About an hour", sayDuration(3600).view())?;
+    Check.equalText("2 hours", sayDuration(5400).view())?;
+    Check.equalText("47 hours", sayDuration(47 * 3600).view())?;
+    Check.equalText("2 days", sayDuration(48 * 3600).view())?;
+    Check.equalText("2 weeks", sayDuration(14 * 86400).view())?;
+    Check.equalText("2 months", sayDuration(60 * 86400).view())?;
+    return Check.equalText("2 years", sayDuration(730 * 86400).view());
+}
+
+fn seen(json: StringView) -> ContainerInfo => parseContainerObject(Json.parse(json.bytes()).ok()!);
+
+@test
+fn aStatusHasItsTime() -> Result<void, TestFailure> {
+    var c = seen(
+        """{"configuration":{"id":"a","creationDate":"2026-12-22T19:40:27Z","initProcess":{"executable":"sh","arguments":["-c","sleep 3"]}},"status":{"state":"running","startedDate":"2026-12-23T20:30:45Z"}}""",
+    );
+    Check.equalText("sh -c 'sleep 3'", c.command.view())?;
+    Check.equalU64(1797968427, c.created)?;
+    Check.equalU64(1798057845, c.started)?;
+    Check.equalText("Up 5 minutes", statusText(c, "", c.started + 300).view())?;
+    Check.equalText("Up 2 seconds (health: starting)", statusText(c, "starting", c.started + 2).view())?;
+    Check.equalText("Up Less than a second (healthy)", statusText(c, "healthy", c.started - 9).view())?;
+    c.status = String.from("stopped")!;
+    c.exitCode = 3;
+    Check.equalText("Exited (3)", statusText(c, "", c.started).view())?;
+    c.finished = c.started + 60;
+    Check.equalText("Exited (3) 2 hours ago", statusText(c, "", c.finished + 7200).view())?;
+    c.status = String.from("created")!;
+    return Check.equalText("Created", statusText(c, "", c.finished).view());
+}
+
+@test
+fn inspectHasTheTimes() -> Result<void, TestFailure> {
+    let c = seen(
+        """{"configuration":{"id":"no-such-note","creationDate":"2026-12-22T19:40:27Z","initProcess":{"executable":"sh","arguments":["-c","sleep 3"]}},"status":{"state":"running","startedDate":"2026-12-23T20:30:45Z"}}""",
+    );
+    var out = String.create();
+    appendContainerInspectJson(mut out, c, 0);
+    Check.isTrue(out.view().contains("\"StartedAt\":\"2026-12-23T20:30:45.000000000Z\""), out.view())?;
+    Check.isTrue(out.view().contains("\"FinishedAt\":\"0001-01-01T00:00:00Z\""), "it runs")?;
+    return Check.isTrue(out.view().contains("\"Path\":\"sh\",\"Args\":[\"-c\",\"sleep 3\"]"), "its command");
+}
+
+@test
+fn filesTellWhetherItRan() -> Result<void, TestFailure> {
+    let folder: StringView = "out/test-apple-container";
+    let _ = cleanupDir(folder);
+    ensureDir("out");
+    ensureDir(folder);
+    let stopped: StringView = """{"configuration":{"id":"a"},"status":{"state":"stopped"}}""";
+    var c = seen(stopped);
+    readEnd(folder, mut c);
+    Check.equalText("stopped", c.status.view())?;
+    let _ = writeFileText(joinPath(folder, "runtime-configuration.json").view(), "{}");
+    readEnd(folder, mut c);
+    Check.equalText("created", c.status.view())?;
+    // After a restart of the Mac its engine does not know when it was started.
+    let _ = writeFileText(joinPath(folder, "config.json").view(), "{}");
+    let _ = writeFileText(joinPath(folder, "vminitd.log").view(), "x");
+    var ran = seen(stopped);
+    readEnd(folder, mut ran);
+    return Check.isTrue(ran.status.view() == "stopped" && ran.finished > 0, "it ran");
+}

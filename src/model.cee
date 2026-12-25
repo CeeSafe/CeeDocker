@@ -134,6 +134,8 @@ public struct ContainerInfo {
     /// How it ended, for a stopped one. Apple's `container` does not tell, so it is 0 there.
     public exitCode: i64;
     public command: String;
+    /// All of what it runs, with what its image gives.
+    public words: Vector<String>;
     public initExecutable: String;
     public initArgs: Vector<String>;
     public workingDir: String;
@@ -161,6 +163,11 @@ public struct ContainerInfo {
     public host: HostSettings;
     /// Another text for each time it was started; "" if the engine does not tell.
     public run: String;
+    /// When its engine made it, in seconds since 1970, or 0 if the engine does not tell. See `createdOf`.
+    public created: u64;
+    /// When it was started and ended last, in the same way.
+    public started: u64;
+    public finished: u64;
 
     public fn isRunning(borrow this) -> bool => this.status == "running";
 

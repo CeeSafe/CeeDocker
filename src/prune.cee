@@ -76,7 +76,7 @@ fn pruneContainers(backend: borrow ActiveBackend, filters: StringView) -> Result
         if (!isLeftover(c, startsAgain(backend, c)) || !matchesPruneLabels(wanted, c.labels)) {
             continue;
         }
-        let created = lookupContainerCreated(id);
+        let created = createdOf(c);
         // `docker run` makes a container and then starts it.
         if (c.status.view() == "created" && metaNowUnixSeconds() < created + NEW_SECONDS) {
             continue;
