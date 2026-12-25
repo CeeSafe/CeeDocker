@@ -1,0 +1,42 @@
+// Published ports of the shared VM on this Mac.
+
+/// Opens `port` at 127.0.0.1 and stops it again `times` times, and counts how often it was not free right after that.
+fn stillTaken(port: u16, isUdp: bool, times: u32) -> u32 {
+    var taken: u32 = 0;
+    for (_ in 0..times) {
+        let stop = Channel<bool>.create(1)!;
+        let over = Channel<bool>.create(1)!;
+        if (openForward("127.0.0.1", port, isUdp, "127.0.0.1", stop.clone(), over.clone()).length > 0) {
+            taken += 1;
+            continue;
+        }
+        stop.close();
+        var ending = Vector<Channel<bool>>.create();
+        ending.push(over.clone())!;
+        awaitClosed(ending);
+        // Without the wait, this fails more often than not.
+        if (!isUdp && TcpListener.bind("127.0.0.1", port).isErr()) {
+            taken += 1;
+        }
+    }
+    return taken;
+}
+
+@test
+fn aStoppedPortIsFreeAtOnce() -> Result<void, TestFailure> {
+    let port = freePort(Vector<u16>.create()) ?? { return Check.isTrue(false, "a free port"); };
+    Check.equalU64(0, stillTaken(port, false, 200) as u64)?;
+    return Check.equalU64(0, stillTaken(port, true, 200) as u64);
+}
+
+@test
+fn listenersThatDoNotEndAreNotWaitedForLong() -> Result<void, TestFailure> {
+    var ending = Vector<Channel<bool>>.create();
+    for (_ in 0..3) {
+        ending.push(Channel<bool>.create(1)!)!;
+    }
+    let from = Clock.monotonicNanos();
+    awaitClosed(ending);
+    let passed = (Clock.monotonicNanos() - from) / 1000000;
+    return Check.isTrue(passed >= 1900 && passed < 3500, "two seconds for all of them");
+}

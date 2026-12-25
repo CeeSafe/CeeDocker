@@ -5,6 +5,9 @@
 
 const PORTS_POLL_MS: u64 = 2000;
 
+/// How long the listeners that were told to stop are waited for, all together.
+const CLOSE_WAIT_MS: u64 = 2000;
+
 /// The daemon's own request to bring the ports up to date, for the CLI and the desktop app.
 public const SYNC_PORTS_TARGET: StringView = "/_ceedocker/sync-ports";
 
@@ -28,6 +31,18 @@ struct PortForward {
     port: u16;
     isUdp: bool;
     stop: Channel<bool>;
+    /// Closed once its thread has ended, and with that the port.
+    over: Channel<bool>;
+}
+
+/// Waits until the listeners of `over` have closed their ports. The request that ended a container is answered after this, as its
+/// client may open the port itself at once, or start a container that has it.
+fn awaitClosed(over: borrow Vector<Channel<bool>>) {
+    let from = Clock.monotonicNanos();
+    for (one in over.view()) {
+        let passed = (Clock.monotonicNanos() - from) / 1000000;
+        let _ = one.recvTimeout(if (passed < CLOSE_WAIT_MS) CLOSE_WAIT_MS - passed else 0);
+    }
 }
 
 static FORWARDS: Mutex<Vector<PortForward>> = Mutex<Vector<PortForward>>.constant(Vector<PortForward>.empty());
@@ -149,25 +164,32 @@ fn syncOwnPorts(backend: borrow SharedVmBackend) -> Vector<PortProblem> {
     let forwards = guard.data();
     let containers = backend.listContainers(false).ok() ?? {
         // No engine: the next VM may have another address.
+        var ending = Vector<Channel<bool>>.create();
         for (f in forwards.view()) {
             f.stop.close();
+            ending.push(f.over.clone())!;
         }
         forwards.clear();
+        awaitClosed(ending);
         var held = VM_ADDRESS.lock();
         let known = held.data();
         *known = String.create();
         return problems;
     };
     let wanted = publishedPorts(containers);
+    var ending = Vector<Channel<bool>>.create();
     var i: usize = 0;
     while (i < forwards.length) {
         if (hasPort(wanted, forwards[i].hostIp.view(), forwards[i].port, forwards[i].isUdp)) {
             i += 1;
         } else {
             forwards[i].stop.close();
+            ending.push(forwards[i].over.clone())!;
             let _ = forwards.remove(i);
         }
     }
+    // Before others are opened: one of them may be the same port at another address.
+    awaitClosed(ending);
     if (wanted.length > 0 && vmAddress().length == 0) {
         let address = backend.address();
         var held = VM_ADDRESS.lock();
@@ -186,11 +208,16 @@ fn syncOwnPorts(backend: borrow SharedVmBackend) -> Vector<PortProblem> {
             continue;
         }
         let stop = Channel<bool>.create(1)!;
-        let why = openForward(p.hostIp.view(), p.port, p.isUdp, address.view(), stop.clone());
+        let over = Channel<bool>.create(1)!;
+        let why = openForward(p.hostIp.view(), p.port, p.isUdp, address.view(), stop.clone(), over.clone());
         if (why.length == 0) {
-            forwards.push(
-                PortForward { hostIp: String.from(p.hostIp.view())!, port: p.port, isUdp: p.isUdp, stop: stop },
-            )!;
+            forwards.push(PortForward {
+                hostIp: String.from(p.hostIp.view())!,
+                port: p.port,
+                isUdp: p.isUdp,
+                stop: stop,
+                over: over,
+            })!;
         } else {
             var msg = String.create();
             msg.add().text("port ").text(p.hostIp.view()).text(":").number(p.port as u64).text(
@@ -204,8 +231,15 @@ fn syncOwnPorts(backend: borrow SharedVmBackend) -> Vector<PortProblem> {
     return problems;
 }
 
-/// Listen on a port in a thread of its own. Returns why it cannot, or "" once it listens.
-fn openForward(hostIp: StringView, port: u16, isUdp: bool, address: StringView, stop: Channel<bool>) -> String {
+/// Listen on a port in a thread of its own. Returns why it cannot, or "" once it listens. The thread closes `over` when it ends.
+fn openForward(
+    hostIp: StringView,
+    port: u16,
+    isUdp: bool,
+    address: StringView,
+    stop: Channel<bool>,
+    over: Channel<bool>,
+) -> String {
     let ready = Channel<String>.create(1)!;
     let told = ready.clone();
     let ip = String.from(hostIp)!;
@@ -216,6 +250,7 @@ fn openForward(hostIp: StringView, port: u16, isUdp: bool, address: StringView, 
         } else {
             let _ = Async.run(serveForward(ip.view(), port, vm.view(), told, borrow stop));
         }
+        over.close();
     });
     if (started.isErr()) {
         return String.from("no thread for its listener")!;

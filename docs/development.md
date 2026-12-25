@@ -31,7 +31,7 @@ flowchart TD
 - The VM is an Apple container that runs `ceedocker daemon` for Linux. Its image is built from a Dockerfile in `src/shared_vm.cee`.
 - Commands run in the VM through `container exec`.
 - The daemon on the Mac passes each Docker API connection on to the socket of the daemon in the VM.
-- Published ports are opened by the daemon on the Mac, and carried to the VM's IP address. For UDP each client has a socket of its own towards the VM, so that answers find their way back. With several daemons for one VM, the one that holds `ports.lock` opens the ports, and the others ask it.
+- Published ports are opened by the daemon on the Mac, and carried to the VM's IP address. For UDP each client has a socket of its own towards the VM, so that answers find their way back. With several daemons for one VM, the one that holds `ports.lock` opens the ports, and the others ask it. A listener that is told to stop closes a channel when its thread has ended, and the request that ended the container is answered after that, or after two seconds.
 - The domain proxies reach containers through the VM's daemon, as the Mac has no route to their addresses.
 
 ### How `linux-native` works
