@@ -1,0 +1,203 @@
+// `ceedocker compose logs`: what the containers of a project have written, each line after the name of its container.
+
+/// Longer lines are cut, so that one without an end does not fill the memory.
+const LONGEST_LINE: usize = 1048576;
+
+/// Puts a name before each line of what comes in pieces, and gives only whole lines.
+struct LinePrefixer {
+    prefix: String;
+    /// The begun line.
+    rest: Vector<u8>;
+
+    fn create(prefix: StringView) -> LinePrefixer =>
+        LinePrefixer { prefix: String.from(prefix)!, rest: Vector<u8>.create() };
+
+    fn add(borrow mut this, bytes: Slice<u8>) -> Vector<u8> {
+        var out = Vector<u8>.create();
+        var from: usize = 0;
+        for (i in 0..bytes.length) {
+            if (bytes[i] == '\n') {
+                this.rest.extend(bytes[from..i])!;
+                from = i + 1;
+                out.extend(this.end().view())!;
+            }
+        }
+        this.rest.extend(bytes[from..])!;
+        if (this.rest.length >= LONGEST_LINE) {
+            out.extend(this.end().view())!;
+        }
+        return out;
+    }
+
+    /// The begun line, with an end, even if it is empty.
+    fn end(borrow mut this) -> Vector<u8> {
+        var line = Vector<u8>.create();
+        line.extend(this.prefix.view().bytes())!;
+        line.extend(this.rest.view())!;
+        line.push('\n')!;
+        this.rest.clear();
+        return line;
+    }
+
+    /// The begun line, if there is one.
+    fn last(borrow mut this) -> Vector<u8> => if (this.rest.length > 0) this.end() else Vector<u8>.create();
+}
+
+/// A container's name in the lines: without that of the project, as Docker Compose has it.
+fn shortName(project: StringView, name: StringView) -> borrow(project, name) StringView =>
+    if (name.length > project.length + 1 && name.startsWith(
+        project,
+    ) && name[project.length] == '-') name[project.length + 1..] else name;
+
+/// What stands before the lines of each of `names`, all of the same width.
+fn linePrefixes(names: borrow Vector<String>) -> Vector<String> {
+    var width: usize = 0;
+    for (name in names.view()) {
+        width = if (name.length > width) name.length else width;
+    }
+    var out = Vector<String>.create();
+    for (name in names.view()) {
+        var prefix = String.from(name.view())!;
+        for (_ in name.length..width) {
+            prefix.append(" ")!;
+        }
+        prefix.append("  | ")!;
+        out.push(prefix)!;
+    }
+    return out;
+}
+
+/// The command after the options of `ceedocker compose`, or "", and which of `words` it is.
+public fn composeSubcommand<region r>(words: Slice<StringView<r>>) -> (StringView<r>, usize) {
+    var i: usize = 0;
+    while (i < words.length) {
+        let word = words[i];
+        if (word == "-f" || word == "--file" || word == "-p" || word == "--project-name" || word == "--profile") {
+            i += 2;
+        } else if (word.startsWith("-")) {
+            i += 1;
+        } else {
+            return (word, i);
+        }
+    }
+    return ("", words.length);
+}
+
+/// Follows container `id` into `lines`, and says there with an empty piece that it has ended.
+fn followInto(id: StringView, prefix: StringView, ask: LogAsk, lines: borrow Channel<Vector<u8>>) {
+    let outputCh = Channel<Vector<u8>>.create(16)!;
+    let stop = Channel<Vector<u8>>.create(1)!;
+    let runId = String.from(id)!;
+    let cOut = outputCh.clone();
+    let cStop = stop.clone();
+    // As with a terminal, so that it comes without Docker's frames.
+    let follower = Thread.spawn(move () => followContainer(runId.view(), true, false, ask, cOut, cStop));
+    if (follower is Ok(thread)) {
+        var prefixer = LinePrefixer.create(prefix);
+        while (outputCh.recv() is Some(bytes)) {
+            let whole = prefixer.add(bytes.view());
+            if (whole.length > 0) {
+                let _ = lines.send(whole);
+            }
+        }
+        let last = prefixer.last();
+        if (last.length > 0) {
+            let _ = lines.send(last);
+        }
+        thread.join();
+    } else {
+        Console.writeErrorLine($"ceedocker compose: {id} cannot be followed: no thread could be started");
+    }
+    let _ = lines.send(Vector<u8>.create());
+}
+
+/// `ceedocker compose logs`, whose own words begin at `argument`.
+fn composeLogs(backend: borrow ActiveBackend, cf: borrow ComposeFile, argument: usize) -> i32 {
+    var words = Vector<StringView>.create();
+    for (i in argument..Process.argumentCount()) {
+        words.push(Process.argument(i) ?? "")!;
+    }
+    let command = LogsCommand.ofCompose(words.view());
+    if (command.problem.length > 0) {
+        Console.writeErrorLine($"ceedocker compose: {command.problem}");
+        return 1;
+    }
+    for (name in command.names.view()) {
+        var isService = false;
+        for (service in cf.services.view()) {
+            isService = isService || service.name.view() == name.view();
+        }
+        if (!isService) {
+            Console.writeErrorLine($"ceedocker compose: no such service: {name}");
+            return 1;
+        }
+    }
+    let all = match (backend.listContainers(true)) {
+        Ok(all) => all,
+        Err(e) => {
+            Console.writeErrorLine($"ceedocker compose: {e.message}");
+            return 1;
+        }
+    };
+    var ids = Vector<String>.create();
+    var names = Vector<String>.create();
+    var areRunning = Vector<bool>.create();
+    for (c in all.view()) {
+        let isAsked = command.names.length == 0 ||
+            containsName(command.names, c.primaryLabel("com.docker.compose.service"));
+        if (isAsked && c.primaryLabel("com.docker.compose.project") == cf.project.view()) {
+            ids.push(String.from(c.id.view())!)!;
+            names.push(String.from(shortName(cf.project.view(), c.name.view()))!)!;
+            areRunning.push(mayWrite(c))!;
+        }
+    }
+    warnWithoutTimes(command.ask, ids);
+    let prefixes = linePrefixes(names);
+    let follows = command.follow && !command.ask.isPast();
+    let lines = Channel<Vector<u8>>.create(64)!;
+    var followed: usize = 0;
+    var code: i32 = 0;
+    for (i in 0..ids.length) {
+        let prefix = if (command.hasPrefix) prefixes[i].view() else "";
+        if (follows && areRunning[i]) {
+            let id = String.from(ids[i].view())!;
+            let ownPrefix = String.from(prefix)!;
+            let ask = command.ask.copy();
+            let to = lines.clone();
+            let follower = Thread.service(
+                "compose-logs",
+                move () => followInto(id.view(), ownPrefix.view(), ask, borrow to),
+            );
+            if (follower.isOk()) {
+                followed += 1;
+                continue;
+            }
+        }
+        match (containerLogBytes(backend, ids[i].view(), command.ask)) {
+            Ok(bytes) => {
+                var prefixer = LinePrefixer.create(prefix);
+                Console.writeBytes(prefixer.add(bytes.view()).view());
+                Console.writeBytes(prefixer.last().view());
+            }
+            Err(e) => {
+                let id = ids[i].view();
+                Console.writeErrorLine($"ceedocker compose: {id}: {e.message}");
+                code = 1;
+            }
+        }
+    }
+    Console.flush();
+    if (followed > 0) {
+        endWithInput();
+    }
+    while (followed > 0) {
+        let piece = lines.recv() ?? { break; };
+        if (piece.length == 0) {
+            followed -= 1;
+            continue;
+        }
+        Console.writeBytes(piece.view());
+        Console.flush();
+    }
+    return code;
+}

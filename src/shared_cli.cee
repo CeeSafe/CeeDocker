@@ -105,12 +105,20 @@ fn runInSharedVm(backend: borrow SharedVmBackend, command: StringView) -> i32 {
         args.push("-e")!;
         args.push(setting.view())!;
     }
+    let (composeCommand, _place) = composeSubcommand(words.view());
+    let isLogs = command == "logs" || command == "compose" && composeCommand == "logs";
+    let endsWithInput = sentence([ENDS_WITH_INPUT, "=1"][..]);
+    if (isLogs) {
+        args.push("-i")!;
+        args.push("-e")!;
+        args.push(endsWithInput.view())!;
+    }
     args.push(backend.name.view())!;
     args.push(SHARED_VM_PROGRAM)!;
     args.push(command)!;
     // The VM has the time of UTC.
-    let sent = if (command == "logs") withoutLocalTimes(words.view()) else Vector<String>.create();
-    if (command == "logs") {
+    let sent = if (isLogs) withoutLocalTimes(words.view()) else Vector<String>.create();
+    if (isLogs) {
         for (word in sent.view()) {
             args.push(word.view())!;
         }
@@ -118,6 +126,9 @@ fn runInSharedVm(backend: borrow SharedVmBackend, command: StringView) -> i32 {
         for (word in words.view()) {
             args.push(word)!;
         }
+    }
+    if (isLogs) {
+        return runWithOpenInput(backend.containerProgram(), args);
     }
     let code = match (Process.run(backend.containerProgram(), args)) {
         Ok(status) => status,
@@ -130,6 +141,28 @@ fn runInSharedVm(backend: borrow SharedVmBackend, command: StringView) -> i32 {
         askDaemonForPorts();
     }
     return code;
+}
+
+/// Runs `program` with an input that has nothing in it and ends with this process, however that ends.
+fn runWithOpenInput(program: StringView, args: borrow Vector<StringView>) -> i32 {
+    var options = ChildOptions.inherit();
+    options.input = ChildStream.Piped;
+    var child = match (Process.spawn(program, args, options)) {
+        Ok(child) => child,
+        Err(e) => {
+            Console.writeErrorLine(e.message());
+            return 127;
+        }
+    };
+    let _input = child.takeInput();
+    return match (child.wait()) {
+        Ok(ChildExit.Status(status)) => status,
+        Ok(ChildExit.Signal(signal)) => 128 + signal,
+        Err(e) => {
+            Console.writeErrorLine(e.message());
+            127
+        }
+    };
 }
 
 /// Whether a variable of this Mac means the same in the VM.

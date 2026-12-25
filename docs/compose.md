@@ -18,7 +18,7 @@ ceedocker compose up
 |---|---|
 | `up` | Builds the images that have a `build`, pulls the others if you do not have them, and starts all services in the background |
 | `ps` | Lists the project's containers |
-| `logs` | Shows the last 100 lines of each service |
+| `logs [OPTIONS] [SERVICE...]` | Shows the last 100 lines of each service, or of those that you name. [Options](#logs) |
 | `exec SERVICE CMD...` | Runs a command in a service |
 | `build` | Builds the images only |
 | `stop` | Stops the services |
@@ -112,6 +112,15 @@ ceedocker compose: warning: web: not supported, so without effect: build.cache_f
 
 The services start all the same, so check whether yours can do without them. There is no warning for `version`, `expose` and names that begin
 with `x-`, which change nothing.
+
+## Logs
+
+`ceedocker compose logs` puts the name of the container before each line, as in `web  | ready`. It takes
+[the options of `ceedocker logs`](cli.md#logs): `-n`, `-f`, `-t`, `--since` and `--until`, and `--no-log-prefix`, which
+leaves out the names.
+
+- **`-f` after `logs` means to follow.** Write the one that names the file before it: `ceedocker compose -f FILE logs -f`.
+- `-f` goes on until all containers have ended. It does not go on with those that are made or started later.
 
 ## What differs from Docker Compose
 

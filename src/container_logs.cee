@@ -39,6 +39,9 @@ struct LogAsk {
         };
     }
 
+    fn copy(borrow this) -> LogAsk =>
+        LogAsk { start: this.start, since: this.since, until: this.until, isTimed: this.isTimed };
+
     fn needsTimes(borrow this) -> bool => this.since > 0 || this.until > 0 || this.isTimed;
 
     /// Whether the time up to which it wants the log has come.
@@ -293,16 +296,26 @@ fn mayWrite(info: borrow ContainerInfo) -> bool => info.status.view() != "create
 
 /// The words after `ceedocker logs`.
 struct LogsCommand {
+    /// The last one given.
     name: String;
+    names: Vector<String>;
+    /// Whether the lines have the name of their container, with Compose.
+    hasPrefix: bool;
     ask: LogAsk;
     follow: bool;
     /// What is wrong with it, or "".
     problem: String;
 
-    fn of(words: Slice<StringView>) -> LogsCommand {
+    fn of(words: Slice<StringView>) -> LogsCommand => LogsCommand.read(words, false);
+
+    fn ofCompose(words: Slice<StringView>) -> LogsCommand => LogsCommand.read(words, true);
+
+    fn read(words: Slice<StringView>, isCompose: bool) -> LogsCommand {
         var command = LogsCommand {
             name: String.create(),
-            ask: LogAsk.from(LogStart.Tail(200)),
+            names: Vector<String>.create(),
+            hasPrefix: true,
+            ask: LogAsk.from(LogStart.Tail(if (isCompose) 100 else 200)),
             follow: false,
             problem: String.create(),
         };
@@ -313,6 +326,7 @@ struct LogsCommand {
             i += 1;
             if (!word.startsWith("-") || word.length == 1) {
                 command.name = String.from(word)!;
+                command.names.push(String.from(word)!)!;
                 continue;
             }
             let equals = if (word.startsWith("--")) word.indexOf("=") else null;
@@ -321,6 +335,11 @@ struct LogsCommand {
                 command.follow = true;
             } else if (option == "--timestamps" && equals.isNull()) {
                 command.ask.isTimed = true;
+            } else if (isCompose && word == "--no-log-prefix") {
+                command.hasPrefix = false;
+            } else if (isCompose && word == "--no-color") {
+                // There are none.
+                continue;
             } else if (option == "--tail" || option == "--since" || option == "--until") {
                 let value = if (equals is Some(at)) word[at + 1..] else if (i < words.length) words[i] else "";
                 i += if (equals.isNull()) 1 else 0;
@@ -388,16 +407,28 @@ struct LogsCommand {
     }
 }
 
+/// Says so if `ask` needs the times of a log for which there are none. On standard error, so that it does not get among the
+/// lines.
+fn warnWithoutTimes(ask: borrow LogAsk, ids: borrow Vector<String>) {
+    if (!ask.needsTimes()) {
+        return;
+    }
+    for (id in ids.view()) {
+        if (!fileExists(logNotesPath(id.view()).view())) {
+            Console.writeErrorLine(
+                $"ceedocker: no daemon noted when {id} wrote this, so all of it counts as written when the last of it was",
+            );
+        }
+    }
+}
+
 /// `ceedocker logs` for container `id`.
 fn showLogs(id: StringView, command: borrow LogsCommand) -> i32 {
     let backend = ActiveBackend.configured();
     let ask = borrow command.ask;
-    if (ask.needsTimes() && !fileExists(logNotesPath(id).view())) {
-        // On standard error, so that it does not get among the lines.
-        Console.writeErrorLine(
-            "ceedocker: no daemon noted when this was written, so all of it counts as written when the last of it was",
-        );
-    }
+    var ids = Vector<String>.create();
+    ids.push(String.from(id)!)!;
+    warnWithoutTimes(ask, ids);
     if (command.follow && !ask.isPast()) {
         let info = match (backend.inspectContainer(id)) {
             Ok(info) => info,
@@ -413,8 +444,25 @@ fn showLogs(id: StringView, command: borrow LogsCommand) -> i32 {
     };
 }
 
+/// Given to a program in the shared VM that is to end when its input does. When the user leaves a command that follows
+/// something, only what runs on the Mac ends.
+public const ENDS_WITH_INPUT: StringView = "CEEDOCKER_ENDS_WITH_INPUT";
+
+/// Ends this program when its input does, if that is asked for.
+fn endWithInput() {
+    if (Environment.variable(ENDS_WITH_INPUT).isNull()) {
+        return;
+    }
+    let _ = Thread.service("input", move () => {
+        var bytes = [0u8; 64];
+        while ((Console.read(mut bytes[..]).ok() ?? 0) > 0) {}
+        Process.exit(0);
+    });
+}
+
 fn showFollowedLogs(id: StringView, ask: borrow LogAsk) -> i32 {
-    let asked = LogAsk { start: ask.start, since: ask.since, until: ask.until, isTimed: ask.isTimed };
+    endWithInput();
+    let asked = ask.copy();
     let outputCh = Channel<Vector<u8>>.create(64)!;
     let stop = Channel<Vector<u8>>.create(1)!;
     let runId = String.from(id)!;

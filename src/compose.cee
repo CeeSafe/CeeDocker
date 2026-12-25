@@ -1315,21 +1315,6 @@ fn composePs(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
     return 0;
 }
 
-fn composeLogs(backend: borrow ActiveBackend, cf: borrow ComposeFile) -> i32 {
-    let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
-    for (c in all.view()) {
-        if (c.primaryLabel("com.docker.compose.project") == cf.project.view()) {
-            let svc = c.primaryLabel("com.docker.compose.service");
-            Console.writeLine($"=== {svc} ({c.id}) ===");
-            match (backend.containerLogs(c.id.view(), 100)) {
-                Ok(t) => { Console.write(t.view()); }
-                Err(e) => { Console.writeErrorLine(e.message.view()); }
-            }
-        }
-    }
-    return 0;
-}
-
 /// The image of a service, or "". One that is built and has no name is named after the service.
 fn imageOf(cf: borrow ComposeFile, svc: borrow ComposeService) -> String {
     var name = String.from(svc.image.view())!;
@@ -1455,8 +1440,8 @@ public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
             sub = String.from(a)!;
             subEndIdx = i + 1;
             i += 1;
-            if (a == "exec") {
-                // The rest is the command's, which may have options of the same name.
+            if (a == "exec" || a == "logs") {
+                // The rest is the command's, which has or may have options of the same name.
                 break;
             }
         } else {
@@ -1531,7 +1516,7 @@ public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
         return composePs(backend, cf);
     }
     if (sub.view() == "logs") {
-        return composeLogs(backend, cf);
+        return composeLogs(backend, cf, subEndIdx);
     }
     Console.writeLine("usage: ceedocker compose [-f compose.yml] [-p NAME] <up|build|exec|stop|restart|down|ps|logs>");
     return 1;
