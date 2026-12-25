@@ -1,0 +1,352 @@
+// `docker system df`: what images, containers, volumes and builds take of the disk.
+
+import json;
+
+/// A file or folder that images are made of: a layer, or the archive that one was unpacked from.
+struct DiskPart {
+    key: String;
+    size: u64;
+}
+
+struct ImageUse {
+    /// The place in the list of images.
+    place: usize;
+    parts: Vector<DiskPart>;
+    size: u64;
+    /// Of that, what other images have too.
+    shared: u64;
+}
+
+/// Adds the part `key`, once.
+fn addPart(parts: borrow mut Vector<DiskPart>, key: StringView, size: u64) {
+    for (part in parts.view()) {
+        if (part.key.view() == key) {
+            return;
+        }
+    }
+    parts.push(DiskPart { key: String.from(key)!, size: size })!;
+}
+
+/// Fills in the sizes of `images`, and gives that of all together, with each part once.
+fn settleSizes(images: borrow mut Vector<ImageUse>) -> u64 {
+    var all = Vector<DiskPart>.create();
+    var users = Vector<u64>.create();
+    for (image in images.view()) {
+        for (part in image.parts.view()) {
+            var at = all.length;
+            for (i in 0..all.length) {
+                if (all[i].key.view() == part.key.view()) {
+                    at = i;
+                    break;
+                }
+            }
+            if (at < all.length) {
+                users[at] += 1;
+            } else {
+                all.push(DiskPart { key: String.from(part.key.view())!, size: part.size })!;
+                users.push(1)!;
+            }
+        }
+    }
+    var total: u64 = 0;
+    for (part in all.view()) {
+        total += part.size;
+    }
+    for (i in 0..images.length) {
+        for (k in 0..images[i].parts.length) {
+            let size = images[i].parts[k].size;
+            images[i].size += size;
+            for (j in 0..all.length) {
+                if (users[j] > 1 && all[j].key.view() == images[i].parts[k].key.view()) {
+                    images[i].shared += size;
+                    break;
+                }
+            }
+        }
+    }
+    return total;
+}
+
+/// The parts of an image on `linux-native`: its layers, and what was downloaded for them, which a push sends.
+fn linuxParts(backend: borrow LinuxNativeBackend, image: borrow ImageInfo) -> Vector<DiskPart> {
+    var parts = Vector<DiskPart>.create();
+    let stored = backend.findImage(image.reference.view()) ?? { return parts; };
+    if (layersOfImage(stored.rootfs.view()) is Some(layers)) {
+        for (layer in layers.view()) {
+            var one = Vector<String>.create();
+            one.push(String.from(layer.view())!)!;
+            addPart(mut parts, layer.view(), sizeOfLayers(backend.paths, one));
+        }
+    } else {
+        addPart(mut parts, stored.rootfs.view(), image.sizeBytes);
+    }
+    let folder = joinPath(backend.paths.imagesDir.view(), safeImageDirName(stored.name.view()).view());
+    let blobs = joinPath(folder.view(), "oci/blobs/sha256");
+    // Images share these files by links.
+    for (name in (Directory.list(blobs.view()).ok() ?? Vector<String>.create()).view()) {
+        addPart(mut parts, name.view(), fileSize(joinPath(blobs.view(), name.view()).view()));
+    }
+    return parts;
+}
+
+/// Adds the blob `digest` in the store `content` if it is there, and gives its text if `isText`.
+fn addBlob(parts: borrow mut Vector<DiskPart>, content: StringView, digest: StringView, isText: bool) -> String {
+    let path = ociBlobPath(content, digest) ?? { return String.create(); };
+    if (!fileExists(path.view())) {
+        return String.create();
+    }
+    addPart(mut parts, digest, fileSize(path.view()));
+    return if (isText) readFileText(path.view()).ok() ?? String.create() else String.create();
+}
+
+/// The parts of an image in Apple's store `content`, which has those of all platforms. `snapshots` are the sizes of its
+/// unpacked images.
+fn appleParts(content: StringView, snapshots: borrow Vector<DiskPart>, digest: StringView) -> Vector<DiskPart> {
+    var parts = Vector<DiskPart>.create();
+    let index = addBlob(mut parts, content, digest, true);
+    let parsed = Json.parse(index.view().bytes()).ok() ?? { return parts; };
+    var manifests = jsonItemDigests(parsed, "manifests");
+    if (manifests.length == 0) {
+        // One for a single platform may have no index.
+        manifests.push(String.from(digest)!)!;
+    }
+    for (manifest in manifests.view()) {
+        let text = addBlob(mut parts, content, manifest.view(), true);
+        for (snapshot in snapshots.view()) {
+            if (manifest.view().endsWith(snapshot.key.view())) {
+                addPart(mut parts, snapshot.key.view(), snapshot.size);
+            }
+        }
+        let described = Json.parse(text.view().bytes()).ok() ?? { continue; };
+        if (described.get("config") is Some(config)) {
+            let _ = addBlob(mut parts, content, jsonStr(config, "digest").view(), false);
+        }
+        for (layer in jsonItemDigests(described, "layers").view()) {
+            let _ = addBlob(mut parts, content, layer.view(), false);
+        }
+    }
+    return parts;
+}
+
+/// The field `digest` of each object in the list `name`.
+fn jsonItemDigests(value: borrow JsonValue, name: StringView) -> Vector<String> {
+    var out = Vector<String>.create();
+    if (value.get(name) is Some(list)) {
+        if (list.asArray() is Some(items)) {
+            for (item in items.view()) {
+                out.push(jsonStr(item, "digest"))!;
+            }
+        }
+    }
+    return out;
+}
+
+/// The names and sizes in `text`, the output of `du -k` for what is in one folder.
+fn readFolderSizes(text: StringView) -> Vector<DiskPart> {
+    var sizes = Vector<DiskPart>.create();
+    for (line in text.split("\n")) {
+        if (line.indexOf("\t") is Some(tab)) {
+            sizes.push(DiskPart {
+                key: String.from(baseNameOf(line[tab + 1..]))!,
+                size: parseU64Simple(line[..tab].trim()) * 1024,
+            })!;
+        }
+    }
+    return sizes;
+}
+
+/// What each folder in `folder` takes of the disk. Files with holes, such as the disks of Apple's `container`, count with what
+/// they really take.
+fn folderSizes(folder: StringView) -> Vector<DiskPart> {
+    if (folder.length == 0 || !fileExists(folder)) {
+        return Vector<DiskPart>.create();
+    }
+    // One that goes away meanwhile makes it fail, but the others are there.
+    return match (Process.capture("du", commandWords(["-k", "-d", "1", folder][..]), null)) {
+        Ok(said) => readFolderSizes(bytesToString(said.stdout.view()).view()),
+        Err(_) => Vector<DiskPart>.create(),
+    };
+}
+
+fn sizeNamed(sizes: borrow Vector<DiskPart>, name: StringView) -> u64 {
+    for (one in sizes.view()) {
+        if (one.key.view() == name) {
+            return one.size;
+        }
+    }
+    return 0;
+}
+
+/// Whether `query` asks for the kind `name`: `type=…` for each kind that is wanted, or nothing for all.
+fn asksForKind(query: StringView, name: StringView) -> bool {
+    var hasKind = false;
+    for (pair in query.split("&")) {
+        if (pair.startsWith("type=")) {
+            hasKind = true;
+            if (urlDecode(pair[5..]).view() == name) {
+                return true;
+            }
+        }
+    }
+    return !hasKind;
+}
+
+fn appendImagesUse(
+    out: borrow mut String,
+    backend: borrow ActiveBackend,
+    containers: borrow Vector<ContainerInfo>,
+) -> Result<void, BackendError> {
+    let images = backend.listImages()?;
+    let data = if (backend.isLinuxNative()) String.create() else String.from(
+        dirNameOf(backend.apple.containersDir().view()),
+    )!;
+    let snapshots = folderSizes((if (data.length > 0) joinPath(data.view(), "snapshots") else String.create()).view());
+    let content = joinPath(data.view(), "content");
+    var uses = Vector<ImageUse>.create();
+    for (i in 0..images.length) {
+        var isKnown = false;
+        for (use in uses.view()) {
+            isKnown = isKnown || images[use.place].digest.view() == images[i].digest.view();
+        }
+        if (isKnown) {
+            continue;
+        }
+        let parts = if (backend.isLinuxNative()) linuxParts(backend.linux, images[i])
+            else appleParts(content.view(), snapshots, images[i].digest.view());
+        uses.push(ImageUse { place: i, parts: parts, size: 0, shared: 0 })!;
+    }
+    let total = settleSizes(mut uses);
+    var all = Vector<usize>.create();
+    for (i in 0..images.length) {
+        all.push(i)!;
+    }
+    out.add().text(",\"LayersSize\":").number(total).text(",\"Images\":[").done()!;
+    for (i in 0..uses.length) {
+        let image = borrow images[uses[i].place];
+        var count: u64 = 0;
+        for (c in containers.view()) {
+            count += if (hasImageId(c, images, image.digest.view())) 1 else 0;
+        }
+        out.append(if (i > 0) ",{" else "{")!;
+        appendJsonKvString(mut out, "Id", image.digest.view(), false);
+        out.append(",\"RepoTags\":")!;
+        appendJsonStrArray(mut out, namesOfImage(images, all, image.digest.view()));
+        appendJsonKvU64(mut out, "Created", image.created, true);
+        appendJsonKvU64(mut out, "Size", uses[i].size, true);
+        appendJsonKvU64(mut out, "SharedSize", uses[i].shared, true);
+        appendJsonKvU64(mut out, "Containers", count, true);
+        out.append("}")!;
+    }
+    out.append("]")!;
+    return Ok();
+}
+
+/// Whether container `c` was made from the image with the ID `id`. Where nobody knows its image's ID, the name counts.
+fn hasImageId(c: borrow ContainerInfo, images: borrow Vector<ImageInfo>, id: StringView) -> bool {
+    if (c.imageDigest.length > 0) {
+        return c.imageDigest.view() == id;
+    }
+    for (image in images.view()) {
+        if (image.digest.view() == id && sameImageRef(c.image.view(), image.reference.view())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn appendContainersUse(
+    out: borrow mut String,
+    backend: borrow ActiveBackend,
+    containers: borrow Vector<ContainerInfo>,
+) {
+    let sizes = if (backend.isLinuxNative()) Vector<DiskPart>.create()
+        else folderSizes(backend.apple.containersDir().view());
+    out.append(",\"Containers\":[")!;
+    for (i in 0..containers.length) {
+        let id = containers[i].id.view();
+        out.append(if (i > 0) "," else "")!;
+        appendContainerFields(mut out, containers[i]);
+        let size = if (backend.isLinuxNative()) backend.linux.ownFilesSize(id) else sizeNamed(sizes, id);
+        appendJsonKvU64(mut out, "SizeRw", size, true);
+        out.append("}")!;
+    }
+    out.append("]")!;
+}
+
+/// How many of `containers` have the volume `name`, running or not.
+fn volumeUsers(containers: borrow Vector<ContainerInfo>, name: StringView) -> u64 {
+    var count: u64 = 0;
+    for (c in containers.view()) {
+        for (mount in c.mounts.view()) {
+            if (mount.mountType.view() != "tmpfs" && mount.source.view() == name) {
+                count += 1;
+                break;
+            }
+        }
+    }
+    return count;
+}
+
+fn appendVolumesUse(
+    out: borrow mut String,
+    backend: borrow ActiveBackend,
+    containers: borrow Vector<ContainerInfo>,
+) -> Result<void, BackendError> {
+    let volumes = backend.listVolumes()?;
+    let folder = if (backend.isLinuxNative()) String.create()
+        else joinPath(dirNameOf(backend.apple.containersDir().view()), "volumes");
+    let sizes = folderSizes(folder.view());
+    out.append(",\"Volumes\":[")!;
+    for (i in 0..volumes.length) {
+        let name = volumes[i].name.view();
+        out.append(if (i > 0) "," else "")!;
+        appendVolumeFields(mut out, volumes[i]);
+        let size = if (backend.isLinuxNative()) dirSizeBytes(volumes[i].mountpoint.view()) else sizeNamed(sizes, name);
+        out.add().text(",\"UsageData\":{\"Size\":").number(size).text(",\"RefCount\":")
+            .number(volumeUsers(containers, name)).text("}}").done()!;
+    }
+    out.append("]")!;
+    return Ok();
+}
+
+fn appendBuildsUse(out: borrow mut String, records: borrow Vector<BuildRecord>) {
+    out.append(",\"BuildCache\":[")!;
+    for (i in 0..records.length) {
+        let record = borrow records[i];
+        let time = logTimeText(record.lastUsed * 1000);
+        out.append(if (i > 0) ",{" else "{")!;
+        appendJsonKvString(mut out, "ID", record.id.view(), false);
+        appendJsonKvString(mut out, "Type", if (record.isCache) "exec.cachemount" else "regular", true);
+        appendJsonKvString(mut out, "Description", "", true);
+        appendJsonKvBool(mut out, "InUse", record.isOfImage || record.isBuilding, true);
+        appendJsonKvBool(mut out, "Shared", record.isOfImage, true);
+        appendJsonKvU64(mut out, "Size", record.size, true);
+        appendJsonKvString(mut out, "CreatedAt", time.view(), true);
+        appendJsonKvString(mut out, "LastUsedAt", time.view(), true);
+        appendJsonKvU64(mut out, "UsageCount", 0, true);
+        out.append("}")!;
+    }
+    out.append("]")!;
+}
+
+/// The answer to `GET /system/df`.
+fn diskUsageJson(backend: borrow ActiveBackend, query: StringView) -> Result<String, BackendError> {
+    let containers = backend.listContainers(true)?;
+    // All fields begin with a comma.
+    var out = String.from("{\"BuilderSize\":0")!;
+    if (asksForKind(query, "image")) {
+        appendImagesUse(mut out, backend, containers)?;
+    }
+    if (asksForKind(query, "container")) {
+        appendContainersUse(mut out, backend, containers);
+    }
+    if (asksForKind(query, "volume")) {
+        appendVolumesUse(mut out, backend, containers)?;
+    }
+    if (asksForKind(query, "build-cache")) {
+        // Apple's builder keeps its own, in its container.
+        appendBuildsUse(mut out, if (backend.isLinuxNative()) backend.buildUsage()? else Vector<BuildRecord>.create());
+    }
+    out.append("}")!;
+    return Ok(out);
+}

@@ -53,6 +53,7 @@ So `--privileged`, `--security-opt`, `--dns`, `--device` and `--ulimit`, among o
 - **`docker container prune`** removes the containers that do not run, but not their volumes. It takes the filters `until`, `label` and `label!`. These stay: containers that their restart policy starts again, those that were made in the last 10 seconds and not started yet, and what CeeDocker and Apple's `container` made for themselves.
 - **`docker network prune`** removes the networks that no container is on. Unlike in Docker, a stopped container keeps its networks. It takes the filters `until`, `label` and `label!`.
 - **`docker system prune`** does all of these, with `--volumes` also for volumes. It takes the filters `until`, `label` and `label!`. With `--volumes` and a filter it stops with an error at the volumes. What builds keep has no labels, so it stays with the filter `label`.
+- **`docker system df`** counts what several images share once. Images count with the compressed files they were unpacked from, so they are larger here than in `docker images`. Steps that belong to an image count there, not in the build cache. On `apple-container` the images have the files of all platforms that were pulled, the build cache is part of the container `buildkit`, and `container system df` shows a little more, as it also counts images that `container image list` leaves out.
 - **`docker compose`** works on `apple-container` and `shared-vm`: `up`, `down`, `run`, `exec`, `logs`, `cp`, `--build`, `--scale` and others were tried with version 5.8. [`ceedocker compose`](compose.md) needs no plugin. Use one of the two for a project, not both.
 - **`docker stats`:** real figures on `linux-native` and `shared-vm`; zeros on `apple-container`.
 - **Container IDs** are like Docker's on `linux-native` and `shared-vm`, so `docker rm -f $(docker ps -aq)` works. The start of an ID needs at least four characters. On `apple-container` the ID is the name, which `docker ps` cuts to 12 characters: use `--no-trunc` there. A client that renames a container can go on using the old name as its ID until the daemon stops.
@@ -86,7 +87,7 @@ cannot give secrets.
 
 | Path | Methods |
 |---|---|
-| `/_ping`, `/version`, `/info`, `/events` | GET |
+| `/_ping`, `/version`, `/info`, `/events`, `/system/df` | GET |
 | `/containers/json`, `/containers/create` | GET; POST |
 | `/containers/{id}` | DELETE |
 | `/containers/prune` | POST |

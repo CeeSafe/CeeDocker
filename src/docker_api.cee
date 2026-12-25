@@ -236,6 +236,12 @@ fn dockerState(status: StringView) -> StringView =>
     if (status == "running") "running" else if (status == "stopped") "exited" else status;
 
 fn appendContainerSummaryJson(out: borrow mut String, c: borrow ContainerInfo) {
+    appendContainerFields(mut out, c);
+    out.append("}")!;
+}
+
+/// `appendContainerSummaryJson` without the closing brace, for more fields.
+fn appendContainerFields(out: borrow mut String, c: borrow ContainerInfo) {
     out.append("{")!;
     appendJsonKvString(mut out, "Id", c.fullId(), false);
     out.append(",\"Names\":[")!;
@@ -289,7 +295,6 @@ fn appendContainerSummaryJson(out: borrow mut String, c: borrow ContainerInfo) {
     out.append("}}")!;
 
     appendMounts(mut out, c);
-    out.append("}")!;
 }
 
 /// `,"Labels":{…}`.
@@ -315,6 +320,7 @@ fn appendMounts(out: borrow mut String, c: borrow ContainerInfo) {
         appendJsonKvString(mut out, "Type", if (hasName) "volume" else kind, false);
         if (hasName) {
             appendJsonKvString(mut out, "Name", m.source.view(), true);
+            appendJsonKvString(mut out, "Driver", "local", true);
         }
         appendJsonKvString(mut out, "Source", if (isTmpfs) "" else m.source.view(), true);
         appendJsonKvString(mut out, "Destination", m.destination.view(), true);
@@ -1053,6 +1059,12 @@ fn networkMatchesFilters(n: borrow NetworkInfo, filtersJson: StringView) -> bool
 }
 
 fn appendVolumeJson(out: borrow mut String, v: borrow VolumeInfo) {
+    appendVolumeFields(mut out, v);
+    out.append("}")!;
+}
+
+/// `appendVolumeJson` without the closing brace, for more fields.
+fn appendVolumeFields(out: borrow mut String, v: borrow VolumeInfo) {
     out.append("{")!;
     appendJsonKvString(mut out, "Name", v.name.view(), false);
     appendJsonKvString(mut out, "Driver", v.driver.view(), true);
@@ -1062,7 +1074,7 @@ fn appendVolumeJson(out: borrow mut String, v: borrow VolumeInfo) {
     for (i in 0..v.labels.length) {
         appendJsonKvString(mut out, v.labels[i].key.view(), v.labels[i].value.view(), i > 0);
     }
-    out.append("}}")!;
+    out.append("}")!;
 }
 
 fn volumeMatchesFilters(v: borrow VolumeInfo, filtersJson: StringView) -> bool {
@@ -2041,6 +2053,14 @@ public fn routeDockerApi(
             }
             Err(e) => { return HttpResponse.error(e); }
         }
+    }
+
+    // GET /system/df
+    if (cleanPath == "/system/df" && method == "GET") {
+        return match (diskUsageJson(backend, query)) {
+            Ok(report) => HttpResponse.json(200, "OK", report),
+            Err(e) => HttpResponse.error(e),
+        };
     }
 
     // POST /build/prune
