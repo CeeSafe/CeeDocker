@@ -1642,7 +1642,7 @@ fn cmdBuilder(backend: borrow ActiveBackend) -> i32 {
         Console.writeErrorLine("usage: ceedocker builder prune");
         return 1;
     }
-    return match (backend.pruneBuilds()) {
+    return match (backend.pruneBuilds(BuildPruneAsk.all())) {
         Ok(pruned) => {
             let size = formatBytes(pruned.bytes);
             Console.writeLine($"Total reclaimed space: {size}");

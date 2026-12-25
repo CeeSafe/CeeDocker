@@ -980,6 +980,8 @@ struct ClientBuild {
 struct ControlLink {
     grpc: GrpcConnection;
     builds: Vector<ClientBuild>;
+    /// Calls to answer that may take a while.
+    usage: Vector<UsageCall>;
     /// Of this machine.
     platform: String;
     reply: Channel<BuildEvent>;
@@ -1022,6 +1024,8 @@ struct ControlLink {
                 info.message(1, builderVersion());
                 this.say(id, info);
             }
+            "/moby.buildkit.v1.Control/Prune" => { this.noteUsageCall(request, true); }
+            "/moby.buildkit.v1.Control/DiskUsage" => { this.noteUsageCall(request, false); }
             "/moby.buildkit.v1.Control/Solve" => {
                 let i = this.buildAt(protoText(message, 1));
                 this.builds[i].solve = id;
@@ -1076,6 +1080,19 @@ struct ControlLink {
             }
         }
         return null;
+    }
+
+    fn noteUsageCall(borrow mut this, request: borrow GrpcRequest, isPrune: bool) {
+        var message = Vector<u8>.create();
+        message.extend(request.message.view())!;
+        this.usage.push(UsageCall { id: request.id, isPrune: isPrune, message: message })!;
+    }
+
+    fn sayUsage(borrow mut this, answer: borrow UsageAnswer) {
+        for (message in answer.messages.view()) {
+            this.grpc.send(answer.id, message.bytes.view());
+        }
+        this.grpc.finish(answer.id, if (answer.error.length > 0) GRPC_UNKNOWN else GRPC_OK, answer.error.view());
     }
 
     fn say(borrow mut this, id: u32, message: borrow ProtoWriter) {
@@ -1289,6 +1306,7 @@ async fn answerControl(
     var link = ControlLink {
         grpc: GrpcConnection.create(false),
         builds: Vector<ClientBuild>.create(),
+        usage: Vector<UsageCall>.create(),
         platform: await Async.blocking(() => nativePlatform()),
         reply: events.clone(),
     };
@@ -1302,6 +1320,11 @@ async fn answerControl(
                     if (link.answer(request) is Some(job)) {
                         await Async.blocking(() => startHandover(job));
                     }
+                }
+                while (link.usage.length > 0) {
+                    let call = link.usage.remove(0);
+                    let answer = await Async.blocking(() => answerUsage(call));
+                    link.sayUsage(answer);
                 }
                 if (link.grpc.isBroken) {
                     await writeOut(stream, mut link.grpc);

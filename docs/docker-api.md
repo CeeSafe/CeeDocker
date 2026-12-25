@@ -18,7 +18,7 @@ your home folder.
 |---|---|
 | Containers | `run`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `rename`, `ps`, `port`, `inspect`, `wait`, `container prune` |
 | Input and output | `logs`, `attach`, `exec`, `cp`, `top`, `stats`, `events` |
-| Images | `images`, `pull`, `push`, `build`, `tag`, `rmi`, `save`, `load`, `image prune`, `builder prune` |
+| Images | `images`, `pull`, `push`, `build`, `tag`, `rmi`, `save`, `load`, `image prune`, `builder prune`, `buildx du` |
 | Networks, volumes | `ls`, `create`, `inspect`, `rm`; `network connect`, `network disconnect`; `network prune`, `volume prune` |
 | Engine | `version`, `info`, `system prune` |
 
@@ -46,7 +46,8 @@ So `--privileged`, `--security-opt`, `--dns`, `--device` and `--ulimit`, among o
 ## Notes
 
 - **`docker build`** and `docker buildx build` work as they are, with `--secret`: see [builds](#builds).
-- **`docker builder prune`** removes all that no build is using, and takes only the options `-a` and `-f`. If Docker's `buildx` plugin is installed, use `ceedocker builder prune`: the plugin asks in a way that has no support. On `apple-container` it removes nothing.
+- **`docker builder prune`** removes the steps and caches that builds keep, and is an error while a build runs. `--filter until=24h` leaves what a build used since then. `--reserved-space 5GB` (or `--keep-storage`) leaves that much of the steps, and all caches of `RUN --mount=type=cache`. There are no other filters or limits, and `-a` changes nothing.
+- **`docker buildx du`** lists the same. What belongs to an image, or may be in use by a build, is not reclaimable. On `apple-container`, Apple's builder keeps all this: `container builder delete --force` removes it.
 - **`docker image prune`** removes images that were built without a name and that no container uses, and with `-a` all that no container uses. It takes no other filter.
 - **`docker volume prune`** removes the [volumes without a name](configuration.md#volumes-without-a-name) that no container uses. It does not take `-a` or `--filter`.
 - **`docker container prune`** removes the containers that do not run, but not their volumes. It takes the filters `until`, `label` and `label!`. These stay: containers that their restart policy starts again, those that were made in the last 10 seconds and not started yet, and what CeeDocker and Apple's `container` made for themselves.

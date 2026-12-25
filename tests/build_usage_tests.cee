@@ -1,0 +1,61 @@
+// What `docker buildx du` lists and `docker builder prune` removes.
+
+const NOW: u64 = 1800000000000000;
+
+fn askOf(message: borrow ProtoWriter) -> String => match (pruneAskOf(message.bytes.view(), NOW)) {
+    Ok(ask) => {
+        var out = String.create();
+        out.add().number(ask.keep).text(" ").number(if (ask.before < NOW) NOW - ask.before else 0).done()!;
+        out
+    }
+    Err(problem) => problem,
+};
+
+@test
+fn aPruneIsReadAsThePluginAsksForIt() -> Result<void, TestFailure> {
+    var message = ProtoWriter.create();
+    // The plugin always sends one filter, which is empty without any.
+    message.bytes.extend([0x0a, 0x00][..])!;
+    message.number(2, 1);
+    Check.equalText("0 0", askOf(message).view())?;
+    message.number(3, 7200000000000);
+    message.number(4, 5000);
+    Check.equalText("5000 7200000000", askOf(message).view())?;
+    var other = ProtoWriter.create();
+    other.text(1, "type==regular");
+    Check.isTrue(askOf(other).view().contains("only the filter 'until'"), "another filter")?;
+    var limit = ProtoWriter.create();
+    limit.number(5, 1);
+    return Check.isTrue(askOf(limit).view().contains("--reserved-space"), "another limit");
+}
+
+@test
+fn aPruneIsReadFromAQuery() -> Result<void, TestFailure> {
+    let all = pruneAskOfQuery("all=1&filters=%7B%7D&keep-storage=0", 10000).ok()!;
+    Check.isTrue(all.keep == 0 && all.before == BuildPruneAsk.all().before, "all")?;
+    let some = pruneAskOfQuery("filters=%7B%22until%22%3A%7B%222h%22%3Atrue%7D%7D&reserved-space=70", 10000).ok()!;
+    Check.isTrue(some.keep == 70 && some.before == 2800000000, "two hours ago, and 70 bytes")?;
+    Check.isTrue(pruneAskOfQuery("filters=%7B%22type%22%3A%5B%22x%22%5D%7D", 10000).isErr(), "another filter")?;
+    return Check.isTrue(pruneAskOfQuery("max-used-space=5", 10000).isErr(), "another limit");
+}
+
+@test
+fn cachesHaveTheTimeOfTheirLastUse() -> Result<void, TestFailure> {
+    let caches: StringView = "out/test-usage-caches";
+    let _ = cleanupDir(caches);
+    ensureDir("out");
+    ensureDir(caches);
+    for (name in ["old", "new"]) {
+        ensureDir(joinPath(caches, name).view());
+        let _ = writeFileText(joinPath(joinPath(caches, name).view(), "f").view(), "12345");
+        let _ = writeFileText(usedNote(caches, name).view(), if (name == "old") "100" else "300");
+    }
+    let records = usageOfBuilds("out/none", caches, "out/none");
+    Check.isTrue(records.length == 2 && records[0].id.view() == "new" && records[0].isCache, "both, the new one first")?;
+    Check.isTrue(records[1].lastUsed == 100 && records[1].size >= 5, "the old one")?;
+    var pruned = BuildPrune.create();
+    pruneCaches(caches, 200, mut pruned);
+    Check.isTrue(pruned.records.length == 1 && pruned.records[0].id.view() == "old", "the old one goes")?;
+    Check.isTrue(!fileExists(usedNote(caches, "old").view()), "and its note")?;
+    return Check.isTrue(usageOfBuilds("out/none", caches, "out/none").length == 1, "one is left");
+}

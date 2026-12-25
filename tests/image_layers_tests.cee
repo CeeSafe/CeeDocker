@@ -40,10 +40,10 @@ fn trimmingLeavesTheLayersOfImages() -> Result<void, TestFailure> {
     writeFileText(joinPath(root.view(), "store/aaaaaaaaaaaaaaaaaaaa/key").view(), "k\n")!;
     // No step leads to the other one.
     let first = trimLayers(joinPath(root.view(), "store").view(), 1000000, images.view()) ?? BuildPrune.create();
-    Check.equalText("bbbbbbbbbbbbbbbbbbbb", joinWords(first.ids, " ").view())?;
+    Check.equalText("bbbbbbbbbbbbbbbbbbbb", (if (first.records.length == 1) first.records[0].id.view() else ""))?;
     Check.isTrue(fileExists(key.view()), "builds go on using it")?;
     let pruned = trimLayers(joinPath(root.view(), "store").view(), 0, images.view()) ?? BuildPrune.create();
-    Check.equalText("", joinWords(pruned.ids, " ").view())?;
+    Check.isTrue(pruned.records.length == 0, "none")?;
     Check.isTrue(!fileExists(key.view()), "until all are removed")?;
     return Check.isTrue(fileExists(joinPath(root.view(), "store/aaaaaaaaaaaaaaaaaaaa/f/x").view()), "the image's layer");
 }

@@ -1,0 +1,203 @@
+// What builds keep for each other, as `docker buildx du` lists it and `docker builder prune` removes it.
+
+/// A layer of a step, or a cache of `RUN --mount=type=cache`.
+struct BuildRecord {
+    id: String;
+    size: u64;
+    /// When a build last used it, in microseconds since 1970, or 0.
+    lastUsed: u64;
+    isCache: bool;
+    isOfImage: bool;
+    /// Whether a build is running that may use it.
+    isBuilding: bool;
+}
+
+/// Which of it a prune removes: what no build has used since `before`, in microseconds since 1970, and of that only what is more
+/// than `keep` bytes.
+public struct BuildPruneAsk {
+    keep: u64;
+    before: u64;
+
+    public fn all() -> BuildPruneAsk => BuildPruneAsk { keep: 0, before: 18446744073709551615 };
+}
+
+/// What a `PruneRequest` of BuildKit asks for. `now` is in microseconds since 1970.
+fn pruneAskOf(message: Slice<u8>, now: u64) -> Result<BuildPruneAsk, String> {
+    var ask = BuildPruneAsk.all();
+    for (field in (protoFields(message) ?? Vector<ProtoField>.create()).view()) {
+        if (field.id == 1 && field.bytes(message).length > 0) {
+            return Err(String.from("CeeDocker knows only the filter 'until' here")!);
+        }
+        if (field.id == 3) {
+            let ago = field.number / 1000;
+            ask.before = if (ago < now) now - ago else 0;
+        } else if (field.id == 4) {
+            ask.keep = field.number;
+        } else if ((field.id == 5 || field.id == 6) && field.number > 0) {
+            return Err(String.from("--max-used-space and --min-free-space are not supported: use --reserved-space")!);
+        }
+    }
+    return Ok(ask);
+}
+
+/// The same of `POST /build/prune`. `now` is in seconds since 1970.
+fn pruneAskOfQuery(query: StringView, now: u64) -> Result<BuildPruneAsk, BackendError> {
+    for (name in ["max-used-space", "min-free-space"]) {
+        let value = queryParam(query, name);
+        if (value.length > 0 && value.view() != "0") {
+            let problem = sentence([name, " is not supported: use reserved-space"][..]);
+            return Err(BackendError.of(BackendErrorKind.InvalidInput, problem.view()));
+        }
+    }
+    var ask = BuildPruneAsk.all();
+    let wanted = parsePruneFilters(queryParam(query, "filters").view(), " until ")?;
+    if (untilFilter(wanted, now)? is Some(time)) {
+        ask.before = time * 1000000;
+    }
+    for (name in ["keep-storage", "reserved-space"]) {
+        let keep = parseU64Simple(queryParam(query, name).view());
+        ask.keep = if (keep > ask.keep) keep else ask.keep;
+    }
+    return Ok(ask);
+}
+
+fn protoMicroseconds(time: u64) -> ProtoWriter {
+    var out = ProtoWriter.create();
+    out.number(1, time / 1000000);
+    out.number(2, time % 1000000 * 1000);
+    return out;
+}
+
+/// The `UsageRecord` of BuildKit.
+fn usageRecord(record: borrow BuildRecord) -> ProtoWriter {
+    var out = ProtoWriter.create();
+    out.text(1, record.id.view());
+    out.number(2, if (record.isCache) 1 else 0);
+    out.number(3, if (record.isOfImage || record.isBuilding) 1 else 0);
+    out.number(4, record.size);
+    // The client takes a missing time for one in the year 1.
+    out.message(6, protoMicroseconds(record.lastUsed));
+    if (record.lastUsed > 0) {
+        out.message(7, protoMicroseconds(record.lastUsed));
+    }
+    out.text(10, if (record.isCache) "exec.cachemount" else "regular");
+    out.number(11, if (record.isOfImage) 1 else 0);
+    return out;
+}
+
+/// A call of `docker buildx du` or `docker builder prune`.
+struct UsageCall {
+    id: u32;
+    isPrune: bool;
+    message: Vector<u8>;
+}
+
+struct UsageAnswer {
+    id: u32;
+    messages: Vector<ProtoWriter>;
+    /// "" if all went well.
+    error: String;
+}
+
+fn answerUsage(call: borrow UsageCall) -> UsageAnswer {
+    var answer = UsageAnswer { id: call.id, messages: Vector<ProtoWriter>.create(), error: String.create() };
+    let backend = ActiveBackend.configured();
+    let ask = match (pruneAskOf(call.message.view(), microseconds(Clock.now()))) {
+        Ok(ask) => ask,
+        Err(problem) => {
+            answer.error = problem;
+            return answer;
+        }
+    };
+    if (call.isPrune) {
+        match (backend.pruneBuilds(ask)) {
+            Ok(pruned) => {
+                for (record in pruned.records.view()) {
+                    answer.messages.push(usageRecord(record))!;
+                }
+            }
+            Err(e) => { answer.error = e.message; }
+        }
+        return answer;
+    }
+    match (backend.buildUsage()) {
+        Ok(records) => {
+            var list = ProtoWriter.create();
+            for (record in records.view()) {
+                list.message(1, usageRecord(record));
+            }
+            answer.messages.push(list)!;
+        }
+        Err(e) => { answer.error = e.message; }
+    }
+    return answer;
+}
+
+/// The layers in the store `folder`, and which of them are of the images in `imagesDir`.
+fn layerRecords(folder: StringView, imagesDir: StringView, isBuilding: bool) -> Vector<BuildRecord> {
+    var records = Vector<BuildRecord>.create();
+    let used = layersInUse(imagesDir) ?? Vector<String>.create();
+    for (name in (Directory.list(folder).ok() ?? Vector<String>.create()).view()) {
+        if (name.length != ID_LENGTH || name.view().startsWith(GONE)) {
+            continue;
+        }
+        let layer = useOfLayer(folder, name.view());
+        records.push(BuildRecord {
+            id: String.from(name.view())!,
+            size: layer.size,
+            lastUsed: layer.time,
+            isCache: false,
+            isOfImage: containsName(used, joinPath(name.view(), "f").view()),
+            isBuilding: isBuilding,
+        })!;
+    }
+    return records;
+}
+
+fn isBuildRunning(folder: StringView) -> bool {
+    if (!fileExists(folder)) {
+        return false;
+    }
+    let lock = File.openOrCreate(joinPath(folder, "locks").view()).ok() ?? { return false; };
+    return lock.tryLock(FileLock.Exclusive, 0, 1).ok() == Some(false);
+}
+
+/// When a build last used the cache `name`, in microseconds since 1970.
+fn cacheUsedAt(caches: StringView, name: StringView) -> u64 {
+    let folder = joinPath(caches, name);
+    let noted = parseU64Simple(readFileText(usedNote(caches, name).view()).ok() ?? String.create());
+    return if (noted > 0) noted else match (File.status(folder.view())) {
+        Ok(status) => microseconds(status.modified),
+        Err(_) => 0,
+    };
+}
+
+/// The file with the time of the last use of the cache `name`.
+fn usedNote(caches: StringView, name: StringView) -> String {
+    var path = joinPath(caches, name);
+    path.append(".used")!;
+    return path;
+}
+
+fn cacheRecord(caches: StringView, name: StringView, isBuilding: bool) -> BuildRecord => BuildRecord {
+    id: String.from(name)!,
+    size: dirSizeBytes(joinPath(caches, name).view()),
+    lastUsed: cacheUsedAt(caches, name),
+    isCache: true,
+    isOfImage: false,
+    isBuilding: isBuilding,
+};
+
+/// All that builds keep, what was used last first.
+fn usageOfBuilds(layers: StringView, caches: StringView, imagesDir: StringView) -> Vector<BuildRecord> {
+    let isBuilding = isBuildRunning(layers);
+    var records = layerRecords(layers, imagesDir, isBuilding);
+    for (name in (Directory.list(caches).ok() ?? Vector<String>.create()).view()) {
+        // The others are notes, and what a build is making.
+        if (name.view().indexOf(".").isNull()) {
+            records.push(cacheRecord(caches, name.view(), isBuilding))!;
+        }
+    }
+    records.sortBy((a, b) => if (a.lastUsed > b.lastUsed) -1 else if (a.lastUsed == b.lastUsed) 0 else 1);
+    return records;
+}

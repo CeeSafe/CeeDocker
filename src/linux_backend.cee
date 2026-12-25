@@ -2281,17 +2281,31 @@ public struct LinuxNativeBackend {
     }
 
     /// Removes what builds keep for each other.
-    public fn pruneBuilds(borrow this) -> Result<BuildPrune, BackendError> {
+    fn pruneBuilds(borrow this, ask: borrow BuildPruneAsk) -> Result<BuildPrune, BackendError> {
         // A tag takes over the layers of its source, which has to stay until the tag is there.
         let using = lockLayers(this.paths, LayerLock.Images, FileLock.Shared)?;
-        var pruned = trimLayers(this.paths.buildLayersDir().view(), 0, this.paths.imagesDir.view()) ?? {
+        var pruned = trimOldLayers(
+            this.paths.buildLayersDir().view(),
+            ask.keep,
+            ask.before,
+            this.paths.imagesDir.view(),
+        ) ?? {
             return Err(
                 BackendError.of(BackendErrorKind.InvalidInput, "a build is running: prune when it has ended"),
             );
         };
-        pruneCaches(this.paths.buildCachesDir().view(), mut pruned);
+        // The limit is one for layers.
+        if (ask.keep == 0) {
+            pruneCaches(this.paths.buildCachesDir().view(), ask.before, mut pruned);
+        }
         return Ok(pruned);
     }
+
+    fn buildUsage(borrow this) -> Vector<BuildRecord> => usageOfBuilds(
+        this.paths.buildLayersDir().view(),
+        this.paths.buildCachesDir().view(),
+        this.paths.imagesDir.view(),
+    );
 
     /// Load an image rootfs tarball from `tarPath` under `reference`.
     public fn loadImage(borrow this, tarPath: StringView, reference: StringView) -> Result<String, BackendError> {

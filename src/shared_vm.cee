@@ -570,8 +570,16 @@ public struct SharedVmBackend {
         return this.capture(words);
     }
 
-    public fn pruneBuilds(borrow this) -> Result<BuildPrune, BackendError> {
-        let raw = this.call("POST", "/build/prune", "")?;
+    fn pruneBuilds(borrow this, ask: borrow BuildPruneAsk) -> Result<BuildPrune, BackendError> {
+        var target = String.create();
+        target.add().text("/build/prune?reserved-space=").number(ask.keep).done()!;
+        if (ask.before != BuildPruneAsk.all().before) {
+            // {"until":["SECONDS"]}
+            target.add().text("&filters=%7B%22until%22%3A%5B%22").number(
+                ask.before / 1000000,
+            ).text("%22%5D%7D").done()!;
+        }
+        let raw = this.call("POST", target.view(), "")?;
         let parsed = parseApi(raw.view())?;
         var pruned = BuildPrune.create();
         pruned.bytes = jsonU64(parsed, "SpaceReclaimed");

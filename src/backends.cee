@@ -322,20 +322,19 @@ public struct ActiveBackend {
         ) else if (this.isLinux) this.linux.loadImage(tarPath, reference) else this.apple.loadImage(tarPath, reference);
 
     /// Removes what builds keep for each other.
-    public fn pruneBuilds(borrow this) -> Result<BuildPrune, BackendError> {
+    fn pruneBuilds(borrow this, ask: borrow BuildPruneAsk) -> Result<BuildPrune, BackendError> {
         if (this.isShared) {
-            return this.shared.pruneBuilds();
+            return this.shared.pruneBuilds(ask);
         }
         if (this.isLinux) {
-            return this.linux.pruneBuilds();
+            return this.linux.pruneBuilds(ask);
         }
-        return Err(
-            BackendError.of(
-                BackendErrorKind.Unsupported,
-                "Apple's `container` keeps what builds share in its builder: `container builder delete --force` removes that",
-            ),
-        );
+        return Err(builderKeepsIt());
     }
+
+    /// What builds keep for each other. For the shared VM, its own daemon is asked.
+    fn buildUsage(borrow this) -> Result<Vector<BuildRecord>, BackendError> =>
+        if (this.isLinux && !this.isShared) Ok(this.linux.buildUsage()) else Err(builderKeepsIt());
 
     public fn pruneImages(borrow this, all: bool) -> Result<String, BackendError> =>
         if (this.isShared) this.shared.pruneImages(all)
@@ -450,6 +449,12 @@ public struct ActiveBackend {
         return snap;
     }
 }
+
+fn builderKeepsIt() -> BackendError =>
+    BackendError.of(
+        BackendErrorKind.Unsupported,
+        "Apple's `container` keeps what builds share in its builder: `container builder delete --force` removes that",
+    );
 
 fn networksAreFixed() -> BackendError =>
     BackendError.of(
