@@ -34,6 +34,7 @@ fn whatACommandDoesNotHaveIsAnError() -> Result<void, TestFailure> {
     Check.isTrue(ComposeCommand.of(["down", "--volumes"][..]).withVolumes, "down --volumes")?;
     Check.isTrue(!ComposeCommand.of(["down", "--remove-orphans"][..]).withVolumes, "down keeps volumes")?;
     Check.equalText("", problemOf(["up", "-d", "--build", "--no-deps", "web"][..]).view())?;
+    Check.isTrue(ComposeCommand.of(["up", "--force-recreate"][..]).isForced, "up --force-recreate")?;
     Check.equalText("", problemOf(["ps", "-a"][..]).view())?;
     return Check.isTrue(ComposeCommand.of([][..]).name.length == 0, "nothing");
 }

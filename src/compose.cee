@@ -591,6 +591,19 @@ fn loadEnvFileEntries(baseDir: StringView, relPath: StringView, out: borrow mut 
     }
 }
 
+/// The key of all that the container of `svc` is made from.
+fn serviceSettings(
+    backend: borrow ActiveBackend,
+    cf: borrow ComposeFile,
+    svc: borrow ComposeService,
+    spec: borrow CreateSpec,
+) -> Result<String, BackendError> {
+    var key = settingsKey(spec, backend.imageVersion(spec.image.view())?.view());
+    addFileRefs(mut key, cf, svc, true)?;
+    addFileRefs(mut key, cf, svc, false)?;
+    return Ok(key.finish());
+}
+
 /// Topological startup order respecting `depends_on` (with cycle guard).
 fn composeStartOrder(cf: borrow ComposeFile) -> Vector<usize> {
     var order = Vector<usize>.create();
@@ -1044,10 +1057,11 @@ fn stageComposeMounts(
     return Ok();
 }
 
+/// Starts the services. A container that is still what the file asks for stays, unless `isForced`.
 fn composeUp(
     backend: borrow ActiveBackend,
     cf: borrow ComposeFile,
-    rebuild: bool,
+    isForced: bool,
     activeProfile: StringView,
 ) -> i32 {
     let ignored = ignoredSettings(cf, activeProfile, backend.canSetHostname());
@@ -1068,7 +1082,7 @@ fn composeUp(
         return 1;
     }
     // Before the others are pulled: a service may use the image that another one builds.
-    if (rebuild && composeBuild(backend, cf, Some(activeProfile), false) != 0) {
+    if (composeBuild(backend, cf, Some(activeProfile), false) != 0) {
         return 1;
     }
     if (pullImages(backend, cf, activeProfile) is Err(e)) {
@@ -1085,6 +1099,13 @@ fn composeUp(
         return 1;
     }
 
+    let existing = match (backend.listContainers(true)) {
+        Ok(all) => all,
+        Err(e) => {
+            Console.writeErrorLine($"ceedocker compose: {e.message}");
+            return 1;
+        }
+    };
     let needsNames = backend.needsNamesMount();
 
     // Start services in topological `depends_on` order
@@ -1179,21 +1200,6 @@ fn composeUp(
                 noCopy: one.noCopy,
             })!;
         }
-        var pendingCopies = Vector<PendingFileCopy>.create();
-        match (stageComposeMounts(backend, cf, svc, true, mut spec.mounts, mut pendingCopies)) {
-            Ok(_) => {}
-            Err(e) => {
-                Console.writeErrorLine($"ceedocker compose: {svc.name}: {e.message}");
-                return 1;
-            }
-        }
-        match (stageComposeMounts(backend, cf, svc, false, mut spec.mounts, mut pendingCopies)) {
-            Ok(_) => {}
-            Err(e) => {
-                Console.writeErrorLine($"ceedocker compose: {svc.name}: {e.message}");
-                return 1;
-            }
-        }
         for (l in svc.labels.view()) {
             spec.labels.push(LabelEntry {
                 key: String.from(l.key.view())!,
@@ -1220,7 +1226,6 @@ fn composeUp(
             Console.writeErrorLine($"ceedocker compose: {svc.name}: {message}");
             return 1;
         }
-        putOuterMountsFirst(mut spec);
         for (entry in svc.extraHosts.view()) {
             match (parseExtraHost(entry.view())) {
                 Ok(known) => { spec.host.extraHosts.push(known)!; }
@@ -1231,6 +1236,49 @@ fn composeUp(
                 }
             }
         }
+        let settings = match (serviceSettings(backend, cf, svc, spec)) {
+            Ok(key) => key,
+            Err(e) => {
+                Console.writeErrorLine($"ceedocker compose: {svc.name}: {e.message}");
+                return 1;
+            }
+        };
+        let isNeeded = isNeededHealthy(cf, activeProfile, svc.name.view());
+        if (!isForced && unchangedContainer(existing, cname.view(), settings.view()) is Some(k)) {
+            if (existing[k].isRunning()) {
+                Console.writeLine($"[=] Container {cname} is unchanged");
+                if (isNeeded) {
+                    waitForHealthcheck(backend, cname.view(), svc, true);
+                }
+                continue;
+            }
+            if (startAgain(backend, cname.view(), false) is Err(e)) {
+                // Not made anew for this, as that loses its files.
+                Console.writeErrorLine($"ceedocker compose: failed to start {cname}: {e.message}");
+                return 1;
+            }
+            waitForHealthcheck(backend, cname.view(), svc, isNeeded);
+            Console.writeLine($"[+] Container {cname} started again ({cname}.ceedocker.local)");
+            continue;
+        }
+        spec.labels.push(LabelEntry { key: String.from(SETTINGS_LABEL)!, value: settings })!;
+        // Only now, as a container that stays uses what was put there for it.
+        var pendingCopies = Vector<PendingFileCopy>.create();
+        match (stageComposeMounts(backend, cf, svc, true, mut spec.mounts, mut pendingCopies)) {
+            Ok(_) => {}
+            Err(e) => {
+                Console.writeErrorLine($"ceedocker compose: {svc.name}: {e.message}");
+                return 1;
+            }
+        }
+        match (stageComposeMounts(backend, cf, svc, false, mut spec.mounts, mut pendingCopies)) {
+            Ok(_) => {}
+            Err(e) => {
+                Console.writeErrorLine($"ceedocker compose: {svc.name}: {e.message}");
+                return 1;
+            }
+        }
+        putOuterMountsFirst(mut spec);
         var hasHosts = false;
         for (m in spec.mounts.view()) {
             hasHosts = hasHosts || m.destination.view() == HOSTS_PATH;
@@ -1251,12 +1299,7 @@ fn composeUp(
                 if (pendingCopies.length > 0) {
                     applyPendingFileCopies(backend, cname.view(), pendingCopies);
                 }
-                waitForHealthcheck(
-                    backend,
-                    cname.view(),
-                    svc,
-                    isNeededHealthy(cf, activeProfile, svc.name.view()),
-                );
+                waitForHealthcheck(backend, cname.view(), svc, isNeeded);
                 Console.writeLine($"[+] Container {cname} started ({cname}.ceedocker.local)");
             }
             Err(e) => {
@@ -1311,14 +1354,42 @@ fn composeStop(backend: borrow ActiveBackend, cf: borrow ComposeFile, command: b
     return code;
 }
 
+/// Stops and starts the services' containers, which stay the same. What changed in the file is for `up`.
 fn composeRestart(backend: borrow ActiveBackend, cf: borrow ComposeFile, command: borrow ComposeCommand) -> i32 {
-    // Apple container 0.5.0 can reject immediate start after stop while shuttingDown;
-    // recreate cleanly in topological depends_on order without rebuilding images.
-    let rc = composeUp(backend, cf, false, command.profile.view());
-    if (rc == 0 && command.services.length == 0) {
-        Console.writeLine($"[+] Project {cf.project} restarted");
+    let containers = projectContainers(backend, cf, command) ?? { return 1; };
+    let activeProfile = command.profile.view();
+    var code: i32 = 0;
+    var anyFound = false;
+    for (idx in composeStartOrder(cf).view()) {
+        let svc = borrow cf.services[idx];
+        if (!serviceMatchesProfile(svc, activeProfile)) {
+            continue;
+        }
+        var isFound = false;
+        for (c in containers.view()) {
+            if (c.primaryLabel("com.docker.compose.service") != svc.name.view()) {
+                continue;
+            }
+            isFound = true;
+            if (startAgain(backend, c.id.view(), c.isRunning()) is Err(e)) {
+                Console.writeErrorLine($"ceedocker compose: failed to restart {c.id}: {e.message}");
+                code = 1;
+                continue;
+            }
+            waitForHealthcheck(backend, c.id.view(), svc, isNeededHealthy(cf, activeProfile, svc.name.view()));
+            Console.writeLine($"[+] Container {c.id} restarted");
+        }
+        anyFound = anyFound || isFound;
+        if (!isFound && command.services.length > 0) {
+            Console.writeErrorLine($"ceedocker compose: {svc.name} has no container; `up` makes it");
+            code = 1;
+        }
     }
-    return rc;
+    if (!anyFound && command.services.length == 0) {
+        Console.writeErrorLine($"ceedocker compose: project {cf.project} has no containers; `up` makes them");
+        return 1;
+    }
+    return code;
 }
 
 fn composeDown(backend: borrow ActiveBackend, cf: borrow ComposeFile, command: borrow ComposeCommand) -> i32 {
@@ -1582,7 +1653,7 @@ public fn cmdCompose(backend: borrow ActiveBackend) -> i32 {
         chooseServices(mut cf, command.services, name != "up" || command.noDeps, running);
     }
     return match (name) {
-        "up" => composeUp(backend, cf, true, command.profile.view()),
+        "up" => composeUp(backend, cf, command.isForced, command.profile.view()),
         "build" => composeBuild(backend, cf, null, command.noCache),
         "exec" => composeExec(backend, cf, 2 + command.rest),
         "stop" => composeStop(backend, cf, command),

@@ -1,0 +1,132 @@
+// Whether a service's container still is what the Compose file asks for, so that `up` can leave it as it is.
+
+/// The label with the key of what a container was made from.
+const SETTINGS_LABEL: StringView = "com.ceedocker.compose.settings";
+
+/// A key of all that `spec` says, for the image `image` as it is now. Another number makes all containers anew.
+fn settingsKey(spec: borrow CreateSpec, image: StringView) -> StepKey {
+    var key = StepKey.create("", "compose 1");
+    key.add("image", image);
+    key.add("image-name", spec.image.view());
+    key.add("name", spec.name.view());
+    key.add("entrypoint", spec.entrypoint.view());
+    key.addAll("args", spec.args);
+    key.addAll("env", spec.env);
+    key.add("workdir", spec.workdir.view());
+    key.add("user", spec.user.view());
+    key.add("hostname", spec.hostname.view());
+    key.add("platform", spec.platform.view());
+    addNumber(mut key, "memory", spec.memoryBytes);
+    for (port in spec.ports.view()) {
+        key.add("port", port.hostIp.view());
+        addNumber(mut key, "host", port.hostPort as u64);
+        addNumber(mut key, "container", port.containerPort as u64);
+        key.add("protocol", port.protocol.view());
+    }
+    for (mount in spec.mounts.view()) {
+        key.add("mount", mount.source.view());
+        key.add("destination", mount.destination.view());
+        key.add("type", mount.mountType.view());
+        key.add("options", if (mount.readOnly) "ro" else "rw");
+        key.add("copy", if (mount.noCopy) "no" else "yes");
+    }
+    for (label in spec.labels.view()) {
+        key.add("label", label.key.view());
+        key.add("value", label.value.view());
+    }
+    for (join in spec.networks("").view()) {
+        key.add("network", join.name.view());
+        key.addAll("aliases", join.aliases);
+    }
+    key.addAll("health", spec.health.test);
+    key.addAll("health-shell", spec.health.shell);
+    for (time in [
+        spec.health.interval, spec.health.timeout, spec.health.startPeriod, spec.health.startInterval,
+        spec.health.retries,
+    ]) {
+        addNumber(mut key, "health", time);
+    }
+    key.addAll("cap-add", spec.host.capAdd);
+    key.addAll("cap-drop", spec.host.capDrop);
+    key.add("root", if (spec.host.readOnlyRoot) "ro" else "rw");
+    key.addAll("hosts", spec.host.extraHosts);
+    return key;
+}
+
+fn addNumber(key: borrow mut StepKey, name: StringView, value: u64) {
+    var text = String.create();
+    text.add().number(value).done()!;
+    key.add(name, text.view());
+}
+
+/// Adds the secrets or configs that a service gets, with their content.
+fn addFileRefs(
+    key: borrow mut StepKey,
+    cf: borrow ComposeFile,
+    svc: borrow ComposeService,
+    isSecret: bool,
+) -> Result<void, BackendError> {
+    let reqs = if (isSecret) borrow svc.secrets else borrow svc.configs;
+    let defs = if (isSecret) borrow cf.secrets else borrow cf.configs;
+    let kind = if (isSecret) "secrets" else "configs";
+    for (req in reqs.view()) {
+        let def = borrow defs[definedRef(kind, defs, req.source.view())?];
+        key.add(kind, req.source.view());
+        key.add("target", req.target.view());
+        if (def.file.length == 0) {
+            key.add("value", refValue(kind, def)?.view());
+            continue;
+        }
+        let path = refPath(kind, cf.baseDir.view(), def)?;
+        match (readRawBytesFile(path.view())) {
+            Ok(content) => { key.add("content", digestText(Sha256.of(content.view())).view()); }
+            Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+        }
+    }
+    return Ok();
+}
+
+/// The container `name` among `containers`, if it was made from what has the key `settings`.
+fn unchangedContainer(containers: borrow Vector<ContainerInfo>, name: StringView, settings: StringView) -> usize? {
+    for (i in 0..containers.length) {
+        if (containers[i].id.view() == name && containers[i].primaryLabel(SETTINGS_LABEL) == settings) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+/// How often to try again while Apple's `container` still ends the last run.
+const START_TRIES: u32 = 20;
+
+/// Starts container `id` again, on its own files. With `isRestart` it is stopped first if it runs.
+fn startAgain(backend: borrow ActiveBackend, id: StringView, isRestart: bool) -> Result<void, BackendError> {
+    // Meanwhile its restart policy must not act on it.
+    markContainerStopped(id);
+    let result = stopAndStart(backend, id, isRestart);
+    clearContainerStopped(id);
+    return result;
+}
+
+fn stopAndStart(backend: borrow ActiveBackend, id: StringView, isRestart: bool) -> Result<void, BackendError> {
+    if (isRestart) {
+        backend.stopContainer(id)?;
+    }
+    var tries: u32 = 0;
+    loop {
+        let problem = match (backend.startContainer(id)) {
+            Ok(_) => { return Ok(); }
+            Err(e) => e,
+        };
+        // Its restart policy may have been faster.
+        if (!isRestart && backend.inspectContainer(id) is Ok(now) && now.isRunning()) {
+            return Ok();
+        }
+        tries += 1;
+        let text = problem.message.view();
+        if (tries >= START_TRIES || text.indexOf("shuttingDown").isNull() && text.indexOf("invalidState").isNull()) {
+            return Err(problem);
+        }
+        Thread.sleep(500);
+    }
+}

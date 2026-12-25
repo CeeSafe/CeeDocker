@@ -509,6 +509,19 @@ public struct LinuxNativeBackend {
         null => String.from(reference)!,
     };
 
+    /// What tells the image that `reference` names now from the one it named before, or "" if it is not here.
+    public fn imageVersion(borrow this, reference: StringView) -> String {
+        let image = this.findImage(reference) ?? { return String.create(); };
+        if (image.digest.view().startsWith("sha256:")) {
+            return image.digest;
+        }
+        // One that was made here has none. A build that changes only settings leaves its files where they are.
+        var out = image.rootfs;
+        let settings = readFileText(linuxImageConfigPath(this.paths, image.name.view()).view()).ok() ?? String.create();
+        out.append(settings.view())!;
+        return out;
+    }
+
     /// Where the files of image `reference` are, once `showImage` has made them readable.
     public fn imageFolder(borrow this, reference: StringView) -> String? => match (this.findImage(reference)) {
         Some(img) => Some(img.rootfs),

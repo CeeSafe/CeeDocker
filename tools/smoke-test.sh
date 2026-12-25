@@ -352,7 +352,7 @@ services:
               aliases: [database]
       command: >
           /bin/sh -c 'echo ${SMOKE_WORD:-DB_OK};
-          sleep 30'
+          sleep 600'
       image: docker.io/library/ubuntu:latest
       healthcheck:
           test: "test -e /tmp/tried || { touch /tmp/tried; sleep 20; }"
@@ -403,7 +403,12 @@ echo "$DLOGS" | grep -q "^DB_OK$" || fail "compose logs of one service: $DLOGS"
 "$BIN" compose -f "$TMP/$PROJECT/compose.yml" stop app >/dev/null || fail "compose stop of one service"
 "$BIN" compose -f "$TMP/$PROJECT/compose.yml" ps app | grep -q " running " && fail "compose stops the service"
 "$BIN" compose -f "$TMP/$PROJECT/compose.yml" ps db | grep -q "$PROJECT-app" && fail "compose ps of one service"
-"$BIN" compose -f "$TMP/$PROJECT/compose.yml" restart >/dev/null
+"$BIN" exec $PROJECT-db sh -c 'echo STAYS >/mark'
+"$BIN" compose -f "$TMP/$PROJECT/compose.yml" restart db >/dev/null || fail "compose restart"
+"$BIN" compose -f "$TMP/$PROJECT/compose.yml" up >/dev/null 2>&1 || fail "compose up again"
+"$BIN" exec $PROJECT-db cat /mark | grep -q STAYS || fail "compose restart and up leave an unchanged container"
+SMOKE_WORD=CHANGED "$BIN" compose -f "$TMP/$PROJECT/compose.yml" up >/dev/null 2>&1 || fail "compose up with a change"
+"$BIN" compose -f "$TMP/$PROJECT/compose.yml" logs db | grep -q CHANGED || fail "compose up makes a changed service anew"
 "$BIN" compose -f "$TMP/$PROJECT/compose.yml" down >/dev/null
 "$BIN" networks | grep -q "${PROJECT}_inner" && fail "compose down removes the file's networks"
 "$BIN" volume rm "${PROJECT}_kept" >/dev/null || fail "compose down keeps volumes"
