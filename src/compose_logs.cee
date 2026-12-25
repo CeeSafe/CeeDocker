@@ -67,22 +67,6 @@ fn linePrefixes(names: borrow Vector<String>) -> Vector<String> {
     return out;
 }
 
-/// The command after the options of `ceedocker compose`, or "", and which of `words` it is.
-public fn composeSubcommand<region r>(words: Slice<StringView<r>>) -> (StringView<r>, usize) {
-    var i: usize = 0;
-    while (i < words.length) {
-        let word = words[i];
-        if (word == "-f" || word == "--file" || word == "-p" || word == "--project-name" || word == "--profile") {
-            i += 2;
-        } else if (word.startsWith("-")) {
-            i += 1;
-        } else {
-            return (word, i);
-        }
-    }
-    return ("", words.length);
-}
-
 /// Follows container `id` into `lines`, and says there with an empty piece that it has ended.
 fn followInto(id: StringView, prefix: StringView, ask: LogAsk, lines: borrow Channel<Vector<u8>>) {
     let outputCh = Channel<Vector<u8>>.create(16)!;
@@ -122,15 +106,9 @@ fn composeLogs(backend: borrow ActiveBackend, cf: borrow ComposeFile, argument: 
         Console.writeErrorLine($"ceedocker compose: {command.problem}");
         return 1;
     }
-    for (name in command.names.view()) {
-        var isService = false;
-        for (service in cf.services.view()) {
-            isService = isService || service.name.view() == name.view();
-        }
-        if (!isService) {
-            Console.writeErrorLine($"ceedocker compose: no such service: {name}");
-            return 1;
-        }
+    if (unknownService(cf, command.names) is Some(name)) {
+        Console.writeErrorLine($"ceedocker compose: no such service: {name}");
+        return 1;
     }
     let all = match (backend.listContainers(true)) {
         Ok(all) => all,

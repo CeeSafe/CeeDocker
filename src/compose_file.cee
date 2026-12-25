@@ -19,7 +19,16 @@ struct ComposeMountRef {
     target: String;
 }
 
+/// Whether a command is for a service.
+enum ServiceChoice {
+    /// If it has no profile, or that of the command.
+    ByProfile,
+    Yes,
+    No,
+}
+
 struct ComposeService {
+    choice: ServiceChoice;
     name: String;
     image: String;
     buildContext: String;
@@ -82,6 +91,7 @@ struct ComposeFile {
 }
 
 fn emptyService(name: StringView) -> ComposeService => ComposeService {
+    choice: ServiceChoice.ByProfile,
     name: String.from(name)!,
     image: String.create(),
     buildContext: String.create(),

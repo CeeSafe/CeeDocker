@@ -16,23 +16,34 @@ ceedocker compose up
 
 | Command | What it does |
 |---|---|
-| `up` | Builds the images that have a `build`, pulls the others if you do not have them, and starts all services in the background |
-| `ps` | Lists the project's containers |
-| `logs [OPTIONS] [SERVICE...]` | Shows the last 100 lines of each service, or of those that you name. [Options](#logs) |
+| `up [SERVICE...]` | Builds the images that have a `build`, pulls the others if you do not have them, and starts the services in the background |
+| `ps [SERVICE...]` | Lists the project's containers |
+| `logs [OPTIONS] [SERVICE...]` | Shows the last 100 lines of each service. [Options](#logs) |
 | `exec SERVICE CMD...` | Runs a command in a service |
-| `build` | Builds the images only |
-| `stop` | Stops the services |
-| `restart` | Makes all containers anew, without building |
-| `down` | Removes the containers and the project's networks. Volumes are kept. |
+| `build [SERVICE...]` | Builds the images only. `--no-cache`: without the steps of earlier builds. |
+| `stop [SERVICE...]` | Stops the services |
+| `restart [SERVICE...]` | Makes the containers anew, without building |
+| `down [SERVICE...]` | Removes the containers and the project's networks, or only the containers of the services that you name |
+| `down -v` | Also removes the project's [volumes](#removing-volumes), **with their data** |
 
 | Option | Meaning |
 |---|---|
 | `-f FILE` | The file to use. Otherwise `compose.yml`, `compose.yaml`, `docker-compose.yml` or `docker-compose.yaml` here. |
 | `-p NAME`, `--project-name NAME` | The [project's name](#the-projects-name) |
-| `--profile NAME` | For `up`: also start services with this profile. One name only. |
+| `--profile NAME` | For `up` and `restart`: also services with this profile. One name only. |
 
-`up` always runs in the background, and **replaces existing containers** of the project, so what they wrote outside
-volumes is lost.
+A service or option that there is not is an error, and nothing is done.
+
+`up` always runs in the background, and **replaces existing containers**, so what they wrote outside volumes is lost.
+
+**`up SERVICE`** also starts the services that it needs by `depends_on`. Those that run already are left as they are. With
+`--no-deps` it starts only the ones that you name. A service that you name needs no `--profile`.
+
+### Removing volumes
+
+`down -v` removes the volumes that belong to the project alone, and those [without a name](configuration.md#volumes-without-a-name)
+of its containers. It keeps, and names, a volume that has a `name` in the file, as other projects may use it: remove that with
+`ceedocker volume rm`. It never touches an `external` one.
 
 ## The project's name
 
@@ -124,7 +135,8 @@ leaves out the names.
 
 ## What differs from Docker Compose
 
-- **`restart` leaves out services with a profile.**
+- **`restart` makes the containers anew**, and leaves out services with a profile unless you name them or give `--profile`.
+- **`down -v` keeps volumes that have a `name`.**
 
 ## Health checks
 

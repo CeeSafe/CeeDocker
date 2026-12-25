@@ -1,0 +1,183 @@
+// The words of `ceedocker compose`: its options, the command, and the services that it is for.
+
+/// What `ceedocker compose` was asked. A mistake is an error, as a word left out could mean more services than meant.
+struct ComposeCommand {
+    file: String;
+    project: String;
+    profile: String;
+    /// Such as `up`, or "".
+    name: String;
+    /// Where in the words what follows the name begins.
+    rest: usize;
+    /// Those named. None for all.
+    services: Vector<String>;
+    noCache: bool;
+    /// For `up`, without the services that those named need.
+    noDeps: bool;
+    /// For `down`, with the project's volumes.
+    withVolumes: bool;
+    /// What is wrong, or "".
+    problem: String;
+
+    fn of(words: Slice<StringView>) -> ComposeCommand {
+        var command = ComposeCommand {
+            file: String.create(),
+            project: String.create(),
+            profile: String.create(),
+            name: String.create(),
+            rest: words.length,
+            services: Vector<String>.create(),
+            noCache: false,
+            noDeps: false,
+            withVolumes: false,
+            problem: String.create(),
+        };
+        var i: usize = 0;
+        while (i < words.length && command.problem.length == 0) {
+            let word = words[i];
+            i += 1;
+            if (!word.startsWith("-") || word.length == 1) {
+                if (command.name.length > 0) {
+                    command.services.push(String.from(word)!)!;
+                    continue;
+                }
+                command.name = String.from(word)!;
+                command.rest = i;
+                if (!isComposeCommand(word)) {
+                    command.problem = sentence(["there is no command '", word, "'"][..]);
+                }
+                if (word == "exec" || word == "logs") {
+                    // The rest is the command's, which has or may have options of the same name.
+                    break;
+                }
+                continue;
+            }
+            let equals = if (word.startsWith("--")) word.indexOf("=") else null;
+            let option = word[..equals ?? word.length];
+            if (!isValueOption(option)) {
+                if (!command.takeFlag(word)) {
+                    let place = if (command.name.length > 0) command.name.view() else "compose";
+                    command.problem = sentence([place, " has no option ", word][..]);
+                }
+                continue;
+            }
+            if (equals.isNull() && i >= words.length) {
+                command.problem = sentence([word, " needs a value"][..]);
+                break;
+            }
+            let value = String.from(if (equals is Some(at)) word[at + 1..] else words[i])!;
+            i += if (equals.isNull()) 1 else 0;
+            if (option == "--profile") {
+                command.profile = value;
+            } else if (option == "-p" || option == "--project-name") {
+                command.project = value;
+            } else {
+                command.file = value;
+            }
+        }
+        if (command.withVolumes && command.services.length > 0 && command.problem.length == 0) {
+            command.problem = String.from("down -v is for the whole project, so it takes no services")!;
+        }
+        return command;
+    }
+
+    /// Takes an option without a value that comes after the command. False if the command does not have it.
+    fn takeFlag(borrow mut this, option: StringView) -> bool {
+        match (this.name.view()) {
+            "up" => {
+                if (option == "--no-deps") {
+                    this.noDeps = true;
+                    return true;
+                }
+                // What it does anyway.
+                return option == "-d" || option == "--detach" || option == "--build" || option == "--force-recreate";
+            }
+            "build" => {
+                this.noCache = this.noCache || option == "--no-cache";
+                return option == "--no-cache";
+            }
+            "down" => {
+                let isVolumes = option == "-v" || option == "--volumes";
+                this.withVolumes = this.withVolumes || isVolumes;
+                // It removes all containers of the project anyway.
+                return isVolumes || option == "--remove-orphans";
+            }
+            "ps" => { return option == "-a" || option == "--all"; }
+            _ => { return false; }
+        }
+    }
+
+    /// Whether the command is for `service`.
+    fn isFor(borrow this, service: StringView) -> bool =>
+        this.services.length == 0 || containsName(this.services, service);
+}
+
+fn isComposeCommand(word: StringView) -> bool {
+    for (one in ["up", "build", "exec", "stop", "restart", "down", "ps", "logs"]) {
+        if (word == one) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn isValueOption(option: StringView) -> bool =>
+    option == "-f" || option == "--file" || option == "-p" || option == "--project-name" || option == "--profile";
+
+/// The first of `names` that is no service of the file, or null.
+fn unknownService(cf: borrow ComposeFile, names: borrow Vector<String>) -> String? {
+    for (name in names.view()) {
+        if (serviceNamed(cf, name.view()).isNull()) {
+            return Some(String.from(name.view())!);
+        }
+    }
+    return null;
+}
+
+fn serviceNamed(cf: borrow ComposeFile, name: StringView) -> usize? {
+    for (i in 0..cf.services.length) {
+        if (cf.services[i].name.view() == name) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+/// Chooses `names` of the file's services, whatever their profiles, and unless `noDeps` those that they need. Of these, the
+/// ones in `running` are left as they are.
+fn chooseServices(
+    cf: borrow mut ComposeFile,
+    names: borrow Vector<String>,
+    noDeps: bool,
+    running: borrow Vector<String>,
+) {
+    for (i in 0..cf.services.length) {
+        cf.services[i].choice = ServiceChoice.No;
+    }
+    var open = Vector<usize>.create();
+    for (name in names.view()) {
+        if (serviceNamed(cf, name.view()) is Some(i)) {
+            cf.services[i].choice = ServiceChoice.Yes;
+            open.push(i)!;
+        }
+    }
+    var next: usize = 0;
+    while (next < open.length && !noDeps) {
+        let service = open[next];
+        next += 1;
+        for (k in 0..cf.services[service].dependsOn.length) {
+            let needed = serviceNamed(cf, cf.services[service].dependsOn[k].view()) ?? { continue; };
+            var isKnown = false;
+            for (other in open.view()) {
+                isKnown = isKnown || other == needed;
+            }
+            if (isKnown) {
+                continue;
+            }
+            if (!containsName(running, cf.services[needed].name.view())) {
+                cf.services[needed].choice = ServiceChoice.Yes;
+                open.push(needed)!;
+            }
+        }
+    }
+}

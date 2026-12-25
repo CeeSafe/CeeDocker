@@ -76,6 +76,7 @@ flowchart TD
 | `buildkit.cee` | `docker build` over BuildKit's protocol: sessions, secrets, and the news of a build |
 | `file_sync.cee`, `grpc.cee`, `protobuf.cee` | For it: the client's files, gRPC over HTTP/2, and its messages |
 | `attach.cee`, `execs.cee`, `terminals.cee` | Attached runs, `exec` commands and terminals |
+| `compose_command.cee` | The words of `compose`, and the services that a command is for |
 | `compose_logs.cee` | `compose logs`: the logs of a project's containers side by side |
 | `container_logs.cee` | What containers have written, read from the engine's file, and followed |
 | `log_times.cee` | When containers wrote it: the daemon's notes on how the logs grow |
