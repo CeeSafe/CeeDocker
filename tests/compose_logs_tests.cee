@@ -23,12 +23,43 @@ fn namesAreShortAndOfOneWidth() -> Result<void, TestFailure> {
     Check.equalText("web-1", shortName("shop", "shop-web-1"))?;
     Check.equalText("shopping", shortName("shop", "shopping"))?;
     Check.equalText("shop-", shortName("shop", "shop-"))?;
-    var names = Vector<String>.create();
-    names.push(String.from("web-1")!)!;
-    names.push(String.from("database")!)!;
-    let prefixes = linePrefixes(names);
-    Check.equalText("web-1     | ", prefixes[0].view())?;
-    return Check.equalText("database  | ", prefixes[1].view());
+    Check.equalText("web-1     | ", linePrefix("web-1", 8).view())?;
+    Check.equalText("database  | ", linePrefix("database", 8).view())?;
+    return Check.equalText("a-longer-name  | ", linePrefix("a-longer-name", 8).view());
+}
+
+/// What the log at `path` has from `place` on.
+fn logFrom(path: StringView, place: u64) -> String {
+    let bytes = readLog(path, LogAsk.from(LogStart.From(place)), "") ?? Vector<u8>.create();
+    return String.from(StringView.fromUtf8(bytes.view()) ?? "?")!;
+}
+
+fn shownOnce(run: StringView, size: u64) -> ShownLog => ShownLog {
+    id: String.from("c")!,
+    made: String.from("first")!,
+    isFollowed: false,
+    stop: null,
+    run: String.from(run)!,
+    size: size,
+};
+
+@test
+fn aContainerThatRunsAgainGoesOnWhereItsLogWas() -> Result<void, TestFailure> {
+    // `linux-native` adds to the log of the run before.
+    Check.isTrue(laterStart(shownOnce("1", 40), "first", "2", true) is LogStart.From(40), "after what was shown")?;
+    // Apple's `container` empties it, so another run is shown from its beginning.
+    Check.isTrue(laterStart(shownOnce("1", 40), "first", "2", false) is LogStart.All, "another run of Apple's")?;
+    Check.isTrue(laterStart(shownOnce("1", 40), "first", "1", false) is LogStart.From(40), "the same run")?;
+    // Another container with its name has a log of its own.
+    Check.isTrue(laterStart(shownOnce("1", 40), "second", "1", true) is LogStart.All, "another container")?;
+    Check.isTrue(laterStart(shownOnce("1", 40), "", "1", true) is LogStart.From(40), "one that is not known to be another")?;
+    let path: StringView = "out/test-log-from.log";
+    ensureDir("out");
+    let _ = writeFileText(path, "one\ntwo\nthree\n");
+    Check.equalText("two\nthree\n", logFrom(path, 4).view())?;
+    Check.equalText("", logFrom(path, 14).view())?;
+    // A shorter log is another one.
+    return Check.equalText("one\ntwo\nthree\n", logFrom(path, 50).view());
 }
 
 @test

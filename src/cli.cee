@@ -783,6 +783,7 @@ fn dispatchCeeVm(command: StringView) -> i32 {
             LogStart.All => 0,
             LogStart.End => { return 0; }
             LogStart.Tail(n) => saturatingTruncate<u32>(n),
+            LogStart.From(_) => 0,
         };
         return match (vm.containerLogs(asked.name.view(), tail)) {
             Ok(text) => { Console.write(text.view()); 0 }
