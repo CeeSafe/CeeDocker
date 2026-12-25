@@ -1976,7 +1976,7 @@ public struct LinuxNativeBackend {
         if (volumes.length > 0) {
             // Another container that is being made may use them.
             let alone = lockVolumes(this.paths, FileLock.Exclusive)?;
-            let _ = removeUnusedVolumes(this.paths, volumes);
+            let _ = removeUnusedVolumes(this.paths, volumes, false);
         }
         return Ok();
     }
@@ -2106,9 +2106,18 @@ public struct LinuxNativeBackend {
         return this.runContainer(whole);
     }
 
-    public fn pruneVolumes(borrow this) -> Result<VolumePrune, BackendError> {
+    /// `filters` are those of the Docker API: `all`, `label` and `label!`.
+    fn pruneVolumes(borrow this, filters: StringView) -> Result<VolumePrune, BackendError> {
+        let wanted = volumePruneFilters(filters)?;
+        let all = wantsNamedVolumes(wanted);
         let alone = lockVolumes(this.paths, FileLock.Exclusive)?;
-        return Ok(removeUnusedVolumes(this.paths, anonymousVolumes()));
+        var names = Vector<String>.create();
+        for (volume in this.listVolumes()?.view()) {
+            if (matchesPruneLabels(wanted, volume.labels)) {
+                names.push(String.from(volume.name.view())!)!;
+            }
+        }
+        return Ok(removeUnusedVolumes(this.paths, names, all));
     }
 
     /// Removes the container, and leaves its volumes.

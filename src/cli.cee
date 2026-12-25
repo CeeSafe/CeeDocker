@@ -40,7 +40,7 @@ fn printUsage() {
                ceedocker network disconnect NETWORK CONTAINER
                ceedocker volumes               list volumes
                ceedocker volume create|rm NAME
-               ceedocker volume prune          remove unused volumes that have no name
+               ceedocker volume prune [-a]     remove unused volumes that have no name; -a: the others too
         """,
     );
 }
@@ -1620,11 +1620,13 @@ fn cmdNetworkChange(backend: borrow ActiveBackend, isConnecting: bool) -> i32 {
 }
 
 fn cmdVolumePrune(backend: borrow ActiveBackend) -> i32 {
-    if (Process.argumentCount() > 3) {
-        Console.writeErrorLine("usage: ceedocker volume prune");
+    let option = Process.argument(3) ?? "";
+    let all = option == "-a" || option == "--all";
+    if (Process.argumentCount() > 4 || option.length > 0 && !all) {
+        Console.writeErrorLine("usage: ceedocker volume prune [-a]");
         return 1;
     }
-    return match (backend.pruneVolumes()) {
+    return match (backend.pruneVolumes(if (all) ALL_VOLUMES else "")) {
         Ok(pruned) => {
             for (name in pruned.names.view()) {
                 Console.writeLine(name.view());

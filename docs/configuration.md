@@ -74,7 +74,7 @@ with what the image has in the folder, has a long random name, and **outlives th
 | `rm`, `compose down` | They stay. |
 | `rm -v`, or the end of a container made with `--rm` | They are removed, unless another container uses them. |
 | `rename`, `compose up`, `compose restart` | The new container goes on with them. |
-| `volume prune` | Those that no container uses are removed. Volumes that you named never are. |
+| `volume prune` | Those that no container uses are removed. Volumes that you named are removed only with `-a`. |
 
 To find the data again easily, give the folder a [named volume](#volumes-with-a-name): `-v data:/var/lib/postgresql/data`.
 
