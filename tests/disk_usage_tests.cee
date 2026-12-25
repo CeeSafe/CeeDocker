@@ -1,0 +1,79 @@
+// What `docker system df` counts.
+
+import json;
+
+fn imageWith(parts: Slice<StringView>) -> ImageUse {
+    var made = Vector<DiskPart>.create();
+    for (part in parts) {
+        let space = part.indexOf(" ") ?? 0;
+        addPart(mut made, part[..space], parseU64Simple(part[space + 1..]));
+    }
+    return ImageUse { place: 0, parts: made, size: 0, shared: 0 };
+}
+
+@test
+fn sharedLayersCountOnce() -> Result<void, TestFailure> {
+    var images = Vector<ImageUse>.create();
+    images.push(imageWith(["base 100", "app 7", "app 7"][..]))!;
+    images.push(imageWith(["base 100", "other 20"][..]))!;
+    images.push(imageWith(["alone 5"][..]))!;
+    Check.equalU64(132, settleSizes(mut images))?;
+    Check.isTrue(images[0].size == 107 && images[0].shared == 100, "the first")?;
+    Check.isTrue(images[1].size == 120 && images[1].shared == 100, "the second")?;
+    return Check.isTrue(images[2].size == 5 && images[2].shared == 0, "one that shares nothing");
+}
+
+@test
+fn kindsAreAskedFor() -> Result<void, TestFailure> {
+    Check.isTrue(asksForKind("", "image") && asksForKind("verbose=1", "volume"), "all")?;
+    Check.isTrue(asksForKind("type=image&type=build-cache", "build-cache"), "the second one")?;
+    return Check.isTrue(!asksForKind("type=image&type=build-cache", "volume"), "not wanted");
+}
+
+@test
+fn folderSizesAreRead() -> Result<void, TestFailure> {
+    let sizes = readFolderSizes("12\t/a b/volumes/one\n8\t/a b/volumes/two\n20\t/a b/volumes\n");
+    Check.equalU64(12288, sizeNamed(sizes, "one"))?;
+    Check.equalU64(8192, sizeNamed(sizes, "two"))?;
+    return Check.equalU64(0, sizeNamed(sizes, "three"));
+}
+
+@test
+fn anAppleImageHasAllItsBlobs() -> Result<void, TestFailure> {
+    let store: StringView = "out/test-usage-store";
+    let _ = cleanupDir(store);
+    ensureDir("out");
+    ensureDir(joinPath(store, "blobs/sha256").view());
+    let index = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let manifest = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let layer = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    let missing = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    let indexText = sentence(["{\"manifests\":[{\"digest\":\"", manifest, "\"},{\"digest\":\"", missing, "\"}]}"][..]);
+    let manifestText = sentence(["{\"layers\":[{\"digest\":\"", layer, "\"},{\"digest\":\"", missing, "\"}]}"][..]);
+    let _ = writeFileText((ociBlobPath(store, index) ?? String.create()).view(), indexText.view());
+    let _ = writeFileText((ociBlobPath(store, manifest) ?? String.create()).view(), manifestText.view());
+    let _ = writeFileText((ociBlobPath(store, layer) ?? String.create()).view(), "12345");
+    var snapshots = Vector<DiskPart>.create();
+    snapshots.push(DiskPart { key: String.from(manifest[7..])!, size: 1000 })!;
+    var images = Vector<ImageUse>.create();
+    images.push(ImageUse { place: 0, parts: appleParts(store, snapshots, index), size: 0, shared: 0 })!;
+    let texts = (indexText.length + manifestText.length) as u64;
+    return Check.equalU64(texts + 1005, settleSizes(mut images));
+}
+
+@test
+fn containersOfAVolumeAreCounted() -> Result<void, TestFailure> {
+    var all = Vector<ContainerInfo>.create();
+    for (source in ["data", "data", "/data", "other"]) {
+        var c = parseContainerObject(Json.parse("{}".bytes()).ok()!);
+        c.mounts.push(MountInfo {
+            source: String.from(source)!,
+            destination: String.from("/x")!,
+            mountType: String.from("volume")!,
+            readOnly: false,
+            noCopy: false,
+        })!;
+        all.push(c)!;
+    }
+    return Check.equalU64(2, volumeUsers(all, "data"));
+}
