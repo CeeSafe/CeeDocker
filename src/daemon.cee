@@ -2126,6 +2126,9 @@ public fn runDaemon(socketOverride: StringView) -> i32 {
         }
     }
     let isShared = backend.isShared;
+    if (isShared) {
+        servesPortsAt(sock);
+    }
     let _supervisor = Thread.spawn(move () => {
         // The engine in the VM has a restart supervisor of its own.
         if (isShared) {

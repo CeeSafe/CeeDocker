@@ -31,13 +31,14 @@ flowchart TD
 - The VM is an Apple container that runs `ceedocker daemon` for Linux. Its image is built from a Dockerfile in `src/shared_vm.cee`.
 - Commands run in the VM through `container exec`.
 - The daemon on the Mac passes each Docker API connection on to the socket of the daemon in the VM.
-- Published TCP ports are opened by the daemon on the Mac, and carried to the VM's IP address.
+- Published ports are opened by the daemon on the Mac, and carried to the VM's IP address. For UDP each client has a socket of its own towards the VM, so that answers find their way back. With several daemons for one VM, the one that holds `ports.lock` opens the ports, and the others ask it.
 - The domain proxies reach containers through the VM's daemon, as the Mac has no route to their addresses.
 
 ### How `linux-native` works
 
 - A container is a folder in `~/.ceedocker/linux/containers`: its OCI configuration, `meta.json`, file system and log.
 - `crun` or `runc` runs it. A runtime starts a container only once, so starting one again makes it anew on the files it left.
+- Containers get the MTU of the machine's default route if it is below 1500, as in the VM. Otherwise the first longer datagram to each address is lost.
 - As root, a container's network namespace is held by a mount until it is removed, so that its address and firewall rules can be taken back after it has ended.
 - `rm` returns once the container and its ports are gone. `ceedocker linux-finish-remove` cleans up the rest in the background, and the daemon finishes what a crash left over.
 - A detached container has a small shell that waits for the runtime's `run` and then calls `ceedocker linux-ended`, which keeps the exit code or, with `--rm`, removes the container. With a terminal, a `ceedocker linux-tty-run` process does this and holds the terminal.
@@ -54,7 +55,7 @@ flowchart TD
 | `free_ports.cee` | The choice of a free port, and `ceedocker port` |
 | `port_claims.cee` | The published ports on `linux-native`, which a container has while it runs |
 | `shared_vm.cee` | `shared-vm`: its image, start and stop, and calls to the engine in it |
-| `shared_relay.cee`, `shared_ports.cee`, `shared_cli.cee` | Its Docker API connections, published ports and commands |
+| `shared_relay.cee`, `shared_ports.cee`, `udp_ports.cee`, `shared_cli.cee` | Its Docker API connections, published ports and commands |
 | `framed_stream.cee` | Connections to a container in it, in frames, as Apple's socket is not reliable about the end of one side |
 | `broken_connections.cee` | What a client is told when such a connection breaks |
 | `linux_backend.cee` | `linux-native`: containers, images and volumes |

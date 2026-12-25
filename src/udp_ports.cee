@@ -1,0 +1,220 @@
+// Published UDP ports of the shared VM's containers, on this Mac. UDP has no connections, so each client gets a socket of its
+// own towards the VM, and what arrives there goes back to that client.
+
+/// The clients of one port at a time. The one that was quiet for longest makes room for another.
+const UDP_CLIENTS: usize = 128;
+const UDP_TASKS: u32 = 256;
+
+/// How long a client's socket is kept while nothing passes, as in Docker.
+const UDP_IDLE_MS: u64 = 90000;
+
+/// macOS sends no datagram that is longer than this buffer of the socket, which has 9 KiB if nobody asks for more.
+const UDP_SEND_BUFFER: u32 = 262144;
+const LONGEST_DATAGRAM: usize = 65535;
+
+/// A client of a port. Its task ends once `stop` is closed, and closes it if it ends by itself.
+struct UdpClient {
+    address: SocketAddress;
+    toVm: Arc<AsyncUdpSocket>;
+    lastUsed: Arc<AtomicU64>;
+    stop: Channel<bool>;
+}
+
+fn sameEndpoint(a: SocketAddress, b: SocketAddress) -> bool => match (a) {
+    SocketAddress.V4(x, p) => match (b) {
+        SocketAddress.V4(y, q) => x == y && p == q,
+        _ => false,
+    },
+    SocketAddress.V6(x, p, z) => match (b) {
+        SocketAddress.V6(y, q, w) => x == y && p == q && z == w,
+        _ => false,
+    },
+};
+
+fn bindUdp(address: SocketAddress) -> Result<Arc<AsyncUdpSocket>, IoError> {
+    var options = UdpOptions.defaults();
+    options.sendBuffer = UDP_SEND_BUFFER;
+    let socket = AsyncUdpSocket.bind(address, options)?;
+    return Ok(Arc<AsyncUdpSocket>.create(socket)!);
+}
+
+/// Carry the datagrams for `port` between this Mac and the VM at `vm` until `stop` is closed. `ready` is told why the port
+/// cannot be opened, or "" once it is.
+async fn serveUdpForward(
+    hostIp: StringView,
+    port: u16,
+    vm: StringView,
+    ready: Channel<String>,
+    stop: borrow Channel<bool>,
+) -> Result<void, AsyncError> {
+    let here = SocketAddresses.parseIp(hostIp, port) ?? {
+        let _ = await ready.sendAsync(String.from("this is not an IP address")!);
+        return Ok();
+    };
+    let there = SocketAddresses.parseIp(vm, port) ?? {
+        let _ = await ready.sendAsync(String.from("the VM has no address")!);
+        return Ok();
+    };
+    let socket = match (bindUdp(here)) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = await ready.sendAsync(String.from(e.message())!);
+            return Ok();
+        }
+    };
+    let _ = await ready.sendAsync(String.create());
+    let _ = await Async.race(
+        async () => await carryDatagrams(borrow socket, there),
+        async () => await signalled(stop),
+    );
+    return Ok();
+}
+
+async fn carryDatagrams(socket: borrow Arc<AsyncUdpSocket>, vm: SocketAddress) -> Result<bool, AsyncError> {
+    await Async.tasks(
+        UDP_TASKS,
+        AsyncError.Io(IoError.OutOfMemory),
+        async (set) => {
+            var clients = Vector<UdpClient>.create();
+            var buf = Vector<u8>.create();
+            buf.resize(LONGEST_DATAGRAM, 0)!;
+            loop {
+                let got = match (await socket.get().recvFrom(mut buf.viewMut()[..])) {
+                    Ok(d) => d,
+                    Err(AsyncError.Io(_)) => {
+                        // Such as an answer that a client did not wait for: the port stays open.
+                        await Timer.sleep(20)?;
+                        continue;
+                    }
+                    Err(e) => { return Err(e); }
+                };
+                let place = clientAt(clients, got.from) ?? {
+                    makeRoom(mut clients);
+                    let toVm = bindUdp(SocketAddresses.v4Any(0)).ok() ?? {
+                        // Out of descriptors: the next datagram finds one free.
+                        dropQuietest(mut clients);
+                        continue;
+                    };
+                    let client = UdpClient {
+                        address: got.from,
+                        toVm: toVm,
+                        lastUsed: Arc<AtomicU64>.create(AtomicU64.create(0))!,
+                        stop: Channel<bool>.create(1)!,
+                    };
+                    let taskSocket = socket.clone();
+                    let taskToVm = client.toVm.clone();
+                    let taskUsed = client.lastUsed.clone();
+                    let taskStop = client.stop.clone();
+                    let address = got.from;
+                    if (!set.trySpawn(async move () => {
+                        await carryAnswers(taskSocket, taskToVm, vm, address, taskUsed, borrow taskStop);
+                        taskStop.close();
+                        return Ok();
+                    })) {
+                        continue;
+                    }
+                    clients.push(client)!;
+                    clients.length - 1
+                };
+                clients[place].lastUsed.get().store(Clock.monotonicNanos());
+                let toVm = clients[place].toVm.clone();
+                let _ = await toVm.get().sendTo(buf.view()[..got.length], vm);
+            }
+            return Ok();
+        },
+    )?;
+    return Ok(true);
+}
+
+/// The client at `address`, unless its task has ended.
+fn clientAt(clients: borrow Vector<UdpClient>, address: SocketAddress) -> usize? {
+    for (i in 0..clients.length) {
+        if (sameEndpoint(clients[i].address, address) && !clients[i].stop.isClosed()) {
+            return Some(i);
+        }
+    }
+    return null;
+}
+
+/// Forget the clients whose tasks have ended, and one more if there are still too many.
+fn makeRoom(clients: borrow mut Vector<UdpClient>) {
+    var i: usize = 0;
+    while (i < clients.length) {
+        if (clients[i].stop.isClosed()) {
+            let _ = clients.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    if (clients.length >= UDP_CLIENTS) {
+        dropQuietest(mut clients);
+    }
+}
+
+fn dropQuietest(clients: borrow mut Vector<UdpClient>) {
+    var quietest: usize = 0;
+    for (i in 0..clients.length) {
+        if (clients[i].lastUsed.get().load() < clients[quietest].lastUsed.get().load()) {
+            quietest = i;
+        }
+    }
+    if (clients.length > 0) {
+        clients[quietest].stop.close();
+        let _ = clients.remove(quietest);
+    }
+}
+
+/// The task of one client: ends when `stop` is closed or nothing has passed for a while.
+async fn carryAnswers(
+    socket: Arc<AsyncUdpSocket>,
+    toVm: Arc<AsyncUdpSocket>,
+    vm: SocketAddress,
+    client: SocketAddress,
+    lastUsed: Arc<AtomicU64>,
+    stop: borrow Channel<bool>,
+) {
+    let _ = await Async.race(
+        async () => await passAnswers(borrow socket, borrow toVm, vm, client, borrow lastUsed),
+        async () => await untilOver(borrow lastUsed, stop),
+    );
+}
+
+/// Pass what the VM sends to `toVm` on to `client`.
+async fn passAnswers(
+    socket: borrow Arc<AsyncUdpSocket>,
+    toVm: borrow Arc<AsyncUdpSocket>,
+    vm: SocketAddress,
+    client: SocketAddress,
+    lastUsed: borrow Arc<AtomicU64>,
+) -> Result<bool, AsyncError> {
+    var buf = Vector<u8>.create();
+    buf.resize(LONGEST_DATAGRAM, 0)!;
+    loop {
+        match (await toVm.get().recvFrom(mut buf.viewMut()[..])) {
+            Ok(got) => {
+                // Anyone may send to this socket.
+                if (sameEndpoint(got.from, vm)) {
+                    lastUsed.get().store(Clock.monotonicNanos());
+                    let _ = await socket.get().sendTo(buf.view()[..got.length], client);
+                }
+            }
+            Err(AsyncError.Io(_)) => { await Timer.sleep(20)?; }
+            Err(e) => { return Err(e); }
+        }
+    }
+}
+
+async fn untilOver(lastUsed: borrow Arc<AtomicU64>, stop: borrow Channel<bool>) -> Result<bool, AsyncError> {
+    let _ = await Async.race(async () => await untilQuiet(lastUsed), async () => await signalled(stop));
+    return Ok(true);
+}
+
+async fn untilQuiet(lastUsed: borrow Arc<AtomicU64>) -> Result<bool, AsyncError> {
+    loop {
+        let quiet = (Clock.monotonicNanos() - lastUsed.get().load()) / 1000000;
+        if (quiet >= UDP_IDLE_MS) {
+            return Ok(true);
+        }
+        await Timer.sleep(UDP_IDLE_MS - quiet)?;
+    }
+}
