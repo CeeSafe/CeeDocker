@@ -1,3 +1,7 @@
+// The filters of the lists in the Docker API.
+
+import json;
+
 fn withLabel(key: StringView, value: StringView) -> Vector<LabelEntry> {
     var labels = Vector<LabelEntry>.create();
     labels.push(LabelEntry { key: String.from(key)!, value: String.from(value)! })!;
@@ -40,7 +44,7 @@ fn imagesAreFoundByTheirName() -> Result<void, TestFailure> {
 fn anUnknownFilterIsAnError() -> Result<void, TestFailure> {
     Check.isTrue(filterProblem("", " label ").isNull() && filterProblem("{}", " label ").isNull(), "none")?;
     Check.isTrue(filterProblem("""{"label":["a"]}""", " id label ").isNull(), "a known one")?;
-    Check.equalText("the filter 'ancestor' is not supported here", (filterProblem("""{"ancestor":["a"]}""", " id label ") ?? String.create()).view())?;
+    Check.equalText("the filter 'before' is not supported here", (filterProblem("""{"before":["a"]}""", " id label ") ?? String.create()).view())?;
     return Check.isTrue(filterProblem("[", " label ").isSome() && filterProblem("[]", " label ").isSome(), "no JSON object");
 }
 
@@ -50,4 +54,58 @@ fn pruneLeavesImagesWithAName() -> Result<void, TestFailure> {
     Check.isFalse(asksForAllUnused("""{"dangling":{"true":true}}"""), "docker image prune")?;
     Check.isTrue(asksForAllUnused("""{"dangling":{"false":true}}""") && asksForAllUnused("""{"dangling":["0"]}"""), "docker image prune -a")?;
     return Check.isTrue(isDangling("ceedocker-local:1") && isDangling("docker.io/library/ceedocker-local:1") && !isDangling("ubuntu:latest"), "names");
+}
+
+fn ofImage(name: StringView, id: StringView) -> ContainerInfo {
+    var info = parseContainerObject(Json.parse("{}".bytes())!);
+    info.image = String.from(name)!;
+    info.imageDigest = String.from(id)!;
+    return info;
+}
+
+fn image(name: StringView, id: StringView) -> ImageInfo => ImageInfo {
+    reference: String.from(name)!,
+    digest: String.from(id)!,
+    mediaType: String.create(),
+    sizeBytes: 0,
+};
+
+@test
+fn anImageHasAllItsNames() -> Result<void, TestFailure> {
+    var images = Vector<ImageInfo>.create();
+    images.push(image("app", "sha256:1"))!;
+    images.push(image("localhost:5000/app", "sha256:1"))!;
+    images.push(image("other:2", "sha256:2"))!;
+    images.push(image("app:old", "sha256:1"))!;
+    var places = Vector<usize>.create();
+    for (i in 0usize..3) {
+        places.push(i)!;
+    }
+    // The last is not among those to list.
+    return Check.equalText(
+        "app:latest localhost:5000/app:latest",
+        joinWords(namesOfImage(images, places, "sha256:1"), " ").view(),
+    );
+}
+
+@test
+fn containersAreFoundByTheirImage() -> Result<void, TestFailure> {
+    var images = Vector<ImageInfo>.create();
+    images.push(image("docker.io/library/app:latest", "sha256:aa22"))!;
+    images.push(image("docker.io/library/app:1", "sha256:aa11"))!;
+    let now = ofImage("app", "sha256:aa22");
+    let before = ofImage("app", "sha256:aa11");
+    for (wanted in ["app", "app:latest", "docker.io/library/app", "sha256:aa22", "aa2", "app@sha256:aa22"]) {
+        Check.isTrue(isOfImage(now, wanted, images), wanted)?;
+        Check.isFalse(isOfImage(before, wanted, images), wanted)?;
+    }
+    Check.isTrue(isOfImage(before, "app:1", images) && isOfImage(before, "aa11", images), "its old image")?;
+    Check.isTrue(isOfImage(now, "aa", images) && isOfImage(before, "aa", images), "both")?;
+    for (wanted in ["", "sha256:", "app:2", "ap", "a22", "app@"]) {
+        Check.isFalse(isOfImage(now, wanted, images), wanted)?;
+    }
+    Check.isTrue(isOfImage(ofImage("app:latest", ""), "app", images), "without an ID, its name")?;
+    let filters = """{"ancestor":["app","aa11"],"label":["a"]}""";
+    Check.isFalse(containerMatchesFilters(now, filters, images), "all filters have to match")?;
+    return Check.isTrue(containerMatchesFilters(before, """{"ancestor":{"app":true,"aa11":true}}""", images), "one of them");
 }

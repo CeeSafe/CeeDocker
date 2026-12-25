@@ -911,7 +911,56 @@ fn starMatches(text: StringView, pattern: StringView) -> bool {
     }
 }
 
-fn containerMatchesFilters(c: borrow ContainerInfo, filtersJson: StringView) -> bool {
+/// The names of those of `images` at `places` that have the ID `id`.
+fn namesOfImage(images: borrow Vector<ImageInfo>, places: borrow Vector<usize>, id: StringView) -> Vector<String> {
+    var names = Vector<String>.create();
+    for (i in places.view()) {
+        if (images[i].digest.view() == id) {
+            names.push(withTag(images[i].reference.view()))!;
+        }
+    }
+    return names;
+}
+
+/// Docker's client leaves out a name without a tag.
+fn withTag(reference: StringView) -> String {
+    var out = String.from(reference)!;
+    if (reference.length > 0 && baseNameOf(reference).indexOf(":").isNull()) {
+        out.append(":latest")!;
+    }
+    return out;
+}
+
+/// Whether `text` is the beginning of the image ID `id`, with `sha256:` before it or not.
+fn beginsImageId(id: StringView, text: StringView) -> bool {
+    let bare = if (id.startsWith("sha256:")) id[7..] else id;
+    let wanted = if (text.startsWith("sha256:")) text[7..] else text;
+    return wanted.length > 0 && bare.startsWith(wanted);
+}
+
+/// Whether `c` was made from the image that `wanted` names: a name, which without a tag means `latest`, or the beginning of an ID.
+/// `images` are those there are. A container goes by its image's ID, as the name may be that of another image by now.
+fn isOfImage(c: borrow ContainerInfo, wanted: StringView, images: borrow Vector<ImageInfo>) -> bool {
+    let at = wanted.indexOf("@");
+    let name = wanted[..at ?? wanted.length];
+    if (at is Some(place)) {
+        return beginsImageId(c.imageDigest.view(), wanted[place + 1..]);
+    }
+    for (image in images.view()) {
+        if (sameImageRef(image.reference.view(), name)) {
+            return if (c.imageDigest.length > 0) c.imageDigest.view() == image.digest.view()
+                else sameImageRef(c.image.view(), name);
+        }
+    }
+    return beginsImageId(c.imageDigest.view(), name);
+}
+
+/// `images` are for the filter `ancestor`.
+fn containerMatchesFilters(
+    c: borrow ContainerInfo,
+    filtersJson: StringView,
+    images: borrow Vector<ImageInfo>,
+) -> bool {
     if (filtersJson.length == 0) {
         return true;
     }
@@ -931,6 +980,15 @@ fn containerMatchesFilters(c: borrow ContainerInfo, filtersJson: StringView) -> 
     if (parsed.get("health").isSome()) {
         let health = shownHealth(c);
         if (!matchesFilterValues(parsed, "health", if (health.length > 0) health.view() else "none", false)) {
+            return false;
+        }
+    }
+    if (parsed.get("ancestor") is Some(wanted)) {
+        var isOfOne = false;
+        for (image in filterValues(wanted).view()) {
+            isOfOne = isOfOne || isOfImage(c, image.view(), images);
+        }
+        if (!isOfOne) {
             return false;
         }
     }
@@ -1548,18 +1606,25 @@ public fn routeDockerApi(
     if (cleanPath == "/containers/json" && method == "GET") {
         let all = isTruthy(queryParam(query, "all").view());
         let filtersRaw = queryParam(query, "filters");
-        if (filterProblem(filtersRaw.view(), " id name status health label ") is Some(problem)) {
+        if (filterProblem(filtersRaw.view(), " id name status health ancestor label ") is Some(problem)) {
             return HttpResponse.badRequest(problem.view());
         }
         let list = match (backend.listContainers(all)) {
             Ok(v) => v,
             Err(e) => { return HttpResponse.error(e); }
         };
+        var images = Vector<ImageInfo>.create();
+        if (filtersRaw.view().contains("\"ancestor\"")) {
+            images = match (backend.listImages()) {
+                Ok(found) => found,
+                Err(e) => { return HttpResponse.error(e); }
+            };
+        }
         var b = String.create();
         b.append("[")!;
         var wrote = false;
         for (i in 0..list.length) {
-            if (!containerMatchesFilters(list[i], filtersRaw.view())) {
+            if (!containerMatchesFilters(list[i], filtersRaw.view(), images)) {
                 continue;
             }
             if (wrote) {
@@ -1875,21 +1940,29 @@ public fn routeDockerApi(
         var b = String.create();
         b.append("[")!;
         var wrote = false;
+        var shown = Vector<usize>.create();
         for (i in 0..imgs.length) {
-            let img = borrow imgs[i];
-            let settings = backend.imageConfig(img) ?? LinuxImageConfig.empty();
-            if (!imageMatchesFilters(img.reference.view(), settings.labels, filtersRaw.view())) {
+            let settings = backend.imageConfig(imgs[i]) ?? LinuxImageConfig.empty();
+            if (imageMatchesFilters(imgs[i].reference.view(), settings.labels, filtersRaw.view())) {
+                shown.push(i)!;
+            }
+        }
+        for (k in 0..shown.length) {
+            let img = borrow imgs[shown[k]];
+            // Docker's client shows only one entry for each ID, with all names in it.
+            let names = namesOfImage(imgs, shown, img.digest.view());
+            if (names.length > 0 && names[0].view() != withTag(img.reference.view()).view()) {
                 continue;
             }
+            let settings = backend.imageConfig(img) ?? LinuxImageConfig.empty();
             if (wrote) {
                 b.append(",")!;
             }
             wrote = true;
             b.append("{")!;
             appendJsonKvString(mut b, "Id", img.digest.view(), false);
-            b.append(",\"RepoTags\":[")!;
-            appendJsonString(mut b, img.reference.view());
-            b.append("]")!;
+            b.append(",\"RepoTags\":")!;
+            appendJsonStrArray(mut b, names);
             appendJsonKvU64(mut b, "Created", 0, true);
             appendJsonKvU64(mut b, "Size", img.sizeBytes, true);
             appendJsonKvU64(mut b, "VirtualSize", img.sizeBytes, true);
@@ -2089,9 +2162,12 @@ public fn routeDockerApi(
                 var b = String.create();
                 b.append("{")!;
                 appendJsonKvString(mut b, "Id", img.digest.view(), false);
-                b.append(",\"RepoTags\":[")!;
-                appendJsonString(mut b, img.reference.view());
-                b.append("]")!;
+                var all = Vector<usize>.create();
+                for (i in 0..imgs.length) {
+                    all.push(i)!;
+                }
+                b.append(",\"RepoTags\":")!;
+                appendJsonStrArray(mut b, namesOfImage(imgs, all, img.digest.view()));
                 appendJsonKvString(mut b, "Os", "linux", true);
                 appendJsonKvString(mut b, "Architecture", "arm64", true);
                 appendJsonKvU64(mut b, "Size", img.sizeBytes, true);

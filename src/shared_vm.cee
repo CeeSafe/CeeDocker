@@ -505,12 +505,14 @@ public struct SharedVmBackend {
         let parsed = parseApi(raw.view())?;
         if (parsed.asArray() is Some(items)) {
             for (item in items.view()) {
-                list.push(ImageInfo {
-                    reference: firstText(item, "RepoTags"),
-                    digest: jsonStr(item, "Id"),
-                    mediaType: String.create(),
-                    sizeBytes: jsonU64(item, "Size"),
-                })!;
+                for (name in jsonTexts(item, "RepoTags").view()) {
+                    list.push(ImageInfo {
+                        reference: String.from(name.view())!,
+                        digest: jsonStr(item, "Id"),
+                        mediaType: String.create(),
+                        sizeBytes: jsonU64(item, "Size"),
+                    })!;
+                }
             }
         }
         return Ok(list);
