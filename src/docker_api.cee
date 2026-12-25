@@ -2435,13 +2435,7 @@ public fn routeDockerApi(
 
     // POST /volumes/prune
     if (cleanPath == "/volumes/prune" && method == "POST") {
-        let filters = urlDecode(queryParam(query, "filters").view());
-        if (filters.length > 0 && filters.view() != "{}") {
-            return HttpResponse.badRequest(
-                "volume prune removes the volumes that nobody named and no container uses, and does not support -a or filters",
-            );
-        }
-        let pruned = match (backend.pruneVolumes()) {
+        let pruned = match (backend.pruneVolumes(queryParam(query, "filters").view())) {
             Ok(p) => p,
             // There are none without a name. `docker system prune --volumes` asks for this among others.
             Err(e) if (e.kind == BackendErrorKind.Unsupported) => VolumePrune.create(),

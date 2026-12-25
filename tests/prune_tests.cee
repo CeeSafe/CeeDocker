@@ -100,3 +100,41 @@ fn prunesByLabelLeaveTheBuildCache() -> Result<void, TestFailure> {
     let without = pruneAskOfQuery("filters=%7B%22label!%22%3A%5B%22x%22%5D%7D", 10000).ok()!;
     return Check.isTrue(without.before == BuildPruneAsk.all().before, "all of it is without that label");
 }
+
+fn labelled(key: StringView) -> Vector<LabelEntry> {
+    var labels = Vector<LabelEntry>.create();
+    if (key.length > 0) {
+        labels.push(LabelEntry { key: String.from(key)!, value: String.from("x")! })!;
+    }
+    return labels;
+}
+
+@test
+fn volumePruneFiltersAreRead() -> Result<void, TestFailure> {
+    Check.isTrue(!wantsNamedVolumes(volumePruneFilters("").ok()!), "without filters")?;
+    Check.isTrue(!wantsNamedVolumes(volumePruneFilters("""{"label":["a"]}""").ok()!), "only a label")?;
+    Check.isTrue(wantsNamedVolumes(volumePruneFilters(ALL_VOLUMES).ok()!), "-a")?;
+    Check.isTrue(wantsNamedVolumes(volumePruneFilters("""{"all":{"1":true}}""").ok()!), "as older clients send it")?;
+    Check.isTrue(!wantsNamedVolumes(volumePruneFilters("""{"all":["false"]}""").ok()!), "all=false")?;
+    Check.isTrue(volumePruneFilters("""{"until":["1h"]}""").isErr(), "a filter that volumes do not have")?;
+    Check.isTrue(isSystemVolume("ceedocker-shared-vm-data", labelled("")), "the data of the shared VM")?;
+    Check.isTrue(isSystemVolume("other", labelled("com.ceedocker.system")), "by its label")?;
+    return Check.isTrue(!isSystemVolume("data", labelled("app")), "a volume of the user");
+}
+
+@test
+fn namedVolumesGoOnlyWhenAsked() -> Result<void, TestFailure> {
+    let root: StringView = "out/test-volume-prune";
+    let _ = cleanupDir(root);
+    ensureDir("out");
+    var paths = LinuxNativePaths.default();
+    paths.volumesDir = joinPath(root, "volumes");
+    paths.containersDir = joinPath(root, "containers");
+    ensureDir(joinPath(paths.volumesDir.view(), "named").view());
+    ensureDir(paths.containersDir.view());
+    var names = Vector<String>.create();
+    names.push(String.from("named")!)!;
+    let kept = removeUnusedVolumes(paths, names, false);
+    Check.isTrue(kept.names.length == 0 && fileExists(joinPath(paths.volumesDir.view(), "named").view()), "it stays")?;
+    return Ok();
+}

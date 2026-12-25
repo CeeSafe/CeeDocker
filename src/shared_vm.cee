@@ -214,7 +214,8 @@ public struct SharedVmBackend {
         if (this.apple.exec(inspect)?.status == 0) {
             return Ok();
         }
-        var create = commandWords(["volume", "create"][..]);
+        // By the label, `docker volume prune -a` knows it even when the VM has another name by then.
+        var create = commandWords(["volume", "create", "--label", "com.ceedocker.system=shared-vm-data"][..]);
         create.push(volume.view())!;
         let _ = this.apple.execChecked(create)?;
         return Ok();
@@ -708,8 +709,12 @@ public struct SharedVmBackend {
     public fn removeVolume(borrow this, name: StringView) -> Result<void, BackendError> =>
         this.change("DELETE", "/volumes/", name, "");
 
-    public fn pruneVolumes(borrow this) -> Result<VolumePrune, BackendError> {
-        let raw = this.call("POST", "/volumes/prune", "")?;
+    fn pruneVolumes(borrow this, filters: StringView) -> Result<VolumePrune, BackendError> {
+        var target = String.from("/volumes/prune")!;
+        if (filters.length > 0) {
+            target.add().text("?filters=").text(urlEncode(filters).view()).done()!;
+        }
+        let raw = this.call("POST", target.view(), "")?;
         let parsed = parseApi(raw.view())?;
         var pruned = VolumePrune.create();
         pruned.names = jsonStrList(parsed, "VolumesDeleted");

@@ -146,6 +146,51 @@ fn pruneNetworks(backend: borrow ActiveBackend, filters: StringView) -> Result<P
     return Ok(pruned);
 }
 
+/// The filters that `docker volume prune -a` sends.
+const ALL_VOLUMES: StringView = """{"all":["true"]}""";
+
+fn volumePruneFilters(text: StringView) -> Result<JsonValue, BackendError> =>
+    parsePruneFilters(text, " all label label! ");
+
+/// Whether `filters` ask for the volumes that somebody named too, as `-a` does.
+fn wantsNamedVolumes(filters: borrow JsonValue) -> bool =>
+    filters.get("all").isSome() &&
+        (matchesFilterValues(filters, "all", "true", false) || matchesFilterValues(filters, "all", "1", false));
+
+/// Whether CeeDocker keeps the volume `name` for itself: the data of a shared VM, which has all its images and containers.
+fn isSystemVolume(name: StringView, labels: borrow Vector<LabelEntry>) -> bool {
+    for (label in labels.view()) {
+        if (label.key.view() == "com.ceedocker.system") {
+            return true;
+        }
+    }
+    return name == "ceedocker-shared-vm-data" || name == SharedVmBackend.default().dataVolume().view();
+}
+
+/// Removes the volumes of Apple's `container` that no container has, running or not, and that `filters` match. They all have
+/// a name there. The engine itself refuses to remove one that a container has got meanwhile.
+fn pruneNamedVolumes(backend: borrow ActiveBackend, filters: borrow JsonValue) -> Result<VolumePrune, BackendError> {
+    var pruned = VolumePrune.create();
+    let volumes = backend.listVolumes()?;
+    // After the volumes, as with networks.
+    let containers = backend.listContainers(true)?;
+    let sizes = folderSizes(joinPath(dirNameOf(backend.apple.containersDir().view()), "volumes").view());
+    for (volume in volumes.view()) {
+        let name = volume.name.view();
+        if (isSystemVolume(name, volume.labels) || volumeUsers(containers, name) > 0 || !matchesPruneLabels(
+            filters,
+            volume.labels,
+        )) {
+            continue;
+        }
+        if (backend.removeVolume(name).isOk()) {
+            pruned.names.push(String.from(name)!)!;
+            pruned.bytes += sizeNamed(sizes, name);
+        }
+    }
+    return Ok(pruned);
+}
+
 /// Whether CeeDocker or Apple's `container` need the image `name` for themselves.
 fn isSystemImage(name: StringView) -> bool =>
     name.contains("ceedocker/shared-vm") || name.contains("apple/container-builder-shim/") ||

@@ -398,18 +398,23 @@ public struct ActiveBackend {
             name,
         ) else if (this.isLinux) this.linux.removeVolume(name) else this.apple.removeVolume(name);
 
-    /// Removes the volumes that nobody named and no container uses.
-    public fn pruneVolumes(borrow this) -> Result<VolumePrune, BackendError> {
+    /// Removes the volumes that no container uses and that `filters` of the Docker API match: those that nobody named, or with
+    /// `all` the others too.
+    fn pruneVolumes(borrow this, filters: StringView) -> Result<VolumePrune, BackendError> {
         if (this.isShared) {
-            return this.shared.pruneVolumes();
+            return this.shared.pruneVolumes(filters);
         }
         if (this.isLinux) {
-            return this.linux.pruneVolumes();
+            return this.linux.pruneVolumes(filters);
+        }
+        let wanted = volumePruneFilters(filters)?;
+        if (wantsNamedVolumes(wanted)) {
+            return pruneNamedVolumes(this, wanted);
         }
         return Err(
             BackendError.of(
                 BackendErrorKind.Unsupported,
-                "CeeDocker makes no volumes without a name on Apple's `container`; remove others with `ceedocker volume rm`",
+                "CeeDocker makes no volumes without a name on Apple's `container`; remove others with `ceedocker volume rm`, or all that no container uses with `ceedocker volume prune -a`",
             ),
         );
     }

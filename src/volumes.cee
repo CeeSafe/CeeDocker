@@ -323,8 +323,12 @@ public fn removeNamedVolume(paths: borrow LinuxNativePaths, name: StringView) ->
     return Ok();
 }
 
-/// Removes those of `names` that nobody named and no container uses.
-public fn removeUnusedVolumes(paths: borrow LinuxNativePaths, names: borrow Vector<String>) -> VolumePrune {
+/// Removes those of `names` that no container uses, and that nobody named unless `alsoNamed`.
+public fn removeUnusedVolumes(
+    paths: borrow LinuxNativePaths,
+    names: borrow Vector<String>,
+    alsoNamed: bool,
+) -> VolumePrune {
     var pruned = VolumePrune.create();
     if (names.length == 0) {
         return pruned;
@@ -342,7 +346,7 @@ public fn removeUnusedVolumes(paths: borrow LinuxNativePaths, names: borrow Vect
         for (one in used.view()) {
             isUsed = isUsed || one.source.view() == name.view();
         }
-        if (isUsed || !containsName(anonymous, name.view())) {
+        if (isUsed || !alsoNamed && !containsName(anonymous, name.view())) {
             continue;
         }
         let path = joinPath(paths.volumesDir.view(), name.view());
