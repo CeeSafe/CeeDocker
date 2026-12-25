@@ -69,6 +69,7 @@ fn described(id: StringView, subnet: StringView, gateway: StringView) -> String 
         subnet: String.from(subnet)!,
         gateway: String.from(gateway)!,
         labels: Vector<LabelEntry>.create(),
+        created: 0,
     };
     appendNetworkJson(mut out, network);
     return out;
@@ -80,4 +81,22 @@ fn aNetworkWithoutASubnetNamesNone() -> Result<void, TestFailure> {
     Check.isTrue(own.view().contains("""[{"Subnet":"10.88.1.0/24","Gateway":"10.88.1.1"}]"""), own.view())?;
     let host = described("host", "-", "-");
     return Check.isTrue(host.view().contains("""{"Config":[]}"""), host.view());
+}
+
+@test
+fn onlyWhatIsKnownToBeOldGoes() -> Result<void, TestFailure> {
+    Check.isTrue(isBefore(100, Some(200u64)) && !isBefore(200, Some(200u64)), "before that time")?;
+    Check.isTrue(!isBefore(0, Some(200u64)), "nobody knows when")?;
+    Check.isTrue(isBefore(0, null), "without a time")?;
+    Check.isTrue(isSystemImage("docker.io/ceedocker/shared-vm:1"), "the shared VM")?;
+    Check.isTrue(isSystemImage("ghcr.io/apple/container-builder-shim/builder:0.6.1"), "Apple's builder")?;
+    return Check.isTrue(!isSystemImage("docker.io/library/alpine:3.22"), "another image");
+}
+
+@test
+fn prunesByLabelLeaveTheBuildCache() -> Result<void, TestFailure> {
+    let byLabel = pruneAskOfQuery("filters=%7B%22label%22%3A%5B%22x%22%5D%7D", 10000).ok()!;
+    Check.isTrue(byLabel.before == 0, "nothing is that old")?;
+    let without = pruneAskOfQuery("filters=%7B%22label!%22%3A%5B%22x%22%5D%7D", 10000).ok()!;
+    return Check.isTrue(without.before == BuildPruneAsk.all().before, "all of it is without that label");
 }

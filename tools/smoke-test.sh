@@ -149,7 +149,9 @@ docker -H "unix://$SOCK" network prune -f --filter "label=smoke=$TAG" | grep -q 
 docker -H "unix://$SOCK" container prune -f --filter "label=smoke=$TAG" >/dev/null || fail "container prune"
 docker -H "unix://$SOCK" ps -a --no-trunc | grep -q "$C_OLD-end" && fail "container prune leaves the container"
 docker -H "unix://$SOCK" ps -a --no-trunc | grep -q "$C_OLD" || fail "container prune takes one without the label"
+docker -H "unix://$SOCK" network prune -f --filter "label=smoke=$TAG" --filter until=24h | grep -q "$NET-old" && fail "network prune of a new network"
 docker -H "unix://$SOCK" network prune -f --filter "label=smoke=$TAG" | grep -q "$NET-old" || fail "network prune"
+docker -H "unix://$SOCK" image inspect -f '{{.Created}}' docker.io/library/ubuntu:latest | grep -q "^20" || echo "    (this ubuntu image has no date)"
 docker -H "unix://$SOCK" ps -a --filter ancestor=nosuch | grep -q "$C_OLD" && fail "ancestor filter negative"
 docker -H "unix://$SOCK" rename "$C_OLD" "$C_NEW" >/dev/null
 docker -H "unix://$SOCK" inspect --format '{{.Name}}' "$C_NEW" | grep -q "/$C_NEW" || fail "rename inspect"

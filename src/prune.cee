@@ -1,4 +1,5 @@
-// `docker container prune` and `docker network prune`, which `docker system prune` asks for too.
+// `docker container prune`, `docker network prune` and `docker image prune` with filters, which `docker system prune` asks for
+// too.
 
 import json;
 
@@ -44,6 +45,12 @@ fn untilFilter(filters: borrow JsonValue, now: u64) -> Result<u64?, BackendError
     );
 }
 
+/// Whether something of the time `created` goes with the filter `until`. What nobody knows the time of stays.
+fn isBefore(created: u64, until: u64?) -> bool => match (until) {
+    Some(time) => created > 0 && created < time,
+    null => true,
+};
+
 fn parsePruneFilters(text: StringView, known: StringView) -> Result<JsonValue, BackendError> {
     if (filterProblem(text, known) is Some(problem)) {
         return Err(BackendError.of(BackendErrorKind.InvalidInput, problem.view()));
@@ -74,10 +81,8 @@ fn pruneContainers(backend: borrow ActiveBackend, filters: StringView) -> Result
         if (c.status.view() == "created" && metaNowUnixSeconds() < created + NEW_SECONDS) {
             continue;
         }
-        if (until is Some(time)) {
-            if (created == 0 || created >= time) {
-                continue;
-            }
+        if (!isBefore(created, until)) {
+            continue;
         }
         var size: u64 = 0;
         if (backend.isLinuxNative()) {
@@ -120,7 +125,8 @@ fn isNetworkUsed(containers: borrow Vector<ContainerInfo>, name: StringView) -> 
 
 /// Removes the networks that no container is on, running or not, and that `filters` match.
 fn pruneNetworks(backend: borrow ActiveBackend, filters: StringView) -> Result<Pruned, BackendError> {
-    let wanted = parsePruneFilters(filters, " label label! ")?;
+    let wanted = parsePruneFilters(filters, " until label label! ")?;
+    let until = untilFilter(wanted, metaNowUnixSeconds())?;
     var pruned = Pruned { names: Vector<String>.create(), bytes: 0 };
     let networks = backend.listNetworks()?;
     // After the networks: a container that is new by then is on one of them, or on a newer one.
@@ -130,7 +136,7 @@ fn pruneNetworks(backend: borrow ActiveBackend, filters: StringView) -> Result<P
         if (isBuiltInNetwork(network) || isNetworkUsed(containers, name) || !matchesPruneLabels(
             wanted,
             network.labels,
-        )) {
+        ) || !isBefore(network.created, until)) {
             continue;
         }
         if (backend.removeNetwork(name).isOk()) {
@@ -138,6 +144,62 @@ fn pruneNetworks(backend: borrow ActiveBackend, filters: StringView) -> Result<P
         }
     }
     return Ok(pruned);
+}
+
+/// Whether CeeDocker or Apple's `container` need the image `name` for themselves.
+fn isSystemImage(name: StringView) -> bool =>
+    name.contains("ceedocker/shared-vm") || name.contains("apple/container-builder-shim/") ||
+        name.contains("apple/containerization/vminit");
+
+/// Removes the images that no container uses and that `filters` match, or gives null if these have neither a time nor a
+/// label: the engine can do that by itself.
+fn pruneImagesBy(backend: borrow ActiveBackend, filters: StringView) -> Result<Pruned?, BackendError> {
+    let wanted = parsePruneFilters(filters, " dangling until label label! ")?;
+    let until = untilFilter(wanted, metaNowUnixSeconds())?;
+    if (until.isNull() && wanted.get("label").isNull() && wanted.get("label!").isNull()) {
+        return Ok(null);
+    }
+    let isByLabel = wanted.get("label").isSome() || wanted.get("label!").isSome();
+    let all = asksForAllUnused(filters);
+    var pruned = Pruned { names: Vector<String>.create(), bytes: 0 };
+    let images = backend.listImages()?;
+    // After the images, as with networks.
+    let containers = backend.listContainers(true)?;
+    for (image in images.view()) {
+        let name = image.reference.view();
+        if (!all && !isDangling(name) || isSystemImage(name) || !isBefore(image.created, until)) {
+            continue;
+        }
+        var isUsed = false;
+        for (c in containers.view()) {
+            isUsed = isUsed || sameImageRef(c.image.view(), name) || c.imageDigest.view() == image.digest.view();
+        }
+        if (isUsed) {
+            continue;
+        }
+        let known = backend.imageConfig(image);
+        if (isByLabel && known.isNull()) {
+            continue;
+        }
+        let settings = known ?? LinuxImageConfig.empty();
+        // A build may use it.
+        if (matchesPruneLabels(wanted, settings.labels) && backend.removeImage(name).isOk()) {
+            pruned.names.push(String.from(name)!)!;
+            pruned.bytes += image.sizeBytes;
+        }
+    }
+    return Ok(Some(pruned));
+}
+
+fn prunedImagesJson(pruned: borrow Pruned) -> String {
+    var out = String.from("{\"ImagesDeleted\":[")!;
+    for (i in 0..pruned.names.length) {
+        out.append(if (i > 0) ",{\"Deleted\":" else "{\"Deleted\":")!;
+        appendJsonString(mut out, pruned.names[i].view());
+        out.append("}")!;
+    }
+    out.add().text("],\"SpaceReclaimed\":").number(pruned.bytes).text("}").done()!;
+    return out;
 }
 
 /// The answer of the Docker API, with the names in the field `key`.

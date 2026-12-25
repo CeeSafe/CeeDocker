@@ -27,6 +27,8 @@ public struct LinuxImageConfig {
     /// What `stop` sends, or "" for TERM.
     public stopSignal: String;
     public health: HealthSettings;
+    /// In seconds since 1970, or 0. That of a stored image is in the index, as its ID is not to change with it.
+    public created: u64;
 
     public fn empty() -> LinuxImageConfig => LinuxImageConfig {
         entrypoint: Vector<String>.create(),
@@ -41,6 +43,7 @@ public struct LinuxImageConfig {
         volumes: Vector<String>.create(),
         stopSignal: String.create(),
         health: HealthSettings.empty(),
+        created: 0,
     };
 }
 
@@ -160,6 +163,7 @@ public fn parseOciImageConfig(raw: StringView) -> LinuxImageConfig? {
     read.user = jsonStr(cfg, "User");
     read.labels = jsonLabels(cfg, "Labels");
     read.platform = platformNamed(platform.view(), "") ?? String.create();
+    read.created = secondsOf(jsonStr(parsed, "created").view());
     readSettings(cfg, mut read);
     return Some(read);
 }
@@ -171,6 +175,9 @@ public fn ociImageConfig(cfg: borrow LinuxImageConfig, diffIds: borrow Vector<St
     appendJsonKvString(mut out, "architecture", platformArchitecture(platform.view()), true);
     if (platformVariant(platform.view()).length > 0) {
         appendJsonKvString(mut out, "variant", platformVariant(platform.view()), true);
+    }
+    if (cfg.created > 0) {
+        appendJsonKvString(mut out, "created", logTimeText(cfg.created * 1000000000).view(), true);
     }
     out.append(",\"config\":")!;
     out.append(ociSettings(cfg).view())!;
@@ -1415,6 +1422,8 @@ fn saveBuiltImage(
         let _ = cleanupDir(dirNameOf(finalRootfs.view()));
         return Err(e);
     }
+    // Before the settings of the last image with this name are gone, as its ID is also from them.
+    let known = backend.listImages().ok() ?? Vector<ImageInfo>.create();
     saveLinuxImageConfig(backend.paths, finalName.view(), state.cfg);
     // The layout of a pulled image this one replaces, which a push would send.
     let _ = cleanupDir(joinPath(imgDir.view(), "oci").view());
@@ -1425,7 +1434,18 @@ fn saveBuiltImage(
         );
     }
     // Also for the same files: its settings may be others, and with them its ID.
-    backend.recordImage(finalName.view(), "local-build", backend.imageSize(finalRootfs.view()), finalRootfs.view());
+    let size = backend.imageSize(finalRootfs.view());
+    backend.recordImage(finalName.view(), "local-build", size, finalRootfs.view(), metaNowUnixSeconds());
+    if (backend.findImage(finalName.view()) is Some(made)) {
+        // A build that finds everything made already gives the same image, not a new one.
+        let id = backend.imageId(made);
+        for (image in known.view()) {
+            if (image.digest.view() == id.view() && image.created > 0) {
+                backend.recordImage(finalName.view(), "local-build", size, finalRootfs.view(), image.created);
+                break;
+            }
+        }
+    }
 
     var doneLine = String.create();
     doneLine.add().text("Successfully built ").text(state.tag.view()).text("\n").done()!;

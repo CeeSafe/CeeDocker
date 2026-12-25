@@ -128,6 +128,7 @@ public fn createLinuxNetworkSpec(
     appendJsonKvString(mut body, "subnet", spec.subnet.view(), true);
     appendJsonKvString(mut body, "gateway", spec.gateway.view(), true);
     appendJsonKvString(mut body, "mode", "bridge", true);
+    appendJsonKvU64(mut body, "created", metaNowUnixSeconds(), true);
     appendLabels(mut body, labels);
     body.append("}")!;
     return match (writeFileText(path.view(), body.view())) {
