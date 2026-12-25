@@ -1,0 +1,84 @@
+// What `docker ps` shows of a container: its command, and how long it runs or has ended.
+
+/// When `c` was made, in seconds since 1970, or 0. CeeDocker's own note stays the same when it makes a container anew.
+fn createdOf(c: borrow ContainerInfo) -> u64 {
+    let noted = lookupContainerCreated(c.id.view());
+    return if (noted > 0) noted else c.created;
+}
+
+/// `words` as Docker shows a command: one with a space in quotes.
+fn shownCommand(words: borrow Vector<String>) -> String {
+    var out = String.create();
+    for (i in 0..words.length) {
+        let word = words[i].view();
+        let quote = if (i > 0 && word.contains(" ")) "'" else "";
+        out.add().text(if (i > 0) " " else "").text(quote).text(word).text(quote).done()!;
+    }
+    return out;
+}
+
+/// A time of `seconds` in the words of Docker.
+fn durationText(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    // To the nearest, as Docker does.
+    let hours = (seconds + 1800) / 3600;
+    if (seconds < 2) {
+        return String.from(if (seconds == 0) "Less than a second" else "1 second")!;
+    }
+    if (seconds < 60) {
+        return countText(seconds, "seconds");
+    }
+    if (minutes < 60) {
+        return if (minutes == 1) String.from("About a minute")! else countText(minutes, "minutes");
+    }
+    if (hours == 1) {
+        return String.from("About an hour")!;
+    }
+    if (hours < 48) {
+        return countText(hours, "hours");
+    }
+    if (hours < 24 * 14) {
+        return countText(hours / 24, "days");
+    }
+    if (hours < 24 * 60) {
+        return countText(hours / 24 / 7, "weeks");
+    }
+    return if (hours < 24 * 730) countText(hours / 24 / 30, "months") else countText(hours / 24 / 365, "years");
+}
+
+fn countText(count: u64, unit: StringView) -> String {
+    var out = String.create();
+    out.add().number(count).text(" ").text(unit).done()!;
+    return out;
+}
+
+/// Such as `Up 5 minutes (healthy)` or `Exited (0) 2 hours ago`, at `now` in seconds since 1970. `health` is "" without a check.
+/// Without a time where nobody knows it.
+fn statusText(c: borrow ContainerInfo, health: StringView, now: u64) -> String {
+    var out = String.create();
+    if (c.isRunning()) {
+        out.append("Up")!;
+        if (c.started > 0) {
+            out.add().text(" ").text(durationText(if (now > c.started) now - c.started else 0).view()).done()!;
+        }
+        if (health.length > 0) {
+            out.add().text(if (health == "starting") " (health: " else " (").text(health).text(")").done()!;
+        }
+        return out;
+    }
+    if (c.status.view() == "created") {
+        return String.from("Created")!;
+    }
+    let code = c.exitCode;
+    out.format($"Exited ({code})");
+    if (c.finished > 0) {
+        out.add().text(" ").text(
+            durationText(if (now > c.finished) now - c.finished else 0).view(),
+        ).text(" ago").done()!;
+    }
+    return out;
+}
+
+/// `time`, in seconds since 1970, as `docker inspect` has it. For none, that is the year 1.
+fn inspectedTime(time: u64) -> String =>
+    if (time > 0) logTimeText(time * 1000000000) else String.from("0001-01-01T00:00:00Z")!;

@@ -937,6 +937,7 @@ fn parseApiContainer(obj: borrow JsonValue) -> ContainerInfo {
     info.image = jsonStr(obj, "Image");
     info.imageDigest = jsonStr(obj, "ImageID");
     info.command = jsonStr(obj, "Command");
+    info.created = jsonU64(obj, "Created");
     let state = jsonStr(obj, "State");
     info.status = if (state.view() == "exited") String.from("stopped")! else state;
     if (obj.get("Ports") is Some(ports)) {
