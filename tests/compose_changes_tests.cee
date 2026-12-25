@@ -1,0 +1,97 @@
+// What makes `up` replace a service's container.
+
+fn exampleSpec() -> CreateSpec {
+    var spec = CreateSpec.empty("app:1");
+    spec.name = String.from("p-web")!;
+    spec.args.push(String.from("ab")!)!;
+    spec.args.push(String.from("c")!)!;
+    spec.env.push(String.from("A=1")!)!;
+    return spec;
+}
+
+fn specKey(spec: borrow CreateSpec) -> String => settingsKey(spec, "sha256:1").finish();
+
+@test
+fn theSameSettingsHaveTheSameKey() -> Result<void, TestFailure> {
+    Check.equalText(specKey(exampleSpec()).view(), specKey(exampleSpec()).view())?;
+    return Check.isTrue(
+        settingsKey(exampleSpec(), "sha256:2").finish().view() != specKey(exampleSpec()).view(),
+        "another image of the same name",
+    );
+}
+
+@test
+fn eachSettingChangesTheKey() -> Result<void, TestFailure> {
+    var keys = Vector<String>.create();
+    keys.push(specKey(exampleSpec()))!;
+    var spec = exampleSpec();
+    spec.args.clear();
+    spec.args.push(String.from("a")!)!;
+    spec.args.push(String.from("bc")!)!;
+    keys.push(specKey(spec))!;
+    spec = exampleSpec();
+    spec.env.push(String.from("B=1")!)!;
+    keys.push(specKey(spec))!;
+    spec = exampleSpec();
+    spec.memoryBytes = 1;
+    keys.push(specKey(spec))!;
+    spec = exampleSpec();
+    spec.ports.push(PortMapping {
+        hostIp: String.create(),
+        hostPort: 8080,
+        containerPort: 80,
+        protocol: String.from("tcp")!,
+    })!;
+    keys.push(specKey(spec))!;
+    spec = exampleSpec();
+    spec.mounts.push(namesMount("x"))!;
+    keys.push(specKey(spec))!;
+    spec = exampleSpec();
+    spec.labels.push(LabelEntry { key: String.from("a")!, value: String.from("b")! })!;
+    keys.push(specKey(spec))!;
+    spec = exampleSpec();
+    spec.setNetworks([NetworkJoin.named("front")][..]);
+    keys.push(specKey(spec))!;
+    spec = exampleSpec();
+    spec.health.interval = 5;
+    keys.push(specKey(spec))!;
+    spec = exampleSpec();
+    spec.host.readOnlyRoot = true;
+    keys.push(specKey(spec))!;
+    for (i in 0..keys.length) {
+        for (k in 0..i) {
+            Check.isTrue(keys[i].view() != keys[k].view(), "two different ones have the same key")?;
+        }
+    }
+    return Ok();
+}
+
+fn configKey(path: StringView, content: StringView) -> Result<String, TestFailure> {
+    Check.isTrue(writeFileText(path, content).isOk(), "the file is written")?;
+    var vars = ComposeVariables.create();
+    let cf = parseComposeYaml(
+        "p",
+        "out",
+        """
+        services:
+          web: {image: a, configs: [one]}
+        configs:
+          one: {file: ./compose-changes.conf}
+        """,
+        mut vars,
+    );
+    var key = settingsKey(exampleSpec(), "");
+    Check.isTrue(addFileRefs(mut key, cf, cf.services[0], false).isOk(), "the config is read")?;
+    return Ok(key.finish());
+}
+
+@test
+fn theContentOfAConfigCounts() -> Result<void, TestFailure> {
+    let path = "out/compose-changes.conf";
+    let first = configKey(path, "a")?;
+    let same = configKey(path, "a")?;
+    let other = configKey(path, "b")?;
+    let _ = File.remove(path);
+    Check.equalText(first.view(), same.view())?;
+    return Check.isTrue(first.view() != other.view(), "another content");
+}

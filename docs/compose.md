@@ -22,7 +22,7 @@ ceedocker compose up
 | `exec SERVICE CMD...` | Runs a command in a service |
 | `build [SERVICE...]` | Builds the images only. `--no-cache`: without the steps of earlier builds. |
 | `stop [SERVICE...]` | Stops the services |
-| `restart [SERVICE...]` | Makes the containers anew, without building |
+| `restart [SERVICE...]` | Stops the services and starts the same containers again. Changes in the file need `up`. |
 | `down [SERVICE...]` | Removes the containers and the project's networks, or only the containers of the services that you name |
 | `down -v` | Also removes the project's [volumes](#removing-volumes), **with their data** |
 
@@ -30,11 +30,14 @@ ceedocker compose up
 |---|---|
 | `-f FILE` | The file to use. Otherwise `compose.yml`, `compose.yaml`, `docker-compose.yml` or `docker-compose.yaml` here. |
 | `-p NAME`, `--project-name NAME` | The [project's name](#the-projects-name) |
+| `--force-recreate` | For `up`: makes all containers anew |
 | `--profile NAME` | For `up` and `restart`: also services with this profile. One name only. |
 
 A service or option that there is not is an error, and nothing is done.
 
-`up` always runs in the background, and **replaces existing containers**, so what they wrote outside volumes is lost.
+`up` always runs in the background. It **leaves a container as it is** if neither the service nor its image has changed, and starts it if
+it has stopped. A change in the file, an `env_file`, a variable, a secret, a config or the image makes the container anew: what it wrote outside
+volumes is then lost. So it is once for containers of a CeeDocker version before this one, and for those that `docker compose` made.
 
 **`up SERVICE`** also starts the services that it needs by `depends_on`. Those that run already are left as they are. With
 `--no-deps` it starts only the ones that you name. A service that you name needs no `--profile`.
@@ -135,7 +138,7 @@ leaves out the names.
 
 ## What differs from Docker Compose
 
-- **`restart` makes the containers anew**, and leaves out services with a profile unless you name them or give `--profile`.
+- **`restart` leaves out services with a profile** unless you name them or give `--profile`.
 - **`down -v` keeps volumes that have a `name`.**
 
 ## Health checks
@@ -209,11 +212,11 @@ volumes:
     external: true     # must exist: ceedocker volume create backup
 ```
 
-Other settings, such as `driver_opts`, have no effect. `down` never removes volumes; `ceedocker volume rm` does, once no container has them.
+Other settings, such as `driver_opts`, have no effect. `down` keeps volumes, but for [`down -v`](#removing-volumes); `ceedocker volume rm` removes one, once no container has it.
 An empty volume [gets the files of the image](configuration.md#volumes-with-a-name).
 
 A service whose image names folders for data gets [volumes for these](configuration.md#volumes-without-a-name) too, as for
-`- /folder`, except on `apple-container`. `up` and `restart` keep them, but after `down` the next `up` makes new ones: name a volume for data that matters.
+`- /folder`, except on `apple-container`. `up` keeps them, but after `down` the next `up` makes new ones: name a volume for data that matters.
 
 ### Ports in the long form
 

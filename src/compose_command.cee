@@ -14,6 +14,8 @@ struct ComposeCommand {
     noCache: bool;
     /// For `up`, without the services that those named need.
     noDeps: bool;
+    /// For `up`, with new containers for services that did not change too.
+    isForced: bool;
     /// For `down`, with the project's volumes.
     withVolumes: bool;
     /// What is wrong, or "".
@@ -29,6 +31,7 @@ struct ComposeCommand {
             services: Vector<String>.create(),
             noCache: false,
             noDeps: false,
+            isForced: false,
             withVolumes: false,
             problem: String.create(),
         };
@@ -89,8 +92,12 @@ struct ComposeCommand {
                     this.noDeps = true;
                     return true;
                 }
+                if (option == "--force-recreate") {
+                    this.isForced = true;
+                    return true;
+                }
                 // What it does anyway.
-                return option == "-d" || option == "--detach" || option == "--build" || option == "--force-recreate";
+                return option == "-d" || option == "--detach" || option == "--build";
             }
             "build" => {
                 this.noCache = this.noCache || option == "--no-cache";

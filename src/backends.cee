@@ -259,6 +259,19 @@ public struct ActiveBackend {
             else if (this.isLinux) this.linux.listImages()
             else this.apple.listImages();
 
+    /// What tells the image that `reference` names now from the one it named before, or "" if it is not here.
+    public fn imageVersion(borrow this, reference: StringView) -> Result<String, BackendError> {
+        if (this.isLinux && !this.isShared) {
+            return Ok(this.linux.imageVersion(reference));
+        }
+        for (image in this.listImages()?.view()) {
+            if (sameImageRef(image.reference.view(), reference)) {
+                return Ok(String.from(image.digest.view())!);
+            }
+        }
+        return Ok(String.create());
+    }
+
     public fn pullImage(borrow this, reference: StringView) -> Result<String, BackendError> =>
         if (this.isShared) this.shared.pullImage(
             reference,
