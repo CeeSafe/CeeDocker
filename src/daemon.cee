@@ -1713,6 +1713,8 @@ struct RestartTracker {
     /// How often a client had started it. As in Docker, that begins the count anew.
     starts: u64;
     count: u64;
+    /// Why it could not start the last time, which is said once.
+    problem: String;
 }
 
 /// The index in `trackers` of container `id`'s, begun anew if it is not the same container or a client has started it.
@@ -1727,7 +1729,9 @@ fn restartTracker(trackers: borrow mut Vector<RestartTracker>, id: StringView, c
             return i;
         }
     }
-    trackers.push(RestartTracker { id: String.from(id)!, created: created, starts: starts, count: 0 })!;
+    trackers.push(
+        RestartTracker { id: String.from(id)!, created: created, starts: starts, count: 0, problem: String.create() },
+    )!;
     return trackers.length - 1;
 }
 
@@ -1894,12 +1898,16 @@ fn superviseRestartPoliciesLoop() {
             match (restartContainerWithRecreateFallback(backend, c)) {
                 Ok(_) => {
                     trackers[ti].count += 1;
+                    trackers[ti].problem.clear();
                     // It may have been made anew, which is not another container to the user.
                     trackers[ti].created = lookupContainerCreated(c.id.view());
                     Console.writeLine($"[restart-policy] restarted {c.id} ({policy})");
                 }
                 Err(e) => {
-                    Console.writeErrorLine($"[restart-policy] failed to restart {c.id}: {e.message}");
+                    if (trackers[ti].problem.view() != e.message.view()) {
+                        Console.writeErrorLine($"[restart-policy] failed to restart {c.id}: {e.message}");
+                        trackers[ti].problem = e.message;
+                    }
                 }
             }
         }

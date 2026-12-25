@@ -1,0 +1,143 @@
+// The published ports of `linux-native`, which a container has while it runs. The firewall's rules for them outlive a run, and
+// the first rule for a port wins, so a container that starts removes those of others that do not run.
+
+import json;
+
+/// How long a start may take until the container has a process.
+const STARTING_SECONDS: u64 = 15;
+
+/// A container that publishes ports when it runs.
+struct PortHolder {
+    id: String;
+    ports: Vector<PortMapping>;
+    networks: Vector<NetworkJoin>;
+    netns: String;
+    cniId: String;
+}
+
+/// Null for a container without published ports or without a network of its own.
+fn portHolder(backend: borrow LinuxNativeBackend, id: StringView) -> PortHolder? {
+    let text = readFileText(backend.paths.metaJsonPath(id).view()).ok() ?? { return null; };
+    let meta = Json.parse(text.view().bytes()).ok() ?? { return null; };
+    let ports = portsInMeta(meta);
+    let networks = networksInMeta(meta);
+    let netns = jsonStr(meta, "netns");
+    if (ports.length == 0 || netns.length == 0 || !usesBridges(networks)) {
+        return null;
+    }
+    return Some(PortHolder {
+        id: String.from(id)!,
+        ports: ports,
+        networks: networks,
+        netns: netnsForPlugins(backend.paths.netnsPath(id).view(), netns.view()),
+        cniId: jsonStr(meta, "cniId"),
+    });
+}
+
+fn isEveryAddress(ip: StringView) -> bool => ip.length == 0 || ip == "0.0.0.0" || ip == "::";
+
+/// Whether only one of the two ports can be open at a time. With `anyAddress` it does not matter at which addresses.
+fn isSamePlace(a: borrow PortMapping, b: borrow PortMapping, anyAddress: bool) -> bool {
+    if (a.hostPort == 0 || a.hostPort != b.hostPort || protocolOf(a) != protocolOf(b)) {
+        return false;
+    }
+    let first = a.hostIp.view();
+    let second = b.hostIp.view();
+    return anyAddress || first == second || isEveryAddress(first) || isEveryAddress(second);
+}
+
+/// The first of `ports` that is also among `others`.
+fn sharedPort(ports: borrow Vector<PortMapping>, others: borrow Vector<PortMapping>, anyAddress: bool) -> usize? {
+    for (i in 0..ports.length) {
+        for (other in others.view()) {
+            if (isSamePlace(ports[i], other, anyAddress)) {
+                return Some(i);
+            }
+        }
+    }
+    return null;
+}
+
+/// The other containers with one of `ports`, or why these cannot be had: a container that runs has one, or a program.
+fn idleHolders(
+    backend: borrow LinuxNativeBackend,
+    id: StringView,
+    ports: borrow Vector<PortMapping>,
+) -> Result<Vector<PortHolder>, BackendError> {
+    var idle = Vector<PortHolder>.create();
+    // The Mac reaches all ports of the shared VM at the VM's one address.
+    let anyAddress = isSharedVmGuest();
+    let entries = Directory.entries(backend.paths.containersDir.view()).ok() ?? { return Ok(idle); };
+    for (entry in entries.view()) {
+        let name = bytesToString(entry.name.bytes());
+        if (name.view() == id) {
+            continue;
+        }
+        let other = portHolder(backend, name.view()) ?? { continue; };
+        let at = sharedPort(ports, other.ports, anyAddress) ?? { continue; };
+        if (holdsRun(backend, name.view())) {
+            let place = hostPlace(ports[at]);
+            let message = sentence(
+                ["Bind for ", place.view(), " failed: port is already allocated to container ", name.view()][..],
+            );
+            return Err(BackendError.of(BackendErrorKind.CommandFailed, message.view()));
+        }
+        idle.push(other)!;
+    }
+    for (port in ports.view()) {
+        if (port.hostPort == 0 || protocolOf(port) != "tcp") {
+            continue;
+        }
+        let address = if (anyAddress || isEveryAddress(port.hostIp.view())) "0.0.0.0" else port.hostIp.view();
+        if (TcpListener.bind(address, port.hostPort) is Err(e) && e.message().indexOf("in use").isSome()) {
+            let place = hostPlace(port);
+            let message = sentence(["Bind for ", place.view(), " failed: address already in use"][..]);
+            return Err(BackendError.of(BackendErrorKind.CommandFailed, message.view()));
+        }
+    }
+    return Ok(idle);
+}
+
+/// Whether container `id` runs or is about to.
+fn holdsRun(backend: borrow LinuxNativeBackend, id: StringView) -> bool {
+    if (backend.currentRun(id).length == 0 || fileExists(backend.paths.exitCodePath(id).view()) ||
+        !backend.isOfThisBoot(id)) {
+        return false;
+    }
+    let text = readFileText(backend.paths.pidFilePath(id).view()).ok() ?? String.create();
+    let pid = parseU64Simple(text.view().trim());
+    if (pid > 0) {
+        return !processEnded(pid);
+    }
+    let begun = File.status(backend.paths.runPath(id).view()).ok() ?? { return false; };
+    return metaNowUnixSeconds() < truncate<u64>(begun.modified.seconds) + STARTING_SECONDS;
+}
+
+/// Says why container `id` with `ports` cannot start now. Before anything of it is changed for the start.
+fn checkPorts(
+    backend: borrow LinuxNativeBackend,
+    id: StringView,
+    ports: borrow Vector<PortMapping>,
+) -> Result<void, BackendError> {
+    if (!backend.rootless && portHolder(backend, id).isSome()) {
+        let _ = idleHolders(backend, id, ports)?;
+    }
+    return Ok();
+}
+
+/// Publishes the ports of container `id`. No other container gets its ports until the file is closed, which has to be after its
+/// run is noted. Null if it has none.
+fn claimPorts(backend: borrow LinuxNativeBackend, id: StringView) -> Result<File?, BackendError> {
+    if (backend.rootless) {
+        return Ok(null);
+    }
+    let own = portHolder(backend, id) ?? { return Ok(null); };
+    let lock = lockedFile(joinPath(backend.paths.root.view(), "ports.lock").view(), 0)?;
+    for (other in idleHolders(backend, id, own.ports)?.view()) {
+        cniTeardownPorts(backend.paths, other.cniId.view(), other.networks, other.netns.view(), other.ports);
+    }
+    if (publishOn(backend.paths, own.cniId.view(), own.networks[0], own.netns.view(), own.ports) is Err(e)) {
+        Console.writeErrorLine($"ceedocker: CNI setup warning: {e.message}");
+    }
+    return Ok(Some(lock));
+}

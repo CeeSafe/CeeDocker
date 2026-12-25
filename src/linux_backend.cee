@@ -818,24 +818,7 @@ public struct LinuxNativeBackend {
             }
             null => {}
         }
-        match (parsed.get("ports")) {
-            Some(pv) => {
-                match (pv.asArray()) {
-                    Some(arr) => {
-                        for (item in arr.view()) {
-                            info.ports.push(PortMapping {
-                                hostIp: jsonStr(item, "hostIp"),
-                                hostPort: truncate<u16>(jsonU64(item, "hostPort")),
-                                containerPort: truncate<u16>(jsonU64(item, "containerPort")),
-                                protocol: jsonStr(item, "protocol"),
-                            })!;
-                        }
-                    }
-                    null => {}
-                }
-            }
-            null => {}
-        }
+        info.ports = portsInMeta(parsed);
         match (parsed.get("mounts")) {
             Some(mv) => {
                 match (mv.asArray()) {
@@ -1009,6 +992,7 @@ public struct LinuxNativeBackend {
             return Ok();
         }
         let info = this.inspectContainer(id)?;
+        checkPorts(this, id, info.ports)?;
         let created = lookupContainerCreated(id);
         var spec = specOfContainer(info);
         spec.removeAfter = this.isAutoRemove(id);
@@ -1182,7 +1166,9 @@ public struct LinuxNativeBackend {
             }
             if (netns.length > 0) {
                 cniId = newCniId(cid);
-                match (cniSetupContainer(this.paths, cniId.view(), mut networks, netns.view(), spec.ports)) {
+                // Its ports are for `claimPorts`, when it starts.
+                let none = Vector<PortMapping>.create();
+                match (cniSetupContainer(this.paths, cniId.view(), mut networks, netns.view(), none)) {
                     Ok(_) => {
                         let _ = this.holdNetns(cid, netns.view());
                     }
@@ -1248,6 +1234,8 @@ public struct LinuxNativeBackend {
             Ok(_) => {}
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
         }
+        // Until this ends, and with that the run is noted.
+        let ports = claimPorts(this, id)?;
         if (isCreated) {
             let _ = this.execRuntimeChecked(commandWords(["delete", "--force", id][..]))?;
         }
@@ -2773,7 +2761,12 @@ impl RuntimeBackend for LinuxNativeBackend {
         if (this.currentRun(id).length > 0) {
             return Err(BackendError.of(BackendErrorKind.InvalidInput, "the container is already running"));
         }
-        return this.startDetached(id, this.hasTerminal(id), !hasEnded);
+        let started = this.startDetached(id, this.hasTerminal(id), !hasEnded);
+        if (started.isErr() && hasEnded && this.currentRun(id).length == 0) {
+            // The runtime does not know it, so without this it would not be in lists.
+            this.recordLost(id);
+        }
+        return started;
     }
 
     fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> {

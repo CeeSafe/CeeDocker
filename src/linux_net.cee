@@ -462,6 +462,19 @@ public fn makeNetworkFirst(
             place.view(), "ip", "route", "replace", "default", "via", spec.gateway.view(), "dev", join.device.view(),
         ][..],
     )?;
+    return publishOn(paths, cniId, join, netns, ports);
+}
+
+/// Publishes `ports` of a container that is on the network of `join`.
+public fn publishOn(
+    paths: borrow LinuxNativePaths,
+    cniId: StringView,
+    join: borrow NetworkJoin,
+    netns: StringView,
+    ports: borrow Vector<PortMapping>,
+) -> Result<void, BackendError> {
+    let cniDir = cniPluginsDir() ?? { return Ok(); };
+    let spec = loadLinuxNetworkSpec(paths, join.name.view());
     let result = networkResult(join, spec.subnet.view(), netns);
     return publishPorts(cniDir.view(), spec, cniId, netns, join.device.view(), ports, result.view());
 }
@@ -993,6 +1006,22 @@ public fn appendNetworkFields(
     appendJsonKvString(mut out, "netns", netns, true);
     // Set by this version and later, whose network has one masquerade rule for all its containers.
     appendJsonKvString(mut out, "cniId", cniId, true);
+}
+
+/// The published ports in a container's `meta.json`.
+public fn portsInMeta(meta: borrow JsonValue) -> Vector<PortMapping> {
+    var out = Vector<PortMapping>.create();
+    if (meta.get("ports") is Some(given) && given.asArray() is Some(ports)) {
+        for (one in ports.view()) {
+            out.push(PortMapping {
+                hostIp: jsonStr(one, "hostIp"),
+                hostPort: truncate<u16>(jsonU64(one, "hostPort")),
+                containerPort: truncate<u16>(jsonU64(one, "containerPort")),
+                protocol: jsonStr(one, "protocol"),
+            })!;
+        }
+    }
+    return out;
 }
 
 /// The networks in a container's `meta.json`. Older versions wrote one only, and the name of a tool as its address.
