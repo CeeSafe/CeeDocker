@@ -597,6 +597,9 @@ fn prepareCache(
             return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
         }
     }
+    var time = String.create();
+    time.add().number(microseconds(Clock.now())).done()!;
+    let _ = writeFileText(usedNote(caches, name.view()).view(), time.view());
     let _ = making.unlock(1, 1);
     ready.add(place.view(), mount.target.view(), "bind", mount.isReadOnly);
     return Ok();
@@ -685,11 +688,12 @@ fn writeBytes(path: StringView, bytes: Slice<u8>) -> Result<void, IoError> {
     return Ok();
 }
 
-/// Removes the caches in the folder `caches` that no build has at the moment, and adds them to `pruned`.
-public fn pruneCaches(caches: StringView, pruned: borrow mut BuildPrune) {
+/// Removes the caches in the folder `caches` that no build has at the moment or used since `before`, in microseconds since 1970,
+/// and adds them to `pruned`.
+fn pruneCaches(caches: StringView, before: u64, pruned: borrow mut BuildPrune) {
     let names = Directory.list(caches).ok() ?? { return; };
     for (name in names.view()) {
-        if (name.view().endsWith(".lock")) {
+        if (name.view().endsWith(".lock") || name.view().endsWith(".used")) {
             continue;
         }
         // What a build left half made has the lock of its cache.
@@ -698,11 +702,14 @@ public fn pruneCaches(caches: StringView, pruned: borrow mut BuildPrune) {
         if (file.tryLock(FileLock.Exclusive, 0, 1).ok() != Some(true)) {
             continue;
         }
-        let path = joinPath(caches, name.view());
-        let size = dirSizeBytes(path.view());
-        if (cleanupDir(path.view()).isOk()) {
-            pruned.bytes += size;
-            pruned.ids.push(String.from(name.view())!)!;
+        if (cacheUsedAt(caches, name.view()) >= before) {
+            continue;
+        }
+        let record = cacheRecord(caches, name.view(), false);
+        if (cleanupDir(joinPath(caches, name.view()).view()).isOk()) {
+            let _ = File.remove(usedNote(caches, name.view()).view());
+            pruned.bytes += record.size;
+            pruned.records.push(record)!;
         }
     }
 }

@@ -100,6 +100,7 @@ fn statusOfBuild(ref: StringView, isEndFirst: bool, error: StringView) -> String
     var link = ControlLink {
         grpc: GrpcConnection.create(false),
         builds: Vector<ClientBuild>.create(),
+        usage: Vector<UsageCall>.create(),
         platform: String.from("linux/arm64")!,
         reply: events.clone(),
     };

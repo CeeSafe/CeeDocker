@@ -157,9 +157,9 @@ fn layersAreFoundByTheirKey() -> Result<void, TestFailure> {
         Check.isTrue(trimLayers(folder.view(), 0, "").isNull(), "a build is running")?;
     }
     let pruned = trimLayers(folder.view(), 0, "") ?? { return Check.isTrue(false, "no build is running"); };
-    Check.isTrue(pruned.ids.length == 1 && pruned.bytes > 0, "one layer")?;
+    Check.isTrue(pruned.records.length == 1 && pruned.bytes > 0, "one layer")?;
     Check.equalText("", joinedList(Directory.list(joinPath(folder.view(), "keys").view()).ok()!).view())?;
-    return Check.isTrue((trimLayers(joinPath(root.view(), "none").view(), 0, "") ?? pruned).ids.length == 0, "no store");
+    return Check.isTrue((trimLayers(joinPath(root.view(), "none").view(), 0, "") ?? pruned).records.length == 0, "no store");
 }
 
 /// Keeps a layer of 1000 bytes and a bit in `folder`, used at `time`, and gives its key.
@@ -198,15 +198,15 @@ fn oldestLayersGoFirst() -> Result<void, TestFailure> {
     keys.push(keptLayer(folder.view(), "three", "400"))!;
     keys.push(keptLayer(folder.view(), "four", "200"))!;
     let none = trimLayers(folder.view(), 4000, "") ?? BuildPrune.create();
-    Check.isTrue(none.ids.length == 0 && keptOf(folder.view(), keys).view() == "xxxx", "the limit itself is allowed")?;
+    Check.isTrue(none.records.length == 0 && keptOf(folder.view(), keys).view() == "xxxx", "the limit itself is allowed")?;
     let two = trimLayers(folder.view(), 2999, "") ?? BuildPrune.create();
-    Check.isTrue(two.ids.length == 2 && two.bytes == 2000, "two too many")?;
+    Check.isTrue(two.records.length == 2 && two.bytes == 2000, "two too many")?;
     Check.equalText("x-x-", keptOf(folder.view(), keys).view())?;
 
     // `--no-cache` made the layer again: no key leads to the old one.
     let _ = keptLayer(folder.view(), "one", "500");
     let replaced = trimLayers(folder.view(), 100000, "") ?? BuildPrune.create();
-    Check.isTrue(replaced.ids.length == 1 && keptOf(folder.view(), keys).view() == "x-x-", "the replaced one")?;
+    Check.isTrue(replaced.records.length == 1 && keptOf(folder.view(), keys).view() == "x-x-", "the replaced one")?;
 
     // What a stopped process left is removed, whatever the limit.
     ensureDir(joinPath(folder.view(), "gone-x/f").view());
@@ -228,4 +228,19 @@ fn limitsAreSizes() -> Result<void, TestFailure> {
         Check.isTrue(layersLimit(wrong).isNull(), wrong)?;
     }
     return Ok();
+}
+
+@test
+fn layersInRecentUseStay() -> Result<void, TestFailure> {
+    let root = tree("until", ["a"][..]);
+    let folder = joinPath(root.view(), "store");
+    var keys = Vector<String>.create();
+    keys.push(keptLayer(folder.view(), "one", "300"))!;
+    keys.push(keptLayer(folder.view(), "two", "100"))!;
+    keys.push(keptLayer(folder.view(), "three", "200"))!;
+    let kept = trimOldLayers(folder.view(), 1000, 150, "") ?? BuildPrune.create();
+    Check.isTrue(kept.records.length == 1 && kept.records[0].size == 1000, "above the limit, only the old one goes")?;
+    Check.equalText("x-x", keptOf(folder.view(), keys).view())?;
+    let gone = trimOldLayers(folder.view(), 0, 300, "") ?? BuildPrune.create();
+    return Check.isTrue(gone.records.length == 1 && keptOf(folder.view(), keys).view() == "x--", "not the one of that time");
 }

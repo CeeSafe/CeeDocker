@@ -345,10 +345,10 @@ fn keepFiles(
 
 /// What was removed.
 public struct BuildPrune {
-    public ids: Vector<String>;
+    records: Vector<BuildRecord>;
     public bytes: u64;
 
-    public fn create() -> BuildPrune => BuildPrune { ids: Vector<String>.create(), bytes: 0 };
+    public fn create() -> BuildPrune => BuildPrune { records: Vector<BuildRecord>.create(), bytes: 0 };
 }
 
 struct LayerUse {
@@ -385,10 +385,15 @@ fn useOfLayer(folder: StringView, id: StringView) -> LayerUse {
 
 fn microseconds(time: UnixTime) -> u64 => truncate<u64>(time.seconds) * 1000000 + (time.nanoseconds as u64) / 1000;
 
-/// Removes the layers in the store `folder` that were not used for longest, until the rest has at most `limit` bytes. Those
+/// `trimLayers` for all layers, whenever a build used them last.
+public fn trimLayers(folder: StringView, limit: u64, imagesDir: StringView) -> BuildPrune? =>
+    trimOldLayers(folder, limit, BuildPruneAsk.all().before, imagesDir);
+
+/// Removes the layers in the store `folder` that were not used for longest, until the rest has at most `limit` bytes. Those used
+/// since `before`, in microseconds since 1970, stay in any case. Those
 /// of the images in `imagesDir` stay, and do not count, but with a limit of 0 no build uses them again. Null if a build is
 /// running, which may be using them.
-public fn trimLayers(folder: StringView, limit: u64, imagesDir: StringView) -> BuildPrune? {
+fn trimOldLayers(folder: StringView, limit: u64, before: u64, imagesDir: StringView) -> BuildPrune? {
     var pruned = BuildPrune.create();
     if (!fileExists(folder)) {
         return Some(pruned);
@@ -412,7 +417,7 @@ public fn trimLayers(folder: StringView, limit: u64, imagesDir: StringView) -> B
                 let layer = useOfLayer(folder, name.view());
                 if (!isOfImage) {
                     layers.push(layer)!;
-                } else if (layer.time > 0) {
+                } else if (layer.time > 0 && layer.time < before) {
                     let _ = File.remove(joinPath(joinPath(folder, "keys").view(), layer.key.view()).view());
                 }
             }
@@ -423,7 +428,7 @@ public fn trimLayers(folder: StringView, limit: u64, imagesDir: StringView) -> B
         for (layer in layers.view()) {
             total += layer.size;
             isFull = isFull || total > limit;
-            if (!isFull && layer.time > 0) {
+            if (layer.time > 0 && (!isFull || layer.time >= before)) {
                 continue;
             }
             // Only renamed while no build can start. The key goes first, so that it never leads to nothing.
@@ -436,7 +441,14 @@ public fn trimLayers(folder: StringView, limit: u64, imagesDir: StringView) -> B
             if (File.rename(joinPath(folder, layer.id.view()).view(), away.view()).isOk()) {
                 gone.push(away)!;
                 pruned.bytes += layer.size;
-                pruned.ids.push(String.from(layer.id.view())!)!;
+                pruned.records.push(BuildRecord {
+                    id: String.from(layer.id.view())!,
+                    size: layer.size,
+                    lastUsed: layer.time,
+                    isCache: false,
+                    isOfImage: false,
+                    isBuilding: false,
+                })!;
             }
         }
     }
