@@ -1,0 +1,37 @@
+// Images named by their ID.
+
+fn imagesHere() -> Vector<ImageInfo> {
+    var images = Vector<ImageInfo>.create();
+    for (words in ["docker.io/library/app:1 sha256:abcd1111", "app sha256:abcd2222", "other:x sha256:abcd2222", "cafe sha256:beef"]) {
+        let space = words.indexOf(" ") ?? 0;
+        images.push(ImageInfo {
+            reference: String.from(words[..space])!,
+            digest: String.from(words[space + 1..])!,
+            mediaType: String.create(),
+            sizeBytes: 0,
+        })!;
+    }
+    return images;
+}
+
+/// The names, "a name" or what is wrong.
+fn found(given: StringView) -> String => match (namesByImageId(imagesHere(), given)) {
+    Ok(Some(names)) => joinWords(names, " "),
+    Ok(null) => String.from("a name")!,
+    Err(e) => e.message,
+};
+
+@test
+fn anImageIsFoundByItsId() -> Result<void, TestFailure> {
+    Check.equalText("docker.io/library/app:1", found("sha256:abcd1111").view())?;
+    Check.equalText("docker.io/library/app:1", found("abcd1").view())?;
+    Check.equalText("app other:x", found("abcd2222").view())?;
+    Check.equalText("the IDs of several images begin with abcd", found("abcd").view())?;
+    Check.equalText("No such image: sha256:0000", found("sha256:0000").view())?;
+    // A name comes first, and may be that of an image to pull.
+    Check.equalText("cafe", found("beef").view())?;
+    for (name in ["cafe", "face", "abc", "abcd1111x", "ABCD1111", "app", "app:1", "library/abcd1111", "abcd1111:latest", ""]) {
+        Check.equalText("a name", found(name).view())?;
+    }
+    return Ok();
+}

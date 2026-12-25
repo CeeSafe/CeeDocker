@@ -32,7 +32,7 @@ fn printUsage() {
                ceedocker push IMAGE            push an image to a registry
                ceedocker save -o OUT.tar IMAGE save an image to a tar archive
                ceedocker load -i IN.tar [-t TAG] load an image from a tar archive
-               ceedocker rmi IMAGE             remove an image
+               ceedocker rmi [-f] IMAGE        remove an image
                ceedocker builder prune         remove what builds keep for each other
                ceedocker networks              list networks
                ceedocker network create|rm NAME
@@ -966,14 +966,22 @@ fn parseCreateSpecFromCli() -> CreateSpec? {
     for (i in 2..Process.argumentCount()) {
         words.push(Process.argument(i) ?? "")!;
     }
-    return match (parseRunWords(words.view())) {
-        Ok(spec) => Some(spec),
+    var spec = match (parseRunWords(words.view())) {
+        Ok(given) => given,
         Err(message) => {
             let command = Process.argument(1) ?? "";
             Console.writeErrorLine($"ceedocker {command}: {message}");
-            null
+            return null;
         }
     };
+    spec.image = match (imageNamed(ActiveBackend.configured(), spec.image.view())) {
+        Ok(name) => name,
+        Err(e) => {
+            let _ = dieBackend(e);
+            return null;
+        }
+    };
+    return Some(spec);
 }
 
 fn dispatchLinuxNative(command: StringView) -> i32 {
@@ -1404,14 +1412,22 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
     if (command == "tag") {
         let src = Process.argument(2) ?? { printUsage(); return 1; };
         let dst = Process.argument(3) ?? { printUsage(); return 1; };
-        return match (backend.tagImage(src, dst)) {
+        let source = match (imageNamed(ActiveBackend.configured(), src)) {
+            Ok(named) => named,
+            Err(e) => { return dieBackend(e); }
+        };
+        return match (backend.tagImage(source.view(), dst)) {
             Ok(_) => 0,
             Err(e) => dieBackend(e),
         };
     }
     if (command == "push") {
         let img = Process.argument(2) ?? { printUsage(); return 1; };
-        return match (backend.pushImage(img)) {
+        let named = match (imageToPush(ActiveBackend.configured(), img)) {
+            Ok(name) => name,
+            Err(e) => { return dieBackend(e); }
+        };
+        return match (backend.pushImage(named.view())) {
             Ok(out) => { Console.write(out.view()); 0 }
             Err(e) => dieBackend(e),
         };
@@ -1435,6 +1451,10 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             Console.writeErrorLine("usage: ceedocker save -o OUT.tar IMAGE");
             return 1;
         }
+        img = match (imageNamed(ActiveBackend.configured(), img.view())) {
+            Ok(named) => named,
+            Err(e) => { return dieBackend(e); }
+        };
         return match (backend.saveImage(img.view(), outPath.view())) {
             Ok(_) => 0,
             Err(e) => dieBackend(e),
@@ -1471,16 +1491,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         return cmdBuilder(ActiveBackend.configured());
     }
     if (command == "rmi") {
-        let names = namesFromCli(2, false) ?? { return 1; };
-        var code: i32 = 0;
-        for (name in names.view()) {
-            let id = name.view();
-            match (backend.removeImage(id)) {
-                Ok(_) => { Console.writeLine(id); }
-                Err(e) => { code = dieBackend(e); }
-            }
-        }
-        return code;
+        return cmdRemoveImages(ActiveBackend.configured());
     }
     if (command == "networks") {
         let list = match (backend.listNetworks()) {
@@ -1923,14 +1934,22 @@ public fn dispatchCli(command: StringView) -> i32 {
     if (command == "tag") {
         let src = Process.argument(2) ?? { printUsage(); return 1; };
         let dst = Process.argument(3) ?? { printUsage(); return 1; };
-        return match (backend.tagImage(src, dst)) {
+        let source = match (imageNamed(ActiveBackend.configured(), src)) {
+            Ok(named) => named,
+            Err(e) => { return dieBackend(e); }
+        };
+        return match (backend.tagImage(source.view(), dst)) {
             Ok(_) => 0,
             Err(e) => dieBackend(e),
         };
     }
     if (command == "push") {
         let img = Process.argument(2) ?? { printUsage(); return 1; };
-        return match (backend.pushImage(img)) {
+        let named = match (imageToPush(ActiveBackend.configured(), img)) {
+            Ok(name) => name,
+            Err(e) => { return dieBackend(e); }
+        };
+        return match (backend.pushImage(named.view())) {
             Ok(out) => {
                 if (out.length > 0) {
                     Console.write(out.view());
@@ -1959,6 +1978,10 @@ public fn dispatchCli(command: StringView) -> i32 {
             Console.writeErrorLine("usage: ceedocker save -o OUT.tar IMAGE");
             return 1;
         }
+        img = match (imageNamed(ActiveBackend.configured(), img.view())) {
+            Ok(named) => named,
+            Err(e) => { return dieBackend(e); }
+        };
         return match (backend.saveImage(img.view(), outPath.view())) {
             Ok(_) => 0,
             Err(e) => dieBackend(e),
@@ -2000,16 +2023,7 @@ public fn dispatchCli(command: StringView) -> i32 {
         return cmdBuilder(ActiveBackend.configured());
     }
     if (command == "rmi") {
-        let names = namesFromCli(2, false) ?? { return 1; };
-        var code: i32 = 0;
-        for (name in names.view()) {
-            let id = name.view();
-            match (backend.removeImage(id)) {
-                Ok(_) => { Console.writeLine(id); }
-                Err(e) => { code = dieBackend(e); }
-            }
-        }
-        return code;
+        return cmdRemoveImages(ActiveBackend.configured());
     }
     if (command == "network") {
         let sub = Process.argument(2) ?? "list";

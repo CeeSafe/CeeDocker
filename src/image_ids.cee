@@ -1,0 +1,163 @@
+// Images named by their ID, or by the beginning of it, as in Docker.
+
+/// Shorter ones are names. Docker's client shows 12.
+const SHORTEST_IMAGE_ID: usize = 4;
+
+/// Whether `text` is the beginning of the image ID `id`, with `sha256:` before it or not.
+fn beginsImageId(id: StringView, text: StringView) -> bool {
+    let bare = if (id.startsWith("sha256:")) id[7..] else id;
+    let wanted = if (text.startsWith("sha256:")) text[7..] else text;
+    return wanted.length > 0 && bare.startsWith(wanted);
+}
+
+/// Whether `given` may be an ID. It may be a name all the same, such as `cafe`.
+fn canBeImageId(given: StringView) -> bool {
+    let digits = if (given.startsWith("sha256:")) given[7..] else given;
+    if (digits.length < SHORTEST_IMAGE_ID || digits.length > 64) {
+        return false;
+    }
+    for (b in digits.bytes()) {
+        if (!(b >= '0' && b <= '9' || b >= 'a' && b <= 'f')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// The names of the image whose ID `given` is or begins. Null if `given` is a name, perhaps of an image that is not here.
+fn namesByImageId(images: borrow Vector<ImageInfo>, given: StringView) -> Result<Vector<String>?, BackendError> {
+    if (!canBeImageId(given)) {
+        return Ok(null);
+    }
+    var names = Vector<String>.create();
+    var id: StringView = "";
+    for (image in images.view()) {
+        if (sameImageRef(image.reference.view(), given)) {
+            return Ok(null);
+        }
+    }
+    for (image in images.view()) {
+        if (!beginsImageId(image.digest.view(), given)) {
+            continue;
+        }
+        if (id.length > 0 && image.digest.view() != id) {
+            let message = sentence(["the IDs of several images begin with ", given][..]);
+            return Err(BackendError.of(BackendErrorKind.InvalidInput, message.view()));
+        }
+        id = image.digest.view();
+        names.push(String.from(image.reference.view())!)!;
+    }
+    if (names.length > 0) {
+        return Ok(Some(names));
+    }
+    if (given.startsWith("sha256:")) {
+        return Err(BackendError.of(BackendErrorKind.NotFound, sentence(["No such image: ", given][..]).view()));
+    }
+    return Ok(null);
+}
+
+/// The name of the image that `given`, a name or an ID, stands for. A name is not looked up.
+public fn imageNamed(backend: borrow ActiveBackend, given: StringView) -> Result<String, BackendError> {
+    if (canBeImageId(given)) {
+        if (namesByImageId(backend.listImages()?, given)? is Some(names)) {
+            return Ok(String.from(names[0].view())!);
+        }
+    }
+    return Ok(String.from(given)!);
+}
+
+/// The same for a push, where it matters which of its names an image has.
+public fn imageToPush(backend: borrow ActiveBackend, given: StringView) -> Result<String, BackendError> {
+    if (canBeImageId(given)) {
+        if (namesByImageId(backend.listImages()?, given)? is Some(names)) {
+            if (names.length > 1) {
+                let all = joinWords(names, ", ");
+                let message = sentence(["the image ", given, " has several names, give one of them: ", all.view()][..]);
+                return Err(BackendError.of(BackendErrorKind.InvalidInput, message.view()));
+            }
+            return Ok(String.from(names[0].view())!);
+        }
+    }
+    return Ok(String.from(given)!);
+}
+
+/// What a removal did.
+public struct RemovedImage {
+    names: Vector<String>;
+    /// The ID, if no name of the image is left.
+    id: String;
+}
+
+/// Removes the name `given` of an image, or the image with that ID. One with several names stays, unless `isForced`.
+public fn removeImageGiven(
+    backend: borrow ActiveBackend,
+    given: StringView,
+    isForced: bool,
+) -> Result<RemovedImage, BackendError> {
+    let images = backend.listImages()?;
+    var removed = RemovedImage { names: Vector<String>.create(), id: String.create() };
+    var names = Vector<String>.create();
+    if (namesByImageId(images, given)? is Some(all)) {
+        if (all.length > 1 && !isForced) {
+            let message = sentence(
+                [
+                    "unable to delete ", given, " (must be forced) - image is referenced in multiple repositories: ",
+                    joinWords(all, ", ").view(),
+                ][..],
+            );
+            return Err(BackendError.of(BackendErrorKind.Conflict, message.view()));
+        }
+        names = all;
+    } else {
+        names.push(String.from(given)!)!;
+    }
+    for (name in names.view()) {
+        backend.removeImage(name.view())?;
+        removed.names.push(withTag(name.view()))!;
+    }
+    // It is gone with the last of its names.
+    var left: usize = 0;
+    for (image in images.view()) {
+        if (sameImageRef(image.reference.view(), names[0].view())) {
+            removed.id = String.from(image.digest.view())!;
+        }
+    }
+    for (image in images.view()) {
+        if (image.digest.view() == removed.id.view()) {
+            left += 1;
+        }
+    }
+    if (left > names.length) {
+        removed.id.clear();
+    }
+    return Ok(removed);
+}
+
+/// `ceedocker rmi [-f] IMAGE...`.
+public fn cmdRemoveImages(backend: borrow ActiveBackend) -> i32 {
+    var given = Vector<String>.create();
+    var isForced = false;
+    for (i in 2..Process.argumentCount()) {
+        let word = Process.argument(i) ?? "";
+        if (word == "-f" || word == "--force") {
+            isForced = true;
+        } else if (word.startsWith("-")) {
+            Console.writeErrorLine($"ceedocker: unknown option '{word}'");
+            return 1;
+        } else {
+            given.push(String.from(word)!)!;
+        }
+    }
+    if (given.length == 0) {
+        Console.writeErrorLine("usage: ceedocker rmi [-f] IMAGE...");
+        return 1;
+    }
+    var code: i32 = 0;
+    for (one in given.view()) {
+        match (removeImageGiven(backend, one.view(), isForced)) {
+            Ok(_) => { Console.writeLine(one.view()); }
+            Err(e) => { code = dieBackend(e); }
+        }
+    }
+    return code;
+}
