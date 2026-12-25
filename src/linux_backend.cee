@@ -182,7 +182,7 @@ public fn parseOciRuntimeListJson(rawJson: StringView, all: bool) -> Result<Vect
                     id: String.from(id.view())!,
                     name: id,
                     image: if (image.length > 0) image else String.from("oci-bundle")!,
-                    imageDigest: bundle,
+                    imageDigest: String.create(),
                     status: status,
                     command: String.create(),
                     initExecutable: String.create(),
@@ -522,6 +522,35 @@ public struct LinuxNativeBackend {
         return out;
     }
 
+    /// The ID of an image. A pulled one has the digest of the registry. That of one made here is from its files and settings,
+    /// so that all names of one image have the same.
+    fn imageId(borrow this, image: borrow StoredImage) -> String {
+        if (image.digest.view().startsWith("sha256:")) {
+            return String.from(image.digest.view())!;
+        }
+        let files = if (layersOfImage(image.rootfs.view()) is Some(layers)) joinWords(layers, " ")
+            else String.from(image.rootfs.view())!;
+        let settings = readFileText(linuxImageConfigPath(this.paths, image.name.view()).view()).ok() ?? String.create();
+        var id = String.from("sha256:")!;
+        id.append(StepKey.create(files.view(), settings.view()).finish().view())!;
+        return id;
+    }
+
+    /// Where the ID of the image that container `id` was made from is.
+    fn containerImagePath(borrow this, id: StringView) -> String =>
+        joinPath(this.paths.containerDir(id).view(), "image-id");
+
+    /// The ID of the image that container `id` was made from, or "" if nobody knows it. An earlier version did not note it.
+    fn containerImageId(borrow this, id: StringView, name: StringView) -> String {
+        if (readFileText(this.containerImagePath(id).view()) is Ok(noted)) {
+            return noted;
+        }
+        let image = this.findImage(name) ?? { return String.create(); };
+        let flag = joinPath(this.paths.bundleDir(id).view(), "overlay.flag");
+        let files = readFileText(flag.view()).ok() ?? String.create();
+        return if (files.view().trim() == image.rootfs.view()) this.imageId(image) else String.create();
+    }
+
     /// Where the files of image `reference` are, once `showImage` has made them readable.
     public fn imageFolder(borrow this, reference: StringView) -> String? => match (this.findImage(reference)) {
         Some(img) => Some(img.rootfs),
@@ -761,6 +790,7 @@ public struct LinuxNativeBackend {
         if (img.length > 0) {
             info.image = img;
         }
+        info.imageDigest = this.containerImageId(info.id.view(), info.image.view());
         info.uid = uidOf(this.paths, info.id.view());
         info.memoryBytes = jsonU64(parsed, "memoryBytes");
         info.cpus = truncate<u32>(jsonU64(parsed, "cpus"));
@@ -1096,6 +1126,9 @@ public struct LinuxNativeBackend {
         let logFile = this.paths.logPath(cid);
         if (!isRemade) {
             noteUid(this.paths, cid, newHexId().view());
+            if (this.findImage(spec.image.view()) is Some(image)) {
+                let _ = writeFileText(this.containerImagePath(cid).view(), this.imageId(image).view());
+            }
             let _ = writeFileText(logFile.view(), "");
         }
 
@@ -2109,6 +2142,9 @@ public struct LinuxNativeBackend {
         let srcRootfs = this.imageFolder(srcRef) ?? {
             return Err(BackendError.of(BackendErrorKind.NotFound, "Source image not found"));
         };
+        let source = this.findImage(srcRef) ?? {
+            return Err(BackendError.of(BackendErrorKind.NotFound, "Source image not found"));
+        };
         let srcName = this.imageName(srcRef);
         let dstName = this.imageName(dstRef);
         if (srcName.view() == dstName.view()) {
@@ -2130,7 +2166,12 @@ public struct LinuxNativeBackend {
             null => { let _ = File.remove(linuxImageConfigPath(this.paths, dstName.view()).view()); }
         }
         let _ = cleanupDir(joinPath(dstImgDir.view(), "oci").view());
-        this.recordImage(dstName.view(), "local-tag", this.imageSize(dstRootfs.view()), dstRootfs.view());
+        this.recordImage(
+            dstName.view(),
+            this.imageId(source).view(),
+            this.imageSize(dstRootfs.view()),
+            dstRootfs.view(),
+        );
         let _ = using.unlock(2, 1);
         this.retireRootfs(dstOld.view(), dstRootfs.view());
         return Ok();
@@ -2847,23 +2888,24 @@ impl RuntimeBackend for LinuxNativeBackend {
                 continue;
             }
             var idx: usize = 0;
-            var reference = String.create();
-            var digest = String.create();
+            var image = StoredImage { name: String.create(), digest: String.create(), rootfs: String.create() };
             var sizeBytes: u64 = 0;
             for (part in line.split("\t")) {
                 if (idx == 0) {
-                    reference = String.from(part)!;
+                    image.name = String.from(part)!;
                 } else if (idx == 1) {
-                    digest = String.from(part)!;
+                    image.digest = String.from(part)!;
                 } else if (idx == 2) {
                     sizeBytes = parseU64Simple(part);
+                } else if (idx == 3) {
+                    image.rootfs = String.from(part)!;
                 }
                 idx += 1;
             }
-            if (reference.length > 0) {
+            if (image.name.length > 0) {
                 list.push(ImageInfo {
-                    reference: reference,
-                    digest: digest,
+                    digest: this.imageId(image),
+                    reference: image.name,
                     mediaType: String.from("application/vnd.oci.image.index.v1+json")!,
                     sizeBytes: sizeBytes,
                 })!;

@@ -1169,7 +1169,8 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         appendJsonKvString(mut out, "image", c.image.view(), true);
         appendJsonKvString(mut out, "status", c.status.view(), true);
         appendJsonKvString(mut out, "health", shownHealth(c).view(), true);
-        appendJsonKvString(mut out, "bundle", c.imageDigest.view(), true);
+        appendJsonKvString(mut out, "imageId", c.imageDigest.view(), true);
+        appendJsonKvString(mut out, "bundle", backend.paths.bundleDir(c.id.view()).view(), true);
         appendJsonKvString(mut out, "ipAddress", c.ipAddress.view(), true);
         appendJsonKvU64(mut out, "memoryBytes", c.memoryBytes, true);
         appendJsonKvU64(mut out, "cpus", c.cpus as u64, true);

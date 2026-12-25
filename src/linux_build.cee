@@ -67,8 +67,15 @@ public fn writeLinuxImageConfig(path: StringView, cfg: borrow LinuxImageConfig) 
     out.append(",\"env\":")!;
     appendJsonStrArray(mut out, cfg.env);
     out.append(",\"labels\":{")!;
+    // Docker Compose gives them in another order each time, and the ID of an image is from this text.
+    var places = Vector<usize>.create();
     for (i in 0..cfg.labels.length) {
-        appendJsonKvString(mut out, cfg.labels[i].key.view(), cfg.labels[i].value.view(), i > 0);
+        places.push(i)!;
+    }
+    places.sortBy((a, b) => cfg.labels[*a].key.view().compare(cfg.labels[*b].key.view()));
+    for (i in 0..places.length) {
+        let label = borrow cfg.labels[places[i]];
+        appendJsonKvString(mut out, label.key.view(), label.value.view(), i > 0);
     }
     out.append("}")!;
     appendSettings(mut out, cfg);
@@ -1416,8 +1423,9 @@ fn saveBuiltImage(
             joinPath(dirNameOf(finalRootfs.view()), "layer").view(),
             state.stages[last].layer.view(),
         );
-        backend.recordImage(finalName.view(), "local-build", backend.imageSize(finalRootfs.view()), finalRootfs.view());
     }
+    // Also for the same files: its settings may be others, and with them its ID.
+    backend.recordImage(finalName.view(), "local-build", backend.imageSize(finalRootfs.view()), finalRootfs.view());
 
     var doneLine = String.create();
     doneLine.add().text("Successfully built ").text(state.tag.view()).text("\n").done()!;

@@ -136,6 +136,9 @@ docker -H "unix://$SOCK" info >/dev/null || fail "docker info"
 docker -H "unix://$SOCK" create --name "$C_OLD" --platform linux/arm64 --label "com.docker.compose.project=$TAG" docker.io/library/ubuntu:latest /bin/sh -c "echo DK_LOG_OK; sleep 600" >/dev/null
 docker -H "unix://$SOCK" ps -a --filter "label=com.docker.compose.project=$TAG" | grep -q "$C_OLD" || fail "label filter positive"
 docker -H "unix://$SOCK" ps -a --filter "label=com.docker.compose.project=no-such-project" | grep -q "$C_OLD" && fail "label filter negative"
+docker -H "unix://$SOCK" ps -a --filter ancestor=ubuntu | grep -q "$C_OLD" || fail "ancestor filter by name"
+docker -H "unix://$SOCK" ps -a --filter "ancestor=$(docker -H "unix://$SOCK" image inspect -f '{{.Id}}' ubuntu)" | grep -q "$C_OLD" || fail "ancestor filter by ID"
+docker -H "unix://$SOCK" ps -a --filter ancestor=nosuch | grep -q "$C_OLD" && fail "ancestor filter negative"
 docker -H "unix://$SOCK" rename "$C_OLD" "$C_NEW" >/dev/null
 docker -H "unix://$SOCK" inspect --format '{{.Name}}' "$C_NEW" | grep -q "/$C_NEW" || fail "rename inspect"
 docker -H "unix://$SOCK" start "$C_NEW" >/dev/null

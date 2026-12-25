@@ -131,3 +131,19 @@ fn settingsSurviveAPushAndAPull() -> Result<void, TestFailure> {
     appendSettings(mut stored, kept);
     return Check.equalText(before.view(), stored.view());
 }
+
+fn storedWithLabels(names: Slice<StringView>) -> String {
+    var cfg = LinuxImageConfig.empty();
+    for (name in names) {
+        setLabel(mut cfg.labels, name, "1");
+    }
+    writeLinuxImageConfig("out/test-labels.json", cfg);
+    return readFileText("out/test-labels.json").ok() ?? String.create();
+}
+
+@test
+fn theOrderOfLabelsMakesNoOtherImage() -> Result<void, TestFailure> {
+    let stored = storedWithLabels(["b", "a", "c"][..]);
+    Check.isTrue(stored.view().contains("\"a\":\"1\",\"b\":\"1\",\"c\":\"1\""), stored.view())?;
+    return Check.equalText(stored.view(), storedWithLabels(["c", "b", "a"][..]).view());
+}
