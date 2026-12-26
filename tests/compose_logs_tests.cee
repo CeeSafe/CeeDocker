@@ -63,6 +63,16 @@ fn aContainerThatRunsAgainGoesOnWhereItsLogWas() -> Result<void, TestFailure> {
 }
 
 @test
+fn aStartByTheRestartPolicyIsWaitedFor() -> Result<void, TestFailure> {
+    Check.isTrue(isRestartOf("created", "always"), "always")?;
+    Check.isTrue(isRestartOf("created", "on-failure:3"), "on-failure:3")?;
+    Check.isFalse(isRestartOf("created", ""), "without a policy")?;
+    Check.isFalse(isRestartOf("created", "no"), "no")?;
+    // That one is for `startsAgain`.
+    return Check.isFalse(isRestartOf("stopped", "always"), "one that has ended");
+}
+
+@test
 fn theWordsOfComposeLogsAreRead() -> Result<void, TestFailure> {
     let plain = LogsCommand.ofCompose([][..]);
     Check.isTrue(plain.ask.start is LogStart.Tail(100) && plain.hasPrefix && !plain.follow, "without words")?;

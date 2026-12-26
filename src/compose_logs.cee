@@ -99,6 +99,14 @@ fn madeText(c: borrow ContainerInfo) -> String {
     return text;
 }
 
+/// Whether a container with this status and restart policy, which ran before, is in a start by that policy: `linux-native`
+/// shows it for a moment as one that has not run yet.
+fn isRestartOf(status: StringView, policy: StringView) -> bool =>
+    status == "created" && parseRestartMaxRetries(policy).isSome();
+
+fn isStartedAgain(c: borrow ContainerInfo) -> bool =>
+    isRestartOf(c.status.view(), c.primaryLabel("com.ceedocker.restart")) && !isContainerManuallyStopped(c.id.view());
+
 /// Whether `made` is known to be another container than the one that was `shown`.
 fn isOtherContainer(shown: StringView, made: StringView) -> bool =>
     shown.length > 0 && made.length > 0 && shown != made;
@@ -229,7 +237,9 @@ struct LogFollowing {
                 continue;
             }
             if (!mayWrite(c)) {
-                waits = waits || startsAgain(backend, c);
+                let wasFollowed = known is Some(i) && this.shown[i].stop.isSome() &&
+                    !isOtherContainer(this.shown[i].made.view(), made.view());
+                waits = waits || startsAgain(backend, c) || wasFollowed && isStartedAgain(c);
                 continue;
             }
             var ask = command.ask.copy();
