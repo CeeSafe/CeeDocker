@@ -85,13 +85,20 @@ fn idleHolders(
         idle.push(other)!;
     }
     for (port in ports.view()) {
-        if (port.hostPort == 0 || protocolOf(port) != "tcp") {
+        if (port.hostPort == 0) {
             continue;
         }
         let address = if (anyAddress || isEveryAddress(port.hostIp.view())) "0.0.0.0" else port.hostIp.view();
-        if (TcpListener.bind(address, port.hostPort) is Err(e) && e.message().indexOf("in use").isSome()) {
+        // The firewall would send a program's datagrams to the container too, and nobody would be told.
+        let attempt = match (protocolOf(port)) {
+            "tcp" => tryTcpPort(address, port.hostPort),
+            "udp" => tryUdpPort(address, port.hostPort),
+            _ => Ok(),
+        };
+        if (attempt is Err(e) && e.message().indexOf("in use").isSome()) {
             let place = hostPlace(port);
-            let message = sentence(["Bind for ", place.view(), " failed: address already in use"][..]);
+            let kind = if (protocolOf(port) == "udp") "/udp" else "";
+            let message = sentence(["Bind for ", place.view(), kind, " failed: address already in use"][..]);
             return Err(BackendError.of(BackendErrorKind.CommandFailed, message.view()));
         }
     }

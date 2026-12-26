@@ -24,7 +24,7 @@ fn stillTaken(port: u16, isUdp: bool, times: u32) -> u32 {
 
 @test
 fn aStoppedPortIsFreeAtOnce() -> Result<void, TestFailure> {
-    let port = freePort(Vector<u16>.create()) ?? { return Check.isTrue(false, "a free port"); };
+    let port = freePort(Vector<u16>.create(), false) ?? { return Check.isTrue(false, "a free port"); };
     Check.equalU64(0, stillTaken(port, false, 200) as u64)?;
     return Check.equalU64(0, stillTaken(port, true, 200) as u64);
 }

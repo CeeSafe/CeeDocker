@@ -56,7 +56,7 @@ public fn chooseHostPorts(
     }
     for (i in 0..spec.ports.length) {
         if (spec.ports[i].hostPort == 0) {
-            let chosen = freePort(taken) ?? {
+            let chosen = freePort(taken, protocolOf(spec.ports[i]) == "udp") ?? {
                 return Err(BackendError.of(BackendErrorKind.CommandFailed, "found no free port of this machine"));
             };
             taken.push(chosen)!;
@@ -66,8 +66,8 @@ public fn chooseHostPorts(
     return Ok();
 }
 
-/// A port that is not among `taken` and that no program listens on.
-public fn freePort(taken: borrow Vector<u16>) -> u16? {
+/// A port that is not among `taken` and that no program has: for UDP if `isUdp`, else for TCP.
+public fn freePort(taken: borrow Vector<u16>, isUdp: bool) -> u16? {
     for (_ in 0..1000) {
         var bytes = [0u8; 2];
         Random.fill(mut bytes[..])!;
@@ -77,23 +77,37 @@ public fn freePort(taken: borrow Vector<u16>) -> u16? {
         for (other in taken.view()) {
             isTaken = isTaken || other == port;
         }
-        if (!isTaken && canListen(port)) {
+        if (!isTaken && canListen(port, isUdp)) {
             return Some(port);
         }
     }
     return null;
 }
 
-/// Whether no program listens on `port`. On macOS the first address can be free while one listens on the second.
-fn canListen(port: u16) -> bool {
+/// Whether no program has `port`: UDP if `isUdp`, else TCP. On macOS the first address can be free while one listens on the
+/// second.
+fn canListen(port: u16, isUdp: bool) -> bool {
     for (address in ["0.0.0.0", "127.0.0.1"]) {
         // Closed before the next: on Linux the one would be in the way of the other.
-        let isFree = TcpListener.bind(address, port).isOk();
+        let isFree = if (isUdp) tryUdpPort(address, port).isOk() else tryTcpPort(address, port).isOk();
         if (!isFree) {
             return false;
         }
     }
     return true;
+}
+
+/// Listens on TCP `port` at `address` and stops at once: the error says why a program cannot have it now.
+public fn tryTcpPort(address: StringView, port: u16) -> Result<void, IoError> {
+    let _ = TcpListener.bind(address, port)?;
+    return Ok();
+}
+
+/// The same for UDP.
+public fn tryUdpPort(address: StringView, port: u16) -> Result<void, IoError> {
+    let place = SocketAddresses.parseIp(address, port) ?? { return Ok(); };
+    let _ = AsyncUdpSocket.bind(place, UdpOptions.defaults())?;
+    return Ok();
 }
 
 /// `ceedocker port NAME [PORT[/PROTO]]`.

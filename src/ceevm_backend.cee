@@ -493,7 +493,7 @@ impl RuntimeBackend for CeeVmBackend {
         for (p in spec.ports.view()) {
             args.push(String.from("--forward")!)!;
             var ps = String.create();
-            let hostPort = if (p.hostPort > 0) p.hostPort else freePort(Vector<u16>.create()) ?? { continue; };
+            let hostPort = if (p.hostPort > 0) p.hostPort else freePort(Vector<u16>.create(), false) ?? { continue; };
             ps.add().number(hostPort as u64).text(":").number(p.containerPort as u64).done()!;
             args.push(ps)!;
         }
