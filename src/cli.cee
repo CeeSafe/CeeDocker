@@ -33,14 +33,19 @@ fn printUsage() {
                ceedocker save -o OUT.tar IMAGE save an image to a tar archive
                ceedocker load -i IN.tar [-t TAG] load an image from a tar archive
                ceedocker rmi [-f] IMAGE        remove an image
-               ceedocker builder prune         remove what builds keep for each other
                ceedocker networks              list networks
                ceedocker network create|rm NAME
                ceedocker network connect [--alias ALIAS] NETWORK CONTAINER
                ceedocker network disconnect NETWORK CONTAINER
                ceedocker volumes               list volumes
                ceedocker volume create|rm NAME
+               ceedocker container prune       remove containers that do not run
+               ceedocker network prune         remove networks that no container is on
                ceedocker volume prune [-a]     remove unused volumes that have no name; -a: the others too
+               ceedocker image prune [-a]      remove unused images that have no name; -a: the others too
+               ceedocker builder prune         remove what builds keep for each other
+               ceedocker system prune [-a] [--volumes]   all of these but the volumes; --volumes: those too
+               each prune asks first; -f does not, and --filter until=TIME or label=KEY[=VALUE] narrows it
         """,
     );
 }
@@ -987,6 +992,9 @@ fn parseCreateSpecFromCli() -> CreateSpec? {
 
 fn dispatchLinuxNative(command: StringView) -> i32 {
     let backend = LinuxNativeBackend.default();
+    if (pruneOf(command, Process.argument(2) ?? "") is Some(kind)) {
+        return cmdPrune(ActiveBackend.configured(), kind);
+    }
     if (command == "help" || command == "--help" || command == "-h") {
         printUsage();
         return 0;
@@ -1489,7 +1497,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         };
     }
     if (command == "builder") {
-        return cmdBuilder(ActiveBackend.configured());
+        return cmdBuilder();
     }
     if (command == "rmi") {
         return cmdRemoveImages(ActiveBackend.configured());
@@ -1566,9 +1574,6 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             }
             return 0;
         }
-        if (sub == "prune") {
-            return cmdVolumePrune(ActiveBackend.configured());
-        }
         let name = Process.argument(3) ?? { printUsage(); return 1; };
         if (sub == "create") {
             return match (backend.createVolume(name, 0, Vector<LabelEntry>.create())) {
@@ -1620,39 +1625,10 @@ fn cmdNetworkChange(backend: borrow ActiveBackend, isConnecting: bool) -> i32 {
     };
 }
 
-fn cmdVolumePrune(backend: borrow ActiveBackend) -> i32 {
-    let option = Process.argument(3) ?? "";
-    let all = option == "-a" || option == "--all";
-    if (Process.argumentCount() > 4 || option.length > 0 && !all) {
-        Console.writeErrorLine("usage: ceedocker volume prune [-a]");
-        return 1;
-    }
-    return match (backend.pruneVolumes(if (all) ALL_VOLUMES else "")) {
-        Ok(pruned) => {
-            for (name in pruned.names.view()) {
-                Console.writeLine(name.view());
-            }
-            let size = formatBytes(pruned.bytes);
-            Console.writeLine($"Total reclaimed space: {size}");
-            0
-        }
-        Err(e) => dieBackend(e),
-    };
-}
-
-fn cmdBuilder(backend: borrow ActiveBackend) -> i32 {
-    if ((Process.argument(2) ?? "") != "prune" || Process.argumentCount() > 3) {
-        Console.writeErrorLine("usage: ceedocker builder prune");
-        return 1;
-    }
-    return match (backend.pruneBuilds(BuildPruneAsk.all())) {
-        Ok(pruned) => {
-            let size = formatBytes(pruned.bytes);
-            Console.writeLine($"Total reclaimed space: {size}");
-            0
-        }
-        Err(e) => dieBackend(e),
-    };
+/// What is left of `ceedocker builder` when its words are not a prune.
+fn cmdBuilder() -> i32 {
+    Console.writeErrorLine(pruneUsage(PruneOf.Builds));
+    return 1;
 }
 
 public fn dispatchCli(command: StringView) -> i32 {
@@ -1673,6 +1649,9 @@ public fn dispatchCli(command: StringView) -> i32 {
         BackendKind.SharedVm => { return dispatchSharedVm(command); }
     }
     let backend = AppleContainerBackend.default();
+    if (pruneOf(command, Process.argument(2) ?? "") is Some(kind)) {
+        return cmdPrune(ActiveBackend.configured(), kind);
+    }
 
     if (command == "help" || command == "--help" || command == "-h") {
         printUsage();
@@ -2023,7 +2002,7 @@ public fn dispatchCli(command: StringView) -> i32 {
         };
     }
     if (command == "builder") {
-        return cmdBuilder(ActiveBackend.configured());
+        return cmdBuilder();
     }
     if (command == "rmi") {
         return cmdRemoveImages(ActiveBackend.configured());
@@ -2056,9 +2035,6 @@ public fn dispatchCli(command: StringView) -> i32 {
         let sub = Process.argument(2) ?? "list";
         if (sub == "list" || sub == "ls") {
             return cmdVolumes(backend);
-        }
-        if (sub == "prune") {
-            return cmdVolumePrune(ActiveBackend.configured());
         }
         let name = Process.argument(3) ?? { printUsage(); return 1; };
         if (sub == "create") {
