@@ -42,14 +42,32 @@ fn openPortsGetFreeOnes() -> Result<void, TestFailure> {
 
 @test
 fn aFreePortIsNotInUse() -> Result<void, TestFailure> {
-    let port = freePort(Vector<u16>.create())!;
-    Check.isTrue(canListen(port), "it is free")?;
+    let port = freePort(Vector<u16>.create(), false)!;
+    Check.isTrue(canListen(port, false), "it is free")?;
     for (address in ["127.0.0.1", "0.0.0.0"]) {
         let listener = TcpListener.bind(address, port)!;
-        Check.isFalse(canListen(port), address)?;
+        Check.isFalse(canListen(port, false), address)?;
+        Check.isTrue(canListen(port, true), "UDP is another matter")?;
         let _ = listener.shutdown();
     }
-    return Check.isTrue(canListen(port), "and again");
+    return Check.isTrue(canListen(port, false), "and again");
+}
+
+@test
+fn aFreeUdpPortIsNotInUse() -> Result<void, TestFailure> {
+    let port = freePort(Vector<u16>.create(), true)!;
+    for (address in ["127.0.0.1", "0.0.0.0"]) {
+        let socket = AsyncUdpSocket.bind(SocketAddresses.parseIp(address, port)!, UdpOptions.defaults())!;
+        Check.isFalse(canListen(port, true), address)?;
+        let why = match (tryUdpPort(address, port)) {
+            Ok(_) => String.create(),
+            Err(e) => String.from(e.message())!,
+        };
+        Check.isTrue(why.view().contains("in use"), why.view())?;
+        Check.isTrue(canListen(port, false), "TCP is another matter")?;
+        Check.isTrue(socket.localAddress().isOk(), "it is still open")?;
+    }
+    return Check.isTrue(canListen(port, true), "and again");
 }
 
 @test

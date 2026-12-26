@@ -118,6 +118,9 @@ As root, containers without `--network` are on `ceedocker0` (`10.88.0.0/16`). Ea
 `--network host` uses the machine's own network, and `--network none` gives no network. As root, a container
 can [join and leave networks](cli.md#networks-and-volumes) later.
 
+A published port that a program of the machine already has, TCP or UDP, makes the start fail with `address already in use`, as
+does one that another running container publishes, with `port is already allocated`.
+
 ### Building images
 
 CeeDocker reads the Dockerfile itself, without BuildKit.

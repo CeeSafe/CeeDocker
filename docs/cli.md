@@ -84,7 +84,7 @@ An image that you do not have is pulled first.
 ### Free ports
 
 `-p 80` and `-P` leave it to the engine which port of your machine to use. It chooses one between 32768 and 49151 when the container is made,
-and `ceedocker port NAME` shows it:
+which no program has then, for TCP or, with `/udp`, for UDP. `ceedocker port NAME` shows it:
 
 ```sh
 ceedocker run -d --name web -p 80 nginx
