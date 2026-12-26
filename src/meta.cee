@@ -1,6 +1,6 @@
 // Local metadata CeeDocker keeps itself in ~/.ceedocker/meta.db: container creation times (Apple `container` 0.5.0
 // does not report them), containers the user stopped (the restart supervisor skips them), those whose restart policy
-// has used up its tries, how their health checks go, which volumes nobody named, and the labels of volumes.
+// has used up its tries or has started them again, how their health checks go, which volumes nobody named, and the labels of volumes.
 // The database is the CeeSafe SQLite engine's (../sqlite). The CLI, the daemon and the desktop app all write it at
 // once; SQLite's file locks and transactions keep one process's change from losing another's.
 
@@ -62,6 +62,13 @@ const META_UPGRADE_7: StringView = """
     PRAGMA user_version = 7;
     """;
 
+/// Version 8 keeps which containers their restart policy has started again since a client last started them. The
+/// daemon notes it, and a start by a client in any process clears it: that is how the daemon learns to count anew.
+const META_UPGRADE_8: StringView = """
+    CREATE TABLE restart_tried(id TEXT PRIMARY KEY);
+    PRAGMA user_version = 8;
+    """;
+
 public fn metaNowUnixSeconds() -> u64 {
     let t = Clock.now().seconds;
     return if (t > 0) truncate<u64>(t) else 0;
@@ -107,6 +114,9 @@ public struct MetaStore {
         }
         if (store.schemaVersion()? == 6) {
             store.upgrade(6, META_UPGRADE_7)?;
+        }
+        if (store.schemaVersion()? == 7) {
+            store.upgrade(7, META_UPGRADE_8)?;
         }
         return Ok(store);
     }
@@ -213,6 +223,7 @@ public struct MetaStore {
         let _ = this.connection.execute("DELETE FROM container_created WHERE id = ?", borrow params)?;
         let _ = this.connection.execute("DELETE FROM container_health WHERE id = ?", borrow params)?;
         let _ = this.connection.execute("DELETE FROM restart_spent WHERE id = ?", borrow params)?;
+        let _ = this.connection.execute("DELETE FROM restart_tried WHERE id = ?", borrow params)?;
         return Ok();
     }
 
@@ -336,7 +347,20 @@ public struct MetaStore {
         let params = idParams(id)?;
         let _ = this.connection.execute("DELETE FROM container_stopped WHERE id = ?", borrow params)?;
         let _ = this.connection.execute("DELETE FROM restart_spent WHERE id = ?", borrow params)?;
+        let _ = this.connection.execute("DELETE FROM restart_tried WHERE id = ?", borrow params)?;
         return Ok();
+    }
+
+    public fn setTried(borrow mut this, id: StringView) -> Result<void, SqliteError> {
+        let params = idParams(id)?;
+        let _ = this.connection.execute("INSERT OR IGNORE INTO restart_tried VALUES (?)", borrow params)?;
+        return Ok();
+    }
+
+    public fn isTried(borrow mut this, id: StringView) -> Result<bool, SqliteError> {
+        let params = idParams(id)?;
+        let found = this.connection.scalar("SELECT 1 FROM restart_tried WHERE id = ?", borrow params)?;
+        return Ok(found.isSome());
     }
 
     public fn setSpent(borrow mut this, id: StringView) -> Result<void, SqliteError> {
@@ -354,6 +378,7 @@ public struct MetaStore {
     public fn clearAllSpent(borrow mut this) -> Result<void, SqliteError> {
         let none = Params.create();
         let _ = this.connection.execute("DELETE FROM restart_spent", borrow none)?;
+        let _ = this.connection.execute("DELETE FROM restart_tried", borrow none)?;
         return Ok();
     }
 
@@ -666,6 +691,35 @@ public fn areRestartsSpent(id: StringView) -> bool => match (tryIsSpent(id)) {
     Err(e) => {
         warnMeta("reading a container's used-up restarts", borrow e);
         false
+    }
+};
+
+fn trySetTried(id: StringView) -> Result<void, SqliteError> {
+    var store = openMetaStore()?;
+    return store.setTried(id);
+}
+
+/// Record that its restart policy has started container `id` again. A client that starts or removes it clears that
+/// (`clearContainerStopped`), in whichever process it runs.
+public fn noteRestartTried(id: StringView) {
+    match (trySetTried(id)) {
+        Ok(_) => {}
+        Err(e) => { warnMeta("noting a container's restart", borrow e); }
+    }
+}
+
+fn tryIsTried(id: StringView) -> Result<bool, SqliteError> {
+    var store = openMetaStore()?;
+    return store.isTried(id);
+}
+
+/// Whether no client has started container `id` since its restart policy last did. When that cannot be read the answer
+/// is true, so that the tries are not begun anew without end.
+public fn isRestartTried(id: StringView) -> bool => match (tryIsTried(id)) {
+    Ok(tried) => tried,
+    Err(e) => {
+        warnMeta("reading a container's restarts", borrow e);
+        true
     }
 };
 
