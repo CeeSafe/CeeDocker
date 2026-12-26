@@ -49,6 +49,19 @@ public fn tempRoot() -> StringView<static> {
     return if (named.length > 0) named else "/tmp";
 }
 
+/// `crun` makes a file at each call and removes it: in /tmp, or in the folder that this variable names.
+const RUNTIME_FILES_VARIABLE: StringView = "_LIBCONTAINER_STATEDIR";
+
+/// Has the OCI runtime make its files where this program's own temporary files go, if the engine has a place of its
+/// own: in the shared VM /tmp is the Mac's folder, and there a file of each call stayed. For the programs this one
+/// starts, so it comes first.
+public fn keepRuntimeFilesOffSharedTmp() {
+    let named = Environment.variable("CEEDOCKER_TMPDIR") ?? "";
+    if (named.length > 0) {
+        let _ = Environment.setVariable(RUNTIME_FILES_VARIABLE, named);
+    }
+}
+
 public fn joinPath(base: StringView, leaf: StringView) -> String {
     var out = String.create();
     out.append(base)!;
