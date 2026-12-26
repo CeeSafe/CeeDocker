@@ -1755,11 +1755,12 @@ fn parseRestartMaxRetries(policy: StringView) -> u64? {
 fn restartsAfter(policy: StringView, exitCode: i64?) -> bool =>
     !policy.startsWith("on-failure") || exitCode != Some(0i64);
 
-/// Whether its restart policy starts container `c` again, which has ended. How often it did so already does not count.
+/// Whether its restart policy starts container `c` again, which has ended. Not if it has used up its tries, which the
+/// daemon notes when it finds that.
 fn startsAgain(backend: borrow ActiveBackend, c: borrow ContainerInfo) -> bool {
     let policy = c.primaryLabel("com.ceedocker.restart");
     if (c.status.view() != "stopped" || policy.length == 0 || parseRestartMaxRetries(policy).isNull() ||
-        isContainerManuallyStopped(c.id.view())) {
+        isContainerManuallyStopped(c.id.view()) || areRestartsSpent(c.id.view())) {
         return false;
     }
     let exitCode: i64? = if (backend.isLinuxNative()) backend.linux.recordedExitCode(c.id.view()) else null;
@@ -1809,6 +1810,8 @@ fn superviseRestartPoliciesLoop() {
     let _ = Thread.service("log-times", move () => watchLogTimes());
     var anyChecked = false;
     var trackers = Vector<RestartTracker>.create();
+    // The tries are counted here, so they begin anew.
+    clearRestartsSpent();
     // Listing starts a process, so with nothing to supervise it is done about once a minute. A new container shows
     // in the metadata, which is written near its creation, not at it: hence the looks after a change.
     var fingerprint = String.create();
@@ -1901,6 +1904,8 @@ fn superviseRestartPoliciesLoop() {
             let limit = maxOpt ?? 0;
             let ti = restartTracker(mut trackers, c.id.view(), createdAt, containerStarts(c.id.view()));
             if (limit > 0 && trackers[ti].count >= limit) {
+                // Kept for a prune and `compose logs -f`, which may run in another process: it stays as it is.
+                markRestartsSpent(c.id.view());
                 continue;
             }
             forgetAttachedRuns(c.id.view());

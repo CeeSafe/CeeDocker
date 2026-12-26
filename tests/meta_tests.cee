@@ -33,6 +33,28 @@ fn createdAndStoppedRoundTrip() -> Result<void, TestFailure> {
 }
 
 @test
+fn usedUpRestartsLastUntilAClientStartsOrRemovesTheContainer() -> Result<void, TestFailure> {
+    let root = freshRoot("spent");
+    var store = MetaStore.open(root.view())!;
+    Check.isFalse(store.isSpent("web")!, "nothing is noted at first")?;
+    store.setSpent("web")!;
+    store.setSpent("web")!;
+    store.setSpent("db")!;
+    Check.isTrue(store.isSpent("web")!, "it is noted")?;
+    // A client that starts it clears the mark that it was stopped, and with it this one.
+    store.clearStopped("web")!;
+    Check.isFalse(store.isSpent("web")!, "a start begins the tries anew")?;
+    Check.isTrue(store.isSpent("db")!, "another container's stay")?;
+    store.removeCreated("db")!;
+    Check.isFalse(store.isSpent("db")!, "a removed container has none")?;
+    store.setSpent("web")!;
+    store.setSpent("db")!;
+    // The daemon counts them, and begins anew when it starts.
+    store.clearAllSpent()!;
+    return Check.isFalse(store.isSpent("web")! || store.isSpent("db")!, "all begin anew");
+}
+
+@test
 fn oldExecSessionsAreCleared() -> Result<void, TestFailure> {
     let root = freshRoot("exec");
     let path = joinPath(root.view(), "meta.db");
@@ -44,7 +66,7 @@ fn oldExecSessionsAreCleared() -> Result<void, TestFailure> {
         // As version 1 left it.
         var old = Connection.open(path.view())!;
         old.executeScript(
-            "INSERT INTO exec_session VALUES ('exec-1', 'web', 0, 0, x'00'); DROP TABLE setting; DROP TABLE container_health; DROP TABLE anonymous_volume; DROP TABLE volume_labels; PRAGMA user_version = 1;",
+            "INSERT INTO exec_session VALUES ('exec-1', 'web', 0, 0, x'00'); DROP TABLE setting; DROP TABLE container_health; DROP TABLE anonymous_volume; DROP TABLE volume_labels; DROP TABLE restart_spent; PRAGMA user_version = 1;",
         )!;
     }
     var store = MetaStore.open(root.view())!;
@@ -69,7 +91,7 @@ fn settingsLastAndAreAddedToAnOlderDatabase() -> Result<void, TestFailure> {
     {
         // As version 2 left it.
         var old = Connection.open(path.view())!;
-        old.executeScript("DROP TABLE setting; DROP TABLE container_health; DROP TABLE anonymous_volume; DROP TABLE volume_labels; PRAGMA user_version = 2;")!;
+        old.executeScript("DROP TABLE setting; DROP TABLE container_health; DROP TABLE anonymous_volume; DROP TABLE volume_labels; DROP TABLE restart_spent; PRAGMA user_version = 2;")!;
     }
     {
         var store = MetaStore.open(root.view())!;
