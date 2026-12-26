@@ -51,7 +51,7 @@ or with the label.
 
 - **The daemon carries them out**, so they work only while it runs. It looks every 2 seconds.
 - A container you stop yourself stays stopped, with `always` too.
-- `on-failure` leaves a container that ended with exit code 0 stopped. `N` is the most times it is started again. The count begins anew with `docker start` or `docker restart`, for a new container of the same name, and when the daemon starts.
+- `on-failure` leaves a container that ended with exit code 0 stopped. `N` is the most times it is started again. The count begins anew when you start or restart the container (`docker start`, `ceedocker start`, `ceedocker compose restart`, the desktop app), for a new container of the same name, and when the daemon starts.
 - With `apple-container`, `on-failure` starts a container that ended well again too, as Apple's `container` does not tell the exit code.
 - A container that has used up the `N` tries stays as it is: a prune removes it, and `ceedocker compose logs -f` does not wait for it.
 
@@ -98,7 +98,7 @@ Everything is under `~/.ceedocker`:
 
 | Path | What it is |
 |---|---|
-| `meta.db` | SQLite: when containers were made, which ones you stopped, which ones used up the tries of their restart policy, their health, which volumes have no name of yours, the chosen engine |
+| `meta.db` | SQLite: when containers were made, which ones you stopped, which ones their restart policy has started again and which ones used up its tries, their health, which volumes have no name of yours, the chosen engine |
 | `log-times/` | When containers wrote what is in their logs, for `-t`, `--since` and `--until` of `logs` |
 | `run/` | `docker.sock`, and the process IDs of the daemon and proxies |
 | `logs/` | Logs of background programs |
