@@ -99,13 +99,9 @@ fn madeText(c: borrow ContainerInfo) -> String {
     return text;
 }
 
-/// Whether a container with this status and restart policy, which ran before, is in a start by that policy: `linux-native`
-/// shows it for a moment as one that has not run yet.
-fn isRestartOf(status: StringView, policy: StringView) -> bool =>
-    status == "created" && parseRestartMaxRetries(policy).isSome();
-
-fn isStartedAgain(c: borrow ContainerInfo) -> bool =>
-    isRestartOf(c.status.view(), c.primaryLabel("com.ceedocker.restart")) && !isContainerManuallyStopped(c.id.view());
+/// Whether container `c` is in a start: `linux-native` shows it for a moment as one that has not run yet.
+fn isBeingStarted(backend: borrow ActiveBackend, c: borrow ContainerInfo) -> bool =>
+    c.status.view() == "created" && backend.isLinuxNative() && holdsRun(backend.linux, c.id.view());
 
 /// Whether `made` is known to be another container than the one that was `shown`.
 fn isOtherContainer(shown: StringView, made: StringView) -> bool =>
@@ -113,11 +109,29 @@ fn isOtherContainer(shown: StringView, made: StringView) -> bool =>
 
 /// Where to go on with the output of the container `made` that runs as `run` and is not followed, after `shown` of the one
 /// with its name. An engine that `appends` goes on with the same log when a container is started again, as `linux-native`
-/// does; Apple's `container` empties it.
-fn laterStart(shown: borrow ShownLog, made: StringView, run: StringView, appends: bool) -> LogStart =>
-    if (!isOtherContainer(shown.made.view(), made) && (appends || shown.run.view() == run)) LogStart.From(
-        shown.size,
-    ) else LogStart.All;
+/// does; Apple's `container` empties it, so there another run is shown from its beginning.
+fn laterStart(shown: borrow ShownLog, made: StringView, run: StringView, appends: bool) -> LogStart {
+    let isSameLog = appends || shown.run.view() == run;
+    return if (!isOtherContainer(shown.made.view(), made) && isSameLog) LogStart.From(shown.size) else LogStart.All;
+}
+
+/// From where the log of the container `made`, which does not run, was not shown yet, after `shown` of the one with its name:
+/// a run that began and ended between two looks wrote it. Null if all of it was shown. The log is `size` bytes long, and
+/// `run` is the container's last run, empty if it never ran. An engine that `appends` adds a later run to the log. Apple's
+/// `container` keeps the last run's output only, so there the run tells: in a start, the log is emptied and written to
+/// before the container is listed with that run, and what is in it then is left to the look that finds the run.
+fn missedStart(shown: borrow ShownLog, made: StringView, run: StringView, size: u64, appends: bool) -> LogStart? {
+    if (isOtherContainer(shown.made.view(), made)) {
+        return Some(LogStart.All);
+    }
+    if (!appends) {
+        return if (run.length > 0 && run != shown.run.view()) Some(LogStart.All) else null;
+    }
+    if (size < shown.size) {
+        return Some(LogStart.All);
+    }
+    return if (size > shown.size) Some(LogStart.From(shown.size)) else null;
+}
 
 /// Follows container `id`, the one at `from`, into `lines` until it ends or `stop` is closed, and says there that it has
 /// ended.
@@ -152,8 +166,14 @@ fn followInto(
         Console.writeErrorLine($"ceedocker compose: {id} cannot be followed: no thread could be started");
     }
     let backend = ActiveBackend.configured();
-    let size = fileSize(containerLogPath(borrow backend, id).view());
-    let _ = lines.send(LogPiece { from: from, bytes: Vector<u8>.create(), size: size });
+    let path = containerLogPath(borrow backend, id);
+    let _ = lines.send(
+        LogPiece {
+            from: from,
+            bytes: Vector<u8>.create(),
+            size: fileSize(path.view()),
+        },
+    );
 }
 
 /// Starts to follow the container at `from` of `shown`. Returns what is closed to end that, or null if it could not.
@@ -199,9 +219,11 @@ struct LogFollowing {
         return null;
     }
 
-    /// Starts to follow the container at `at`, if it can.
+    /// Starts to follow the container at `at`, if it can: the run that it is in, so that what is shown of each run is known.
     fn follow(borrow mut this, at: usize, prefix: StringView, ask: LogAsk) -> bool {
-        this.shown[at].stop = startFollowing(at, this.shown, prefix, ask, this.lines);
+        var ofRun = ask.copy();
+        ofRun.isOneRun = true;
+        this.shown[at].stop = startFollowing(at, this.shown, prefix, ofRun, this.lines);
         if (this.shown[at].stop.isNull()) {
             return false;
         }
@@ -210,16 +232,61 @@ struct LogFollowing {
         return true;
     }
 
+    /// Shows what container `c`, which has ended and is not followed, wrote since it was shown: without this, a run that
+    /// began and ended between two looks would be left out, such as the last one before a stop.
+    fn showMissed(
+        borrow mut this,
+        backend: borrow ActiveBackend,
+        cf: borrow ComposeFile,
+        command: borrow LogsCommand,
+        c: borrow ContainerInfo,
+        known: usize?,
+        made: StringView,
+    ) {
+        if (c.status.view() != "stopped") {
+            return;
+        }
+        let path = containerLogPath(backend, c.id.view());
+        // Before it is read, so that what is written meanwhile is shown once more and not left out.
+        let size = fileSize(path.view());
+        var ask = command.ask.copy();
+        var at = this.shown.length;
+        if (known is Some(i)) {
+            ask.start = missedStart(this.shown[i], made, c.run.view(), size, backend.isLinuxNative()) ?? { return; };
+            at = i;
+        } else if (!backend.isLinuxNative() && c.run.length == 0) {
+            // Apple's `container` lists one that never ran so. In a start its output is there a moment before its run is.
+            return;
+        } else {
+            ask.start = LogStart.All;
+            this.shown.push(ShownLog.of(c))!;
+        }
+        let name = shortName(cf.project.view(), c.name.view());
+        this.width = if (name.length > this.width) name.length else this.width;
+        let prefix = if (command.hasPrefix) linePrefix(name, this.width) else String.create();
+        if (containerLogBytes(backend, c.id.view(), ask) is Ok(bytes)) {
+            var prefixer = LinePrefixer.create(prefix.view());
+            Console.writeBytes(prefixer.add(bytes.view()).view());
+            Console.writeBytes(prefixer.last().view());
+            Console.flush();
+        }
+        this.shown[at].size = size;
+        this.shown[at].run = String.from(c.run.view())!;
+        if (made.length > 0) {
+            this.shown[at].made = String.from(made)!;
+        }
+    }
+
     /// Follows the asked containers that run and are not followed: those made or started since. Returns whether it waits
-    /// for one more, which its restart policy starts again.
+    /// for one more, which its restart policy starts again, or null if the engine did not say which containers there are.
     fn followStarted(
         borrow mut this,
         backend: borrow ActiveBackend,
         cf: borrow ComposeFile,
         command: borrow LogsCommand,
-    ) -> bool {
+    ) -> bool? {
         var waits = false;
-        let all = backend.listContainers(true).ok() ?? { return false; };
+        let all = backend.listContainers(true).ok() ?? { return null; };
         for (c in all.view()) {
             if (!isAskedLog(c, cf, command)) {
                 continue;
@@ -237,9 +304,8 @@ struct LogFollowing {
                 continue;
             }
             if (!mayWrite(c)) {
-                let wasFollowed = known is Some(i) && this.shown[i].stop.isSome() &&
-                    !isOtherContainer(this.shown[i].made.view(), made.view());
-                waits = waits || startsAgain(backend, c) || wasFollowed && isStartedAgain(c);
+                waits = waits || startsAgain(backend, c) || isBeingStarted(backend, c);
+                this.showMissed(backend, cf, command, c, known, made.view());
                 continue;
             }
             var ask = command.ask.copy();
@@ -260,13 +326,19 @@ struct LogFollowing {
             let prefix = if (command.hasPrefix) linePrefix(name, this.width) else String.create();
             let _ = this.follow(at, prefix.view(), ask);
         }
-        return waits;
+        return Some(waits);
     }
 }
 
 /// How often `logs -f` looks for containers that were made or started since, in milliseconds. Apple's `container` is asked
 /// by a process.
 fn lookPause(backend: borrow ActiveBackend) -> u64 => if (backend.isLinuxNative()) 1000 else 2000;
+
+/// How long after a look that found nothing left `logs -f` looks again before it ends, in milliseconds.
+const SECOND_LOOK_MS: u64 = 1000;
+
+/// After so many looks in a row that the engine did not answer, `logs -f` ends if it follows nothing.
+const FAILED_LOOKS: u32 = 5;
 
 /// `ceedocker compose logs`, whose own words begin at `argument`.
 fn composeLogs(backend: borrow ActiveBackend, cf: borrow ComposeFile, argument: usize) -> i32 {
@@ -329,7 +401,8 @@ fn composeLogs(backend: borrow ActiveBackend, cf: borrow ComposeFile, argument: 
                 code = 1;
             }
         }
-        following.shown[i].size = fileSize(containerLogPath(backend, ids[i].view()).view());
+        let path = containerLogPath(backend, ids[i].view());
+        following.shown[i].size = fileSize(path.view());
     }
     Console.flush();
     if (!follows) {
@@ -340,14 +413,22 @@ fn composeLogs(backend: borrow ActiveBackend, cf: borrow ComposeFile, argument: 
     var looked = Clock.monotonicNanos();
     // Without any to follow, it ends unless one is started again.
     var mustLook = following.followed == 0;
+    // It ends when two looks in a row find nothing left: for a moment, a container that is started again can look like one
+    // that is not, or be missing from the list.
+    var seemsOver = false;
+    var failedLooks: u32 = 0;
     loop {
-        if (mustLook || (Clock.monotonicNanos() - looked) / 1000000 >= pause) {
+        let wait = if (seemsOver && pause > SECOND_LOOK_MS) SECOND_LOOK_MS else pause;
+        if (mustLook || (Clock.monotonicNanos() - looked) / 1000000 >= wait) {
             let waits = following.followStarted(backend, cf, command);
             looked = Clock.monotonicNanos();
             mustLook = false;
-            if (following.followed == 0 && !waits) {
+            failedLooks = if (waits.isNull()) failedLooks + 1 else 0;
+            let isOver = following.followed == 0 && (waits == Some(false) || failedLooks >= FAILED_LOOKS);
+            if (isOver && seemsOver) {
                 break;
             }
+            seemsOver = isOver;
         }
         match (following.lines.recvTimeout(200)) {
             Ok(Some(piece)) => {
