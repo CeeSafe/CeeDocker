@@ -52,7 +52,7 @@ fn aContainerThatRunsAgainGoesOnWhereItsLogWas() -> Result<void, TestFailure> {
     Check.isTrue(laterStart(shownOnce("1", 40), "first", "1", false) is LogStart.From(40), "the same run")?;
     // Another container with its name has a log of its own.
     Check.isTrue(laterStart(shownOnce("1", 40), "second", "1", true) is LogStart.All, "another container")?;
-    Check.isTrue(laterStart(shownOnce("1", 40), "", "1", true) is LogStart.From(40), "one that is not known to be another")?;
+    Check.isTrue(laterStart(shownOnce("1", 40), "", "1", true) is LogStart.From(40), "not known to be another")?;
     let path: StringView = "out/test-log-from.log";
     ensureDir("out");
     let _ = writeFileText(path, "one\ntwo\nthree\n");
@@ -63,13 +63,20 @@ fn aContainerThatRunsAgainGoesOnWhereItsLogWas() -> Result<void, TestFailure> {
 }
 
 @test
-fn aStartByTheRestartPolicyIsWaitedFor() -> Result<void, TestFailure> {
-    Check.isTrue(isRestartOf("created", "always"), "always")?;
-    Check.isTrue(isRestartOf("created", "on-failure:3"), "on-failure:3")?;
-    Check.isFalse(isRestartOf("created", ""), "without a policy")?;
-    Check.isFalse(isRestartOf("created", "no"), "no")?;
-    // That one is for `startsAgain`.
-    return Check.isFalse(isRestartOf("stopped", "always"), "one that has ended");
+fn aRunBetweenTwoLooksIsShownAfterwards() -> Result<void, TestFailure> {
+    // `linux-native` adds to the log, so what is beyond the part that was shown is new.
+    Check.isTrue(missedStart(shownOnce("1", 40), "first", "1", 55, true) is Some(LogStart.From(40)), "more")?;
+    Check.isTrue(missedStart(shownOnce("1", 40), "first", "2", 40, true).isNull(), "nothing new")?;
+    Check.isTrue(missedStart(shownOnce("1", 40), "second", "1", 40, true) is Some(LogStart.All), "another one")?;
+    Check.isTrue(missedStart(shownOnce("1", 40), "first", "1", 5, true) is Some(LogStart.All), "a shorter log")?;
+    // Apple's `container` keeps the last run's output, and says which run that was.
+    Check.isTrue(missedStart(shownOnce("1", 40), "first", "2", 40, false) is Some(LogStart.All), "another run")?;
+    Check.isTrue(missedStart(shownOnce("1", 40), "second", "1", 40, false) is Some(LogStart.All), "another, Apple's")?;
+    // In a start the log is emptied and written to before the run is listed: that is left to a later look.
+    Check.isTrue(missedStart(shownOnce("1", 40), "first", "1", 5, false).isNull(), "emptied in a start")?;
+    Check.isTrue(missedStart(shownOnce("1", 40), "first", "1", 55, false).isNull(), "written to in a start")?;
+    Check.isTrue(missedStart(shownOnce("", 0), "first", "", 12, false).isNull(), "in its first start")?;
+    return Check.isTrue(missedStart(shownOnce("1", 40), "first", "1", 40, false).isNull(), "the run that was shown");
 }
 
 @test

@@ -27,8 +27,12 @@ struct LogAsk {
     until: u64;
     /// With the time before each line.
     isTimed: bool;
+    /// Following ends when the log is emptied, which Apple's `container` does when it starts the container again: what
+    /// comes then is of another run.
+    isOneRun: bool;
 
-    fn from(start: LogStart) -> LogAsk => LogAsk { start: start, since: 0, until: 0, isTimed: false };
+    fn from(start: LogStart) -> LogAsk =>
+        LogAsk { start: start, since: 0, until: 0, isTimed: false, isOneRun: false };
 
     /// What the query of a request asks for.
     fn of(query: StringView) -> LogAsk {
@@ -38,11 +42,18 @@ struct LogAsk {
             since: requestedTime(queryParam(query, "since").view()),
             until: requestedTime(queryParam(query, "until").view()),
             isTimed: timed.view() == "1" || timed.view() == "true",
+            isOneRun: false,
         };
     }
 
     fn copy(borrow this) -> LogAsk =>
-        LogAsk { start: this.start, since: this.since, until: this.until, isTimed: this.isTimed };
+        LogAsk {
+            start: this.start,
+            since: this.since,
+            until: this.until,
+            isTimed: this.isTimed,
+            isOneRun: this.isOneRun,
+        };
 
     fn needsTimes(borrow this) -> bool => this.since > 0 || this.until > 0 || this.isTimed;
 
@@ -264,6 +275,9 @@ fn followLog(
         if (borrow log is Some(f)) {
             // Emptied for another run.
             if ((f.length().ok() ?? offset) < offset) {
+                if (ask.isOneRun) {
+                    return;
+                }
                 offset = 0;
                 times = LogTimes.create();
             }

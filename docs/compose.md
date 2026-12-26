@@ -134,7 +134,7 @@ with `x-`, which change nothing.
 leaves out the names.
 
 - **`-f` after `logs` means to follow.** Write the one that names the file before it: `ceedocker compose -f FILE logs -f`.
-- **`-f` also follows containers that are made or started later**, within a second or two: those of a new service, those that `up` makes anew, and those that are started again, of which it shows only what is new. It ends when all have ended, unless a restart policy starts one of them again. As in Docker Compose, it also ends when the only container is stopped to be started again by hand.
+- **`-f` also follows containers that are made or started later**, within a second or two: those of a new service, those that `up` makes anew, and those that are started again, of which it shows only what is new. What a container wrote in a run that began and ended within that time is shown afterwards. It ends when all have ended, unless a restart policy starts one of them again. As in Docker Compose, it also ends when the only container is stopped to be started again by hand.
 
 ## What differs from Docker Compose
 
