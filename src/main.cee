@@ -8,6 +8,7 @@
 //   ceedocker setup        register the `ceedocker` docker CLI context
 
 fn main() -> i32 {
+    keepRuntimeFilesOffSharedTmp();
     let command = Process.argument(1) ?? { return runDesktopUi(); };
     if (command == "ui") {
         var shot = String.create();
