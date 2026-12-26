@@ -53,7 +53,7 @@ fn takesValue(option: StringView) -> bool =>
         option != "--no-healthcheck";
 
 /// Run this process's own command line in the VM and return its exit code.
-fn runInSharedVm(backend: borrow SharedVmBackend, command: StringView) -> i32 {
+fn runInSharedVm(backend: borrow SharedVmBackend, command: StringView, isAgreedPrune: bool) -> i32 {
     if (!backend.isAnswering()) {
         return dieBackend(sharedVmNotRunning());
     }
@@ -126,6 +126,10 @@ fn runInSharedVm(backend: borrow SharedVmBackend, command: StringView) -> i32 {
         for (word in words.view()) {
             args.push(word)!;
         }
+    }
+    if (isAgreedPrune) {
+        // The user was asked here: the VM has no input to ask on.
+        args.push("-f")!;
     }
     if (isLogs) {
         return runWithOpenInput(backend.containerProgram(), args);
@@ -307,7 +311,14 @@ fn dispatchSharedVm(command: StringView) -> i32 {
     if (command == "port") {
         return cmdPort(active);
     }
-    return runInSharedVm(backend, command);
+    var isAgreedPrune = false;
+    if (pruneOf(command, Process.argument(2) ?? "") is Some(kind)) {
+        if (!permitsPrune(kind)) {
+            return 1;
+        }
+        isAgreedPrune = true;
+    }
+    return runInSharedVm(backend, command, isAgreedPrune);
 }
 
 /// `ceedocker engine use BACKEND`: the backend to use when CEEDOCKER_BACKEND does not say.

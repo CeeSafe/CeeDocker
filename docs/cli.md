@@ -42,6 +42,7 @@
 | `inspect NAME` | Shows a container's details as JSON |
 | `port NAME [PORT[/PROTO]]` | Shows which ports of your machine lead to the container's |
 | `rename OLD NEW` | Renames a stopped container. `linux-native` and `shared-vm` only. |
+| `container prune` | Removes the containers that do not run, but not their volumes. See [Pruning](#pruning). |
 
 On `linux-native` and `shared-vm`, these commands also take a container's ID, as `ps` shows it, or at least the first four
 characters of it. A container's name must be complete. On `apple-container` the ID is the name.
@@ -124,6 +125,7 @@ In a running container, `ceedocker exec -it NAME sh` works. `exec` also takes `-
 | `push IMAGE` | Pushes an image to its registry |
 | `build [-t TAG] [-f FILE] [--target STAGE] [--build-arg NAME=VALUE] [--label NAME=VALUE] [--platform OS/ARCH] [--secret id=NAME,src=FILE] [--no-cache] [FOLDER]` | Builds an image from a Dockerfile |
 | `builder prune` | Removes the steps and caches that builds keep for each other. Not on `apple-container`, where `container builder delete --force` does. |
+| `image prune [-a]` | Removes the images that were built without a name and that no container uses; `-a` all that no container uses. See [Pruning](#pruning). |
 | `tag IMAGE NEW` | Gives an image another name |
 | `rmi [-f] IMAGE...` | Removes images, or one name of an image that has several. By its [ID](#image-ids), an image with several names is only removed with `-f`. With `linux-native` and `shared-vm`, not one that a container or a running build uses |
 | `save -o FILE.tar IMAGE` | Saves an image to a file |
@@ -164,11 +166,32 @@ without a zone is in yours; or seconds since 1970.
 | `network disconnect NETWORK CONTAINER` | Takes it off a network |
 | `volume create\|rm NAME` | Makes or removes a [volume](configuration.md#volumes-with-a-name). One that a container has is not removed. |
 | `volume prune [-a]` | Removes the [volumes without a name](configuration.md#volumes-without-a-name) that no container uses; `-a` also the unused ones that you named. On `apple-container` all volumes have a name, so only `-a` removes any. |
+| `network prune` | Removes the networks that no container is on, running or not |
+| `system prune [-a] [--volumes]` | Does `container prune`, `network prune`, `image prune` and `builder prune` in one; `--volumes` also `volume prune`, without `-a` |
 
 - `network connect` and `disconnect` work on `linux-native` as root, and on `shared-vm`. The container may be running or stopped, and
   keeps its networks when it starts again.
 - **The first network has the published ports and the way to the internet.** If a container leaves it, the next one gets both.
 - A container with `--network none` can join a network. One with `--network host` cannot. `connect` has no `--ip` or `--link`.
+
+### Pruning
+
+The six `prune` commands remove what is not in use, and remove the same as the commands of
+[Docker's client](docker-api.md#notes) with these names. What CeeDocker and Apple's `container` need for themselves always stays.
+
+```sh
+ceedocker system prune                      # asks first
+ceedocker container prune -f                # does not ask
+ceedocker image prune -a --filter until=24h # only images that were made more than a day ago
+```
+
+- **They ask first**, and remove only after `y` or `yes`. `-f` does not ask. Without an answer, as in a script, nothing is removed
+  and the exit code is 1.
+- **`--filter`** narrows it: `until=TIME`, `label=KEY`, `label=KEY=VALUE`, and `label!=…` for what does not have the label.
+  `volume prune` takes only the labels, and `builder prune` only `until`. A filter that cannot be used is refused before anything is
+  removed.
+- **`system prune --volumes`** leaves the volumes that you named, as in Docker, and cannot be used with `until`. On `apple-container`
+  it does not touch what builds keep, which Apple's builder has.
 
 ## Share a port
 

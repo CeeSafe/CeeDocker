@@ -52,6 +52,7 @@ flowchart TD
 | `model.cee`, `backends.cee` | The types all engines share, the `RuntimeBackend` interface, and the choice of engine |
 | `apple_container.cee`, `apple_names.cee` | `apple-container`, and how its containers find each other |
 | `prune.cee` | What `docker container prune` and `docker network prune` remove |
+| `prune_cli.cee` | The `prune` commands of `ceedocker`, which ask for the same as Docker's client |
 | `image_ids.cee` | Images named by their ID, and their removal |
 | `free_ports.cee` | The choice of a free port, and `ceedocker port` |
 | `port_claims.cee` | The published ports on `linux-native`, which a container has while it runs |

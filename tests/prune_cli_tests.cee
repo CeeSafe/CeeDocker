@@ -1,0 +1,93 @@
+// The words of `ceedocker container prune` and its like.
+
+fn pruneWordsOf(words: Slice<StringView>, kind: PruneOf) -> PruneWords => PruneWords.of(words, kind);
+
+@test
+fn thePruneCommandsAreKnown() -> Result<void, TestFailure> {
+    Check.isTrue(pruneOf("container", "prune") is Some(PruneOf.Containers), "container prune")?;
+    Check.isTrue(pruneOf("system", "prune") is Some(PruneOf.System), "system prune")?;
+    Check.isTrue(pruneOf("builder", "prune") is Some(PruneOf.Builds), "builder prune")?;
+    Check.isTrue(pruneOf("volume", "rm").isNull(), "volume rm")?;
+    return Check.isTrue(pruneOf("compose", "prune").isNull(), "compose prune");
+}
+
+@test
+fn theWordsOfAPruneAreRead() -> Result<void, TestFailure> {
+    let plain = pruneWordsOf([][..], PruneOf.Containers);
+    Check.isTrue(!plain.all && !plain.force && !plain.volumes && plain.problem.length == 0, "without words")?;
+    Check.equalText("{}", plain.filters([][..]).view())?;
+    let both = pruneWordsOf(["-af", "--volumes"][..], PruneOf.System);
+    Check.isTrue(both.all && both.force && both.volumes && both.problem.length == 0, "-af --volumes")?;
+    let long = pruneWordsOf(["--all", "--force"][..], PruneOf.Images);
+    Check.isTrue(long.all && long.force && long.problem.length == 0, "--all --force")?;
+    Check.isTrue(pruneWordsOf(["-a"][..], PruneOf.Containers).problem.length > 0, "containers have no -a")?;
+    Check.isTrue(pruneWordsOf(["-a"][..], PruneOf.Networks).problem.length > 0, "nor have networks")?;
+    Check.isTrue(pruneWordsOf(["--volumes"][..], PruneOf.Volumes).problem.length > 0, "--volumes is for the system")?;
+    Check.isTrue(pruneWordsOf(["-x"][..], PruneOf.System).problem.length > 0, "an unknown letter")?;
+    Check.isTrue(pruneWordsOf(["web"][..], PruneOf.Containers).problem.length > 0, "a name")?;
+    Check.isTrue(pruneWordsOf(["--filter"][..], PruneOf.Containers).problem.length > 0, "a filter without its text")?;
+    return Check.isTrue(pruneWordsOf(["--filter", "old"][..], PruneOf.Containers).problem.length > 0, "one without =");
+}
+
+@test
+fn theFiltersOfAPruneAreWrittenForTheEngine() -> Result<void, TestFailure> {
+    let asked = pruneWordsOf(
+        ["--filter", "label=a=b", "--filter=until=24h", "--filter", "label=c", "--filter", "label!=d"][..],
+        PruneOf.System,
+    );
+    Check.equalText("", asked.problem.view())?;
+    Check.equalText(
+        """{"label":["a=b","c"],"until":["24h"],"label!":["d"]}""",
+        asked.filters([][..]).view(),
+    )?;
+    Check.equalText(
+        """{"label":["a=b","c"],"until":["24h"],"label!":["d"],"dangling":["true"]}""",
+        asked.filters(["dangling", "true"][..]).view(),
+    )?;
+    Check.isTrue(asked.check(PruneOf.System).isOk(), "these are known")?;
+    // What the user says stays.
+    let own = pruneWordsOf(["--filter", "dangling=false"][..], PruneOf.Images);
+    Check.equalText("""{"dangling":["false"]}""", own.filters(["dangling", "true"][..]).view())?;
+    Check.equalText("""{"all":["true"]}""", pruneWordsOf([][..], PruneOf.Volumes).filters(["all", "true"][..]).view())?;
+    let quoted = pruneWordsOf(["--filter", "label=a=\"b\""][..], PruneOf.Containers);
+    return Check.equalText("""{"label":["a=\"b\""]}""", quoted.filters([][..]).view());
+}
+
+@test
+fn whatTheEngineWouldRefuseIsSaidFirst() -> Result<void, TestFailure> {
+    Check.isTrue(
+        pruneWordsOf(["--filter", "name=web"][..], PruneOf.Containers).check(PruneOf.Containers).isErr(),
+        "name",
+    )?;
+    Check.isTrue(pruneWordsOf(["--filter", "until=1h"][..], PruneOf.Volumes).check(PruneOf.Volumes).isErr(), "until")?;
+    Check.isTrue(
+        pruneWordsOf(["--filter", "until=soon"][..], PruneOf.Images).check(PruneOf.Images).isErr(),
+        "no time",
+    )?;
+    Check.isTrue(
+        pruneWordsOf(["--filter", "until=1h"][..], PruneOf.System).check(PruneOf.System).isOk(),
+        "the system",
+    )?;
+    let withVolumes = pruneWordsOf(["--volumes", "--filter", "until=1h"][..], PruneOf.System);
+    Check.isTrue(withVolumes.check(PruneOf.System).isErr(), "no volume has a time")?;
+    return Check.isTrue(
+        pruneWordsOf(["--filter", "label=a"][..], PruneOf.Volumes).check(PruneOf.Volumes).isOk(),
+        "label",
+    );
+}
+
+@test
+fn thePruneWarningSaysWhatGoes() -> Result<void, TestFailure> {
+    Check.equalText(
+        "WARNING! This removes all containers that do not run.\n",
+        pruneWarning(PruneOf.Containers, false, false).view(),
+    )?;
+    Check.isTrue(pruneWarning(PruneOf.Images, false, false).view().contains("without a name"), "images")?;
+    Check.isFalse(pruneWarning(PruneOf.Images, true, false).view().contains("without a name"), "all images")?;
+    Check.isFalse(pruneWarning(PruneOf.Volumes, true, false).view().contains("without a name"), "all volumes")?;
+    let system = pruneWarning(PruneOf.System, true, false);
+    Check.isFalse(system.view().contains("volumes"), "the volumes stay")?;
+    let withVolumes = pruneWarning(PruneOf.System, true, true);
+    // `-a` is not for them, as in Docker.
+    return Check.isTrue(withVolumes.view().contains("all volumes without a name"), "only those without a name");
+}

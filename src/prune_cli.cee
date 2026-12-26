@@ -1,0 +1,390 @@
+// The prune commands of `ceedocker`: `container prune`, `network prune`, `volume prune`, `image prune`, `builder prune` and
+// `system prune`. Each asks for what Docker's client asks the engine for, and this program answers it itself, so that both
+// remove the same.
+
+import json;
+
+/// What a prune command is about.
+enum PruneOf {
+    Containers,
+    Networks,
+    Volumes,
+    Images,
+    Builds,
+    System,
+}
+
+/// The prune that the words `command` and `sub` of this program name, or null if they name none.
+fn pruneOf(command: StringView, sub: StringView) -> PruneOf? {
+    if (sub != "prune") {
+        return null;
+    }
+    return match (command) {
+        "container" => Some(PruneOf.Containers),
+        "network" => Some(PruneOf.Networks),
+        "volume" => Some(PruneOf.Volumes),
+        "image" => Some(PruneOf.Images),
+        "builder" => Some(PruneOf.Builds),
+        "system" => Some(PruneOf.System),
+        _ => null,
+    };
+}
+
+fn prunePath(kind: PruneOf) -> StringView => match (kind) {
+    PruneOf.Containers => "/containers/prune",
+    PruneOf.Networks => "/networks/prune",
+    PruneOf.Volumes => "/volumes/prune",
+    PruneOf.Images => "/images/prune",
+    _ => "/build/prune",
+};
+
+/// The field of the engine's answer with what was removed.
+fn pruneField(kind: PruneOf) -> StringView => match (kind) {
+    PruneOf.Containers => "ContainersDeleted",
+    PruneOf.Networks => "NetworksDeleted",
+    PruneOf.Volumes => "VolumesDeleted",
+    PruneOf.Images => "ImagesDeleted",
+    _ => "CachesDeleted",
+};
+
+fn pruneTitle(kind: PruneOf) -> StringView => match (kind) {
+    PruneOf.Containers => "Deleted Containers:",
+    PruneOf.Networks => "Deleted Networks:",
+    PruneOf.Volumes => "Deleted Volumes:",
+    PruneOf.Images => "Deleted Images:",
+    _ => "Deleted build cache objects:",
+};
+
+fn pruneUsage(kind: PruneOf) -> StringView => match (kind) {
+    PruneOf.Containers => "usage: ceedocker container prune [-f] [--filter until=TIME|label=…]",
+    PruneOf.Networks => "usage: ceedocker network prune [-f] [--filter until=TIME|label=…]",
+    PruneOf.Volumes => "usage: ceedocker volume prune [-a] [-f] [--filter label=…]",
+    PruneOf.Images => "usage: ceedocker image prune [-a] [-f] [--filter until=TIME|label=…]",
+    PruneOf.Builds => "usage: ceedocker builder prune [-a] [-f] [--filter until=TIME]",
+    PruneOf.System => "usage: ceedocker system prune [-a] [-f] [--volumes] [--filter until=TIME|label=…]",
+};
+
+/// The filters that the engine takes for it.
+fn knownPruneFilters(kind: PruneOf) -> StringView => match (kind) {
+    PruneOf.Volumes => " all label label! ",
+    PruneOf.Images => " dangling until label label! ",
+    _ => " until label label! ",
+};
+
+/// What the user is told before anything is removed.
+fn pruneWarning(kind: PruneOf, all: bool, volumes: bool) -> String {
+    let ofVolumes: StringView = if (all && !(kind is PruneOf.System)) "all volumes that no container has"
+        else "all volumes without a name that no container has";
+    let ofImages: StringView = if (all) "all images that no container uses"
+        else "all images without a name that no container uses";
+    let one: StringView = match (kind) {
+        PruneOf.Containers => "all containers that do not run",
+        PruneOf.Networks => "all networks that no container is on",
+        PruneOf.Volumes => ofVolumes,
+        PruneOf.Images => ofImages,
+        PruneOf.Builds => "what builds keep for each other",
+        PruneOf.System => "",
+    };
+    var text = String.from("WARNING! This removes")!;
+    if (one.length > 0) {
+        text.add().text(" ").text(one).text(".\n").done()!;
+        return text;
+    }
+    text.append(":\n  - all containers that do not run\n  - all networks that no container is on\n")!;
+    if (volumes) {
+        text.add().text("  - ").text(ofVolumes).text("\n").done()!;
+    }
+    text.add().text("  - ").text(ofImages).text("\n  - what builds keep for each other\n").done()!;
+    return text;
+}
+
+/// The words after a prune command.
+struct PruneWords {
+    all: bool;
+    force: bool;
+    volumes: bool;
+    /// The filters: a key and its value in turn.
+    given: Vector<String>;
+    /// What is wrong with the words, or "".
+    problem: String;
+
+    fn of(words: Slice<StringView>, kind: PruneOf) -> PruneWords {
+        var read = PruneWords {
+            all: false,
+            force: false,
+            volumes: false,
+            given: Vector<String>.create(),
+            problem: String.create(),
+        };
+        var i: usize = 0;
+        while (i < words.length && read.problem.length == 0) {
+            let word = words[i];
+            i += 1;
+            if (word == "--filter") {
+                if (i == words.length) {
+                    read.problem = String.from("--filter needs KEY=VALUE")!;
+                } else {
+                    read.addFilter(words[i]);
+                    i += 1;
+                }
+            } else if (word.startsWith("--filter=")) {
+                read.addFilter(word[9..]);
+            } else if (word == "--all") {
+                read.all = true;
+            } else if (word == "--force") {
+                read.force = true;
+            } else if (word == "--volumes") {
+                read.volumes = true;
+            } else if (word.startsWith("-") && !word.startsWith("--") && word.length > 1) {
+                for (letter in word[1..].bytes()) {
+                    if (letter == 'a') {
+                        read.all = true;
+                    } else if (letter == 'f') {
+                        read.force = true;
+                    } else {
+                        read.problem = sentence(["unknown option '", word, "'"][..]);
+                    }
+                }
+            } else {
+                read.problem = sentence(["unknown option '", word, "'"][..]);
+            }
+        }
+        if (read.problem.length > 0) {
+            return read;
+        }
+        let takesAll = !(kind is PruneOf.Containers) && !(kind is PruneOf.Networks);
+        if (read.all && !takesAll) {
+            read.problem = String.from("-a is not for this prune: it removes all that is unused")!;
+        } else if (read.volumes && !(kind is PruneOf.System)) {
+            read.problem = String.from("--volumes is for 'ceedocker system prune'")!;
+        }
+        return read;
+    }
+
+    fn addFilter(borrow mut this, filter: StringView) {
+        let at = filter.indexOf("=") ?? {
+            this.problem = sentence(["the filter '", filter, "' is not written KEY=VALUE"][..]);
+            return;
+        };
+        this.given.push(String.from(filter[..at])!)!;
+        this.given.push(String.from(filter[at + 1..])!)!;
+    }
+
+    /// The filters as the Docker API takes them, `{"label":["a=b"]}`. `more` is a key and a value that is added unless the key
+    /// was given.
+    fn filters(borrow this, more: Slice<StringView>) -> String {
+        var keys = Vector<String>.create();
+        var values = Vector<String>.create();
+        var pairs = Vector<String>.create();
+        var isGiven = false;
+        var g: usize = 0;
+        while (g + 1 < this.given.length) {
+            isGiven = isGiven || more.length == 2 && this.given[g].view() == more[0];
+            pairs.push(String.from(this.given[g].view())!)!;
+            pairs.push(String.from(this.given[g + 1].view())!)!;
+            g += 2;
+        }
+        if (more.length == 2) {
+            if (!isGiven) {
+                pairs.push(String.from(more[0])!)!;
+                pairs.push(String.from(more[1])!)!;
+            }
+        }
+        var p: usize = 0;
+        while (p + 1 < pairs.length) {
+            let key = pairs[p].view();
+            var at = keys.length;
+            for (k in 0..keys.length) {
+                if (keys[k].view() == key) {
+                    at = k;
+                }
+            }
+            if (at == keys.length) {
+                keys.push(String.from(key)!)!;
+                values.push(String.create())!;
+            }
+            if (values[at].length > 0) {
+                values[at].append(",")!;
+            }
+            appendJsonString(mut values[at], pairs[p + 1].view());
+            p += 2;
+        }
+        var out = String.from("{")!;
+        for (k in 0..keys.length) {
+            out.append(if (k > 0) "," else "")!;
+            appendJsonString(mut out, keys[k].view());
+            out.add().text(":[").text(values[k].view()).text("]").done()!;
+        }
+        out.append("}")!;
+        return out;
+    }
+
+    /// Says what the engine would refuse, before anything is removed.
+    fn check(borrow this, kind: PruneOf) -> Result<void, BackendError> {
+        let wanted = parsePruneFilters(this.filters([][..]).view(), knownPruneFilters(kind))?;
+        let until = untilFilter(wanted, metaNowUnixSeconds())?;
+        if (this.volumes && until.isSome()) {
+            // No volume has a time.
+            return Err(
+                BackendError.of(BackendErrorKind.InvalidInput, "the filter 'until' cannot be used with --volumes"),
+            );
+        }
+        return Ok();
+    }
+}
+
+/// Asks the engine as Docker's client does, and gives what it removed. `all` is `-a` for what builds keep. With `isAlone` it
+/// is no part of a prune of the system, which goes on where an engine has nothing of the kind: then the engine says so.
+fn askPrune(
+    backend: borrow ActiveBackend,
+    kind: PruneOf,
+    filters: StringView,
+    all: bool,
+    isAlone: bool,
+) -> Result<Pruned, BackendError> {
+    var query = String.from(if (all) "all=1" else "all=0")!;
+    if (filters.length > 2) {
+        query.add().text("&filters=").text(urlEncode(filters).view()).done()!;
+    }
+    if (isAlone && kind is PruneOf.Volumes) {
+        let gone = backend.pruneVolumes(if (filters.length > 2) filters else "")?;
+        return Ok(Pruned { names: gone.names, bytes: gone.bytes });
+    }
+    if (isAlone && kind is PruneOf.Builds) {
+        let gone = backend.pruneBuilds(pruneAskOfQuery(query.view(), metaNowUnixSeconds())?)?;
+        var names = Vector<String>.create();
+        for (record in gone.records.view()) {
+            names.push(String.from(record.id.view())!)!;
+        }
+        return Ok(Pruned { names: names, bytes: gone.bytes });
+    }
+    var target = String.from(prunePath(kind))!;
+    target.add().text("?").text(query.view()).done()!;
+    let reply = routeDockerApi(backend, "POST", target.view(), "");
+    let parsed = Json.parse(reply.body.view()).ok() ?? {
+        return Err(BackendError.of(BackendErrorKind.ParseError, "the answer to the prune is not understood"));
+    };
+    if (reply.status >= 300) {
+        let said = jsonStr(parsed, "message");
+        return Err(
+            BackendError.of(BackendErrorKind.CommandFailed, if (said.length > 0) said.view() else "the prune failed"),
+        );
+    }
+    var pruned = Pruned { names: Vector<String>.create(), bytes: jsonU64(parsed, "SpaceReclaimed") };
+    let list = parsed.get(pruneField(kind)) ?? { return Ok(pruned); };
+    let items = list.asArray() ?? { return Ok(pruned); };
+    for (item in items.view()) {
+        if (item.asStr() is Some(name)) {
+            pruned.names.push(String.from(name)!)!;
+            continue;
+        }
+        // An image: {"Untagged":"…"} or {"Deleted":"…"}.
+        for (what in ["Untagged", "Deleted"]) {
+            let name = jsonStr(item, what);
+            if (name.length > 0) {
+                pruned.names.push(
+                    sentence([if (what == "Deleted") "deleted: " else "untagged: ", name.view()][..]),
+                )!;
+            }
+        }
+    }
+    return Ok(pruned);
+}
+
+/// Whether the user answers yes to `warning`. Without an answer it is no.
+fn confirmsPrune(warning: StringView) -> bool {
+    Console.write(warning);
+    Console.write("Go on? [y/N] ");
+    Console.flush();
+    var answer = Vector<u8>.create();
+    var one = [0u8; 1];
+    while ((Console.read(mut one[..]).ok() ?? 0) > 0 && one[0] != '\n') {
+        answer.push(one[0])!;
+    }
+    let said = bytesToString(answer.view());
+    let word = said.view().trim();
+    return word == "y" || word == "Y" || word == "yes" || word == "Yes" || word == "YES";
+}
+
+/// The words after `ceedocker KIND prune`.
+fn givenPruneWords(kind: PruneOf) -> PruneWords {
+    var words = Vector<StringView>.create();
+    for (i in 3..Process.argumentCount()) {
+        words.push(Process.argument(i) ?? "")!;
+    }
+    return PruneWords.of(words.view(), kind);
+}
+
+/// Whether the prune that the words of this program ask for may go on: they are right, and the user agrees unless `-f` is
+/// among them. Says so if not.
+fn permitsPrune(kind: PruneOf) -> bool {
+    let asked = givenPruneWords(kind);
+    if (asked.problem.length > 0) {
+        Console.writeErrorLine($"ceedocker: {asked.problem}");
+        Console.writeErrorLine(pruneUsage(kind));
+        return false;
+    }
+    if (asked.check(kind) is Err(e)) {
+        let _ = dieBackend(e);
+        return false;
+    }
+    if (!asked.force && !confirmsPrune(pruneWarning(kind, asked.all, asked.volumes).view())) {
+        Console.writeErrorLine("ceedocker: nothing was removed; -f removes without asking");
+        return false;
+    }
+    return true;
+}
+
+fn showPruned(kind: PruneOf, pruned: borrow Pruned) {
+    if (pruned.names.length == 0) {
+        return;
+    }
+    Console.writeLine(pruneTitle(kind));
+    for (name in pruned.names.view()) {
+        Console.writeLine(name.view());
+    }
+    Console.writeLine("");
+}
+
+/// `ceedocker container|network|volume|image|builder|system prune`.
+fn cmdPrune(backend: borrow ActiveBackend, kind: PruneOf) -> i32 {
+    if (!permitsPrune(kind)) {
+        return 1;
+    }
+    let asked = givenPruneWords(kind);
+    let plain = asked.filters([][..]);
+    let ofImages = asked.filters(["dangling", if (asked.all) "false" else "true"][..]);
+    let ofVolumes = if (asked.all && !(kind is PruneOf.System)) asked.filters(
+        ["all", "true"][..],
+    ) else asked.filters([][..]);
+    var parts = Vector<PruneOf>.create();
+    if (kind is PruneOf.System) {
+        parts.push(PruneOf.Containers)!;
+        parts.push(PruneOf.Networks)!;
+        if (asked.volumes) {
+            parts.push(PruneOf.Volumes)!;
+        }
+        parts.push(PruneOf.Images)!;
+        parts.push(PruneOf.Builds)!;
+    } else {
+        parts.push(kind)!;
+    }
+    var bytes: u64 = 0;
+    for (part in parts.view()) {
+        let filters = if (part is PruneOf.Images) ofImages.view()
+            else if (part is PruneOf.Volumes) ofVolumes.view()
+            else plain.view();
+        match (askPrune(backend, part, filters, asked.all, !(kind is PruneOf.System))) {
+            Ok(pruned) => {
+                showPruned(part, pruned);
+                bytes += pruned.bytes;
+            }
+            Err(e) => { return dieBackend(e); }
+        }
+    }
+    if (!(kind is PruneOf.Networks)) {
+        let size = formatBytes(bytes);
+        Console.writeLine($"Total reclaimed space: {size}");
+    }
+    return 0;
+}
