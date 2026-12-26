@@ -49,28 +49,79 @@ fn shortName(project: StringView, name: StringView) -> borrow(project, name) Str
         project,
     ) && name[project.length] == '-') name[project.length + 1..] else name;
 
-/// What stands before the lines of each of `names`, all of the same width.
-fn linePrefixes(names: borrow Vector<String>) -> Vector<String> {
-    var width: usize = 0;
-    for (name in names.view()) {
-        width = if (name.length > width) name.length else width;
+/// What stands before the lines of the container `name`, as wide as for a name of `width` letters.
+fn linePrefix(name: StringView, width: usize) -> String {
+    var prefix = String.from(name)!;
+    for (_ in name.length..width) {
+        prefix.append(" ")!;
     }
-    var out = Vector<String>.create();
-    for (name in names.view()) {
-        var prefix = String.from(name.view())!;
-        for (_ in name.length..width) {
-            prefix.append(" ")!;
-        }
-        prefix.append("  | ")!;
-        out.push(prefix)!;
-    }
-    return out;
+    prefix.append("  | ")!;
+    return prefix;
 }
 
-/// Follows container `id` into `lines`, and says there with an empty piece that it has ended.
-fn followInto(id: StringView, prefix: StringView, ask: LogAsk, lines: borrow Channel<Vector<u8>>) {
+/// What a follower sends: lines of the container at `from` in the list of those shown, or with no bytes that it has ended.
+struct LogPiece {
+    from: usize;
+    bytes: Vector<u8>;
+    /// How long the container's log was when it ended.
+    size: u64;
+}
+
+/// A container whose output was shown or is followed.
+struct ShownLog {
+    id: String;
+    /// Which container it is: another one may get its name, with a log of its own.
+    made: String;
+    isFollowed: bool;
+    /// Closed to end its follower.
+    stop: Channel<Vector<u8>>?;
+    /// Which of its runs was shown last, and how long its log was at the end of that.
+    run: String;
+    size: u64;
+
+    fn of(c: borrow ContainerInfo) -> ShownLog => ShownLog {
+        id: String.from(c.id.view())!,
+        made: madeText(c),
+        isFollowed: false,
+        stop: null,
+        run: String.from(c.run.view())!,
+        size: 0,
+    };
+}
+
+/// A text that only this container has, and no other that gets its name later: its ID, or for Apple's `container`, which
+/// has none but the name, the time it was made. `linux-native` notes that time anew at each start. Empty if it is not known.
+fn madeText(c: borrow ContainerInfo) -> String {
+    var text = String.from(c.uid.view())!;
+    if (c.uid.length == 0 && c.created > 0) {
+        text.add().text(c.id.view()).text("@").number(c.created).done()!;
+    }
+    return text;
+}
+
+/// Whether `made` is known to be another container than the one that was `shown`.
+fn isOtherContainer(shown: StringView, made: StringView) -> bool =>
+    shown.length > 0 && made.length > 0 && shown != made;
+
+/// Where to go on with the output of the container `made` that runs as `run` and is not followed, after `shown` of the one
+/// with its name. An engine that `appends` goes on with the same log when a container is started again, as `linux-native`
+/// does; Apple's `container` empties it.
+fn laterStart(shown: borrow ShownLog, made: StringView, run: StringView, appends: bool) -> LogStart =>
+    if (!isOtherContainer(shown.made.view(), made) && (appends || shown.run.view() == run)) LogStart.From(
+        shown.size,
+    ) else LogStart.All;
+
+/// Follows container `id`, the one at `from`, into `lines` until it ends or `stop` is closed, and says there that it has
+/// ended.
+fn followInto(
+    from: usize,
+    id: StringView,
+    prefix: StringView,
+    ask: LogAsk,
+    lines: borrow Channel<LogPiece>,
+    stop: borrow Channel<Vector<u8>>,
+) {
     let outputCh = Channel<Vector<u8>>.create(16)!;
-    let stop = Channel<Vector<u8>>.create(1)!;
     let runId = String.from(id)!;
     let cOut = outputCh.clone();
     let cStop = stop.clone();
@@ -81,19 +132,131 @@ fn followInto(id: StringView, prefix: StringView, ask: LogAsk, lines: borrow Cha
         while (outputCh.recv() is Some(bytes)) {
             let whole = prefixer.add(bytes.view());
             if (whole.length > 0) {
-                let _ = lines.send(whole);
+                let _ = lines.send(LogPiece { from: from, bytes: whole, size: 0 });
             }
         }
         let last = prefixer.last();
         if (last.length > 0) {
-            let _ = lines.send(last);
+            let _ = lines.send(LogPiece { from: from, bytes: last, size: 0 });
         }
         thread.join();
     } else {
         Console.writeErrorLine($"ceedocker compose: {id} cannot be followed: no thread could be started");
     }
-    let _ = lines.send(Vector<u8>.create());
+    let backend = ActiveBackend.configured();
+    let size = fileSize(containerLogPath(borrow backend, id).view());
+    let _ = lines.send(LogPiece { from: from, bytes: Vector<u8>.create(), size: size });
 }
+
+/// Starts to follow the container at `from` of `shown`. Returns what is closed to end that, or null if it could not.
+fn startFollowing(
+    from: usize,
+    shown: borrow Vector<ShownLog>,
+    prefix: StringView,
+    ask: LogAsk,
+    lines: borrow Channel<LogPiece>,
+) -> Channel<Vector<u8>>? {
+    let id = String.from(shown[from].id.view())!;
+    let ownPrefix = String.from(prefix)!;
+    let to = lines.clone();
+    let stop = Channel<Vector<u8>>.create(1)!;
+    let ownStop = stop.clone();
+    let follower = Thread.service(
+        "compose-logs",
+        move () => followInto(from, id.view(), ownPrefix.view(), ask, borrow to, borrow ownStop),
+    );
+    return if (follower.isOk()) Some(stop) else null;
+}
+
+/// Whether `c` is a container of the project of `cf` that `command` asks for.
+fn isAskedLog(c: borrow ContainerInfo, cf: borrow ComposeFile, command: borrow LogsCommand) -> bool =>
+    (command.names.length == 0 || containsName(command.names, c.primaryLabel("com.docker.compose.service"))) &&
+        c.primaryLabel("com.docker.compose.project") == cf.project.view();
+
+/// What `logs -f` follows, and what it has shown.
+struct LogFollowing {
+    shown: Vector<ShownLog>;
+    /// How many are followed now.
+    followed: usize;
+    /// The longest name so far.
+    width: usize;
+    lines: Channel<LogPiece>;
+
+    fn indexOf(borrow this, id: StringView) -> usize? {
+        for (i in 0..this.shown.length) {
+            if (this.shown[i].id.view() == id) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// Starts to follow the container at `at`, if it can.
+    fn follow(borrow mut this, at: usize, prefix: StringView, ask: LogAsk) -> bool {
+        this.shown[at].stop = startFollowing(at, this.shown, prefix, ask, this.lines);
+        if (this.shown[at].stop.isNull()) {
+            return false;
+        }
+        this.shown[at].isFollowed = true;
+        this.followed += 1;
+        return true;
+    }
+
+    /// Follows the asked containers that run and are not followed: those made or started since. Returns whether it waits
+    /// for one more, which its restart policy starts again.
+    fn followStarted(
+        borrow mut this,
+        backend: borrow ActiveBackend,
+        cf: borrow ComposeFile,
+        command: borrow LogsCommand,
+    ) -> bool {
+        var waits = false;
+        let all = backend.listContainers(true).ok() ?? { return false; };
+        for (c in all.view()) {
+            if (!isAskedLog(c, cf, command)) {
+                continue;
+            }
+            let known = this.indexOf(c.id.view());
+            let made = madeText(c);
+            if (known is Some(i) && this.shown[i].isFollowed) {
+                // Another container has its name by now: the follower reads the log of the one before.
+                if (isOtherContainer(
+                    this.shown[i].made.view(),
+                    made.view(),
+                ) && borrow this.shown[i].stop is Some(stop)) {
+                    stop.close();
+                }
+                continue;
+            }
+            if (!mayWrite(c)) {
+                waits = waits || startsAgain(backend, c);
+                continue;
+            }
+            var ask = command.ask.copy();
+            var at = this.shown.length;
+            if (known is Some(i)) {
+                ask.start = laterStart(this.shown[i], made.view(), c.run.view(), backend.isLinuxNative());
+                at = i;
+                this.shown[i].run = String.from(c.run.view())!;
+                if (made.length > 0) {
+                    this.shown[i].made = made;
+                }
+            } else {
+                ask.start = LogStart.All;
+                this.shown.push(ShownLog.of(c))!;
+            }
+            let name = shortName(cf.project.view(), c.name.view());
+            this.width = if (name.length > this.width) name.length else this.width;
+            let prefix = if (command.hasPrefix) linePrefix(name, this.width) else String.create();
+            let _ = this.follow(at, prefix.view(), ask);
+        }
+        return waits;
+    }
+}
+
+/// How often `logs -f` looks for containers that were made or started since, in milliseconds. Apple's `container` is asked
+/// by a process.
+fn lookPause(backend: borrow ActiveBackend) -> u64 => if (backend.isLinuxNative()) 1000 else 2000;
 
 /// `ceedocker compose logs`, whose own words begin at `argument`.
 fn composeLogs(backend: borrow ActiveBackend, cf: borrow ComposeFile, argument: usize) -> i32 {
@@ -117,43 +280,36 @@ fn composeLogs(backend: borrow ActiveBackend, cf: borrow ComposeFile, argument: 
             return 1;
         }
     };
+    var following = LogFollowing {
+        shown: Vector<ShownLog>.create(),
+        followed: 0,
+        width: 0,
+        lines: Channel<LogPiece>.create(64)!,
+    };
     var ids = Vector<String>.create();
     var names = Vector<String>.create();
     var areRunning = Vector<bool>.create();
     for (c in all.view()) {
-        let isAsked = command.names.length == 0 ||
-            containsName(command.names, c.primaryLabel("com.docker.compose.service"));
-        if (isAsked && c.primaryLabel("com.docker.compose.project") == cf.project.view()) {
+        if (isAskedLog(c, cf, command)) {
+            let name = shortName(cf.project.view(), c.name.view());
             ids.push(String.from(c.id.view())!)!;
-            names.push(String.from(shortName(cf.project.view(), c.name.view()))!)!;
+            names.push(String.from(name)!)!;
             areRunning.push(mayWrite(c))!;
+            following.width = if (name.length > following.width) name.length else following.width;
+            following.shown.push(ShownLog.of(c))!;
         }
     }
     warnWithoutTimes(command.ask, ids);
-    let prefixes = linePrefixes(names);
     let follows = command.follow && !command.ask.isPast();
-    let lines = Channel<Vector<u8>>.create(64)!;
-    var followed: usize = 0;
     var code: i32 = 0;
     for (i in 0..ids.length) {
-        let prefix = if (command.hasPrefix) prefixes[i].view() else "";
-        if (follows && areRunning[i]) {
-            let id = String.from(ids[i].view())!;
-            let ownPrefix = String.from(prefix)!;
-            let ask = command.ask.copy();
-            let to = lines.clone();
-            let follower = Thread.service(
-                "compose-logs",
-                move () => followInto(id.view(), ownPrefix.view(), ask, borrow to),
-            );
-            if (follower.isOk()) {
-                followed += 1;
-                continue;
-            }
+        let prefix = if (command.hasPrefix) linePrefix(names[i].view(), following.width) else String.create();
+        if (follows && areRunning[i] && following.follow(i, prefix.view(), command.ask.copy())) {
+            continue;
         }
         match (containerLogBytes(backend, ids[i].view(), command.ask)) {
             Ok(bytes) => {
-                var prefixer = LinePrefixer.create(prefix);
+                var prefixer = LinePrefixer.create(prefix.view());
                 Console.writeBytes(prefixer.add(bytes.view()).view());
                 Console.writeBytes(prefixer.last().view());
             }
@@ -163,19 +319,41 @@ fn composeLogs(backend: borrow ActiveBackend, cf: borrow ComposeFile, argument: 
                 code = 1;
             }
         }
+        following.shown[i].size = fileSize(containerLogPath(backend, ids[i].view()).view());
     }
     Console.flush();
-    if (followed > 0) {
-        endWithInput();
+    if (!follows) {
+        return code;
     }
-    while (followed > 0) {
-        let piece = lines.recv() ?? { break; };
-        if (piece.length == 0) {
-            followed -= 1;
-            continue;
+    endWithInput();
+    let pause = lookPause(backend);
+    var looked = Clock.monotonicNanos();
+    // Without any to follow, it ends unless one is started again.
+    var mustLook = following.followed == 0;
+    loop {
+        if (mustLook || (Clock.monotonicNanos() - looked) / 1000000 >= pause) {
+            let waits = following.followStarted(backend, cf, command);
+            looked = Clock.monotonicNanos();
+            mustLook = false;
+            if (following.followed == 0 && !waits) {
+                break;
+            }
         }
-        Console.writeBytes(piece.view());
-        Console.flush();
+        match (following.lines.recvTimeout(200)) {
+            Ok(Some(piece)) => {
+                if (piece.bytes.length > 0) {
+                    Console.writeBytes(piece.bytes.view());
+                    Console.flush();
+                } else {
+                    following.shown[piece.from].isFollowed = false;
+                    following.shown[piece.from].size = piece.size;
+                    following.followed -= 1;
+                    // It may run again by now, or another one in its place.
+                    mustLook = following.followed == 0;
+                }
+            }
+            _ => {}
+        }
     }
     return code;
 }

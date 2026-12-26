@@ -1150,6 +1150,8 @@ fn followAppleContainer(
         LogStart.All => null,
         LogStart.End => Some(0),
         LogStart.Tail(n) => Some(n),
+        // The place is one in its file, which is not here.
+        LogStart.From(place) => if (place > 0) Some(0) else null,
     };
     var count = String.create();
     var args = Vector<StringView>.create();

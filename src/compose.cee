@@ -1340,8 +1340,9 @@ fn composeStop(backend: borrow ActiveBackend, cf: borrow ComposeFile, command: b
     let containers = projectContainers(backend, cf, command) ?? { return 1; };
     var code: i32 = 0;
     for (c in containers.view()) {
+        // Also for one that waits for its restart policy to start it again.
+        markContainerStopped(c.id.view());
         if (c.isRunning()) {
-            markContainerStopped(c.id.view());
             match (backend.stopContainer(c.id.view())) {
                 Ok(_) => { Console.writeLine($"[-] Container {c.id} stopped"); }
                 Err(e) => {
