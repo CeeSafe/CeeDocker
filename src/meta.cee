@@ -1,6 +1,6 @@
 // Local metadata CeeDocker keeps itself in ~/.ceedocker/meta.db: container creation times (Apple `container` 0.5.0
-// does not report them), containers the user stopped (the restart supervisor skips them),
-// how their health checks go, which volumes nobody named, and the labels of volumes.
+// does not report them), containers the user stopped (the restart supervisor skips them), those whose restart policy
+// has used up its tries, how their health checks go, which volumes nobody named, and the labels of volumes.
 // The database is the CeeSafe SQLite engine's (../sqlite). The CLI, the daemon and the desktop app all write it at
 // once; SQLite's file locks and transactions keep one process's change from losing another's.
 
@@ -55,6 +55,13 @@ const META_UPGRADE_6: StringView = """
     PRAGMA user_version = 6;
     """;
 
+/// Version 7 keeps which containers their restart policy no longer starts, as it has used up its tries: the daemon counts
+/// them, and a prune or `compose logs -f` in another process asks.
+const META_UPGRADE_7: StringView = """
+    CREATE TABLE restart_spent(id TEXT PRIMARY KEY);
+    PRAGMA user_version = 7;
+    """;
+
 public fn metaNowUnixSeconds() -> u64 {
     let t = Clock.now().seconds;
     return if (t > 0) truncate<u64>(t) else 0;
@@ -97,6 +104,9 @@ public struct MetaStore {
         }
         if (store.schemaVersion()? == 5) {
             store.upgrade(5, META_UPGRADE_6)?;
+        }
+        if (store.schemaVersion()? == 6) {
+            store.upgrade(6, META_UPGRADE_7)?;
         }
         return Ok(store);
     }
@@ -202,6 +212,7 @@ public struct MetaStore {
         let params = idParams(id)?;
         let _ = this.connection.execute("DELETE FROM container_created WHERE id = ?", borrow params)?;
         let _ = this.connection.execute("DELETE FROM container_health WHERE id = ?", borrow params)?;
+        let _ = this.connection.execute("DELETE FROM restart_spent WHERE id = ?", borrow params)?;
         return Ok();
     }
 
@@ -320,9 +331,29 @@ public struct MetaStore {
         return Ok();
     }
 
+    /// Its restart policy acts on container `id` again, with all its tries: a client has started it.
     public fn clearStopped(borrow mut this, id: StringView) -> Result<void, SqliteError> {
         let params = idParams(id)?;
         let _ = this.connection.execute("DELETE FROM container_stopped WHERE id = ?", borrow params)?;
+        let _ = this.connection.execute("DELETE FROM restart_spent WHERE id = ?", borrow params)?;
+        return Ok();
+    }
+
+    public fn setSpent(borrow mut this, id: StringView) -> Result<void, SqliteError> {
+        let params = idParams(id)?;
+        let _ = this.connection.execute("INSERT OR IGNORE INTO restart_spent VALUES (?)", borrow params)?;
+        return Ok();
+    }
+
+    public fn isSpent(borrow mut this, id: StringView) -> Result<bool, SqliteError> {
+        let params = idParams(id)?;
+        let found = this.connection.scalar("SELECT 1 FROM restart_spent WHERE id = ?", borrow params)?;
+        return Ok(found.isSome());
+    }
+
+    public fn clearAllSpent(borrow mut this) -> Result<void, SqliteError> {
+        let none = Params.create();
+        let _ = this.connection.execute("DELETE FROM restart_spent", borrow none)?;
         return Ok();
     }
 
@@ -607,4 +638,46 @@ public fn isContainerManuallyStopped(id: StringView) -> bool {
             true
         }
     };
+}
+
+fn trySetSpent(id: StringView) -> Result<void, SqliteError> {
+    var store = openMetaStore()?;
+    return store.setSpent(id);
+}
+
+/// Record that the restart policy of container `id` has used up its tries, so that it stays as it is. A client that
+/// starts or removes it clears that (`clearContainerStopped`).
+public fn markRestartsSpent(id: StringView) {
+    match (trySetSpent(id)) {
+        Ok(_) => {}
+        Err(e) => { warnMeta("noting a container's used-up restarts", borrow e); }
+    }
+}
+
+fn tryIsSpent(id: StringView) -> Result<bool, SqliteError> {
+    var store = openMetaStore()?;
+    return store.isSpent(id);
+}
+
+/// Whether the restart policy of container `id` has used up its tries. When that cannot be read the answer is false, so
+/// that a prune leaves the container.
+public fn areRestartsSpent(id: StringView) -> bool => match (tryIsSpent(id)) {
+    Ok(spent) => spent,
+    Err(e) => {
+        warnMeta("reading a container's used-up restarts", borrow e);
+        false
+    }
+};
+
+fn tryClearAllSpent() -> Result<void, SqliteError> {
+    var store = openMetaStore()?;
+    return store.clearAllSpent();
+}
+
+/// Every restart policy has all its tries again: the daemon, which counts them, has started.
+public fn clearRestartsSpent() {
+    match (tryClearAllSpent()) {
+        Ok(_) => {}
+        Err(e) => { warnMeta("clearing the used-up restarts", borrow e); }
+    }
 }
