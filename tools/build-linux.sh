@@ -6,7 +6,7 @@
 set -eu
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-CEESAFEC=${CEESAFEC:-ceesafec}
+CEESAFEC=${CEESAFEC:-$HERE/tools/ceesafec.sh}
 command -v zig >/dev/null || { echo "error: zig is needed to build for Linux: brew install zig" >&2; exit 1; }
 
 mkdir -p "$HERE/out"

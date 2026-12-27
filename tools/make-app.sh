@@ -7,7 +7,7 @@
 set -eu
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-CEESAFEC=${CEESAFEC:-ceesafec}
+CEESAFEC=${CEESAFEC:-$HERE/tools/ceesafec.sh}
 BUNDLE_ID=com.ceesafe.ceedocker
 APP="$HERE/out/CeeDocker.app"
 IDENTITY=${CEEDOCKER_SIGN_IDENTITY:--}

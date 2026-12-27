@@ -133,6 +133,7 @@ measures the shared VM.
 
 | Script | What it does |
 |---|---|
+| `tools/ceesafec.sh COMMAND` | Runs `ceesafec` in the pinned version, such as `tools/ceesafec.sh check`: if the installed one is another version, the copy `~/.ceesafe/bin/ceesafec-VERSION`, where there is one. The two scripts below use it, unless `CEESAFEC` names a compiler. |
 | `tools/build-linux.sh` | Makes `out/ceedocker-linux-arm64` on a Mac, with `zig` |
 | `tools/make-app.sh [--no-build]` | Makes and signs `out/CeeDocker.app`, with the Linux program if it has been built |
 | `tools/notarize.sh [--build]` | Signs the app for others, and has Apple notarize it |
