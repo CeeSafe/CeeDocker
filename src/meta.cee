@@ -69,8 +69,7 @@ const META_UPGRADE_8: StringView = """
     PRAGMA user_version = 8;
     """;
 
-/// Version 9 keeps how often, for `RestartCount` of `docker inspect`. The table holds nothing that lasts: the daemon
-/// clears it when it starts.
+/// Version 9 keeps how often, for `RestartCount` of `docker inspect`. What version 8 noted has no count.
 const META_UPGRADE_9: StringView = """
     DROP TABLE restart_tried;
     CREATE TABLE restart_tried(id TEXT PRIMARY KEY, count INTEGER NOT NULL);
@@ -162,7 +161,7 @@ public struct MetaStore {
         for (raw in created.view().split("\n")) {
             let line = raw.trim();
             match (line.indexOf("\t")) {
-                Some(tab) => { this.setCreated(line[..tab], parseU64Simple(line[tab + 1..]))?; }
+                Some(tab) => { this.insertCreated(line[..tab], parseU64Simple(line[tab + 1..]))?; }
                 null => {}
             }
         }
@@ -197,7 +196,14 @@ public struct MetaStore {
         };
     }
 
+    /// Notes that container `id` was made, with all the tries of its restart policy: an earlier one of its name may have
+    /// been removed without CeeDocker.
     public fn setCreated(borrow mut this, id: StringView, timestamp: u64) -> Result<void, SqliteError> {
+        this.insertCreated(id, timestamp)?;
+        return this.clearTries(id);
+    }
+
+    fn insertCreated(borrow mut this, id: StringView, timestamp: u64) -> Result<void, SqliteError> {
         var params = Params.create();
         params.add(SqliteValue.text(id)?)?;
         params.add(SqliteValue.Integer(truncate<i64>(timestamp)))?;
@@ -233,9 +239,7 @@ public struct MetaStore {
         let params = idParams(id)?;
         let _ = this.connection.execute("DELETE FROM container_created WHERE id = ?", borrow params)?;
         let _ = this.connection.execute("DELETE FROM container_health WHERE id = ?", borrow params)?;
-        let _ = this.connection.execute("DELETE FROM restart_spent WHERE id = ?", borrow params)?;
-        let _ = this.connection.execute("DELETE FROM restart_tried WHERE id = ?", borrow params)?;
-        return Ok();
+        return this.clearTries(id);
     }
 
     public fn health(borrow mut this, id: StringView) -> Result<HealthState?, SqliteError> {
@@ -353,13 +357,18 @@ public struct MetaStore {
         return Ok();
     }
 
+    fn clearTries(borrow mut this, id: StringView) -> Result<void, SqliteError> {
+        let params = idParams(id)?;
+        let _ = this.connection.execute("DELETE FROM restart_spent WHERE id = ?", borrow params)?;
+        let _ = this.connection.execute("DELETE FROM restart_tried WHERE id = ?", borrow params)?;
+        return Ok();
+    }
+
     /// Its restart policy acts on container `id` again, with all its tries: a client has started it.
     public fn clearStopped(borrow mut this, id: StringView) -> Result<void, SqliteError> {
         let params = idParams(id)?;
         let _ = this.connection.execute("DELETE FROM container_stopped WHERE id = ?", borrow params)?;
-        let _ = this.connection.execute("DELETE FROM restart_spent WHERE id = ?", borrow params)?;
-        let _ = this.connection.execute("DELETE FROM restart_tried WHERE id = ?", borrow params)?;
-        return Ok();
+        return this.clearTries(id);
     }
 
     public fn setTried(borrow mut this, id: StringView, count: u64) -> Result<void, SqliteError> {
@@ -379,12 +388,6 @@ public struct MetaStore {
         };
     }
 
-    public fn isTried(borrow mut this, id: StringView) -> Result<bool, SqliteError> {
-        let params = idParams(id)?;
-        let found = this.connection.scalar("SELECT 1 FROM restart_tried WHERE id = ?", borrow params)?;
-        return Ok(found.isSome());
-    }
-
     public fn setSpent(borrow mut this, id: StringView) -> Result<void, SqliteError> {
         let params = idParams(id)?;
         let _ = this.connection.execute("INSERT OR IGNORE INTO restart_spent VALUES (?)", borrow params)?;
@@ -395,13 +398,6 @@ public struct MetaStore {
         let params = idParams(id)?;
         let found = this.connection.scalar("SELECT 1 FROM restart_spent WHERE id = ?", borrow params)?;
         return Ok(found.isSome());
-    }
-
-    public fn clearAllSpent(borrow mut this) -> Result<void, SqliteError> {
-        let none = Params.create();
-        let _ = this.connection.execute("DELETE FROM restart_spent", borrow none)?;
-        let _ = this.connection.execute("DELETE FROM restart_tried", borrow none)?;
-        return Ok();
     }
 
     public fn isStopped(borrow mut this, id: StringView) -> Result<bool, SqliteError> {
@@ -735,40 +731,15 @@ fn tryTries(id: StringView) -> Result<u64, SqliteError> {
     return store.tries(id);
 }
 
-/// How often its restart policy has started container `id` again since a client last started it: Docker's
-/// `RestartCount`. 0 when that cannot be read.
-public fn restartCount(id: StringView) -> u64 => match (tryTries(id)) {
-    Ok(count) => count,
+/// How often its restart policy has started container `id` again since a client last started it. Null when that cannot
+/// be read, so that nobody takes it for a container with all its tries.
+public fn notedRestarts(id: StringView) -> u64? => match (tryTries(id)) {
+    Ok(count) => Some(count),
     Err(e) => {
         warnMeta("reading a container's restart count", borrow e);
-        0
+        null
     }
 };
 
-fn tryIsTried(id: StringView) -> Result<bool, SqliteError> {
-    var store = openMetaStore()?;
-    return store.isTried(id);
-}
-
-/// Whether no client has started container `id` since its restart policy last did. When that cannot be read the answer
-/// is true, so that the tries are not begun anew without end.
-public fn isRestartTried(id: StringView) -> bool => match (tryIsTried(id)) {
-    Ok(tried) => tried,
-    Err(e) => {
-        warnMeta("reading a container's restarts", borrow e);
-        true
-    }
-};
-
-fn tryClearAllSpent() -> Result<void, SqliteError> {
-    var store = openMetaStore()?;
-    return store.clearAllSpent();
-}
-
-/// Every restart policy has all its tries again: the daemon, which counts them, has started.
-public fn clearRestartsSpent() {
-    match (tryClearAllSpent()) {
-        Ok(_) => {}
-        Err(e) => { warnMeta("clearing the used-up restarts", borrow e); }
-    }
-}
+/// Docker's `RestartCount`: `notedRestarts`, and 0 when that cannot be read.
+public fn restartCount(id: StringView) -> u64 => notedRestarts(id) ?? 0;

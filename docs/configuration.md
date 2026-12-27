@@ -51,7 +51,7 @@ or with the label.
 
 - **The daemon carries them out**, so they work only while it runs. It looks every 2 seconds.
 - A container you stop yourself stays stopped, with `always` too.
-- `on-failure` leaves a container that ended with exit code 0 stopped. `N` is the most times it is started again. The count begins anew when you start or restart the container (`docker start`, `ceedocker start`, `ceedocker restart`, `ceedocker compose restart`, the desktop app), for a new container of the same name, and when the daemon starts.
+- `on-failure` leaves a container that ended with exit code 0 stopped. `N` is the most times it is started again. The count begins anew when you start or restart the container (`docker start`, `ceedocker start`, `ceedocker restart`, `ceedocker compose restart`, the desktop app), and for a new container of the same name. It outlasts a restart of the daemon, of the engine and of the machine: as in Docker, a container that had used up its tries is then not started again.
 - With `apple-container`, `on-failure` starts a container that ended well again too, as Apple's `container` does not tell the exit code.
 - A container that has used up the `N` tries stays as it is: a prune removes it, and `ceedocker compose logs -f` does not wait for it.
 

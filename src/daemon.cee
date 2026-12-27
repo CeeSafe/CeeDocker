@@ -1710,26 +1710,21 @@ async fn pauseEvents() -> Result<bool, AsyncError> {
 /// How often the supervisor has started a container again.
 struct RestartTracker {
     id: String;
-    /// When the container was made, which tells it from an earlier one of its name.
-    created: u64;
     count: u64;
     /// Why it could not start the last time, which is said once.
     problem: String;
 }
 
-/// The index in `trackers` of container `id`'s, begun anew if it is not the same container or a client has started it,
-/// as in Docker: then it is no longer `tried`, which is noted where a client in any process clears it.
-fn restartTracker(trackers: borrow mut Vector<RestartTracker>, id: StringView, created: u64, tried: bool) -> usize {
+/// The index in `trackers` of container `id`'s, with the count that is `noted` in the metadata: a client that starts or
+/// removes it clears that in any process, and it outlives this one. If it could not be read, the last one known stays.
+fn restartTracker(trackers: borrow mut Vector<RestartTracker>, id: StringView, noted: u64?) -> usize {
     for (i in 0..trackers.length) {
         if (trackers[i].id.view() == id) {
-            if (trackers[i].created != created || (trackers[i].count > 0 && !tried)) {
-                trackers[i].created = created;
-                trackers[i].count = 0;
-            }
+            trackers[i].count = noted ?? trackers[i].count;
             return i;
         }
     }
-    trackers.push(RestartTracker { id: String.from(id)!, created: created, count: 0, problem: String.create() })!;
+    trackers.push(RestartTracker { id: String.from(id)!, count: noted ?? 0, problem: String.create() })!;
     return trackers.length - 1;
 }
 
@@ -1806,8 +1801,6 @@ fn superviseRestartPoliciesLoop() {
     let _ = Thread.service("log-times", move () => watchLogTimes());
     var anyChecked = false;
     var trackers = Vector<RestartTracker>.create();
-    // The tries are counted here, so they begin anew.
-    clearRestartsSpent();
     // Listing starts a process, so with nothing to supervise it is done about once a minute. A new container shows
     // in the metadata, which is written near its creation, not at it: hence the looks after a change.
     var fingerprint = String.create();
@@ -1898,7 +1891,7 @@ fn superviseRestartPoliciesLoop() {
                 continue;
             }
             let limit = maxOpt ?? 0;
-            let ti = restartTracker(mut trackers, c.id.view(), createdAt, isRestartTried(c.id.view()));
+            let ti = restartTracker(mut trackers, c.id.view(), notedRestarts(c.id.view()));
             if (limit > 0 && trackers[ti].count >= limit) {
                 // Kept for a prune and `compose logs -f`, which may run in another process: it stays as it is.
                 markRestartsSpent(c.id.view());
@@ -1909,8 +1902,6 @@ fn superviseRestartPoliciesLoop() {
                 Ok(_) => {
                     trackers[ti].count += 1;
                     trackers[ti].problem.clear();
-                    // It may have been made anew, which is not another container to the user.
-                    trackers[ti].created = lookupContainerCreated(c.id.view());
                     // After the start: making it anew removes what was noted of it.
                     noteRestartTried(c.id.view(), trackers[ti].count);
                     Console.writeLine($"[restart-policy] restarted {c.id} ({policy})");

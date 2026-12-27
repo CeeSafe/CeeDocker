@@ -47,34 +47,33 @@ fn usedUpRestartsLastUntilAClientStartsOrRemovesTheContainer() -> Result<void, T
     Check.isTrue(store.isSpent("db")!, "another container's stay")?;
     store.removeCreated("db")!;
     Check.isFalse(store.isSpent("db")!, "a removed container has none")?;
-    store.setSpent("web")!;
-    store.setSpent("db")!;
-    // The daemon counts them, and begins anew when it starts.
-    store.clearAllSpent()!;
-    return Check.isFalse(store.isSpent("web")! || store.isSpent("db")!, "all begin anew");
+    return Ok();
 }
 
 @test
 fn aRestartIsNotedUntilAClientStartsOrRemovesTheContainer() -> Result<void, TestFailure> {
     let root = freshRoot("tried");
     var store = MetaStore.open(root.view())!;
-    Check.isFalse(store.isTried("web")!, "nothing is noted at first")?;
     Check.equalU64(store.tries("web")!, 0)?;
     store.setTried("web", 1)!;
     store.setTried("web", 2)!;
     store.setTried("db", 1)!;
-    Check.isTrue(store.isTried("web")!, "it is noted")?;
     Check.equalU64(store.tries("web")!, 2)?;
     // A client in any process that starts it clears the mark that it was stopped, and with it this one.
     store.clearStopped("web")!;
-    Check.isFalse(store.isTried("web")!, "a start by a client shows")?;
     Check.equalU64(store.tries("web")!, 0)?;
     Check.equalU64(store.tries("db")!, 1)?;
     store.removeCreated("db")!;
-    Check.isFalse(store.isTried("db")!, "a removed container has none")?;
+    Check.equalU64(store.tries("db")!, 0)?;
+    // They outlast the process that noted them, but not the container: one made with its name has none.
     store.setTried("web", 3)!;
-    store.clearAllSpent()!;
-    return Check.isFalse(store.isTried("web")!, "the daemon begins anew when it starts");
+    store.setSpent("web")!;
+    var later = MetaStore.open(root.view())!;
+    Check.equalU64(later.tries("web")!, 3)?;
+    Check.isTrue(later.isSpent("web")!, "used-up tries stay used up")?;
+    later.setCreated("web", 200)!;
+    Check.equalU64(later.tries("web")!, 0)?;
+    return Check.isFalse(later.isSpent("web")!, "a new container has all its tries");
 }
 
 @test
