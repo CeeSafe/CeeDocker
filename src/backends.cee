@@ -6,6 +6,8 @@ public enum BackendKind {
     LinuxNative,
     /// `linux-native` inside one Linux VM on macOS (shared_vm.cee).
     SharedVm,
+    /// `linux-native` in a WSL2 distribution, on Windows (wsl.cee).
+    Wsl,
 }
 
 /// The saved choice, once this process has read it: `ceedocker engine restart` starts a new daemon.
@@ -23,6 +25,9 @@ fn savedBackendKind() -> BackendKind {
 }
 
 public fn configuredBackendKind() -> BackendKind {
+    if (isWindowsHost()) {
+        return BackendKind.Wsl;
+    }
     match (Environment.variable("CEEDOCKER_BACKEND")) {
         Some(raw) => {
             if (raw == "ceevm") {
@@ -50,6 +55,7 @@ public fn backendKindName(kind: BackendKind) -> StringView => match (kind) {
     BackendKind.CeeVm => "ceevm",
     BackendKind.LinuxNative => "linux-native",
     BackendKind.SharedVm => "shared-vm",
+    BackendKind.Wsl => "wsl",
 };
 
 /// Error helper for backends unavailable on the current host.
@@ -61,6 +67,7 @@ public fn unsupportedBackendError(kind: BackendKind) -> BackendError => match (k
     ),
     BackendKind.AppleContainer => BackendError.of(BackendErrorKind.Unsupported, "Apple container backend unavailable"),
     BackendKind.SharedVm => BackendError.of(BackendErrorKind.Unsupported, "Shared VM backend unavailable"),
+    BackendKind.Wsl => BackendError.of(BackendErrorKind.Unsupported, "WSL backend unavailable"),
 };
 
 /// Active runtime backend for shared CLI, Compose, Daemon, Docker API, and Proxy paths.
@@ -77,13 +84,13 @@ public struct ActiveBackend {
             _ => false,
         };
         let isShared = match (configuredBackendKind()) {
-            BackendKind.SharedVm => true,
+            BackendKind.SharedVm | BackendKind.Wsl => true,
             _ => false,
         };
         return ActiveBackend {
             isLinux: isLinux,
             isShared: isShared,
-            shared: SharedVmBackend.default(),
+            shared: if (isWindowsHost()) SharedVmBackend.inWsl() else SharedVmBackend.default(),
             apple: AppleContainerBackend.default(),
             // Finding the Linux runtime starts processes, and this runs for every API request.
             linux: if (isLinux) LinuxNativeBackend.default() else LinuxNativeBackend.unprobed(),
@@ -98,7 +105,9 @@ public struct ActiveBackend {
             else this.apple.binaryPath.view();
 
     public fn backendName(borrow this) -> StringView =>
-        if (this.isShared) "shared-vm" else if (this.isLinux) this.linux.backendName() else this.apple.backendName();
+        if (this.isShared) this.shared.backendName()
+            else if (this.isLinux) this.linux.backendName()
+            else this.apple.backendName();
 
     public fn status(borrow this) -> EngineStatus =>
         if (this.isShared) this.shared.status() else if (this.isLinux) this.linux.status() else this.apple.status();

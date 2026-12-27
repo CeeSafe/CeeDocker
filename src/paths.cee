@@ -12,7 +12,8 @@ public struct CeeDockerPaths {
     public daemonLogPath: String;
 
     public fn default() -> CeeDockerPaths {
-        let home = Environment.variable("HOME") ?? "/tmp";
+        // Windows has the second.
+        let home = Environment.variable("HOME") ?? Environment.variable("USERPROFILE") ?? "/tmp";
         let root = joinPath(home, ".ceedocker");
         let runDir = joinPath(root.view(), "run");
         let logDir = joinPath(root.view(), "logs");
@@ -128,11 +129,16 @@ public fn ensureDir(path: StringView) {
             let prefix = path[..i];
             match (File.kind(prefix)) {
                 Ok(Some(PathKind.Directory)) => {}
-                _ => { let _ = Directory.createWith(prefix, 493); }
+                _ => { makeDir(prefix); }
             }
         }
     }
-    let _ = Directory.createWith(path, 493);
+    makeDir(path);
+}
+
+/// Windows has no modes, and refuses a folder that is to have one.
+fn makeDir(path: StringView) {
+    let _ = if (isWindowsHost()) Directory.create(path) else Directory.createWith(path, 493);
 }
 
 public fn fileExists(path: StringView) -> bool => match (File.kind(path)) {

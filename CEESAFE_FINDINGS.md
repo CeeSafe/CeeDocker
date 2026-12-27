@@ -80,6 +80,8 @@ source and with small test programs, and corrected where the check disagreed. No
 | **No file-handle stdio redirection in `ChildOptions`** | To capture detached `crun`/`runc` stdout/stderr straight into a regular file (`stdio.log`) without pipe EOF hangs, `src/linux_backend.cee` launches via `sh -c 'exec "$1" create ... </dev/null >>"$4" 2>&1'`. |
 | **No `Process` identity / filesystem utilities** | No API for the current user's ID, a `PATH` lookup, or a signal to a process that is not one's own child (`ChildProcess` has `terminate` and `kill`). Had to shell out for `id -u`/`id -g`, `which`, `cp -a`, `rm -rf`, `du -sb`/`du -sk`, `kill`, `mount`/`umount`, `tar`. |
 | **No process groups for children** | `ChildProcess.terminate` reaches only the child, not what it started. A build that is stopped would leave its `crun` container or Apple's `container build` running: `src/build_files.cee` notes the container in the build's folder, and `runUntilStopped` in `src/apple_container.cee` passes the signal on. |
+| **A child of a windowed program opens a console window on Windows** | `Process.spawn` and `capture` give `CreateProcessW` no `CREATE_NO_WINDOW`, and `ChildOptions` has nothing for it. `ceedocker tray` starts `wsl.exe`, so it is a console program that its shortcut starts with `conhost.exe --headless` (`src/tray.cee`). |
+| **`Directory.createWith` is `Unsupported` on Windows** | Any mode is refused, also where the caller only wants the folder. `src/paths.cee` calls `Directory.create` there. |
 | **No recursive directory copy/delete/size** | Implemented small `copyDirContents`, `cleanupDir`, and `dirSizeBytes` helpers wrapping host tools. |
 
 **Not gaps** (listed here before, but the library has them):

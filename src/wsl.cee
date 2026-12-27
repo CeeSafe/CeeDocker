@@ -1,0 +1,354 @@
+// CeeDocker on Windows: the engine is `linux-native` in a WSL2 distribution, and this program is its command line, its
+// tray icon (tray.cee) and its control panel (desktop.cee).
+//
+// Windows cannot open the engine's Unix socket. So `ceedocker api-bridge` runs in WSL with its input and output piped to
+// this side: each request goes to it, and each answer comes back, with its length before it. One bridge stays open for
+// what only reads. It saves a `wsl.exe` for each look at the engine, and WSL does not stop a distribution that is in use.
+
+/// What a bridge writes first. A login shell's own greeting may come before it.
+const BRIDGE_GREETING: StringView = "ceedocker-bridge 1\n";
+const BRIDGE_COMMAND: StringView = "api-bridge";
+/// A greeting has to come within this many bytes.
+const MAX_BEFORE_GREETING: usize = 65536;
+/// Docker gives a container 10 seconds to stop, and `restart` waits for it.
+const BRIDGE_TIMEOUT_MS: u64 = 120000;
+
+/// `$0` is the program and the rest its arguments. The login shell is for `~/.local/bin` in PATH.
+const WSL_RUN: StringView = "exec \"$0\" \"$@\"";
+const WSL_START_ENGINE: StringView =
+    "systemctl --user start ceedocker-daemon.service 2>/dev/null && exit 0; mkdir -p \"$HOME/.ceedocker/logs\"; setsid \"$0\" daemon >> \"$HOME/.ceedocker/logs/daemon.log\" 2>&1 < /dev/null &";
+const WSL_STOP_ENGINE: StringView =
+    "systemctl --user stop ceedocker-daemon.service 2>/dev/null; exec \"$0\" engine stop";
+
+/// Whether this program was built for Windows.
+public fn isWindowsHost() -> bool {
+    if (cfg("target.windows")) {
+        return true;
+    }
+    return false;
+}
+
+/// `wsl.exe`'s arguments that run `script` with CeeDocker as `$0` and `words` after it.
+public fn wslArguments(
+    distribution: StringView,
+    program: StringView,
+    script: StringView,
+    words: borrow Vector<StringView>,
+) -> Vector<String> {
+    var args = Vector<String>.create();
+    if (distribution.length > 0) {
+        args.push(String.from("-d")!)!;
+        args.push(String.from(distribution)!)!;
+    }
+    for (word in ["--exec", "sh", "-lc", script, if (program.length > 0) program else "ceedocker"][..]) {
+        args.push(String.from(word)!)!;
+    }
+    for (word in words.view()) {
+        args.push(String.from(word)!)!;
+    }
+    return args;
+}
+
+fn ownWslArguments(script: StringView, words: borrow Vector<StringView>) -> Vector<String> => wslArguments(
+    Environment.variable("CEEDOCKER_WSL_DISTRO") ?? "",
+    Environment.variable("CEEDOCKER_WSL_PROGRAM") ?? "",
+    script,
+    words,
+);
+
+/// Where WSL sees a Windows path: `C:\Users\me` is `/mnt/c/Users/me`. Another path stays as it is.
+public fn wslPath(path: StringView) -> String {
+    let bytes = path.bytes();
+    var out = String.create();
+    var rest = path;
+    if (bytes.length >= 2 && bytes[1] == ':' && isAsciiLetter(bytes[0])) {
+        out.append("/mnt/")!;
+        let letter = (bytes[0] - (if (bytes[0] < 'a') 'A' else 'a')) as usize;
+        out.append("abcdefghijklmnopqrstuvwxyz"[letter..letter + 1])!;
+        rest = path[2..];
+        if (rest.length > 0 && !rest.startsWith("\\") && !rest.startsWith("/")) {
+            out.append("/")!;
+        }
+    } else if (!path.contains("\\") || path.startsWith("/")) {
+        return String.from(path)!;
+    }
+    var isFirst = true;
+    for (part in rest.split("\\")) {
+        if (!isFirst) {
+            out.append("/")!;
+        }
+        out.append(part)!;
+        isFirst = false;
+    }
+    return out;
+}
+
+fn isAsciiLetter(b: u8) -> bool => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z');
+
+// --- The bridge ---
+
+/// Splits what comes through a bridge into its messages: a length in decimal, a line's end, and that many bytes.
+public struct BridgeMessages {
+    pending: Vector<u8>;
+    /// What came is no message: nothing after it can be read.
+    public isBroken: bool;
+
+    public fn create() -> BridgeMessages => BridgeMessages { pending: Vector<u8>.create(), isBroken: false };
+
+    public fn add(borrow mut this, bytes: Slice<u8>) {
+        this.pending.extend(bytes)!;
+    }
+
+    /// Drops the first `count` bytes.
+    fn drop(borrow mut this, count: usize) {
+        var rest = Vector<u8>.create();
+        rest.extend(this.pending.view()[count..])!;
+        this.pending = rest;
+    }
+
+    /// The next message, if all of it has come.
+    public fn next(borrow mut this) -> Vector<u8>? {
+        let bytes = this.pending.view();
+        var length: usize = 0;
+        for (i in 0..bytes.length) {
+            let b = bytes[i];
+            if (b == '\n' && i > 0) {
+                if (bytes.length - i - 1 < length) {
+                    return null;
+                }
+                var message = Vector<u8>.create();
+                message.extend(bytes[i + 1..i + 1 + length])!;
+                this.drop(i + 1 + length);
+                return Some(message);
+            }
+            if (b < '0' || b > '9' || i > 9) {
+                this.isBroken = true;
+                return null;
+            }
+            length = length * 10 + ((b - '0') as usize);
+        }
+        return null;
+    }
+
+    /// Whether the greeting has come; it and what was before it are dropped.
+    public fn takeGreeting(borrow mut this) -> bool {
+        let bytes = this.pending.view();
+        let greeting = BRIDGE_GREETING.bytes();
+        var i: usize = 0;
+        while (i + greeting.length <= bytes.length) {
+            if (sameBytes(bytes[i..i + greeting.length], greeting)) {
+                this.drop(i + greeting.length);
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+}
+
+fn sameBytes(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    for (i in 0..a.length) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+public fn bridgeMessage(bytes: Slice<u8>) -> Vector<u8> {
+    var head = String.create();
+    head.add().number(bytes.length as u64).text("\n").done()!;
+    var out = Vector<u8>.create();
+    out.extend(head.view().bytes())!;
+    out.extend(bytes)!;
+    return out;
+}
+
+/// `ceedocker api-bridge`, in WSL: sends each request from its input to the engine's socket, and writes the answer. An
+/// empty answer means that the engine does not answer.
+fn cmdApiBridge() -> i32 {
+    let socket = CeeDockerPaths.default().socketPath;
+    Console.write(BRIDGE_GREETING);
+    let _ = Console.flush();
+    var messages = BridgeMessages.create();
+    var buffer = [0u8; 16384];
+    loop {
+        let request = messages.next() ?? {
+            if (messages.isBroken) {
+                return 1;
+            }
+            let count = Console.read(mut buffer[..]).ok() ?? 0;
+            if (count == 0) {
+                return 0;
+            }
+            messages.add(buffer[..count]);
+            continue;
+        };
+        let text = StringView.fromUtf8(request.view()) ?? "";
+        let answer = Async.run(exchangeForBridge(socket.view(), text)).ok() ?? Vector<u8>.create();
+        Console.writeBytes(bridgeMessage(answer.view()).view());
+        let _ = Console.flush();
+    }
+}
+
+async fn exchangeForBridge(path: StringView, request: StringView) -> Result<Vector<u8>, AsyncError> =>
+    await Async.timeout(BRIDGE_TIMEOUT_MS, AsyncError.TimedOut, async () => await exchangeShared(path, request));
+
+struct WslBridge {
+    child: ChildProcess;
+    input: ChildInput;
+    output: ChildOutput;
+    messages: BridgeMessages;
+
+    fn open() -> WslBridge? {
+        var words = Vector<StringView>.create();
+        words.push(BRIDGE_COMMAND)!;
+        let owned = ownWslArguments(WSL_RUN, words);
+        var args = Vector<StringView>.create();
+        for (arg in owned.view()) {
+            args.push(arg.view())!;
+        }
+        let options = ChildOptions.streams(ChildStream.Piped, ChildStream.Piped, ChildStream.Null);
+        var child = Process.spawn("wsl.exe", args, options).ok() ?? { return null; };
+        let input = child.takeInput() ?? { return null; };
+        let output = child.takeOutput() ?? { return null; };
+        var bridge = WslBridge { child: child, input: input, output: output, messages: BridgeMessages.create() };
+        var seen: usize = 0;
+        while (!bridge.messages.takeGreeting()) {
+            let count = bridge.read();
+            seen += count;
+            if (count == 0 || seen > MAX_BEFORE_GREETING) {
+                bridge.end();
+                return null;
+            }
+        }
+        return Some(bridge);
+    }
+
+    fn read(borrow mut this) -> usize {
+        var buffer = [0u8; 16384];
+        let count = this.output.read(mut buffer[..]).ok() ?? 0;
+        this.messages.add(buffer[..count]);
+        return count;
+    }
+
+    /// The engine's answer, empty if it gave none; null once the bridge is broken.
+    fn exchange(borrow mut this, request: StringView) -> Vector<u8>? {
+        if (this.input.write(bridgeMessage(request.bytes()).view()).isErr()) {
+            return null;
+        }
+        loop {
+            if (this.messages.next() is Some(whole)) {
+                return Some(whole);
+            }
+            if (this.messages.isBroken || this.read() == 0) {
+                return null;
+            }
+        }
+    }
+
+    fn end(borrow mut this) {
+        let _ = this.child.kill();
+        let _ = this.child.wait();
+    }
+}
+
+/// The bridge that stays open. Only what reads goes through it: a `stop` would hold up the rest, and is not sent twice.
+static BRIDGE: Mutex<Vector<WslBridge>> = Mutex<Vector<WslBridge>>.constant(Vector<WslBridge>.empty());
+
+/// The engine's answer to `request`, empty if it gave none; null if WSL or CeeDocker in it cannot be reached.
+public fn exchangeWithWsl(request: StringView, isReadOnly: bool) -> Vector<u8>? {
+    if (!isReadOnly) {
+        var own = WslBridge.open() ?? { return null; };
+        let reply = own.exchange(request);
+        own.end();
+        return reply;
+    }
+    var guard = BRIDGE.lock();
+    let kept = guard.data();
+    // One that was open may have ended since, with its distribution.
+    for (_ in 0..2) {
+        var bridge = kept.pop() ?? WslBridge.open() ?? { return null; };
+        if (bridge.exchange(request) is Some(reply)) {
+            kept.push(bridge)!;
+            return Some(reply);
+        }
+        bridge.end();
+    }
+    return null;
+}
+
+// --- The engine ---
+
+public fn wslNotReached() -> BackendError => BackendError.of(
+    BackendErrorKind.NotInstalled,
+    "WSL has no CeeDocker that this program can use: install or update it there (docs/install.md)",
+);
+
+public fn wslEngineNotRunning() -> BackendError => BackendError.of(
+    BackendErrorKind.NotRunning,
+    "the engine in WSL is not running; start it with 'ceedocker engine start'",
+);
+
+fn captureScript(script: StringView, words: borrow Vector<StringView>) -> Result<ProcessOutput, BackendError> {
+    let owned = ownWslArguments(script, words);
+    var args = Vector<StringView>.create();
+    for (arg in owned.view()) {
+        args.push(arg.view())!;
+    }
+    return match (Process.capture("wsl.exe", args, "".bytes())) {
+        Ok(out) => Ok(out),
+        Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+    };
+}
+
+/// Runs CeeDocker in WSL with `words`, and takes what it writes.
+public fn captureInWsl(words: borrow Vector<StringView>) -> Result<ProcessOutput, BackendError> =>
+    captureScript(WSL_RUN, words);
+
+/// Starts or stops the engine: the user service, if CeeDocker was installed with one, else the daemon by itself.
+public fn controlWslEngine(starts: bool) -> Result<void, BackendError> {
+    let none = Vector<StringView>.create();
+    let out = captureScript(if (starts) WSL_START_ENGINE else WSL_STOP_ENGINE, none)?;
+    if (out.status == 0) {
+        return Ok();
+    }
+    let said = bytesToString(out.stderr.view());
+    return Err(BackendError.of(
+        BackendErrorKind.CommandFailed,
+        if (said.view().trim().length > 0) said.view().trim() else "WSL could not do that",
+    ));
+}
+
+/// Every command but `ui` and `tray`, on Windows: WSL's CeeDocker does it, in the same folder.
+fn dispatchWsl(command: StringView) -> i32 {
+    let sub = Process.argument(2) ?? "";
+    if (command == "engine" && (sub == "start" || sub == "stop")) {
+        let backend = SharedVmBackend.inWsl();
+        if ((if (sub == "start") backend.startEngine() else backend.stopEngine()) is Err(e)) {
+            return dieBackend(e);
+        }
+        Console.writeLine(if (sub == "start") "CeeDocker engine started in WSL." else "CeeDocker engine stopped.");
+        return 0;
+    }
+    var words = Vector<StringView>.create();
+    for (i in 1..Process.argumentCount()) {
+        words.push(Process.argument(i) ?? "")!;
+    }
+    let owned = ownWslArguments(WSL_RUN, words);
+    var args = Vector<StringView>.create();
+    for (arg in owned.view()) {
+        args.push(arg.view())!;
+    }
+    return match (Process.run("wsl.exe", args)) {
+        Ok(code) => code,
+        Err(e) => {
+            let reason = e.message();
+            Console.writeErrorLine($"ceedocker: cannot run wsl.exe: {reason}");
+            1
+        }
+    };
+}

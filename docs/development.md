@@ -18,12 +18,16 @@ flowchart TD
     BE --> LX["linux-native<br/>runs crun or runc"]
     BE --> SV["shared-vm"]
     SV -->|"in one Apple container"| LX
+    BE --> WS["wsl, on Windows"]
+    WS -->|"over wsl.exe"| LX
     CLI --> CV["ceevm<br/>runs ceevm"]
 ```
 
 - **One program.** The command line, the desktop app, the daemon and the proxies are all `ceedocker`.
 - **`ActiveBackend`** (`src/backends.cee`) sends each call to the engine in use. Compose, the Docker API, the proxies and the app use only it.
 - **The command line calls engines directly**, with a dispatcher for each: `dispatchLinuxNative`, `dispatchSharedVm` and `dispatchCeeVm`. `ceevm` is not in `ActiveBackend`.
+- **On Windows, the engine is in WSL.** `SharedVmBackend` reaches it, over `ceedocker api-bridge` there in place of the socket; other commands
+  are passed on whole (`dispatchWsl`).
 - **Shared state is in `~/.ceedocker/meta.db`**, because the command line, the daemon and the app write it at the same time.
 
 ### How `shared-vm` works
@@ -96,6 +100,7 @@ flowchart TD
 | `proxy.cee`, `proxy_connection.cee` | Local domains and certificates, and the connections to them |
 | `extras.cee` | `diag`, `import`, `share` and `k8s` |
 | `desktop.cee` | The desktop app |
+| `wsl.cee`, `tray.cee` | Windows: the way to the engine in WSL, and the icon beside the clock |
 | `meta.cee`, `paths.cee`, `json_helpers.cee` | `meta.db`, file paths and JSON |
 
 ## Check a change
@@ -133,11 +138,14 @@ measures the shared VM.
 
 | Script | What it does |
 |---|---|
-| `tools/ceesafec.sh COMMAND` | Runs `ceesafec` in the pinned version, such as `tools/ceesafec.sh check`: if the installed one is another version, the copy `~/.ceesafe/bin/ceesafec-VERSION`, where there is one. The two scripts below use it, unless `CEESAFEC` names a compiler. |
+| `tools/ceesafec.sh COMMAND` | Runs `ceesafec` in the pinned version, such as `tools/ceesafec.sh check`: if the installed one is another version, the copy `~/.ceesafe/bin/ceesafec-VERSION`, where there is one. The three scripts below use it, unless `CEESAFEC` names a compiler. |
 | `tools/build-linux.sh` | Makes `out/ceedocker-linux-arm64` on a Mac, with `zig` |
+| `tools/build-windows.sh` | Makes `out/windows/` with `zig`: `ceedocker.exe`, its installer and the Linux program for WSL |
 | `tools/make-app.sh [--no-build]` | Makes and signs `out/CeeDocker.app`, with the Linux program if it has been built |
 | `tools/notarize.sh [--build]` | Signs the app for others, and has Apple notarize it |
 | `packaging/linux/install.sh [--systemd]` | Installs on Linux |
+| `packaging/windows/install.ps1 [-NoLogin] [-Remove]` | Installs the tray icon and control panel on Windows |
+| `assets/tray/make.py` | Draws the tray's icons |
 
 `make-app.sh` signs for your own Mac only, unless `CEEDOCKER_SIGN_IDENTITY` names a Developer ID certificate. `notarize.sh` needs
 one, and an App Store Connect key in `~/.appstoreconnect`; the comments at its top say more.

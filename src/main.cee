@@ -9,7 +9,11 @@
 
 fn main() -> i32 {
     keepRuntimeFilesOffSharedTmp();
-    let command = Process.argument(1) ?? { return runDesktopUi(); };
+    var noTray = Tray.none();
+    let command = Process.argument(1) ?? { return runDesktopUi(mut noTray); };
+    if (command == "tray") {
+        return cmdTray();
+    }
     if (command == "ui") {
         var shot = String.create();
         var tab = String.from("containers")!;
@@ -30,7 +34,7 @@ fn main() -> i32 {
         if (shot.length > 0) {
             return runDesktopHeadless(shot.view(), tab.view());
         }
-        return runDesktopUi();
+        return runDesktopUi(mut noTray);
     }
     // It may be about files that the Mac has just written.
     forgetSharedFiles();

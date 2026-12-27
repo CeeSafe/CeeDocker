@@ -89,6 +89,29 @@ brew install zig
 ./packaging/linux/install.sh --systemd    # also runs the daemon as a user service
 ```
 
+## Install on Windows
+
+On Windows the engine is CeeDocker in WSL2. Install it there first, [as on Linux](#install-on-linux) with `--systemd`. Windows then
+gets an icon beside the clock, the control panel, and `ceedocker` as a command:
+
+```sh
+tools/build-windows.sh        # on a Mac or Linux, with zig: makes out/windows/
+```
+
+`out/windows/ceedocker-linux` is the program for WSL. Both have to be of the same version. Copy the folder to Windows, and there run
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1             # -NoLogin: do not start the icon at each login
+```
+
+It copies `ceedocker.exe` to `%LOCALAPPDATA%\Programs\CeeDocker` and needs no administrator. Then open **CeeDocker** from the Start
+menu. [The tray icon](desktop.md#the-tray-icon-on-windows) says what it does.
+
+| Variable in Windows | Meaning |
+|---|---|
+| `CEEDOCKER_WSL_DISTRO` | The distribution with the engine; without it, WSL's default one |
+| `CEEDOCKER_WSL_PROGRAM` | CeeDocker's path there; without it, `ceedocker` in the login shell's `PATH` |
+
 ## Start it
 
 ```sh
@@ -131,7 +154,9 @@ rm ~/.config/systemd/user/ceedocker-daemon.service
 systemctl --user daemon-reload
 ```
 
-Then, on both systems:
+On Windows, run `install.ps1 -Remove`.
+
+Then, on macOS and Linux:
 
 ```sh
 ceedocker engine stop

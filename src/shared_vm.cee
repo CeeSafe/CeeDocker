@@ -74,6 +74,17 @@ public struct SharedVmBackend {
     dir: String;
     public socketPath: String;
     apple: AppleContainerBackend;
+    /// On Windows, the engine is in WSL in place of a VM of Apple's.
+    public isWsl: bool;
+
+    /// The engine in WSL: the same API and commands, reached another way (wsl.cee).
+    public fn inWsl() -> SharedVmBackend {
+        var backend = SharedVmBackend.default();
+        backend.isWsl = true;
+        return backend;
+    }
+
+    public fn backendName(borrow this) -> StringView => if (this.isWsl) "wsl" else "shared-vm";
 
     public fn default() -> SharedVmBackend {
         let paths = CeeDockerPaths.default();
@@ -84,6 +95,7 @@ public struct SharedVmBackend {
             socketPath: joinPath(dir.view(), "docker.sock"),
             dir: dir,
             apple: AppleContainerBackend.default(),
+            isWsl: false,
         };
     }
 
@@ -93,8 +105,9 @@ public struct SharedVmBackend {
     // --- The virtual machine ---
 
     /// Whether the engine in the VM answers.
-    public fn isAnswering(borrow this) -> bool => fileExists(this.socketPath.view()) &&
-        (Async.run(pingSocketBriefly(this.socketPath.view())).ok() ?? false);
+    public fn isAnswering(borrow this) -> bool => if (this.isWsl) this.call("GET", "/_ping", "").isOk()
+        else fileExists(this.socketPath.view()) &&
+            (Async.run(pingSocketBriefly(this.socketPath.view())).ok() ?? false);
 
     /// The VM's address, which this Mac reaches; "" if the VM is not running.
     public fn address(borrow this) -> String {
@@ -104,6 +117,10 @@ public struct SharedVmBackend {
 
     /// Start Apple `container` and the VM, if they are not running, and wait for the engine.
     public fn startEngine(borrow this) -> Result<void, BackendError> {
+        if (this.isWsl) {
+            controlWslEngine(true)?;
+            return this.awaitEngine();
+        }
         if (this.isAnswering()) {
             return Ok();
         }
@@ -143,6 +160,9 @@ public struct SharedVmBackend {
 
     /// Stop the VM and with it every container in it. Apple's own engine is left running: it may have others.
     public fn stopEngine(borrow this) -> Result<void, BackendError> {
+        if (this.isWsl) {
+            return controlWslEngine(false);
+        }
         let info = this.apple.inspectContainer(this.name.view()).ok() ?? { return Ok(); };
         if (info.isRunning()) {
             this.apple.stopContainer(this.name.view())?;
@@ -157,6 +177,12 @@ public struct SharedVmBackend {
                 return Ok();
             }
             Thread.sleep(50);
+        }
+        if (this.isWsl) {
+            return Err(BackendError.of(
+                BackendErrorKind.NotRunning,
+                "the engine in WSL did not start: see ~/.ceedocker/logs/daemon.log there",
+            ));
         }
         var msg = String.from("the engine in the shared VM did not start. It said:\n")!;
         let said = this.apple.containerLogs(this.name.view(), 20).ok() ?? String.create();
@@ -280,9 +306,10 @@ public struct SharedVmBackend {
         request.add().text(method).text(" ").text(target).text(
             " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ",
         ).number(body.length as u64).text("\r\n\r\n").text(body).done()!;
-        let raw = Async.run(exchangeShared(this.socketPath.view(), request.view())).ok() ?? Vector<u8>.create();
+        let raw = if (this.isWsl) exchangeWithWsl(request.view(), method == "GET") ?? { return Err(wslNotReached()); }
+            else Async.run(exchangeShared(this.socketPath.view(), request.view())).ok() ?? Vector<u8>.create();
         let reply = parseApiReply(raw.view()) ?? {
-            return Err(sharedVmNotRunning());
+            return Err(if (this.isWsl) wslEngineNotRunning() else sharedVmNotRunning());
         };
         if (reply.status >= 200 && reply.status < 300) {
             return Ok(reply.body);
@@ -317,6 +344,14 @@ public struct SharedVmBackend {
 
     /// Run the engine's own `ceedocker` in the VM with `words`, and take what it writes.
     fn capture(borrow this, words: borrow Vector<StringView>) -> Result<String, BackendError> {
+        if (this.isWsl) {
+            let out = captureInWsl(words)?;
+            if (out.status == 0) {
+                return Ok(bytesToString(out.stdout.view()));
+            }
+            let said = bytesToString(out.stderr.view());
+            return Err(BackendError.of(BackendErrorKind.CommandFailed, said.view().trim()));
+        }
         var args = commandWords(["exec"][..]);
         args.push(this.name.view())!;
         args.push(SHARED_VM_PROGRAM)!;
@@ -332,12 +367,43 @@ public struct SharedVmBackend {
     // --- The backend's operations ---
 
     public fn status(borrow this) -> EngineStatus {
+        if (this.isWsl) {
+            return this.wslStatus();
+        }
         var st = this.apple.status();
         st.backendName = String.from("shared-vm")!;
         st.installed = st.installed && linuxProgramPath().isSome();
         st.running = st.running && this.isAnswering();
         st.dataRoot = this.dataVolume();
         return st;
+    }
+
+    fn wslStatus(borrow this) -> EngineStatus {
+        let version = this.call("GET", "/version", "");
+        var isRunning = true;
+        var isMissing = false;
+        var number = String.create();
+        match (version) {
+            Ok(raw) => {
+                if (Json.parse(raw.view().bytes()) is Ok(parsed)) {
+                    number = jsonStr(parsed, "Version");
+                }
+            }
+            Err(e) => {
+                isRunning = false;
+                isMissing = e.kind == BackendErrorKind.NotInstalled;
+            }
+        }
+        return EngineStatus {
+            backendName: String.from("wsl")!,
+            installed: !isMissing,
+            running: isRunning,
+            cliVersion: String.create(),
+            serverVersion: number,
+            dataRoot: String.create(),
+            installRoot: String.create(),
+            rawStatus: String.create(),
+        };
     }
 
     public fn listContainers(borrow this, all: bool) -> Result<Vector<ContainerInfo>, BackendError> {
@@ -392,14 +458,21 @@ public struct SharedVmBackend {
 
     public fn runContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> {
         let id = this.runNew("run", spec)?;
-        askDaemonForPorts();
+        this.publishPorts();
         return Ok(id);
     }
 
     public fn startContainer(borrow this, id: StringView) -> Result<void, BackendError> {
         this.change("POST", "/containers/", id, "/start")?;
-        askDaemonForPorts();
+        this.publishPorts();
         return Ok();
+    }
+
+    /// WSL itself brings its ports to Windows.
+    fn publishPorts(borrow this) {
+        if (!this.isWsl) {
+            askDaemonForPorts();
+        }
     }
 
     public fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> =>
@@ -484,6 +557,14 @@ public struct SharedVmBackend {
         borrow this,
         buildArgs: borrow Vector<StringView>,
     ) -> Result<i32, BackendError> {
+        if (this.isWsl) {
+            var words = commandWords(["build"][..]);
+            for (arg in buildArgs.view()) {
+                words.push(arg)!;
+            }
+            let out = captureInWsl(words)?;
+            return Ok(out.status);
+        }
         if (!this.isAnswering()) {
             return Err(sharedVmNotRunning());
         }
