@@ -592,6 +592,22 @@ public fn ensureContainerResolvConf(rootfs: StringView) {
     }
 }
 
+/// Has the container whose files are in `rootfs` ask `servers` for names, also where its image says otherwise.
+public fn setDnsServers(rootfs: StringView, servers: borrow Vector<String>) -> Result<void, BackendError> {
+    let path = pathInRoot(rootfs, "/etc/resolv.conf") ?? {
+        return Err(BackendError.of(BackendErrorKind.IoError, "the container's /etc/resolv.conf cannot be written"));
+    };
+    ensureDir(dirNameOf(path.view()));
+    var text = String.create();
+    for (server in servers.view()) {
+        text.format($"nameserver {server}\n");
+    }
+    return match (writeFileText(path.view(), text.view())) {
+        Ok(_) => Ok(),
+        Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+    };
+}
+
 /// Detect rootless user-mode networking helper (`pasta` preferred, `slirp4netns` fallback).
 public fn rootlessNetTool() -> String? {
     match (findOnPath("pasta")) {

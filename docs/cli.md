@@ -65,6 +65,7 @@ characters of it. A container's name must be complete. On `apple-container` the 
 | `--read-only` | The container cannot change its own files, only what is mounted |
 | `--cap-add NAME`, `--cap-drop NAME` | Give or take a capability, such as `NET_RAW` for `ping`, or `ALL` |
 | `--add-host NAME:IP` | Let it know a host by name. The IP `host-gateway` is your machine, also from the shared VM; a server there must listen on more than `127.0.0.1`. |
+| `--dns IP` | Ask this DNS server for names, such as one of your company's network. Can be given several times. The container must be able to reach it. |
 | `-h`, `--hostname NAME` | Its name for itself. Not on `apple-container`, where that is always the container's name. |
 | `-l KEY=VALUE` | Set a label |
 | `-w FOLDER` | Working directory |

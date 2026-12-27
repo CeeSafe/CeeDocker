@@ -73,12 +73,15 @@ public struct HostSettings {
     public readOnlyRoot: bool;
     /// `NAME:ADDRESS`, where the address may be `host-gateway`.
     public extraHosts: Vector<String>;
+    /// The addresses of its DNS servers. Without any it has the engine's.
+    public dns: Vector<String>;
 
     public fn empty() -> HostSettings => HostSettings {
         capAdd: Vector<String>.create(),
         capDrop: Vector<String>.create(),
         readOnlyRoot: false,
         extraHosts: Vector<String>.create(),
+        dns: Vector<String>.create(),
     };
 
     public fn copy(borrow this) -> HostSettings => HostSettings {
@@ -86,6 +89,7 @@ public struct HostSettings {
         capDrop: copyWords(this.capDrop),
         readOnlyRoot: this.readOnlyRoot,
         extraHosts: copyWords(this.extraHosts),
+        dns: copyWords(this.dns),
     };
 }
 

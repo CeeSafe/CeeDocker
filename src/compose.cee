@@ -715,7 +715,8 @@ fn serviceMatchesProfile(svc: borrow ComposeService, activeProfile: StringView) 
     return false;
 }
 
-/// What a service may do other than usual. A mistake there is an error, as the service could have more rights than it seems.
+/// What a service may do other than usual, and its DNS servers. A mistake there is an error, as the service could have more
+/// rights than it seems, or ask others for names.
 fn applyRights(svc: borrow ComposeService, spec: borrow mut CreateSpec) -> Result<void, String> {
     spec.host.readOnlyRoot = svc.readOnly;
     for (name in svc.capAdd.view()) {
@@ -723,6 +724,9 @@ fn applyRights(svc: borrow ComposeService, spec: borrow mut CreateSpec) -> Resul
     }
     for (name in svc.capDrop.view()) {
         spec.host.capDrop.push(capabilityNamed(name.view())?)!;
+    }
+    for (server in svc.dns.view()) {
+        spec.host.dns.push(parseDnsServer(server.view())?)!;
     }
     for (one in svc.tmpfs.view()) {
         spec.mounts.push(tmpfsGiven(one.view())?)!;

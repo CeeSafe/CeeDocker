@@ -60,6 +60,7 @@ struct ComposeService {
     env: Vector<String>;
     envFiles: Vector<String>;
     extraHosts: Vector<String>;
+    dns: Vector<String>;
     capAdd: Vector<String>;
     capDrop: Vector<String>;
     readOnly: bool;
@@ -117,6 +118,7 @@ fn emptyService(name: StringView) -> ComposeService => ComposeService {
     env: Vector<String>.create(),
     envFiles: Vector<String>.create(),
     extraHosts: Vector<String>.create(),
+    dns: Vector<String>.create(),
     capAdd: Vector<String>.create(),
     capDrop: Vector<String>.create(),
     readOnly: false,
@@ -256,6 +258,8 @@ fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut Compose
             } else {
                 svc.extraHosts = readTexts(key, value, mut ignored, mut vars);
             }
+        } else if (key == "dns") {
+            svc.dns = readTexts(key, value, mut ignored, mut vars);
         } else if (key == "cap_add") {
             svc.capAdd = readTexts(key, value, mut ignored, mut vars);
         } else if (key == "cap_drop") {

@@ -244,6 +244,8 @@ fn setRunOption(spec: borrow mut CreateSpec, option: StringView, value: StringVi
         spec.mounts.push(tmpfsGiven(value)?)!;
     } else if (option == "--add-host") {
         spec.host.extraHosts.push(parseExtraHost(value)?)!;
+    } else if (option == "--dns") {
+        spec.host.dns.push(parseDnsServer(value)?)!;
     } else if (option == "--cap-add") {
         spec.host.capAdd.push(capabilityNamed(value)?)!;
     } else if (option == "--cap-drop") {
@@ -293,6 +295,32 @@ public fn parseExtraHost(text: StringView) -> Result<String, String> {
         return Err(sentence(["'", text, "' is not HOST:IP"][..]));
     }
     return Ok(sentence([name, ":", address][..]));
+}
+
+/// Whether `text` is four numbers up to 255.
+fn isIpv4(text: StringView) -> bool {
+    var parts: u32 = 0;
+    for (part in text.split(".")) {
+        if (!isIpv4Like(sentence([part, "."][..]).view()) || part.length == 0 || part.parseInt<u8>().isNull()) {
+            return false;
+        }
+        parts += 1;
+    }
+    return parts == 4;
+}
+
+/// The address of a DNS server. It becomes a line of a file, so nothing else may be in it.
+public fn parseDnsServer(text: StringView) -> Result<String, String> {
+    let address = text.trim();
+    var isIpv6 = address.indexOf(":").isSome();
+    for (byte in address.bytes()) {
+        isIpv6 = isIpv6 && (byte >= '0' && byte <= ':' || byte >= 'a' && byte <= 'f' || byte >= 'A' && byte <= 'F' ||
+            byte == '.');
+    }
+    if (!isIpv6 && !isIpv4(address)) {
+        return Err(sentence(["'", text, "' is not the IP address of a DNS server"][..]));
+    }
+    return Ok(String.from(address)!);
 }
 
 /// A `tmpfs` on `folder` with `options`, as `size=1m,mode=700`. As in Docker, it holds no programs or devices if the options
@@ -443,6 +471,9 @@ public fn readHostSettings(host: borrow JsonValue, spec: borrow mut CreateSpec) 
     for (word in jsonTexts(host, "ExtraHosts").view()) {
         spec.host.extraHosts.push(parseExtraHost(word.view())?)!;
     }
+    for (word in jsonTexts(host, "Dns").view()) {
+        spec.host.dns.push(parseDnsServer(word.view())?)!;
+    }
     if (host.get("Tmpfs") is Some(tmpfs) && tmpfs.asObject() is Some(folders)) {
         for (folder in folders.members()) {
             spec.mounts.push(tmpfsMount(folder.key.view(), folder.value.asStr() ?? "")?)!;
@@ -542,7 +573,6 @@ const HOST_OPTIONS: StringView = """
     DeviceCgroupRules --device-cgroup-rule
     DeviceRequests --gpus
     Devices --device
-    Dns --dns
     DnsOptions --dns-option
     DnsSearch --dns-search
     GroupAdd --group-add
@@ -572,7 +602,7 @@ const HOST_OPTIONS: StringView = """
 
 /// Fields of `HostConfig` that are carried out, are for the client itself, or are for Windows.
 const KNOWN_HOST_FIELDS: StringView =
-    " Binds Mounts Tmpfs CapAdd CapDrop ReadonlyRootfs ExtraHosts ContainerIDFile NetworkMode PortBindings PublishAllPorts RestartPolicy AutoRemove ConsoleSize Memory NanoCpus Isolation MaskedPaths ReadonlyPaths CpuCount CpuPercent IOMaximumIOps IOMaximumBandwidth ";
+    " Binds Mounts Tmpfs CapAdd CapDrop ReadonlyRootfs ExtraHosts Dns ContainerIDFile NetworkMode PortBindings PublishAllPorts RestartPolicy AutoRemove ConsoleSize Memory NanoCpus Isolation MaskedPaths ReadonlyPaths CpuCount CpuPercent IOMaximumIOps IOMaximumBandwidth ";
 
 /// The same for the other settings, which are not in `HostConfig`. Others there only describe the container.
 const CONFIG_OPTIONS: StringView = """

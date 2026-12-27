@@ -369,6 +369,10 @@ public struct AppleContainerBackend {
         if (spec.host.readOnlyRoot) {
             args.push(String.from("--read-only")!)!;
         }
+        for (server in spec.host.dns.view()) {
+            args.push(String.from("--dns")!)!;
+            args.push(String.from(server.view())!)!;
+        }
         for (name in spec.host.capAdd.view()) {
             args.push(String.from("--cap-add")!)!;
             args.push(String.from(name.view())!)!;
@@ -1467,6 +1471,9 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
             info.host.readOnlyRoot = jsonBool(cfg, "readOnly");
             info.host.capAdd = jsonTexts(cfg, "capAdd");
             info.host.capDrop = jsonTexts(cfg, "capDrop");
+            if (cfg.get("dns") is Some(dns)) {
+                info.host.dns = jsonTexts(dns, "nameservers");
+            }
             match (cfg.get("publishedPorts")) {
                 Some(portsVal) => {
                     match (portsVal.asArray()) {

@@ -58,6 +58,9 @@ fn eachSettingChangesTheKey() -> Result<void, TestFailure> {
     spec = exampleSpec();
     spec.host.readOnlyRoot = true;
     keys.push(specKey(spec))!;
+    spec = exampleSpec();
+    spec.host.dns.push(String.from("1.1.1.1")!)!;
+    keys.push(specKey(spec))!;
     for (i in 0..keys.length) {
         for (k in 0..i) {
             Check.isTrue(keys[i].view() != keys[k].view(), "two different ones have the same key")?;

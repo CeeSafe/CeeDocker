@@ -774,6 +774,8 @@ public struct LinuxNativeBackend {
         appendJsonStrArray(mut b, spec.host.capDrop);
         b.append(",\"extraHosts\":")!;
         appendJsonStrArray(mut b, spec.host.extraHosts);
+        b.append(",\"dns\":")!;
+        appendJsonStrArray(mut b, spec.host.dns);
         b.append(",\"args\":[")!;
         for (i in 0..spec.args.length) {
             if (i > 0) {
@@ -863,6 +865,7 @@ public struct LinuxNativeBackend {
             capDrop: jsonTexts(parsed, "capDrop"),
             readOnlyRoot: jsonBool(parsed, "readOnlyRoot"),
             extraHosts: jsonTexts(parsed, "extraHosts"),
+            dns: jsonTexts(parsed, "dns"),
         };
         // Beside its process: a container is made anew for each start, and a process ID may come again.
         info.run.add().text(" ").number(jsonU64(parsed, "created")).done()!;
@@ -2470,6 +2473,9 @@ public struct LinuxNativeBackend {
         let useNetNs = netName != "host";
         if (useNetNs && netName != "none") {
             ensureContainerResolvConf(rootfsDst.view());
+        }
+        if (spec.host.dns.length > 0) {
+            setDnsServers(rootfsDst.view(), spec.host.dns)?;
         }
 
         var effSpec = CreateSpec.empty(spec.image.view());
