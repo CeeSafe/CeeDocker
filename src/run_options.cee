@@ -5,6 +5,9 @@ import json;
 /// A mount as `-v` gives it: `SOURCE:TARGET[:OPTIONS]`, or only a folder, which gets a new volume (one without a source).
 /// Null if it is neither.
 public fn parseMountSpec(raw: StringView) -> MountInfo? {
+    if (startsWithDrive(raw) && isInWsl()) {
+        return parseMountSpec(windowsMountInWsl(raw).view());
+    }
     let first = raw.indexOf(":") ?? {
         return if (raw.startsWith("/") && raw.length > 1) Some(newVolumeMount(raw)) else null;
     };
@@ -383,6 +386,9 @@ fn isAmong(words: StringView, word: StringView) -> bool =>
 
 /// A mount of `kind`, "" for a volume, as `--mount` and Docker's API give it.
 fn mountOfKind(kind: StringView, source: StringView, folder: StringView, readOnly: bool) -> Result<MountInfo, String> {
+    if (kind == "bind" && startsWithDrive(source) && isInWsl()) {
+        return mountOfKind(kind, wslPath(source).view(), folder, readOnly);
+    }
     if (!folder.startsWith("/")) {
         return Err(String.from("a mount needs a target with an absolute path")!);
     }

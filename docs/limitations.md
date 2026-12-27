@@ -64,7 +64,9 @@ Version 1.8.0 has none of these problems:
 - **The engine runs in WSL2 only**, where CeeDocker works as on Linux. `ceedocker.exe` is its tray icon, its control panel and a command
   that passes everything on to it.
 - **Paths in a command are not translated:** write `/mnt/c/Users/me/app` for `C:\Users\me\app`, or a path relative to the current folder.
-- **Docker's own client on Windows cannot connect:** there is no named pipe.
+- **There is no named pipe on Windows.** Docker's client connects [over TLS](install.md#dockers-client-on-windows); a tool that wants a
+  pipe cannot.
+- **A mounted folder of Windows** is expected under `/mnt`, where WSL has the drives unless `wsl.conf` says otherwise.
 - **Containers stop when WSL does**, which is soon after the last program on Windows that uses it. The tray icon keeps it on.
 
 ## Tested on

@@ -107,6 +107,23 @@ powershell -ExecutionPolicy Bypass -File install.ps1             # -NoLogin: do 
 It copies `ceedocker.exe` to `%LOCALAPPDATA%\Programs\CeeDocker` and needs no administrator. Then open **CeeDocker** from the Start
 menu. [The tray icon](desktop.md#the-tray-icon-on-windows) says what it does.
 
+### Docker's client on Windows
+
+For `docker` in a Windows terminal, put these files of Docker's into the folder before you run `install.ps1`:
+
+| File | From |
+|---|---|
+| `docker.exe` | The `.zip` in <https://download.docker.com/win/static/stable/x86_64/> |
+| `docker-compose.exe`, for `docker compose` | `docker-compose-windows-x86_64.exe` of <https://github.com/docker/compose/releases> |
+| `docker-buildx.exe`, for `docker build` | `buildx-*.windows-amd64.exe` of <https://github.com/docker/buildx/releases> |
+
+It installs them, puts its folder into your `PATH`, and runs `ceedocker setup --use`. That makes the Docker context `ceedocker`, over TLS to
+`127.0.0.1:2376`, and Docker's client uses it from then on. The engine needs `openssl` in WSL for the certificates.
+
+**Keep the certificate to yourself.** Who has it can use the engine, and so read and change your files in WSL. Docker keeps it in
+`.docker\contexts` in your Windows user folder, and CeeDocker in `~/.ceedocker/certs/docker` in WSL. To make a new one, run in WSL
+`ceedocker tls off`, then in Windows `ceedocker engine stop`, `ceedocker engine start` and `ceedocker setup --use`.
+
 | Variable in Windows | Meaning |
 |---|---|
 | `CEEDOCKER_WSL_DISTRO` | The distribution with the engine; without it, WSL's default one |
