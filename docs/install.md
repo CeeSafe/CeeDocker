@@ -6,7 +6,8 @@ CeeDocker is built from source. It is one program, `ceedocker`, for macOS and Li
 
 ### To build
 
-- [CeeSafe](https://github.com/CeeSafe/CeeSafe)'s compiler, `ceesafec`, in exactly version **0.95.127**. `ceesafe.toml` pins it.
+- [CeeSafe](https://github.com/CeeSafe/CeeSafe)'s compiler, `ceesafec`, in exactly version **0.95.127**. `ceesafe.toml` pins it. If another version is installed,
+  the scripts in `tools/` use the copy `~/.ceesafe/bin/ceesafec-VERSION`, where there is one.
 - These repositories, checked out next to each other. `ceesafe.toml` finds them by path:
 
 ```text
