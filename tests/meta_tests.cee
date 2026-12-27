@@ -59,17 +59,20 @@ fn aRestartIsNotedUntilAClientStartsOrRemovesTheContainer() -> Result<void, Test
     let root = freshRoot("tried");
     var store = MetaStore.open(root.view())!;
     Check.isFalse(store.isTried("web")!, "nothing is noted at first")?;
-    store.setTried("web")!;
-    store.setTried("web")!;
-    store.setTried("db")!;
+    Check.equalU64(store.tries("web")!, 0)?;
+    store.setTried("web", 1)!;
+    store.setTried("web", 2)!;
+    store.setTried("db", 1)!;
     Check.isTrue(store.isTried("web")!, "it is noted")?;
+    Check.equalU64(store.tries("web")!, 2)?;
     // A client in any process that starts it clears the mark that it was stopped, and with it this one.
     store.clearStopped("web")!;
     Check.isFalse(store.isTried("web")!, "a start by a client shows")?;
-    Check.isTrue(store.isTried("db")!, "another container's stays")?;
+    Check.equalU64(store.tries("web")!, 0)?;
+    Check.equalU64(store.tries("db")!, 1)?;
     store.removeCreated("db")!;
     Check.isFalse(store.isTried("db")!, "a removed container has none")?;
-    store.setTried("web")!;
+    store.setTried("web", 3)!;
     store.clearAllSpent()!;
     return Check.isFalse(store.isTried("web")!, "the daemon begins anew when it starts");
 }

@@ -56,6 +56,19 @@ fn inspectHasTheTimes() -> Result<void, TestFailure> {
 }
 
 @test
+fn inspectHasTheRestartPolicy() -> Result<void, TestFailure> {
+    var limited = String.create();
+    appendRestartPolicy(mut limited, "on-failure:3");
+    Check.equalText("{\"Name\":\"on-failure\",\"MaximumRetryCount\":3}", limited.view())?;
+    var always = String.create();
+    appendRestartPolicy(mut always, "unless-stopped");
+    Check.equalText("{\"Name\":\"unless-stopped\",\"MaximumRetryCount\":0}", always.view())?;
+    var none = String.create();
+    appendRestartPolicy(mut none, "");
+    return Check.equalText("{\"Name\":\"no\",\"MaximumRetryCount\":0}", none.view());
+}
+
+@test
 fn filesTellWhetherItRan() -> Result<void, TestFailure> {
     let folder: StringView = "out/test-apple-container";
     let _ = cleanupDir(folder);

@@ -325,6 +325,23 @@ fn stripCidr(ip: StringView) -> StringView => match (ip.indexOf("/")) {
     null => ip,
 };
 
+/// A restart policy as `docker inspect` has it: `on-failure:3` is the name `on-failure` with 3 tries, and none is `no`.
+fn appendRestartPolicy(out: borrow mut String, policy: StringView) {
+    let colon = policy.indexOf(":");
+    let name = match (colon) {
+        Some(at) => policy[..at],
+        null => policy,
+    };
+    let tries = match (colon) {
+        Some(at) => parseU64Simple(policy[at + 1..]),
+        null => 0,
+    };
+    out.append("{")!;
+    appendJsonKvString(mut out, "Name", if (name.length > 0) name else "no", false);
+    appendJsonKvU64(mut out, "MaximumRetryCount", tries, true);
+    out.append("}")!;
+}
+
 fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, exitCode: u64) {
     out.append("{")!;
     appendJsonKvString(mut out, "Id", c.fullId(), false);
@@ -342,6 +359,9 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
     appendJsonStrArray(mut out, args);
     appendJsonKvString(mut out, "Image", c.imageDigest.view(), true);
     appendJsonKvString(mut out, "Platform", if (c.platformOs.length > 0) c.platformOs.view() else "linux", true);
+    let policy = c.primaryLabel("com.ceedocker.restart");
+    // Only a restart policy starts a container again, so without one nothing is looked up.
+    appendJsonKvU64(mut out, "RestartCount", if (policy.length > 0) restartCount(c.id.view()) else 0, true);
     out.append(",\"State\":{")!;
     appendJsonKvString(mut out, "Status", dockerState(c.status.view()), false);
     appendJsonKvBool(mut out, "Running", c.isRunning(), true);
@@ -397,6 +417,8 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
     out.append("}}")!;
     out.append(",\"HostConfig\":{")!;
     appendJsonKvU64(mut out, "Memory", c.memoryBytes, false);
+    out.append(",\"RestartPolicy\":")!;
+    appendRestartPolicy(mut out, policy);
     appendJsonKvU64(mut out, "NanoCpus", (c.cpus as u64) * 1000000000, true);
     appendJsonKvBool(mut out, "ReadonlyRootfs", c.host.readOnlyRoot, true);
     out.append(",\"CapAdd\":")!;

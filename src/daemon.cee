@@ -1912,7 +1912,7 @@ fn superviseRestartPoliciesLoop() {
                     // It may have been made anew, which is not another container to the user.
                     trackers[ti].created = lookupContainerCreated(c.id.view());
                     // After the start: making it anew removes what was noted of it.
-                    noteRestartTried(c.id.view());
+                    noteRestartTried(c.id.view(), trackers[ti].count);
                     Console.writeLine($"[restart-policy] restarted {c.id} ({policy})");
                 }
                 Err(e) => {
