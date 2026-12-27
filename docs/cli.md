@@ -24,6 +24,8 @@
 | `engine status [--json]` | Shows the engine in use, and whether it runs |
 | `engine use apple-container\|shared-vm` | Chooses the engine on macOS |
 | `daemon [--socket PATH]` | Serves the Docker API in the foreground |
+| `tray` | Windows: [the icon beside the clock](desktop.md#the-tray-icon-on-windows) |
+| `tls on\|off\|status` | Linux: whether the daemon also serves the API over TLS on `127.0.0.1:2376`, for [Docker's client on Windows](install.md#dockers-client-on-windows). Takes effect when the daemon starts. |
 | `doctor [--json]` | Checks what is installed and running |
 | `setup [--use]` | Makes the Docker context `ceedocker`; `--use` also switches to it |
 | `diag report [--out PATH]` | Writes a report for a bug report, without keys, tokens or container variables |

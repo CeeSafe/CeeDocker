@@ -9,6 +9,7 @@ fn printUsage() {
                ceedocker daemon [--socket PATH]  serve Docker Engine API on unix socket
                ceedocker engine start|stop|restart|status [--json]
                ceedocker engine use apple-container|shared-vm  choose the engine on macOS
+               ceedocker tls on|off|status     Linux: the Docker API for Docker's client on Windows
                ceedocker doctor [--json]       check Apple container runtime & socket health
         ceedocker diag report [--out PATH]  write token-redacted diagnostic report
         ceedocker import [kiri|orbstack|desktop-linux] [--list]  import images
@@ -1678,6 +1679,9 @@ public fn dispatchCli(command: StringView) -> i32 {
     }
     if (command == "engine" && (Process.argument(2) ?? "") == "use") {
         return cmdEngineUse();
+    }
+    if (command == "tls" && fileExists("/proc/version")) {
+        return cmdTlsApi();
     }
     if (command == BRIDGE_COMMAND) {
         return cmdApiBridge();

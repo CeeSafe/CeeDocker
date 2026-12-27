@@ -2142,6 +2142,8 @@ public fn runDaemon(socketOverride: StringView) -> i32 {
     });
 
     allowManyConnections();
+    // For the default socket's daemon only: there is one port.
+    let _tls = if (backend.isLinuxNative() && pidPath.length > 0) startTlsApi(sock) else null;
     let res = Async.run(serveSocket(sock, pidPath, isShared));
     if (pidPath.length > 0) {
         removeOwnPidFile(pidPath);

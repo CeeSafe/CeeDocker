@@ -60,3 +60,15 @@ fn theTrayTellsTheEnginesState() -> Result<void, TestFailure> {
     Check.equalText("CeeDocker: running, 0 containers", trayLine(TrayEngine.Running, 0).view())?;
     return Check.equalText("CeeDocker: stopped", trayLine(TrayEngine.Stopped, 3).view());
 }
+
+@test
+fn aWindowsFolderCanBeMounted() -> Result<void, TestFailure> {
+    Check.isTrue(startsWithDrive("C:\\Users\\me:/data"), "with backslashes")?;
+    Check.isTrue(startsWithDrive("c:/Users/me:/data"), "with slashes")?;
+    Check.isFalse(startsWithDrive("c:/"[..2]), "a drive only")?;
+    Check.isFalse(startsWithDrive("cache:/data"), "a volume")?;
+    Check.isFalse(startsWithDrive("/home/me:/data"), "a folder of Linux")?;
+    Check.equalText("/mnt/c/Users/me/my app:/data:ro", windowsMountInWsl("C:\\Users\\me\\my app:/data:ro").view())?;
+    Check.equalText("/mnt/d/x:/data", windowsMountInWsl("d:/x:/data").view())?;
+    return Check.equalText("/mnt/d/x", windowsMountInWsl("D:\\x").view());
+}

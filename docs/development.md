@@ -100,6 +100,7 @@ flowchart TD
 | `proxy.cee`, `proxy_connection.cee` | Local domains and certificates, and the connections to them |
 | `extras.cee` | `diag`, `import`, `share` and `k8s` |
 | `desktop.cee` | The desktop app |
+| `tls_api.cee` | `ceedocker tls`, and the daemon's TLS port |
 | `wsl.cee`, `tray.cee` | Windows: the way to the engine in WSL, and the icon beside the clock |
 | `meta.cee`, `paths.cee`, `json_helpers.cee` | `meta.db`, file paths and JSON |
 

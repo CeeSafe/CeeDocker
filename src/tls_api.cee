@@ -1,0 +1,229 @@
+// The Docker API over TLS, for Docker's client on Windows: it cannot open the Unix socket in WSL, but WSL brings the port
+// 127.0.0.1:2376 to Windows. Any program and user of the computer can reach that port, and who has the API has the files
+// of its user here. So only a client with the certificate made by `ceedocker tls on` is let in.
+//
+// The daemon serves the port while those files are there (`startTlsApi`). Each connection is passed on to its own socket.
+
+import ceetls_tls;
+
+const TLS_API_PORT: u16 = 2376;
+const TLS_API_CONNECTIONS: u32 = 256;
+const TLS_API_HANDSHAKE_MS: u64 = 10000;
+/// The authority signs these two certificates only: its key is removed then. So there is no reason to make them short-lived.
+const TLS_API_DAYS: StringView = "3650";
+
+const TLS_API_ADDRESS: StringView = "127.0.0.1";
+
+public fn tlsApiPort() -> u16 {
+    let named = parseU16(Environment.variable("CEEDOCKER_TLS_PORT") ?? "");
+    return if (named > 0) named else TLS_API_PORT;
+}
+
+fn tlsApiFolder() -> String => joinPath(CeeDockerPaths.default().certsDir.view(), "docker");
+
+fn tlsApiFile(name: StringView) -> String => joinPath(tlsApiFolder().view(), name);
+
+/// Whether `ceedocker tls on` has made all the files.
+fn hasTlsApiFiles() -> bool {
+    for (name in ["ca.crt", "server.crt", "server.key", "client.crt", "client.key"][..]) {
+        if (!fileExists(tlsApiFile(name).view())) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Runs `openssl` with `words`.
+fn openssl(words: Slice<StringView>) -> Result<void, String> {
+    let args = commandWords(words);
+    return match (Process.capture("openssl", args, null)) {
+        Ok(o) => if (o.status == 0) Ok() else Err(bytesToString(o.stderr.view())),
+        Err(e) => Err(sentence(["cannot run openssl: ", e.message()][..])),
+    };
+}
+
+/// Makes `name`.key and `name`.crt in `folder`, for `usage`, signed by its authority.
+fn makeTlsApiCertificate(folder: StringView, name: StringView, usage: StringView) -> Result<void, String> {
+    let key = joinPath(folder, sentence([name, ".key"][..]).view());
+    let certificate = joinPath(folder, sentence([name, ".crt"][..]).view());
+    let request = joinPath(folder, "request");
+    let extensions = joinPath(folder, "extensions");
+    let subject = sentence(["/CN=ceedocker ", name][..]);
+    let settings = sentence(
+        [
+            "subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=",
+            usage, "\n",
+        ][..],
+    );
+    if (writeFileText(extensions.view(), settings.view()) is Err(e)) {
+        return Err(String.from(e.message())!);
+    }
+    openssl(
+        [
+            "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-pkeyopt",
+            "ec_param_enc:named_curve", "-nodes", "-subj", subject.view(), "-keyout", key.view(), "-out",
+            request.view(),
+        ][..],
+    )?;
+    let ca = joinPath(folder, "ca.crt");
+    let caKey = joinPath(folder, "ca.key");
+    return openssl(
+        [
+            "x509", "-req", "-in", request.view(), "-CA", ca.view(), "-CAkey", caKey.view(), "-CAcreateserial",
+            "-out", certificate.view(), "-days", TLS_API_DAYS, "-extfile", extensions.view(),
+        ][..],
+    );
+}
+
+fn makeTlsApiFiles(folder: StringView) -> Result<void, String> {
+    let ca = joinPath(folder, "ca.crt");
+    let caKey = joinPath(folder, "ca.key");
+    openssl(
+        [
+            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-pkeyopt",
+            "ec_param_enc:named_curve", "-nodes", "-days", TLS_API_DAYS, "-subj", "/CN=CeeDocker API CA",
+            "-keyout", caKey.view(), "-out", ca.view(),
+        ][..],
+    )?;
+    makeTlsApiCertificate(folder, "server", "serverAuth")?;
+    return makeTlsApiCertificate(folder, "client", "clientAuth");
+}
+
+/// Removes the files of `ceedocker tls on`. They are the only ones with these names in the folder.
+fn removeTlsApiFiles(all: bool) {
+    for (name in ["ca.key", "ca.srl", "request", "extensions"][..]) {
+        let _ = File.remove(tlsApiFile(name).view());
+    }
+    if (all) {
+        for (name in ["ca.crt", "server.crt", "server.key", "client.crt", "client.key"][..]) {
+            let _ = File.remove(tlsApiFile(name).view());
+        }
+    }
+}
+
+/// `ceedocker tls on|off|status`, on Linux.
+fn cmdTlsApi() -> i32 {
+    let sub = Process.argument(2) ?? "status";
+    let port = tlsApiPort();
+    if (sub == "status") {
+        let isOn = hasTlsApiFiles();
+        Console.writeLine(if (isOn) "on" else "off");
+        return if (isOn) 0 else 1;
+    }
+    if (sub == "off") {
+        removeTlsApiFiles(true);
+        Console.writeLine(
+            $"The certificates are gone. Restart the daemon: it stops listening on {TLS_API_ADDRESS}:{port}",
+        );
+        return 0;
+    }
+    if (sub != "on") {
+        Console.writeErrorLine("usage: ceedocker tls on|off|status");
+        return 1;
+    }
+    if (hasTlsApiFiles()) {
+        Console.writeLine("on already");
+        return 0;
+    }
+    let paths = CeeDockerPaths.default();
+    paths.ensureDirs();
+    let folder = tlsApiFolder();
+    // Only this user may enter: the keys are in it.
+    let _ = Directory.createWith(folder.view(), 0o700);
+    match (File.status(folder.view())) {
+        Ok(status) => {
+            if ((status.permissions & 0o077) != 0) {
+                Console.writeErrorLine($"ceedocker tls: other users can enter {folder}; run: chmod 700 {folder}");
+                return 1;
+            }
+        }
+        Err(_) => {
+            Console.writeErrorLine($"ceedocker tls: cannot make {folder}");
+            return 1;
+        }
+    }
+    let made = makeTlsApiFiles(folder.view());
+    removeTlsApiFiles(made.isErr());
+    if (made is Err(why)) {
+        Console.writeErrorLine($"ceedocker tls: {why}");
+        return 1;
+    }
+    Console.writeLine(
+        $"Restart the daemon: it then listens on {TLS_API_ADDRESS}:{port}, for clients with the certificate in {folder}",
+    );
+    return 0;
+}
+
+// --- The daemon's side ---
+
+/// The settings that let in only clients with a certificate of this authority.
+public fn tlsApiSettings(certificate: StringView, key: StringView, ca: StringView) -> Result<TlsConfig, TlsError> {
+    var settings = TlsConfig.server(certificate.bytes(), key.bytes())?;
+    settings.trustPem(ca.bytes())?;
+    settings.verifyPeer(true);
+    return Ok(settings);
+}
+
+/// Serves the port beside `socket`, if `ceedocker tls on` was run. The thread ends with the daemon.
+fn startTlsApi(socket: StringView) -> Thread<void>? {
+    if (!hasTlsApiFiles()) {
+        return null;
+    }
+    let certificate = readFileText(tlsApiFile("server.crt").view()).ok() ?? String.create();
+    let key = readFileText(tlsApiFile("server.key").view()).ok() ?? String.create();
+    let ca = readFileText(tlsApiFile("ca.crt").view()).ok() ?? String.create();
+    let settings = tlsApiSettings(certificate.view(), key.view(), ca.view()).ok() ?? {
+        Console.writeErrorLine("ceedocker daemon: cannot read the certificates of 'ceedocker tls on'; no TLS");
+        return null;
+    };
+    let to = String.from(socket)!;
+    let port = tlsApiPort();
+    return Thread.spawn(move () => {
+        let _ = Async.run(serveTlsApi(port, settings, to.view()));
+    }).ok();
+}
+
+public async fn serveTlsApi(port: u16, settings: TlsConfig, socket: StringView) -> Result<void, AsyncError> {
+    let listener = match (AsyncTcpListener.bind(TLS_API_ADDRESS, port)) {
+        Ok(l) => l,
+        Err(e) => {
+            let msg = e.message();
+            let _ = await Async.blocking(() => {
+                Console.writeErrorLine($"ceedocker daemon: cannot listen on {TLS_API_ADDRESS}:{port}: {msg}");
+            });
+            return Err(AsyncError.Io(e));
+        }
+    };
+    let _ = await Async.blocking(() => {
+        Console.writeLine($"ceedocker daemon listening on tcp://{TLS_API_ADDRESS}:{port} (TLS)");
+    });
+    return await Async.tasks(
+        TLS_API_CONNECTIONS,
+        AsyncError.Io(IoError.OutOfMemory),
+        async (set) => {
+            loop {
+                let client = await listener.accept()?;
+                // Else each answer waits 40 ms for the client to acknowledge the packet before it.
+                let _ = client.setNoDelay(true);
+                let own = settings.clone();
+                let to = String.from(socket)!;
+                let _ = await set.spawn(async move () => {
+                    if ((await TlsStream.acceptWithin(client, own, TLS_API_HANDSHAKE_MS)).ok() is Some(tls)) {
+                        let _ = await passOnTlsApi(ProxyClient.Secure(tls), to.view());
+                    }
+                    return Ok();
+                });
+            }
+            return Ok();
+        },
+    );
+}
+
+async fn passOnTlsApi(connection: ProxyClient, socket: StringView) -> Result<void, AsyncError> {
+    var client = connection;
+    let engine = ContainerStream.Shared(await AsyncUnixStream.connect(socket)?);
+    if (await carryBothWays(mut client, borrow engine) is ProxiedEnd.Whole) {
+        await endClient(mut client);
+    }
+    return Ok();
+}

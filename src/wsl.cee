@@ -83,6 +83,26 @@ public fn wslPath(path: StringView) -> String {
     return out;
 }
 
+/// Whether `path` starts as Windows' absolute ones do, such as `C:\\` or `c:/`.
+public fn startsWithDrive(path: StringView) -> bool {
+    let bytes = path.bytes();
+    return bytes.length >= 3 && isAsciiLetter(bytes[0]) && bytes[1] == ':' && (bytes[2] == '\\' || bytes[2] == '/');
+}
+
+/// A `-v` of Docker's client on Windows, `C:\Users\me:/data:ro`, with the folder as WSL has it.
+public fn windowsMountInWsl(raw: StringView) -> String {
+    let end = 2 + (raw[2..].indexOf(":") ?? raw.length - 2);
+    var out = wslPath(raw[..end]);
+    out.append(raw[end..])!;
+    return out;
+}
+
+/// Whether this is Linux in WSL, whose Windows drives are under /mnt.
+public fn isInWsl() -> bool {
+    let version = readFileText("/proc/version").ok() ?? String.create();
+    return version.view().contains("microsoft") || version.view().contains("Microsoft");
+}
+
 fn isAsciiLetter(b: u8) -> bool => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z');
 
 // --- The bridge ---
@@ -323,9 +343,160 @@ public fn controlWslEngine(starts: bool) -> Result<void, BackendError> {
     ));
 }
 
-/// Every command but `ui` and `tray`, on Windows: WSL's CeeDocker does it, in the same folder.
+/// `$1` is one of the files that `ceedocker tls on` made.
+const WSL_READ_CERTIFICATE: StringView = "cat \"$HOME/.ceedocker/certs/docker/$1\"";
+
+/// `ceedocker setup [--use]`, on Windows: makes the context `ceedocker` for Docker's client here, over TLS (tls_api.cee).
+fn setupOnWindows() -> Result<void, String> {
+    let backend = SharedVmBackend.inWsl();
+    if (runTlsOn() is Err(e)) {
+        return Err(e.message);
+    }
+    let port = tlsApiPort();
+    if (!answersOnPort(port)) {
+        // The daemon looks for the certificates when it starts. Containers run on meanwhile.
+        if (backend.stopEngine() is Err(e)) {
+            return Err(e.message);
+        }
+        if (backend.startEngine() is Err(e)) {
+            return Err(e.message);
+        }
+        var looks = 0;
+        while (!answersOnPort(port)) {
+            looks += 1;
+            if (looks > 5) {
+                return Err(
+                    String.format($"Windows cannot reach 127.0.0.1:{port}, where the engine in WSL should listen")!,
+                );
+            }
+            Thread.sleep(500);
+        }
+    }
+    let paths = CeeDockerPaths.default();
+    paths.ensureDirs();
+    let folder = paths.certsDir.view();
+    let ca = joinPath(folder, "docker-ca.crt");
+    let certificate = joinPath(folder, "docker-client.crt");
+    let key = joinPath(folder, "docker-client.key");
+    var done = copyFromWsl("ca.crt", ca.view());
+    if (done.isOk()) {
+        done = copyFromWsl("client.crt", certificate.view());
+    }
+    if (done.isOk()) {
+        done = copyFromWsl("client.key", key.view());
+    }
+    if (done.isOk()) {
+        var settings = String.create();
+        settings.add().text("host=tcp://127.0.0.1:").number(port as u64).text(",ca=").text(ca.view()).text(
+            ",cert=",
+        ).text(certificate.view()).text(",key=").text(key.view()).done()!;
+        done = makeDockerContext(settings.view());
+    }
+    // Docker keeps copies of its own.
+    let _ = File.remove(key.view());
+    let _ = File.remove(certificate.view());
+    let _ = File.remove(ca.view());
+    return done;
+}
+
+fn runTlsOn() -> Result<void, BackendError> {
+    let out = captureInWsl(commandWords(["tls", "on"][..]))?;
+    if (out.status == 0) {
+        return Ok();
+    }
+    let said = bytesToString(out.stderr.view());
+    return Err(BackendError.of(BackendErrorKind.CommandFailed, said.view().trim()));
+}
+
+fn copyFromWsl(name: StringView, to: StringView) -> Result<void, String> {
+    var words = Vector<StringView>.create();
+    words.push(name)!;
+    let out = match (captureScript(WSL_READ_CERTIFICATE, words)) {
+        Ok(out) => out,
+        Err(e) => { return Err(e.message); }
+    };
+    let text = bytesToString(out.stdout.view());
+    // A login shell may say something first.
+    let start = text.view().indexOf("-----BEGIN") ?? {
+        return Err(sentence(["cannot read ", name, " in WSL"][..]));
+    };
+    return match (writeFileText(to, text.view()[start..])) {
+        Ok(_) => Ok(),
+        Err(e) => Err(sentence(["cannot write ", to, ": ", e.message()][..])),
+    };
+}
+
+fn answersOnPort(port: u16) -> bool => Async.run(connectsInTime(port)).ok() ?? false;
+
+async fn connectsInTime(port: u16) -> Result<bool, AsyncError> =>
+    await Async.timeout(3000, AsyncError.TimedOut, async () => {
+        let _stream = await AsyncTcpStream.connect("127.0.0.1", port)?;
+        return Ok(true);
+    });
+
+/// Docker's client beside this program, where the installer puts it, else the one in PATH.
+fn dockerClient() -> String {
+    if (Process.executable() is Ok(own)) {
+        let text = own.view();
+        if (text.lastIndexOf("\\") is Some(at)) {
+            let beside = sentence([text[..at + 1], "docker.exe"][..]);
+            if (fileExists(beside.view())) {
+                return beside;
+            }
+        }
+    }
+    return String.from("docker")!;
+}
+
+fn makeDockerContext(settings: StringView) -> Result<void, String> {
+    let docker = dockerClient();
+    var said = String.create();
+    for (verb in ["update", "create"][..]) {
+        var args = Vector<StringView>.create();
+        args.push("context")!;
+        args.push(verb)!;
+        args.push("ceedocker")!;
+        args.push("--docker")!;
+        args.push(settings)!;
+        match (Process.capture(docker.view(), args, null)) {
+            Ok(out) => {
+                if (out.status == 0) {
+                    return Ok();
+                }
+                said = bytesToString(out.stderr.view());
+            }
+            Err(_) => { return Err(String.from("there is no docker.exe: Docker's client has to be installed first")!); }
+        }
+    }
+    return Err(said);
+}
+
+fn cmdSetupOnWindows() -> i32 {
+    if (setupOnWindows() is Err(why)) {
+        Console.writeErrorLine($"ceedocker setup: {why}");
+        return 1;
+    }
+    Console.writeLine("Made the Docker context 'ceedocker'.");
+    if (!hasFlag("--use")) {
+        Console.writeLine("Use it with: docker --context ceedocker ps   (or: ceedocker setup --use)");
+        return 0;
+    }
+    let args = commandWords(["context", "use", "ceedocker"][..]);
+    let docker = dockerClient();
+    let status = match (Process.capture(docker.view(), args, null)) {
+        Ok(out) => out.status,
+        Err(_) => 1,
+    };
+    Console.writeLine(if (status == 0) "docker uses it now." else "docker could not switch to it.");
+    return status;
+}
+
+/// Every command but `ui`, `tray` and `setup`, on Windows: WSL's CeeDocker does it, in the same folder.
 fn dispatchWsl(command: StringView) -> i32 {
     let sub = Process.argument(2) ?? "";
+    if (command == "setup") {
+        return cmdSetupOnWindows();
+    }
     if (command == "engine" && (sub == "start" || sub == "stop")) {
         let backend = SharedVmBackend.inWsl();
         if ((if (sub == "start") backend.startEngine() else backend.stopEngine()) is Err(e)) {
