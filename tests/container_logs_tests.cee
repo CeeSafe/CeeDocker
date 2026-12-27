@@ -52,20 +52,17 @@ fn onlyAFollowedLogIsFollowed() -> Result<void, TestFailure> {
 @test
 fn restartsCountForOneContainer() -> Result<void, TestFailure> {
     var trackers = Vector<RestartTracker>.create();
-    // Not started again yet, so nothing is noted of it.
-    let first = restartTracker(mut trackers, "web", 100, false);
-    trackers[first].count = 2;
-    let same = restartTracker(mut trackers, "web", 100, true);
-    Check.equalU64(trackers[same].count, 2)?;
-    let other = restartTracker(mut trackers, "db", 100, true);
+    // Noted before this daemon started.
+    let first = restartTracker(mut trackers, "web", Some(2));
+    Check.equalU64(trackers[first].count, 2)?;
+    let other = restartTracker(mut trackers, "db", Some(0));
     Check.equalU64(trackers[other].count, 0)?;
+    // The metadata could not be read.
+    let unread = restartTracker(mut trackers, "web", null);
+    Check.equalU64(trackers[unread].count, 2)?;
     // Started by a client, which cleared what was noted.
-    let started = restartTracker(mut trackers, "web", 100, false);
+    let started = restartTracker(mut trackers, "web", Some(0));
     Check.equalU64(trackers[started].count, 0)?;
-    trackers[started].count = 2;
-    // Another container of the same name.
-    let anew = restartTracker(mut trackers, "web", 160, true);
-    Check.equalU64(trackers[anew].count, 0)?;
     Check.equalU64(trackers.length as u64, 2)?;
     return Ok();
 }
