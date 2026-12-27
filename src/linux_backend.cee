@@ -1335,6 +1335,9 @@ public struct LinuxNativeBackend {
             Ok(_) => {}
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
         }
+        if (ports.isSome()) {
+            startHoldingPorts(id, run.view());
+        }
         return Ok();
     }
 

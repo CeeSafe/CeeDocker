@@ -90,12 +90,15 @@ fn idleHolders(
         }
         let address = if (anyAddress || isEveryAddress(port.hostIp.view())) "0.0.0.0" else port.hostIp.view();
         // The firewall would send a program's datagrams to the container too, and nobody would be told.
-        let attempt = match (protocolOf(port)) {
-            "tcp" => tryTcpPort(address, port.hostPort),
-            "udp" => tryUdpPort(address, port.hostPort),
-            _ => Ok(),
-        };
-        if (attempt is Err(e) && e.message().indexOf("in use").isSome()) {
+        var attempt = tryPort(port, address);
+        var tries = 0;
+        // The one who held it open for a container that has just ended may need a moment, see `holdPorts`.
+        while (isInUse(attempt) && tries < 10 && isInWsl()) {
+            Thread.sleep(PORT_HOLD_POLL_MS / 2);
+            attempt = tryPort(port, address);
+            tries += 1;
+        }
+        if (isInUse(attempt)) {
             let place = hostPlace(port);
             let kind = if (protocolOf(port) == "udp") "/udp" else "";
             let message = sentence(["Bind for ", place.view(), kind, " failed: address already in use"][..]);
@@ -103,6 +106,51 @@ fn idleHolders(
         }
     }
     return Ok(idle);
+}
+
+fn isInUse(attempt: borrow Result<void, IoError>) -> bool => match (attempt) {
+    Ok(_) => false,
+    Err(e) => e.message().indexOf("in use").isSome(),
+};
+
+fn tryPort(port: borrow PortMapping, address: StringView) -> Result<void, IoError> => match (protocolOf(port)) {
+    "tcp" => tryTcpPort(address, port.hostPort),
+    "udp" => tryUdpPort(address, port.hostPort),
+    _ => Ok(),
+};
+
+/// How often the holder of a container's ports looks whether it still runs.
+const PORT_HOLD_POLL_MS: u64 = 300;
+
+const PORT_HOLD_SCRIPT: StringView = "setsid \"$0\" linux-hold-ports \"$1\" \"$2\" </dev/null >/dev/null 2>&1 &";
+
+/// In WSL, has a process apart from this one listen on the ports of `run`. In WSL's usual network mode, Windows reaches only
+/// ports that a program listens on, and does not know of the firewall's rules.
+fn startHoldingPorts(id: StringView, run: StringView) {
+    if (!isInWsl()) {
+        return;
+    }
+    let exe = Process.executable().ok() ?? { return; };
+    let _ = Process.capture("sh", commandWords(["-c", PORT_HOLD_SCRIPT, exe.view(), id, run][..]), null);
+}
+
+/// `ceedocker linux-hold-ports ID RUN`: listens on the TCP ports of the container until that run is over. No connection arrives
+/// here, as the firewall sends each to the container.
+public fn holdPorts(backend: borrow LinuxNativeBackend, id: StringView, run: StringView) {
+    let own = portHolder(backend, id) ?? { return; };
+    var held = Vector<TcpListener>.create();
+    for (port in own.ports.view()) {
+        if (port.hostPort == 0 || protocolOf(port) != "tcp") {
+            continue;
+        }
+        let address = if (isEveryAddress(port.hostIp.view())) "0.0.0.0" else port.hostIp.view();
+        if (TcpListener.bind(address, port.hostPort) is Ok(listener)) {
+            held.push(listener)!;
+        }
+    }
+    while (held.length > 0 && backend.currentRun(id).view() == run && holdsRun(backend, id)) {
+        Thread.sleep(PORT_HOLD_POLL_MS);
+    }
 }
 
 /// Whether container `id` runs or is about to.

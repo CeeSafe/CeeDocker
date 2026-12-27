@@ -92,7 +92,13 @@ brew install zig
 ## Install on Windows
 
 On Windows the engine is CeeDocker in WSL2. Install it there first, [as on Linux](#install-on-linux) with `--systemd`. Windows then
-gets an icon beside the clock, the control panel, and `ceedocker` as a command:
+gets an icon beside the clock, the control panel, and `ceedocker` as a command.
+
+If your user in WSL is root, there is no user service: make one of the system from `packaging/systemd/ceedocker-daemon.service`, with
+`/root` for `%h`, `Environment=HOME=/root` and `WantedBy=multi-user.target`. Also put the program into the login `PATH`, which leaves
+`~/.local/bin` out for root: `ln -s ~/.local/bin/ceedocker /usr/local/bin/`.
+
+Then build the part for Windows:
 
 ```sh
 tools/build-windows.sh        # on a Mac or Linux, with zig: makes out/windows/

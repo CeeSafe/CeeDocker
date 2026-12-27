@@ -67,6 +67,7 @@ Version 1.8.0 has none of these problems:
 - **There is no named pipe on Windows.** Docker's client connects [over TLS](install.md#dockers-client-on-windows); a tool that wants a
   pipe cannot.
 - **A mounted folder of Windows** is expected under `/mnt`, where WSL has the drives unless `wsl.conf` says otherwise.
+- **Published UDP ports** cannot be reached from Windows in WSL's usual network mode, which passes on only TCP.
 - **Containers stop when WSL does**, which is soon after the last program on Windows that uses it. The tray icon keeps it on.
 
 ## Tested on

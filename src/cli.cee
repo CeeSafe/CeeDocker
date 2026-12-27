@@ -1282,6 +1282,11 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         let run = Process.argument(5) ?? "";
         return backend.runWithTerminal(id, Process.argument(3) ?? "", Process.argument(4) ?? "", run);
     }
+    if (command == "linux-hold-ports") {
+        // Not for users: `startHoldingPorts` starts it.
+        holdPorts(backend, Process.argument(2) ?? "", Process.argument(3) ?? "");
+        return 0;
+    }
     if (command == "linux-ended") {
         // Not for users: `startDetached` has it started when a detached container has ended.
         let id = Process.argument(2) ?? { return 1; };
