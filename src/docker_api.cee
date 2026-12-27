@@ -427,6 +427,8 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
     appendJsonStrArray(mut out, c.host.capDrop);
     out.append(",\"ExtraHosts\":")!;
     appendJsonStrArray(mut out, c.host.extraHosts);
+    out.append(",\"Dns\":")!;
+    appendJsonStrArray(mut out, c.host.dns);
     out.append(",\"PortBindings\":")!;
     appendPortMap(mut out, c.ports.view(), "");
     out.append(",\"Binds\":[")!;

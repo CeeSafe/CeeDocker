@@ -50,6 +50,10 @@ fn settingsKey(spec: borrow CreateSpec, image: StringView) -> StepKey {
     key.addAll("cap-drop", spec.host.capDrop);
     key.add("root", if (spec.host.readOnlyRoot) "ro" else "rw");
     key.addAll("hosts", spec.host.extraHosts);
+    // Only if there are any, or `up` would make every container anew that an older version made.
+    if (spec.host.dns.length > 0) {
+        key.addAll("dns", spec.host.dns);
+    }
     return key;
 }
 

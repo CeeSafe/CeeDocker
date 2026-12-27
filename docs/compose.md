@@ -110,6 +110,7 @@ In a folder named `shop`, or with `name: shop` at the top, this makes the contai
 | `user`, `working_dir`, `labels`, `platform` | `platform` is for the `build` too |
 | `mem_limit`, `deploy.resources.limits.memory` | Such as `512m` or `2g`. There is no limit for CPUs. |
 | `extra_hosts` | A list of `host:ip`. `host-gateway` is [the host](cli.md#options-of-run-and-create). On `apple-container`, needs Apple's `container` 1.0 or later. |
+| `dns` | The IP address of a DNS server, or a list of them; as [`--dns`](cli.md#options-of-run-and-create). Not `dns_search` and `dns_opt`. |
 | `cap_add`, `cap_drop`, `read_only`, `tmpfs` | As [for `run`](cli.md#options-of-run-and-create) |
 | `profiles` | |
 

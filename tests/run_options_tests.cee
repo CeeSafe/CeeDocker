@@ -37,7 +37,7 @@ fn runOptionsAreRead() -> Result<void, TestFailure> {
 @test
 fn runTellsWhatItDoesNotKnow() -> Result<void, TestFailure> {
     Check.equalText("unknown option --privileged; `ceedocker help` lists those there are", runMistake("--privileged img").view())?;
-    Check.equalText("unknown option --dns; `ceedocker help` lists those there are", runMistake("--dns=1.1.1.1 img").view())?;
+    Check.equalText("unknown option --ipc; `ceedocker help` lists those there are", runMistake("--ipc=host img").view())?;
     Check.equalText("--name needs a value", runMistake("--name").view())?;
     Check.equalText("missing IMAGE", runMistake("-d").view())?;
     Check.equalText("--cpus 'x' is not a number of CPUs", runMistake("--cpus x img").view())?;
@@ -179,13 +179,13 @@ fn aClientIsToldWhatHasNoEffect() -> Result<void, TestFailure> {
     Check.equalText("""
         --stop-signal is not supported, so it has no effect
         --privileged is not supported, so it has no effect
-        --dns is not supported, so it has no effect
+        --dns-search is not supported, so it has no effect
         Unheard is not supported, so it has no effect
         port 82/tcp is not published, as only one port of the host can be given
         --cpus 1.500 is rounded up to 2, as only whole CPUs are supported
 
         """, unsupportedIn("""
-        {"StopSignal":"INT","HostConfig":{"Privileged":true,"Dns":["1.1.1.1"],"Unheard":5,"NanoCpus":1500000000,
+        {"StopSignal":"INT","HostConfig":{"Privileged":true,"Dns":["1.1.1.1"],"DnsSearch":["a.b"],"Unheard":5,"NanoCpus":1500000000,
          "PortBindings":{"80/tcp":[{"HostIp":"","HostPort":""}],"81/tcp":[{"HostPort":"8081"}],"82/tcp":[{"HostPort":"90-99"}]}}}
         """).view())?;
     return Check.equalText("""
@@ -195,6 +195,31 @@ fn aClientIsToldWhatHasNoEffect() -> Result<void, TestFailure> {
         {"HostConfig":{"NetworkMode":"a"},"NetworkingConfig":{"EndpointsConfig":{"b":{"Aliases":null},
          "a":{"IPAMConfig":{"IPv4Address":"10.0.0.9"}}}}}
         """).view());
+}
+
+@test
+fn dnsServersAreRead() -> Result<void, TestFailure> {
+    let spec = runWords("--dns 10.0.0.53 --dns=fd00::53 img").ok()!;
+    Check.equalText("10.0.0.53,fd00::53", joinWords(spec.host.dns, ",").view())?;
+    for (wrong in ["dns.example", "1.2.3", "1.2.3.4.5", "1.2.3.256", "1.2.3.+4", "1.2..4", "::1\nsearch x", "::1%eth0", ""]) {
+        Check.isTrue(parseDnsServer(wrong).isErr(), wrong)?;
+    }
+    let asked = parseCreateSpec("n", "{\"Image\":\"i\",\"HostConfig\":{\"Dns\":[\"9.9.9.9\"]}}").ok()!;
+    Check.equalText("9.9.9.9", asked.host.dns[0].view())?;
+    Check.isTrue(parseCreateSpec("n", "{\"Image\":\"i\",\"HostConfig\":{\"Dns\":[\"x\"]}}").isErr(), "not an address")?;
+    let args = AppleContainerBackend.default().buildContainerArgs("create", spec);
+    return Check.isTrue(joinWords(args, " ").view().indexOf("--dns 10.0.0.53 --dns fd00::53").isSome(), "Apple's options");
+}
+
+@test
+fn dnsServersReplaceThoseOfTheImage() -> Result<void, TestFailure> {
+    let root = tree("dns-servers", ["etc/"][..]);
+    let path = joinPath(root.view(), "etc/resolv.conf");
+    let _ = writeFileText(path.view(), "nameserver 1.2.3.4\nsearch image.example\n");
+    setDnsServers(root.view(), runWords("--dns 10.0.0.53 --dns ::1 img").ok()!.host.dns).ok()!;
+    // The engine's own come only where there are none.
+    ensureContainerResolvConf(root.view());
+    return Check.equalText("nameserver 10.0.0.53\nnameserver ::1\n", readFileText(path.view()).ok()!.view());
 }
 
 @test
