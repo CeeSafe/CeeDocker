@@ -73,6 +73,32 @@ public fn platformArchitecture(platform: StringView) -> StringView {
     return rest[..rest.indexOf("/") ?? rest.length];
 }
 
+/// The same as the kernel names it, which is what `docker info` shows.
+public fn machineNamed(platform: StringView) -> StringView {
+    let architecture = platformArchitecture(platform);
+    return if (architecture == "arm64") "aarch64" else if (architecture == "amd64") "x86_64" else architecture;
+}
+
+/// The name of the system whose `/etc/os-release` is `text`.
+public fn systemName(text: StringView) -> String {
+    for (line in text.split("\n")) {
+        if (line.startsWith("PRETTY_NAME=")) {
+            let name = line[12..].trim();
+            let isQuoted = name.length > 1 && (name[0] == '"' || name[0] == '\'') && name[name.length - 1] == name[0];
+            return String.from(if (isQuoted) name[1..name.length - 1] else name)!;
+        }
+    }
+    return String.from("Linux")!;
+}
+
+/// The architecture of the image with `config`, or this machine's if nobody knows it.
+public fn architectureOf(config: borrow LinuxImageConfig?) -> String {
+    if (config is Some(known) && known.platform.length > 0) {
+        return String.from(platformArchitecture(known.platform.view()))!;
+    }
+    return String.from(platformArchitecture(nativePlatform().view()))!;
+}
+
 /// The variant in a name that `platformNamed` gave, or "".
 public fn platformVariant(platform: StringView) -> StringView {
     let rest = platform[if (platform.startsWith("linux/")) 6 else 0..];

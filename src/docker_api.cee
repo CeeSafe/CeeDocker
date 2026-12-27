@@ -1636,12 +1636,14 @@ public fn routeDockerApi(
     if (cleanPath == "/version" && method == "GET") {
         let st = backend.status();
         var b = String.create();
-        b.append("{\"Platform\":{\"Name\":\"CeeDocker (apple-container)\"}")!;
+        b.append("{\"Platform\":{")!;
+        appendJsonKvString(mut b, "Name", sentence(["CeeDocker (", backend.backendName(), ")"][..]).view(), false);
+        b.append("}")!;
         appendJsonKvString(mut b, "Version", "27.0.0-ceedocker", true);
         appendJsonKvString(mut b, "ApiVersion", "1.45", true);
         appendJsonKvString(mut b, "MinAPIVersion", "1.24", true);
         appendJsonKvString(mut b, "Os", "linux", true);
-        appendJsonKvString(mut b, "Arch", "arm64", true);
+        appendJsonKvString(mut b, "Arch", platformArchitecture(nativePlatform().view()), true);
         appendJsonKvString(mut b, "KernelVersion", st.serverVersion.view(), true);
         b.append("}")!;
         return HttpResponse.json(200, "OK", b);
@@ -1668,11 +1670,17 @@ public fn routeDockerApi(
         appendJsonKvU64(mut b, "ContainersPaused", 0, true);
         appendJsonKvU64(mut b, "ContainersStopped", stoppedCount, true);
         appendJsonKvU64(mut b, "Images", imgs.length as u64, true);
-        appendJsonKvString(mut b, "Driver", "apple-container", true);
+        appendJsonKvString(mut b, "Driver", backend.backendName(), true);
         appendJsonKvString(mut b, "ServerVersion", "27.0.0-ceedocker", true);
         appendJsonKvString(mut b, "OSType", "linux", true);
-        appendJsonKvString(mut b, "Architecture", "aarch64", true);
-        appendJsonKvString(mut b, "OperatingSystem", "macOS (Apple Virtualization)", true);
+        appendJsonKvString(mut b, "Architecture", machineNamed(nativePlatform().view()), true);
+        appendJsonKvString(
+            mut b,
+            "OperatingSystem",
+            if (backend.isLinuxNative()) systemName(readFileText("/etc/os-release").ok() ?? String.create()).view()
+                else "macOS (Apple Virtualization)",
+            true,
+        );
         appendJsonKvString(mut b, "Name", "ceedocker", true);
         appendJsonKvString(mut b, "SystemTime", logTimeText(nanoseconds(Clock.now())).view(), true);
         appendJsonKvString(mut b, "DockerRootDir", st.dataRoot.view(), true);
@@ -2269,9 +2277,10 @@ public fn routeDockerApi(
                 appendJsonStrArray(mut b, namesOfImage(imgs, all, img.digest.view()));
                 appendCreated(mut b, img.created);
                 appendJsonKvString(mut b, "Os", "linux", true);
-                appendJsonKvString(mut b, "Architecture", "arm64", true);
+                let known = backend.imageConfig(img);
+                appendJsonKvString(mut b, "Architecture", architectureOf(known).view(), true);
                 appendJsonKvU64(mut b, "Size", img.sizeBytes, true);
-                if (backend.imageConfig(img) is Some(config)) {
+                if (known is Some(config)) {
                     b.append(",\"Config\":")!;
                     b.append(ociSettings(config).view())!;
                 }

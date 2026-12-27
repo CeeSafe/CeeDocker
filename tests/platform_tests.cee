@@ -92,3 +92,23 @@ fn registriesTellTheirImagesPlatform() -> Result<void, TestFailure> {
     let old = parseOciImageConfig("{\"config\":{}}") ?? LinuxImageConfig.empty();
     return Check.equalText("", old.platform.view());
 }
+
+@test
+fn aMachineAndItsSystemAreNamed() -> Result<void, TestFailure> {
+    Check.equalText("aarch64", machineNamed("linux/arm64"))?;
+    Check.equalText("x86_64", machineNamed("linux/amd64"))?;
+    Check.equalText("arm", machineNamed("linux/arm/v7"))?;
+    Check.equalText("Ubuntu 26.04 LTS", systemName("ID=ubuntu\nPRETTY_NAME=\"Ubuntu 26.04 LTS\"\n").view())?;
+    Check.equalText("Alpine", systemName("PRETTY_NAME=Alpine").view())?;
+    return Check.equalText("Linux", systemName("").view());
+}
+
+@test
+fn anImageHasItsOwnArchitecture() -> Result<void, TestFailure> {
+    let other = parseOciImageConfig("{\"os\":\"linux\",\"architecture\":\"s390x\",\"config\":{}}");
+    Check.equalText("s390x", architectureOf(other).view())?;
+    let native = nativePlatform();
+    Check.equalText(platformArchitecture(native.view()), architectureOf(null).view())?;
+    let silent = parseOciImageConfig("{\"config\":{}}");
+    return Check.equalText(platformArchitecture(native.view()), architectureOf(silent).view());
+}
