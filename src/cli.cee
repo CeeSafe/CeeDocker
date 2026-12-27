@@ -23,7 +23,7 @@ fn printUsage() {
                ceedocker inspect ID            inspect a container (JSON)
                ceedocker port ID [PORT]        the published ports of a container
                ceedocker run [-d] [--rm] [--name N] [-p H:C] [-v S:D] [-e K=V] [--network NET] [--health-cmd CMD] IMAGE [CMD...]
-               ceedocker start|stop|kill|rm [-f] [-v] ID
+               ceedocker start|stop|restart|kill|rm [-f] [-v] ID
                ceedocker logs [-f] [-t] [-n N] [--since TIME] [--until TIME] ID   fetch container logs
                ceedocker exec ID CMD...        run a command in a running container
                ceedocker images                list images
@@ -67,6 +67,25 @@ fn dieRun(err: borrow BackendError) -> i32 {
 fn dieContainer(id: StringView, err: BackendError) -> i32 {
     let backend = ActiveBackend.configured();
     return dieBackend(aboutContainer(borrow backend, id, err));
+}
+
+/// `restart`: stops each of the containers `names` that runs, and starts each. They stay the same containers.
+fn cmdRestart(names: borrow Vector<String>) -> i32 {
+    let backend = ActiveBackend.configured();
+    var code: i32 = 0;
+    for (name in names.view()) {
+        let id = name.view();
+        match (backend.inspectContainer(id)) {
+            Ok(c) => {
+                match (startAgain(backend, id, c.isRunning())) {
+                    Ok(_) => { Console.writeLine(id); }
+                    Err(e) => { code = dieContainer(id, e); }
+                }
+            }
+            Err(e) => { code = dieContainer(id, e); }
+        }
+    }
+    return code;
 }
 
 /// The exit code of an `rm`, `code` until now, that could not remove container `id`. As in Docker, `rm -f` does not mind if
@@ -754,6 +773,20 @@ fn dispatchCeeVm(command: StringView) -> i32 {
         }
         return code;
     }
+    if (command == "restart") {
+        let names = namesFromCli(2, false) ?? { return 1; };
+        var code: i32 = 0;
+        for (name in names.view()) {
+            let id = name.view();
+            // One that does not run is only started.
+            let _ = vm.stopContainer(id);
+            match (vm.startContainer(id)) {
+                Ok(_) => { Console.writeLine(id); }
+                Err(e) => { code = dieBackend(e); }
+            }
+        }
+        return code;
+    }
     if (command == "kill") {
         let names = namesFromCli(2, false) ?? { return 1; };
         var code: i32 = 0;
@@ -1230,6 +1263,10 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             }
         }
         return code;
+    }
+    if (command == "restart") {
+        let names = linuxNamesFromCli(backend, false) ?? { return 1; };
+        return cmdRestart(names);
     }
     if (command == "linux-finish-remove") {
         // Not for users: `rm` starts it, to finish a removal after it has returned.
@@ -1757,6 +1794,10 @@ public fn dispatchCli(command: StringView) -> i32 {
             }
         }
         return code;
+    }
+    if (command == "restart") {
+        let names = namesFromCli(2, false) ?? { return 1; };
+        return cmdRestart(names);
     }
     if (command == "stop") {
         let names = namesFromCli(2, false) ?? { return 1; };

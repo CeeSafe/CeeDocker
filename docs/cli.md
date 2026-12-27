@@ -35,7 +35,7 @@
 | `run [OPTIONS] IMAGE [CMD...]` | Makes and starts a container |
 | `create [OPTIONS] IMAGE [CMD...]` | Makes a container. `linux-native` and `shared-vm` only. |
 | `ps [-a]` | Lists running containers, with their [health](configuration.md#health-checks); `-a` lists all |
-| `start\|stop\|kill NAME...` | Starts, stops or kills containers |
+| `start\|stop\|restart\|kill NAME...` | Starts, stops, restarts or kills containers. `restart` stops a container that runs and starts it: it stays the same container, with its files. |
 | `rm [-f] [-v] NAME...` | Removes containers; `-f` also running ones, `-v` also their [volumes without a name](configuration.md#volumes-without-a-name) |
 | `logs [OPTIONS] NAME` | Shows [what a container wrote](#logs) |
 | `exec [OPTIONS] NAME CMD...` | Runs a command in a running container |
