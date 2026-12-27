@@ -2182,6 +2182,10 @@ public fn daemonIsListening(socketPath: StringView) -> bool {
 
 /// Spawn `ceedocker daemon` in the background (detached) so closing the UI leaves it running.
 public fn startDaemonBackground() -> Result<void, String> {
+    if (isWindowsHost()) {
+        // The engine in WSL is that daemon.
+        return Ok();
+    }
     let paths = CeeDockerPaths.default();
     paths.ensureDirs();
     if (daemonIsListening(paths.socketPath.view())) {

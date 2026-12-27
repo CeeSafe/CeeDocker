@@ -238,11 +238,14 @@ fn sidebar(
     if (navButton(mut ui, "nav-networks", "Networks", nav == NAV_NETWORKS, Some(snap.networks.length))) {
         a.nav = Some(NAV_NETWORKS);
     }
-    if (navButton(mut ui, "nav-machines", "Machines", nav == NAV_MACHINES, vmCount)) {
-        a.nav = Some(NAV_MACHINES);
-    }
-    if (navButton(mut ui, "nav-k8s", "K8s & Share", nav == NAV_K8S, null)) {
-        a.nav = Some(NAV_K8S);
+    // These act on the computer this program runs on. For the engine in WSL, that is the wrong one.
+    if (!isWindowsHost()) {
+        if (navButton(mut ui, "nav-machines", "Machines", nav == NAV_MACHINES, vmCount)) {
+            a.nav = Some(NAV_MACHINES);
+        }
+        if (navButton(mut ui, "nav-k8s", "K8s & Share", nav == NAV_K8S, null)) {
+            a.nav = Some(NAV_K8S);
+        }
     }
     if (navButton(mut ui, "nav-engine", "Engine", nav == NAV_ENGINE, null)) {
         a.nav = Some(NAV_ENGINE);
@@ -256,6 +259,11 @@ fn sidebar(
         if (snap.engine.running) "● Engine running" else "○ Engine stopped",
         TextStyle.of().color(engineColor),
     );
+    if (isWindowsHost()) {
+        a.refreshNow = Controls.button(mut ui, "refresh-btn", "Refresh");
+        ui.close();
+        return;
+    }
     let sockColor = if (daemonUp) GREEN_400 else SLATE_400;
     ui.label(
         if (daemonUp) "● Docker socket live" else "○ Docker socket off",
@@ -299,7 +307,7 @@ fn containersView(
     let _ = Controls.checkbox(mut ui, "show-system", "Show system (buildkit)", mut *showSystem);
     ui.close();
     if (!snap.engine.running) {
-        ui.label("Apple container engine is stopped.", TextStyle.of().color(AMBER_400));
+        ui.label("The container engine is stopped.", TextStyle.of().color(AMBER_400));
         a.startEngine = Controls.button(mut ui, "start-engine-inline", "Start Engine");
         return;
     }
@@ -875,6 +883,9 @@ fn engineView(
     }
     ui.close();
     ui.close();
+    if (isWindowsHost()) {
+        return;
+    }
 
     ui.open(Style.column().w(Size.grow()).p(14.0).gap(6.0).bg(SLATE_950));
     uiHeading(mut ui, "Docker Engine API Socket");
@@ -917,35 +928,88 @@ fn engineView(
     ui.close();
 }
 
+fn noVmStatus() -> EngineStatus => EngineStatus {
+    backendName: String.from("ceevm")!,
+    installed: false,
+    running: false,
+    cliVersion: String.create(),
+    serverVersion: String.create(),
+    dataRoot: String.create(),
+    installRoot: String.create(),
+    rawStatus: String.create(),
+};
+
+fn noK8sStatus() -> K8sStatusInfo => K8sStatusInfo {
+    hasKubectl: false,
+    hasKind: false,
+    hasK3s: false,
+    hasMinikube: false,
+    k3sProcessRunning: false,
+    containerRunning: false,
+    kubeconfigPresent: false,
+    kubeconfigPath: String.create(),
+    currentContext: String.create(),
+    kindClusters: String.create(),
+};
+
+fn noShareStatus() -> ShareStatusInfo => ShareStatusInfo {
+    hasCloudflared: false,
+    hasSsh: false,
+    hasBore: false,
+    lanIp: String.create(),
+    relayRunning: false,
+    relayDesc: String.create(),
+};
+
+/// Nothing of CeeVM, the proxies, Kubernetes and sharing: these tabs are not shown for the engine in WSL.
+fn refreshOfWsl(snap: RuntimeSnapshot) -> RefreshResult {
+    let isUp = snap.engine.running;
+    return RefreshResult {
+        snap: snap,
+        daemonUp: isUp,
+        proxyUp: false,
+        httpsUp: false,
+        vmStatus: noVmStatus(),
+        vms: Vector<ContainerInfo>.create(),
+        k8s: noK8sStatus(),
+        share: noShareStatus(),
+    };
+}
+
+fn collectRefresh(sock: StringView) -> RefreshResult {
+    let backend = ActiveBackend.configured();
+    let snap = backend.snapshot();
+    if (backend.shared.isWsl) {
+        return refreshOfWsl(snap);
+    }
+    let daemonUp = daemonIsListening(sock);
+    let proxyUp = proxyIsListening(DEFAULT_PROXY_PORT);
+    let httpsUp = httpsProxyIsListening(DEFAULT_HTTPS_PROXY_PORT);
+    let vmBackend = CeeVmBackend.default();
+    let vmStatus = vmBackend.status();
+    let vms = if (vmStatus.installed) {
+        vmBackend.listContainers(true).ok() ?? Vector<ContainerInfo>.create()
+    } else {
+        Vector<ContainerInfo>.create()
+    };
+    let k8s = collectK8sStatus(backend);
+    let share = collectShareStatus();
+    return RefreshResult {
+        snap: snap,
+        daemonUp: daemonUp,
+        proxyUp: proxyUp,
+        httpsUp: httpsUp,
+        vmStatus: vmStatus,
+        vms: vms,
+        k8s: k8s,
+        share: share,
+    };
+}
+
 fn spawnRefresh() -> Thread<RefreshResult>? {
     let paths = CeeDockerPaths.default();
     let sock = String.from(paths.socketPath.view())!;
-    return Thread.spawn(move () => {
-        let backend = ActiveBackend.configured();
-        let snap = backend.snapshot();
-        let daemonUp = daemonIsListening(sock.view());
-        let proxyUp = proxyIsListening(DEFAULT_PROXY_PORT);
-        let httpsUp = httpsProxyIsListening(DEFAULT_HTTPS_PROXY_PORT);
-        let vmBackend = CeeVmBackend.default();
-        let vmStatus = vmBackend.status();
-        let vms = if (vmStatus.installed) {
-            vmBackend.listContainers(true).ok() ?? Vector<ContainerInfo>.create()
-        } else {
-            Vector<ContainerInfo>.create()
-        };
-        let k8s = collectK8sStatus(backend);
-        let share = collectShareStatus();
-        return RefreshResult {
-            snap: snap,
-            daemonUp: daemonUp,
-            proxyUp: proxyUp,
-            httpsUp: httpsUp,
-            vmStatus: vmStatus,
-            vms: vms,
-            k8s: k8s,
-            share: share,
-        };
-    }).ok();
+    return Thread.spawn(move () => collectRefresh(sock.view())).ok();
 }
 
 fn writePpm(path: StringView, pixels: Slice<u32>, w: usize, h: usize) -> Result<void, IoError> {
@@ -1014,22 +1078,9 @@ public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
         return 1;
     }
 
-    let backend = ActiveBackend.configured();
     let paths = CeeDockerPaths.default();
-    let snap = backend.snapshot();
-    let daemonUp = daemonIsListening(paths.socketPath.view());
-    let proxyUp = proxyIsListening(DEFAULT_PROXY_PORT);
-    let httpsUp = httpsProxyIsListening(DEFAULT_HTTPS_PROXY_PORT);
-    let vmBackend = CeeVmBackend.default();
-    let vmStatus = vmBackend.status();
-    let vms = if (vmStatus.installed) {
-        vmBackend.listContainers(true).ok() ?? Vector<ContainerInfo>.create()
-    } else {
-        Vector<ContainerInfo>.create()
-    };
-    let vmCount: usize? = if (vmStatus.installed) Some(vms.length) else null;
-    let k8sInfo = collectK8sStatus(backend);
-    let shareInfo = collectShareStatus();
+    let state = collectRefresh(paths.socketPath.view());
+    let vmCount: usize? = if (state.vmStatus.installed) Some(state.vms.length) else null;
 
     var runImage = [0u8; 160];
     var runImageLen: usize = 0;
@@ -1065,7 +1116,7 @@ public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
         ui.begin(mut platform);
         ui.open(Style.row().w(Size.grow()).h(Size.grow()));
         var a = emptyActions();
-        sidebar(mut ui, nav, snap, vmCount, showSystem, daemonUp, proxyUp, httpsUp, mut a);
+        sidebar(mut ui, nav, state.snap, vmCount, showSystem, state.daemonUp, state.proxyUp, state.httpsUp, mut a);
         ui.open(
             Style.column().id("main").w(Size.grow()).h(Size.grow()).p(24.0).gap(12.0).scroll(
                 ScrollAxis.Vertical,
@@ -1073,15 +1124,15 @@ public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
         );
         if (nav == NAV_CONTAINERS) {
             containersView(
-                mut ui, snap, mut showSystem, 0, emptyLogs.view(), emptyLogsFor.view(), mut execBuf, mut execLen,
+                mut ui, state.snap, mut showSystem, 0, emptyLogs.view(), emptyLogsFor.view(), mut execBuf, mut execLen,
                 mut runImage, mut runImageLen, mut runName, mut runNameLen, mut runPort, mut runPortLen, mut a,
             );
         } else if (nav == NAV_COMPOSE) {
-            composeView(mut ui, snap, mut a);
+            composeView(mut ui, state.snap, mut a);
         } else if (nav == NAV_IMAGES) {
             imagesView(
                 mut ui,
-                snap,
+                state.snap,
                 mut pullBuf,
                 mut pullLen,
                 mut buildCtxBuf,
@@ -1091,18 +1142,26 @@ public fn runDesktopHeadless(outPath: StringView, tabName: StringView) -> i32 {
                 mut a,
             );
         } else if (nav == NAV_VOLUMES) {
-            volumesView(mut ui, snap, mut volBuf, mut volLen, mut a);
+            volumesView(mut ui, state.snap, mut volBuf, mut volLen, mut a);
         } else if (nav == NAV_NETWORKS) {
-            networksView(mut ui, snap, mut netBuf, mut netLen, mut a);
+            networksView(mut ui, state.snap, mut netBuf, mut netLen, mut a);
         } else if (nav == NAV_MACHINES) {
-            machinesView(mut ui, vmStatus, vms, emptyLogs.view(), emptyLogsFor.view(), mut a);
+            machinesView(mut ui, state.vmStatus, state.vms, emptyLogs.view(), emptyLogsFor.view(), mut a);
         } else if (nav == NAV_K8S) {
             k8sShareView(
-                mut ui, k8sInfo, shareInfo, mut shareTargetBuf, mut shareTargetLen, mut sharePortBuf, mut sharePortLen,
+                mut ui, state.k8s, state.share, mut shareTargetBuf, mut shareTargetLen, mut sharePortBuf, mut sharePortLen,
                 mut a,
             );
         } else {
-            engineView(mut ui, snap, daemonUp, proxyUp, httpsUp, paths.socketPath.view(), mut a);
+            engineView(
+                mut ui,
+                state.snap,
+                state.daemonUp,
+                state.proxyUp,
+                state.httpsUp,
+                paths.socketPath.view(),
+                mut a,
+            );
         }
         ui.close();
         ui.close();
@@ -1135,7 +1194,11 @@ fn createDesktopPane<region r>(
 /// What CeeUI says that the window's `Pane` needs. That grows with CeeUI, so it is not a number of our own.
 const DESKTOP_PANE_BYTES: usize = PANE_BYTES;
 
-public fn runDesktopUi() -> i32 {
+/// How long the window sleeps when nothing in it moves. Then the loop looks whether a refresh or an action has ended.
+const DESKTOP_IDLE_MS: u32 = 200;
+
+/// Opens the window, until it is closed. `tray` is the icon it belongs to, if any, which works on meanwhile.
+public fn runDesktopUi(tray: borrow mut Tray) -> i32 {
     var window = match (Window.open("CeeDocker", 1120, 720)) {
         Ok(w) => w,
         Err(_) => {
@@ -1176,37 +1239,10 @@ public fn runDesktopUi() -> i32 {
     var daemonUp = false;
     var proxyUp = false;
     var httpsUp = false;
-    var vmStatus = EngineStatus {
-        backendName: String.from("ceevm")!,
-        installed: false,
-        running: false,
-        cliVersion: String.create(),
-        serverVersion: String.create(),
-        dataRoot: String.create(),
-        installRoot: String.create(),
-        rawStatus: String.create(),
-    };
+    var vmStatus = noVmStatus();
     var vms = Vector<ContainerInfo>.create();
-    var k8sInfo = K8sStatusInfo {
-        hasKubectl: false,
-        hasKind: false,
-        hasK3s: false,
-        hasMinikube: false,
-        k3sProcessRunning: false,
-        containerRunning: false,
-        kubeconfigPresent: false,
-        kubeconfigPath: String.create(),
-        currentContext: String.create(),
-        kindClusters: String.create(),
-    };
-    var shareInfo = ShareStatusInfo {
-        hasCloudflared: false,
-        hasSsh: false,
-        hasBore: false,
-        lanIp: String.create(),
-        relayRunning: false,
-        relayDesc: String.create(),
-    };
+    var k8sInfo = noK8sStatus();
+    var shareInfo = noShareStatus();
     var showSystem = false;
     var nav = NAV_CONTAINERS;
     var selected: usize = 0;
@@ -1307,6 +1343,15 @@ public fn runDesktopUi() -> i32 {
         if (pane.takeEvents(mut window)) {
             return 0;
         }
+        match (tray.poll()) {
+            TrayAsk.Nothing => {}
+            // It comes to the front.
+            TrayAsk.OpenPanel => { window.setVisible(true); }
+            TrayAsk.Quit => {
+                tray.isQuitting = true;
+                return 0;
+            }
+        }
         pane.begin(mut window);
         pane.ui.setDarkMode(true);
         pane.ui.open(Style.row().w(Size.grow()).h(Size.grow()));
@@ -1376,7 +1421,7 @@ public fn runDesktopUi() -> i32 {
         }
         if (actionWorkers.length == 0) {
             if (a.startEngine) {
-                statusMsg = String.from("Starting Apple container engine…")!;
+                statusMsg = String.from("Starting the container engine…")!;
                 match (Thread.spawn(move () => {
                     let b = ActiveBackend.configured();
                     return match (b.startEngine()) {
@@ -1405,7 +1450,7 @@ public fn runDesktopUi() -> i32 {
                     Err(_) => {}
                 }
             } else if (a.stopEngine) {
-                statusMsg = String.from("Stopping Apple container engine…")!;
+                statusMsg = String.from("Stopping the container engine…")!;
                 match (Thread.spawn(move () => {
                     match (stopDaemonBackground()) {
                         Ok(_) => {}
@@ -1834,7 +1879,8 @@ public fn runDesktopUi() -> i32 {
                     }
                 }
             } else if (a.buildImage) {
-                let ctx = String.from(inputTextOf(buildCtxBuf[..], buildCtxLen))!;
+                let typed = inputTextOf(buildCtxBuf[..], buildCtxLen);
+                let ctx = if (isWindowsHost()) wslPath(typed) else String.from(typed)!;
                 let tag = String.from(inputTextOf(buildTagBuf[..], buildTagLen))!;
                 if (ctx.length > 0 && tag.length > 0) {
                     statusMsg = String.from("Building image…")!;
@@ -2167,6 +2213,10 @@ public fn runDesktopUi() -> i32 {
             }
         }
 
-        window.waitFrame();
+        if (pane.ui.needsFrame()) {
+            window.waitFrame();
+        } else {
+            Window.waitAny(pane.ui.frameDelayMs(DESKTOP_IDLE_MS));
+        }
     }
 }

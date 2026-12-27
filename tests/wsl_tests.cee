@@ -1,0 +1,62 @@
+// The engine in WSL as Windows uses it (src/wsl.cee), and the tray's words (src/tray.cee). Neither needs Windows.
+
+@test
+fn aBridgeSplitsItsMessages() -> Result<void, TestFailure> {
+    var messages = BridgeMessages.create();
+    messages.add("Welcome to this shell\nceedocker-bri".bytes());
+    Check.isTrue(!messages.takeGreeting(), "a greeting")?;
+    messages.add("dge 1\n5\nhel".bytes());
+    Check.isTrue(messages.takeGreeting(), "a greeting")?;
+    Check.isTrue(messages.next().isNull(), "no whole message")?;
+    messages.add("lo0\n".bytes());
+    messages.add(bridgeMessage("a\nb".bytes()).view());
+    Check.equalText("hello", bytesToString((messages.next() ?? Vector<u8>.create()).view()).view())?;
+    let empty = messages.next();
+    Check.isTrue(empty.isSome(), "an empty message")?;
+    Check.equalU64(0, (empty ?? bridgeMessage("x".bytes())).length as u64)?;
+    Check.equalText("a\nb", bytesToString((messages.next() ?? Vector<u8>.create()).view()).view())?;
+    Check.isTrue(messages.next().isNull(), "no whole message")?;
+    return Check.isTrue(!messages.isBroken, "whether it is broken");
+}
+
+@test
+fn aBridgeStopsAtWhatIsNoMessage() -> Result<void, TestFailure> {
+    for (wrong in ["-1\n", "\n", "sh: ceedocker: not found\n", "99999999999\n"][..]) {
+        var messages = BridgeMessages.create();
+        messages.add(wrong.bytes());
+        Check.isTrue(messages.next().isNull(), "no whole message")?;
+        Check.isTrue(messages.isBroken, "whether it is broken")?;
+    }
+    return Ok();
+}
+
+@test
+fn windowsPathsAreFoundInWsl() -> Result<void, TestFailure> {
+    Check.equalText("/mnt/c/Users/me/app", wslPath("C:\\Users\\me\\app").view())?;
+    Check.equalText("/mnt/d/", wslPath("d:/").view())?;
+    Check.equalText("/mnt/z", wslPath("Z:").view())?;
+    Check.equalText("sub/app", wslPath("sub\\app").view())?;
+    Check.equalText("/home/me/a\\b", wslPath("/home/me/a\\b").view())?;
+    return Check.equalText("", wslPath("").view());
+}
+
+@test
+fn wslRunsTheChosenProgram() -> Result<void, TestFailure> {
+    var words = Vector<StringView>.create();
+    words.push("ps")!;
+    let usual = wslArguments("", "", "run", words);
+    Check.equalU64(6, usual.length as u64)?;
+    Check.equalText("--exec", usual[0].view())?;
+    Check.equalText("ceedocker", usual[4].view())?;
+    Check.equalText("ps", usual[5].view())?;
+    let chosen = wslArguments("Debian", "/opt/ceedocker", "run", words);
+    Check.equalText("Debian", chosen[1].view())?;
+    return Check.equalText("/opt/ceedocker", chosen[6].view());
+}
+
+@test
+fn theTrayTellsTheEnginesState() -> Result<void, TestFailure> {
+    Check.equalText("CeeDocker: running, 1 container", trayLine(TrayEngine.Running, 1).view())?;
+    Check.equalText("CeeDocker: running, 0 containers", trayLine(TrayEngine.Running, 0).view())?;
+    return Check.equalText("CeeDocker: stopped", trayLine(TrayEngine.Stopped, 3).view());
+}

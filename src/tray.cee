@@ -1,0 +1,271 @@
+// `ceedocker tray`, on Windows: an icon beside the clock that shows whether the engine in WSL runs. Its menu opens the
+// control panel (desktop.cee) in this same process, and starts and stops the engine. Quit leaves the engine as it is.
+//
+// `wsl.exe` is a console program, and Windows opens a console window for each one that a program without a console
+// starts. So this is not a windowed program: packaging/windows/install.ps1 makes a shortcut that starts it in a console
+// without a window (`conhost.exe --headless`), which the programs it starts share.
+
+static ICON_RUNNING: Slice<u8> = embed("../assets/tray/running.png");
+static ICON_BUSY: Slice<u8> = embed("../assets/tray/busy.png");
+static ICON_OFF: Slice<u8> = embed("../assets/tray/off.png");
+
+const TRAY_STATE_LINE: u32 = 1;
+const TRAY_DETAIL_LINE: u32 = 2;
+const TRAY_OPEN: u32 = 10;
+const TRAY_START: u32 = 11;
+const TRAY_STOP: u32 = 12;
+const TRAY_QUIT: u32 = 99;
+
+/// How often the engine is looked at, and in between, how often the menu's Start and Stop are looked for.
+const TRAY_LOOK_MS: u64 = 3000;
+const TRAY_WISH_MS: u64 = 200;
+/// How often the window thread looks for what changed, and for another `ceedocker tray` that asks for the panel.
+const TRAY_WAIT_MS: u32 = 500;
+
+@derive(Equal)
+public enum TrayEngine {
+    Unknown,
+    /// WSL, or CeeDocker in it, cannot be reached.
+    Missing,
+    Stopped,
+    Starting,
+    Stopping,
+    Running,
+}
+
+/// What the thread that looks at the engine and changes it tells the window's thread, and is asked by it.
+struct TrayNews {
+    /// Null before the first look, which is `Unknown`.
+    engine: TrayEngine?;
+    containers: usize;
+    /// Why the last start or stop failed.
+    detail: String;
+    /// Goes up with each change of the others.
+    version: u64;
+    /// Whether to start the engine, or to stop it.
+    wish: bool?;
+}
+
+static TRAY_NEWS: Mutex<TrayNews> = Mutex<TrayNews>.constant(
+    TrayNews { engine: null, containers: 0, detail: String.empty(), version: 0, wish: null },
+);
+
+/// The words for the engine's state, in the tooltip and at the top of the menu.
+public fn trayLine(engine: TrayEngine, containers: usize) -> String {
+    var line = String.from(match (engine) {
+        TrayEngine.Unknown => "CeeDocker: looking for the engine...",
+        TrayEngine.Missing => "CeeDocker: not found in WSL",
+        TrayEngine.Stopped => "CeeDocker: stopped",
+        TrayEngine.Starting => "CeeDocker: starting...",
+        TrayEngine.Stopping => "CeeDocker: stopping...",
+        TrayEngine.Running => "CeeDocker: running",
+    })!;
+    if (engine == TrayEngine.Running) {
+        line.add().text(", ").number(containers as u64).text(
+            if (containers == 1) " container" else " containers",
+        ).done()!;
+    }
+    return line;
+}
+
+fn isChanging(engine: TrayEngine) -> bool => engine == TrayEngine.Starting || engine == TrayEngine.Stopping;
+
+/// Looks at the engine once. While it is being started or stopped, that thread says how it is.
+fn lookAtEngine() {
+    let backend = SharedVmBackend.inWsl();
+    var containers: usize = 0;
+    let engine = match (backend.listContainers(false)) {
+        Ok(list) => {
+            containers = list.length;
+            TrayEngine.Running
+        }
+        Err(e) => if (e.kind == BackendErrorKind.NotInstalled) TrayEngine.Missing else TrayEngine.Stopped,
+    };
+    var guard = TRAY_NEWS.lock();
+    let news = guard.data();
+    if (!isChanging(
+        news.engine ?? TrayEngine.Unknown,
+    ) && (news.engine != Some(engine) || news.containers != containers)) {
+        news.engine = Some(engine);
+        news.containers = containers;
+        news.version += 1;
+    }
+}
+
+fn setTrayEngine(engine: TrayEngine, detail: StringView) {
+    var guard = TRAY_NEWS.lock();
+    let news = guard.data();
+    news.engine = Some(engine);
+    news.detail = String.from(detail)!;
+    news.version += 1;
+}
+
+/// Start or Stop was chosen: the icon says so at once, and the engine's thread does it.
+fn wishEngine(starts: bool) {
+    setTrayEngine(if (starts) TrayEngine.Starting else TrayEngine.Stopping, "");
+    var guard = TRAY_NEWS.lock();
+    guard.data().wish = Some(starts);
+}
+
+fn takeWish() -> bool? {
+    var guard = TRAY_NEWS.lock();
+    let wish = guard.data().wish;
+    guard.data().wish = null;
+    return wish;
+}
+
+fn changeEngine(starts: bool) {
+    let backend = SharedVmBackend.inWsl();
+    let done = if (starts) backend.startEngine() else backend.stopEngine();
+    match (done) {
+        Ok(_) => { setTrayEngine(TrayEngine.Unknown, ""); }
+        Err(e) => { setTrayEngine(TrayEngine.Unknown, e.message.view()); }
+    }
+}
+
+/// The engine's thread, which never ends.
+fn watchEngine() {
+    loop {
+        lookAtEngine();
+        var waited: u64 = 0;
+        while (waited < TRAY_LOOK_MS) {
+            if (takeWish() is Some(starts)) {
+                changeEngine(starts);
+                break;
+            }
+            Thread.sleep(TRAY_WISH_MS);
+            waited += TRAY_WISH_MS;
+        }
+    }
+}
+
+/// What the user asked the tray for, that the panel's own loop has to know.
+@derive(Equal)
+public enum TrayAsk {
+    Nothing,
+    OpenPanel,
+    Quit,
+}
+
+/// The icon, or none: `ceedocker ui` has the same panel without one.
+public struct Tray {
+    /// One, or none.
+    icons: Vector<StatusItem>;
+    shown: u64?;
+    /// Another `ceedocker tray` makes this file to ask for the panel.
+    askPath: String;
+    /// Quit was chosen while the panel was open.
+    public isQuitting: bool;
+
+    public fn none() -> Tray =>
+        Tray { icons: Vector<StatusItem>.create(), shown: null, askPath: String.create(), isQuitting: false };
+
+    /// Brings the icon up to date and takes the user's choices. The panel's loop calls it too.
+    public fn poll(borrow mut this) -> TrayAsk {
+        if (this.icons.length == 0) {
+            return TrayAsk.Nothing;
+        }
+        this.show();
+        var ask = TrayAsk.Nothing;
+        loop {
+            match (this.icons[0].nextChoice() ?? { break; }) {
+                TRAY_OPEN => { ask = TrayAsk.OpenPanel; }
+                TRAY_START => { wishEngine(true); }
+                TRAY_STOP => { wishEngine(false); }
+                TRAY_QUIT => { return TrayAsk.Quit; }
+                _ => {}
+            }
+        }
+        if (fileExists(this.askPath.view())) {
+            let _ = File.remove(this.askPath.view());
+            ask = TrayAsk.OpenPanel;
+        }
+        return ask;
+    }
+
+    fn show(borrow mut this) {
+        var guard = TRAY_NEWS.lock();
+        let news = guard.data();
+        if (this.shown == Some(news.version)) {
+            return;
+        }
+        this.shown = Some(news.version);
+        showEngine(mut this.icons[0], news.engine ?? TrayEngine.Unknown, news.containers, news.detail.view());
+    }
+}
+
+fn showEngine(item: borrow mut StatusItem, engine: TrayEngine, containers: usize, detail: StringView) {
+    let line = trayLine(engine, containers);
+    let _ = item.setImage(match (engine) {
+        TrayEngine.Running => ICON_RUNNING,
+        TrayEngine.Unknown | TrayEngine.Starting | TrayEngine.Stopping => ICON_BUSY,
+        _ => ICON_OFF,
+    }, false);
+    item.setTitle(line.view());
+    var menu = Menu.create();
+    let _ = menu.addMenu("CeeDocker");
+    let _ = menu.addItem(TRAY_STATE_LINE, line.view(), null);
+    menu.setEnabled(TRAY_STATE_LINE, false);
+    if (detail.length > 0) {
+        let _ = menu.addItem(TRAY_DETAIL_LINE, detail, null);
+        menu.setEnabled(TRAY_DETAIL_LINE, false);
+    }
+    let _ = menu.addSeparator();
+    let _ = menu.addItem(TRAY_OPEN, "Open control panel", null);
+    let _ = menu.addSeparator();
+    let _ = menu.addItem(TRAY_START, "Start engine", null);
+    menu.setEnabled(TRAY_START, engine == TrayEngine.Stopped);
+    let _ = menu.addItem(TRAY_STOP, "Stop engine", null);
+    menu.setEnabled(TRAY_STOP, engine == TrayEngine.Running);
+    let _ = menu.addSeparator();
+    let _ = menu.addItem(TRAY_QUIT, "Quit", null);
+    let _ = item.setMenu(borrow menu);
+}
+
+public fn cmdTray() -> i32 {
+    if (!isWindowsHost()) {
+        Console.writeErrorLine("ceedocker tray: only on Windows; here 'ceedocker' opens the app");
+        return 1;
+    }
+    let paths = CeeDockerPaths.default();
+    paths.ensureDirs();
+    let askPath = joinPath(paths.runDir.view(), "tray.open");
+    let lockPath = joinPath(paths.runDir.view(), "tray.lock");
+    let lock = File.openOrCreate(lockPath.view()).ok() ?? {
+        Console.writeErrorLine($"ceedocker tray: cannot write {lockPath}");
+        return 1;
+    };
+    if (lock.tryLock(FileLock.Exclusive, 0, 1).ok() == Some(false)) {
+        // Its icon is there already: have that one open its panel.
+        return if (writeFileText(askPath.view(), "").isOk()) 0 else 1;
+    }
+    let _ = File.remove(askPath.view());
+    let icon = StatusItem.create().ok() ?? {
+        Console.writeErrorLine("ceedocker tray: there is no notification area here");
+        return 1;
+    };
+    var icons = Vector<StatusItem>.create();
+    icons.push(icon)!;
+    var tray = Tray { icons: icons, shown: null, askPath: askPath, isQuitting: false };
+    // Kept until the process ends: dropping a thread waits for its end.
+    let watcher = Thread.spawn(move () => { watchEngine(); });
+    if (watcher.isErr()) {
+        Console.writeErrorLine("ceedocker tray: cannot start a thread");
+        return 1;
+    }
+    // The icon and its menu are there from the start.
+    tray.show();
+    var ask = if (hasFlag("--open")) TrayAsk.OpenPanel else TrayAsk.Nothing;
+    loop {
+        if (ask == TrayAsk.OpenPanel) {
+            let _ = runDesktopUi(mut tray);
+        }
+        if (ask == TrayAsk.Quit || tray.isQuitting) {
+            // Takes the icon away; the thread ends with the process.
+            tray.icons.clear();
+            Process.exit(0);
+        }
+        Window.waitAny(TRAY_WAIT_MS);
+        ask = tray.poll();
+    }
+}

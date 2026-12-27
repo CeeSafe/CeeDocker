@@ -5,6 +5,7 @@ fn printUsage() {
         """
         usage: ceedocker                       launch the native CeeUI desktop app
                ceedocker ui                    launch the native CeeUI desktop app
+               ceedocker tray                  Windows: an icon beside the clock, which opens the app
                ceedocker daemon [--socket PATH]  serve Docker Engine API on unix socket
                ceedocker engine start|stop|restart|status [--json]
                ceedocker engine use apple-container|shared-vm  choose the engine on macOS
@@ -1678,8 +1679,12 @@ public fn dispatchCli(command: StringView) -> i32 {
     if (command == "engine" && (Process.argument(2) ?? "") == "use") {
         return cmdEngineUse();
     }
+    if (command == BRIDGE_COMMAND) {
+        return cmdApiBridge();
+    }
     let bkind = configuredBackendKind();
     match (bkind) {
+        BackendKind.Wsl => { return dispatchWsl(command); }
         BackendKind.AppleContainer => {}
         BackendKind.CeeVm => { return dispatchCeeVm(command); }
         BackendKind.LinuxNative => { return dispatchLinuxNative(command); }
