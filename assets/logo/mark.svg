@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160" role="img" aria-label="CeeDocker">
+  <title>CeeDocker</title>
+  <g transform="translate(85 80) scale(1)">
+    <path d="M43.84 -43.84 A62 62 0 1 0 43.84 43.84" fill="none" stroke="#0B3D63" stroke-width="27" stroke-linecap="round"/>
+    <rect x="-37" y="-25" width="74" height="50" rx="6" fill="#FFB02E"/>
+    <g fill="#C47608"><rect x="-24.8" y="-16" width="5.2" height="32" rx="2.6"/><rect x="-10" y="-16" width="5.2" height="32" rx="2.6"/><rect x="4.8" y="-16" width="5.2" height="32" rx="2.6"/><rect x="19.6" y="-16" width="5.2" height="32" rx="2.6"/></g>
+  </g>
+</svg>

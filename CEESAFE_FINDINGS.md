@@ -53,6 +53,18 @@ source and with small test programs, and corrected where the check disagreed. No
   when every caller passes a constant, so `busyTimeout.max(0)` in `sqlite`'s `openWaiting` was 0.
 - **Workaround before 0.95.117:** `ceesafec build --cflag -fno-ipa-cp`.
 
+### 1.3 macOS: `embed` rarely fails with "it is not a regular file"
+
+`ceesafec 0.95.127` refused a PNG that was there, unchanged and readable: `error[N0362]: cannot embed
+'../assets/tray/running.png': it is not a regular file`. That happened twice in some 260 checks and builds, both times with
+several compilers at work on a busy Mac. The same command worked right after.
+
+The compiler asks for the open file's kind with a stat of `/dev/fd/N` (`descriptorKind` in `src/host/embedding.cee`), and
+takes no answer for "not a regular file". The reason for the missing answer is not known. `fstat` on the descriptor would not
+need the path.
+
+**Workaround:** run it again. No wrong program comes of it, as the build stops.
+
 ---
 
 ## 2. Tooling Gaps

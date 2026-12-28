@@ -9,6 +9,9 @@
 static ICON_RUNNING: Slice<u8> = embed("../assets/tray/running.png");
 static ICON_BUSY: Slice<u8> = embed("../assets/tray/busy.png");
 static ICON_OFF: Slice<u8> = embed("../assets/tray/off.png");
+static BAR_ICON_RUNNING: Slice<u8> = embed("../assets/tray/bar-running.png");
+static BAR_ICON_BUSY: Slice<u8> = embed("../assets/tray/bar-busy.png");
+static BAR_ICON_OFF: Slice<u8> = embed("../assets/tray/bar-off.png");
 
 const TRAY_STATE_LINE: u32 = 1;
 const TRAY_DETAIL_LINE: u32 = 2;
@@ -229,11 +232,11 @@ fn showEngine(item: borrow mut StatusItem, engine: TrayEngine, containers: usize
         item.setTitle(line.view());
     } else {
         // In the menu bar's own colour, as its other icons. A title would stand beside the icon there.
-        let _ = item.setSymbol(match (engine) {
-            TrayEngine.Running => "shippingbox.fill",
-            TrayEngine.Unknown | TrayEngine.Starting | TrayEngine.Stopping => "shippingbox.and.arrow.backward",
-            _ => "shippingbox",
-        });
+        let _ = item.setImage(match (engine) {
+            TrayEngine.Running => BAR_ICON_RUNNING,
+            TrayEngine.Unknown | TrayEngine.Starting | TrayEngine.Stopping => BAR_ICON_BUSY,
+            _ => BAR_ICON_OFF,
+        }, true);
     }
     var menu = Menu.create();
     let _ = menu.addMenu("CeeDocker");
