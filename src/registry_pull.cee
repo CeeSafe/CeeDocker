@@ -1,0 +1,652 @@
+// Downloads an image from a registry to an OCI layout. `skopeo` opens new connections for each step and each image; here
+// one connection to the registry carries all requests, and the layers come side by side from where it sends them.
+//
+// This is for what needs no settings: a public image over HTTPS. `skopeo` does the rest, as it knows logins, mirrors,
+// proxies, certificates and signatures (`needsSkopeo`), and it also tries again whatever fails here.
+
+import json;
+import web_core;
+import web_transport;
+import web_http;
+import web_client;
+import ceetls_web;
+
+/// What a registry may send for a manifest or a token.
+const REGISTRY_TEXT_LIMIT: usize = 4194304;
+const LAYERS_AT_ONCE: u32 = 6;
+/// How long a download may stand still.
+const REGISTRY_STALL_MS: u64 = 60000;
+
+const OCI_MANIFEST: StringView = "application/vnd.oci.image.manifest.v1+json";
+const DOCKER_MANIFEST: StringView = "application/vnd.docker.distribution.manifest.v2+json";
+const HUB_CHALLENGE: StringView = "Bearer realm=\"https://auth.docker.io/token\",service=\"registry.docker.io\"";
+const REGISTRY_ACCEPT: StringView =
+    "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
+
+/// Where an image is.
+public struct RemoteImage {
+    /// As in its name, such as `docker.io`.
+    public registry: String;
+    public repository: String;
+    /// A tag, or a digest.
+    public version: String;
+
+    /// The host that has it.
+    fn host(borrow this) -> StringView =>
+        if (this.registry.view() == "docker.io") "registry-1.docker.io" else this.registry.view();
+
+    fn url(borrow this, kind: StringView, version: StringView) -> String =>
+        sentence(["https://", this.host(), "/v2/", this.repository.view(), "/", kind, "/", version][..]);
+}
+
+/// Where the image `reference` is; null for a name that is not plain.
+public fn remoteImage(reference: StringView) -> RemoteImage? {
+    for (b in reference.bytes()) {
+        let isPlain = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '-' ||
+            b == '_' || b == '/' || b == ':' || b == '@';
+        if (!isPlain) {
+            return null;
+        }
+    }
+    var name = reference;
+    var version: StringView = "latest";
+    let at = name.indexOf("@");
+    if (at is Some(i)) {
+        version = name[i + 1..];
+        name = name[..i];
+        if (ociBlobPath("", version).isNull()) {
+            return null;
+        }
+    }
+    let folders = name.lastIndexOf("/") ?? 0;
+    if (name[folders..].indexOf(":") is Some(i)) {
+        if (at.isNull()) {
+            version = name[folders + i + 1..];
+        }
+        name = name[..folders + i];
+    }
+    var registry: StringView = "docker.io";
+    if (name.indexOf("/") is Some(i)) {
+        let first = name[..i];
+        if (first.indexOf(".").isSome() || first.indexOf(":").isSome() || first == "localhost") {
+            registry = if (first == "index.docker.io") "docker.io" else first;
+            name = name[i + 1..];
+        }
+    }
+    if (name.length == 0 || version.length == 0 || name.startsWith("/") || name.endsWith("/") ||
+        name.indexOf("..").isSome() || name.indexOf("//").isSome()) {
+        return null;
+    }
+    let isOfficial = registry == "docker.io" && name.indexOf("/").isNull();
+    return Some(RemoteImage {
+        registry: String.from(registry)!,
+        repository: sentence([if (isOfficial) "library/" else "", name][..]),
+        version: String.from(version)!,
+    });
+}
+
+/// Whether the settings of this machine say anything about the images of `registry` that only `skopeo` heeds.
+public fn needsSkopeo(registry: StringView) -> bool {
+    for (name in [
+        "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "REGISTRY_AUTH_FILE", "SSL_CERT_FILE",
+        "SSL_CERT_DIR", "CONTAINERS_REGISTRIES_CONF",
+    ][..]) {
+        if ((Environment.variable(name) ?? "").length > 0) {
+            return true;
+        }
+    }
+    let home = Environment.variable("HOME") ?? "/root";
+    let settings = joinPath(home, ".config/containers");
+    // Any login, not only one for this registry: `credHelpers` and `credsStore` do not tell which they know.
+    var logins = Vector<String>.create();
+    logins.push(joinPath(settings.view(), "auth.json"))!;
+    logins.push(joinPath(home, ".docker/config.json"))!;
+    logins.push(joinPath(home, ".dockercfg"))!;
+    let running = Environment.variable("XDG_RUNTIME_DIR") ?? "";
+    if (running.length > 0) {
+        logins.push(joinPath(running, "containers/auth.json"))!;
+    }
+    logins.push(sentence(["/run/containers/", currentHostIdText().view(), "/auth.json"][..]))!;
+    for (path in logins.view()) {
+        if (fileExists(path.view()) && mayHaveLogin(readFileText(path.view()).ok() ?? sentence(["auth"][..]))) {
+            return true;
+        }
+    }
+    for (folder in ["/etc/containers", settings.view()][..]) {
+        let policy = joinPath(folder, "policy.json");
+        if (fileExists(policy.view()) && !acceptsAnything(
+            (readFileText(policy.view()).ok() ?? String.create()).view(),
+        )) {
+            return true;
+        }
+        if (hasRegistrySettings(joinPath(folder, "registries.conf").view())) {
+            return true;
+        }
+        let more = joinPath(folder, "registries.conf.d");
+        for (name in (Directory.list(more.view()).ok() ?? Vector<String>.create()).view()) {
+            if (hasRegistrySettings(joinPath(more.view(), name.view()).view())) {
+                return true;
+            }
+        }
+    }
+    for (folder in [
+        "/etc/containers/certs.d",
+        "/etc/docker/certs.d",
+        joinPath(settings.view(), "certs.d").view(),
+    ][..]) {
+        if (fileExists(joinPath(folder, registry).view())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn currentHostIdText() -> String {
+    var out = String.create();
+    out.add().number(currentHostId("-u") as u64).done()!;
+    return out;
+}
+
+/// Whether a file of logins holds any, or names a program that does.
+fn mayHaveLogin(text: String) -> bool {
+    let parsed = Json.parse(text.view().bytes()).ok() ?? { return true; };
+    if (jsonStr(parsed, "credsStore").length > 0) {
+        return true;
+    }
+    for (key in ["auths", "credHelpers"][..]) {
+        if (parsed.get(key) is Some(known) && !isEmptyObject(known)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn isEmptyObject(value: borrow JsonValue) -> bool => match (value.asObject()) {
+    Some(o) => o.length() == 0,
+    null => false,
+};
+
+/// Whether a signature policy is the usual one, which lets every image in.
+public fn acceptsAnything(policy: StringView) -> bool {
+    let parsed = Json.parse(policy.bytes()).ok() ?? { return false; };
+    for (word in ["reject", "signedBy", "sigstoreSigned"][..]) {
+        if (policy.indexOf(word).isSome()) {
+            return false;
+        }
+    }
+    return policy.indexOf("insecureAcceptAnything").isSome();
+}
+
+/// Whether the file at `path` has settings for registries. Short names for images are none: they are not used here.
+fn hasRegistrySettings(path: StringView) -> bool {
+    if (!fileExists(path)) {
+        return false;
+    }
+    let text = readFileText(path).ok() ?? { return true; };
+    return setsRegistries(text.view());
+}
+
+public fn setsRegistries(text: StringView) -> bool {
+    for (line in text.split("\n")) {
+        let words = line.trim();
+        if (words.startsWith("[") && words != "[aliases]" || words.startsWith("credential-helpers")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Why a download failed. Tasks can only fail with what can be copied.
+enum PullProblem {
+    OutOfMemory,
+    Tls,
+    Connection(ClientError),
+    Ended,
+    Silent,
+    NoImage,
+    OtherKind,
+    NeedsLogin,
+    NoToken,
+    BadRequest,
+    BadDigest,
+    NoHttps,
+    NoLayer,
+    WrongContent,
+    CannotWrite,
+}
+
+impl PullProblem {
+    fn text(borrow this) -> StringView => match (this) {
+        PullProblem.OutOfMemory => "out of memory",
+        PullProblem.Tls => "cannot set up TLS",
+        PullProblem.Connection(e) => ClientErrors.describe(e),
+        PullProblem.Ended => "the connection to the registry ended",
+        PullProblem.Silent => "the registry does not answer",
+        PullProblem.NoImage => "the registry does not have the image",
+        PullProblem.OtherKind => "the registry has another kind of image",
+        PullProblem.NeedsLogin => "the registry asks for a login",
+        PullProblem.NoToken => "the registry gives no token",
+        PullProblem.BadRequest => "a bad request",
+        PullProblem.BadDigest => "the image has an unknown kind of digest",
+        PullProblem.NoHttps => "the registry sends to an address without HTTPS",
+        PullProblem.NoLayer => "the registry does not give a layer",
+        PullProblem.WrongContent => "the content is not what its digest says",
+        PullProblem.CannotWrite => "cannot write the image",
+    };
+}
+
+/// Downloads `image` for `platform` to the OCI layout at `ociDir`, except for the blobs that are there.
+public fn pullToLayout(image: RemoteImage, platform: StringView, ociDir: StringView) -> Result<void, BackendError> {
+    let wanted = if (platform.length > 0) String.from(platform)! else nativePlatform();
+    ensureDir(joinPath(ociDir, "blobs/sha256").view());
+    let pull = RegistryPull {
+        image: image,
+        platform: wanted,
+        ociDir: String.from(ociDir)!,
+        registry: asked(httpsClient(true))?,
+        files: asked(httpsClient(false))?,
+    };
+    let described = asked(Async.run(pull.run()))?;
+    var index = String.from("{\"schemaVersion\":2,\"manifests\":[")!;
+    index.append(described.view()[..described.length - 1])!;
+    index.append(",\"annotations\":{\"org.opencontainers.image.ref.name\":\"latest\"}}]}")!;
+    writeLayoutFile(joinPath(ociDir, "oci-layout").view(), "{\"imageLayoutVersion\":\"1.0.0\"}")?;
+    // Last, as it makes the image the one of this layout.
+    return writeLayoutFile(joinPath(ociDir, "index.json").view(), index.view());
+}
+
+fn asked<T>(result: Result<T, PullProblem>) -> Result<T, BackendError> => match (result) {
+    Ok(v) => Ok(v),
+    Err(e) => Err(BackendError.of(BackendErrorKind.CommandFailed, e.text())),
+};
+
+/// A client that trusts what this machine trusts. Over HTTP/2 all requests share a connection, but a connection's
+/// answers share a window of 1 MiB too, which is little for large layers on a long way: they get connections of their own.
+fn httpsClient(isShared: bool) -> Result<Client, PullProblem> {
+    var config = TlsConfig.client().ok() ?? { return Err(PullProblem.Tls); };
+    let protocols = if (isShared) [Alpn.Http2, Alpn.Http11] else [Alpn.Http11, Alpn.None];
+    if (config.trustSystem().isErr() || config.setAlpn(protocols[..]).isErr()) {
+        return Err(PullProblem.Tls);
+    }
+    let tls: Box<dyn Connector + Send + Share> = Box.create(
+        TlsConnector.create(config).ok() ?? { return Err(PullProblem.Tls); },
+    )!;
+    var options = ClientOptions.defaults();
+    // Followed here, so that the token of a registry goes nowhere else.
+    options.maxRedirects = 0;
+    return match (Client.create(options, Some(tls))) {
+        Ok(c) => Ok(c),
+        Err(e) => Err(PullProblem.Connection(e)),
+    };
+}
+
+/// One blob of an image.
+struct RemoteBlob {
+    digest: String;
+    size: u64;
+}
+
+/// What a registry wants to know before it answers.
+public struct TokenRequest {
+    public url: String;
+}
+
+/// The request for a token that the `www-authenticate` field `challenge` asks for.
+public fn tokenRequest(challenge: StringView, repository: StringView) -> TokenRequest? {
+    if (challenge.length < 7 || lowerCase(challenge[..7]).view() != "bearer ") {
+        return null;
+    }
+    let realm = challengePart(challenge, "realm");
+    if (!realm.startsWith("https://") || realm.indexOf("?").isSome()) {
+        return null;
+    }
+    let url = sentence(
+        [realm, "?service=", challengePart(challenge, "service"), "&scope=repository:", repository, ":pull"][..],
+    );
+    for (b in url.view().bytes()) {
+        if (b <= ' ' || b > '~' || b == '"' || b == '#' || b == '%') {
+            return null;
+        }
+    }
+    return Some(TokenRequest { url: url });
+}
+
+fn challengePart(challenge: StringView, name: StringView) -> borrow(challenge) StringView {
+    let start = sentence([name, "=\""][..]);
+    let from = (challenge.indexOf(start.view()) ?? { return ""; }) + start.length;
+    let rest = challenge[from..];
+    return rest[..rest.indexOf("\"") ?? 0];
+}
+
+/// The digest of the manifest for `platform` in the index `text`.
+public fn manifestFor(text: StringView, platform: StringView) -> String? {
+    let parsed = Json.parse(text.bytes()).ok() ?? { return null; };
+    let items = (parsed.get("manifests") ?? { return null; }).asArray() ?? { return null; };
+    for (item in items.view()) {
+        let made = item.get("platform") ?? { continue; };
+        let variant = jsonStr(made, "variant");
+        let whole = sentence(
+            [
+                jsonStr(made, "os").view(), "/", jsonStr(made, "architecture").view(),
+                if (variant.length > 0) "/" else "", variant.view(),
+            ][..],
+        );
+        let named = platformNamed(whole.view(), "") ?? { continue; };
+        if (named.view() == platform) {
+            return Some(jsonStr(item, "digest"));
+        }
+    }
+    return null;
+}
+
+/// The manifest `text` with the types of OCI for those of Docker, which mean the same.
+public fn ociManifest(text: StringView) -> String {
+    var out = String.from(text)!;
+    let names = [
+        DOCKER_MANIFEST, OCI_MANIFEST, "application/vnd.docker.container.image.v1+json",
+        "application/vnd.oci.image.config.v1+json", "application/vnd.docker.image.rootfs.diff.tar.gzip",
+        "application/vnd.oci.image.layer.v1.tar+gzip",
+    ];
+    for (i in 0..3) {
+        let from = sentence(["\"", names[i * 2], "\""][..]);
+        var next = String.create();
+        var rest = out.view();
+        while (rest.indexOf(from.view()) is Some(at)) {
+            next.append(rest[..at])!;
+            next.append(sentence(["\"", names[i * 2 + 1], "\""][..]).view())!;
+            rest = rest[at + from.length..];
+        }
+        next.append(rest)!;
+        out = next;
+    }
+    return out;
+}
+
+/// The settings and the layers that a manifest names; null for one that is not of this kind.
+fn blobsOfManifest(text: StringView) -> Vector<RemoteBlob>? {
+    let parsed = Json.parse(text.bytes()).ok() ?? { return null; };
+    let config = parsed.get("config") ?? { return null; };
+    if (jsonStr(config, "mediaType").view() != "application/vnd.oci.image.config.v1+json") {
+        return null;
+    }
+    var out = Vector<RemoteBlob>.create();
+    out.push(RemoteBlob { digest: jsonStr(config, "digest"), size: jsonU64(config, "size") })!;
+    for (layer in ((parsed.get("layers") ?? { return null; }).asArray() ?? { return null; }).view()) {
+        if (!jsonStr(layer, "mediaType").view().startsWith("application/vnd.oci.image.layer.v1.tar")) {
+            return null;
+        }
+        let digest = jsonStr(layer, "digest");
+        var isKnown = false;
+        for (one in out.view()) {
+            isKnown = isKnown || one.digest.view() == digest.view();
+        }
+        if (!isKnown) {
+            out.push(RemoteBlob { digest: digest, size: jsonU64(layer, "size") })!;
+        }
+    }
+    return Some(out);
+}
+
+/// An answer that was read whole.
+struct RegistryText {
+    status: u16;
+    /// What it asks for with 401.
+    challenge: String;
+    text: String;
+}
+
+struct RegistryPull {
+    image: RemoteImage;
+    platform: String;
+    ociDir: String;
+    registry: Client;
+    files: Client;
+
+    /// Gives the JSON object that describes the manifest.
+    async fn run(borrow this) -> Result<String, PullProblem> {
+        let drain = Drain.create().ok() ?? { return Err(PullProblem.OutOfMemory); };
+        let first: Result<Raced<String>, PullProblem> = await Async.race(
+            async () => {
+                let _ = await this.registry.run(drain);
+                return Err(PullProblem.Ended);
+            },
+            async () => await this.fetch(),
+        );
+        await this.registry.shutdown();
+        await this.files.shutdown();
+        let done = first?;
+        return Ok(done.value);
+    }
+
+    async fn fetch(borrow this) -> Result<String, PullProblem> {
+        if (this.image.registry.view() != "docker.io") {
+            let answer = await this.text(this.image.url("manifests", this.image.version.view()).view(), "")?;
+            if (answer.status != 401) {
+                return await this.fetchFrom(answer, "");
+            }
+            let token = await this.token(answer.challenge.view())?;
+            return await this.fetchWith(token.view());
+        }
+        // Docker Hub always asks for a token, so it is fetched while the connection to the registry is made.
+        var described = String.create();
+        let both: Result<void, PullProblem> = await Async.all(
+            async () => {
+                let _ = await this.text("https://registry-1.docker.io/v2/", "");
+                return Ok();
+            },
+            async () => {
+                let token = await this.token(HUB_CHALLENGE)?;
+                described = await this.fetchWith(token.view())?;
+                return Ok();
+            },
+        );
+        both?;
+        return Ok(described);
+    }
+
+    async fn fetchWith(borrow this, token: StringView) -> Result<String, PullProblem> {
+        let answer = await this.text(this.image.url("manifests", this.image.version.view()).view(), token)?;
+        return await this.fetchFrom(answer, token);
+    }
+
+    /// The rest, from the first `answer` about the image.
+    async fn fetchFrom(borrow this, answer: RegistryText, token: StringView) -> Result<String, PullProblem> {
+        let version = this.image.version.view();
+        var manifest = checkedText(answer, if (version.startsWith("sha256:")) version else "")?;
+        if (manifestFor(manifest.view(), this.platform.view()) is Some(digest)) {
+            let one = await this.text(this.image.url("manifests", digest.view()).view(), token)?;
+            manifest = checkedText(one, digest.view())?;
+        }
+        let shown = ociManifest(manifest.view());
+        let blobs = blobsOfManifest(shown.view()) ?? {
+            return Err(PullProblem.OtherKind);
+        };
+        let next = AtomicUSize.create(0);
+        let all: Result<void, PullProblem> = await Async.scope(PullProblem.OutOfMemory, (s) => {
+            for (_worker in 0..LAYERS_AT_ONCE) {
+                s.spawn(async () => {
+                    loop {
+                        let i = next.fetchAdd(1);
+                        if (i >= blobs.length) {
+                            return Ok();
+                        }
+                        await this.blob(blobs[i], token)?;
+                    }
+                });
+            }
+        });
+        all?;
+        let digest = digestText(Sha256.of(shown.view().bytes()));
+        let path = ociBlobPath(this.ociDir.view(), digest.view()) ?? { return Err(PullProblem.BadDigest); };
+        if (await AsyncFiles.writeText(path.view(), shown.view()) is Err(_)) {
+            return Err(PullProblem.CannotWrite);
+        }
+        return Ok(ociDescriptor(OCI_MANIFEST, digest.view(), shown.length as u64));
+    }
+
+    async fn token(borrow this, challenge: StringView) -> Result<String, PullProblem> {
+        let request = tokenRequest(challenge, this.image.repository.view()) ?? {
+            return Err(PullProblem.NeedsLogin);
+        };
+        let answer = await this.text(request.url.view(), "")?;
+        let parsed = Json.parse(answer.text.view().bytes()).ok() ?? { return Err(PullProblem.NoToken); };
+        let token = jsonStr(parsed, "token");
+        return Ok(if (token.length > 0) token else jsonStr(parsed, "access_token"));
+    }
+
+    async fn ask(
+        borrow this,
+        client: borrow Client,
+        url: StringView,
+        token: StringView,
+    ) -> Result<ClientResponse, PullProblem> {
+        var request = match (ClientRequest.create(Method.Get, url)) {
+            Ok(r) => r,
+            Err(e) => { return Err(PullProblem.Connection(e)); },
+        };
+        var isFine = request.header("user-agent", "ceedocker".bytes()).isOk() &&
+            request.header("accept", sentence([REGISTRY_ACCEPT, ", */*;q=0.1"][..]).view().bytes()).isOk();
+        if (token.length > 0) {
+            isFine = isFine && request.header("authorization", sentence(["Bearer ", token][..]).view().bytes()).isOk();
+        }
+        if (!isFine) {
+            return Err(PullProblem.BadRequest);
+        }
+        var none = NoBody {};
+        return match (await client.send(request, mut none)) {
+            Ok(r) => Ok(r),
+            Err(e) => Err(PullProblem.Connection(e)),
+        };
+    }
+
+    /// The same, wherever the registry sends to. The token goes to nobody else.
+    async fn askAround(borrow this, url: StringView, token: StringView) -> Result<ClientResponse, PullProblem> {
+        let home = sentence(["https://", this.image.host(), "/"][..]);
+        var response = await this.ask(this.registry, url, if (url.startsWith(home.view())) token else "")?;
+        var hops = 0;
+        while (response.status() >= 301 && response.status() <= 308 && hops < 5) {
+            let next = addressAfter(response) ?? { return Err(PullProblem.NoHttps); };
+            let _ = await response.finish(this.registry);
+            response = if (next.view().startsWith(home.view())) await this.ask(this.registry, next.view(), token)?
+                else await this.ask(this.files, next.view(), "")?;
+            hops += 1;
+        }
+        return Ok(response);
+    }
+
+    async fn text(borrow this, url: StringView, token: StringView) -> Result<RegistryText, PullProblem> =>
+        await Async.timeout(REGISTRY_STALL_MS, PullProblem.Silent, async () => {
+            var response = await this.askAround(url, token)?;
+            var content = Vector<u8>.create();
+            if (await response.readToEnd(mut content, REGISTRY_TEXT_LIMIT) is Err(e)) {
+                return Err(PullProblem.Connection(e));
+            }
+            let _ = await response.finish(this.registry);
+            return Ok(RegistryText {
+                status: response.status(),
+                challenge: headerText(response, "www-authenticate"),
+                text: String.from(StringView.fromUtf8(content.view()) ?? "")!,
+            });
+        });
+
+    /// Downloads `blob`, if it is not there.
+    async fn blob(borrow this, blob: borrow RemoteBlob, token: StringView) -> Result<void, PullProblem> {
+        let path = ociBlobPath(this.ociDir.view(), blob.digest.view()) ?? {
+            return Err(PullProblem.BadDigest);
+        };
+        if ((await AsyncFiles.exists(path.view())).ok() ?? false) {
+            return Ok();
+        }
+        var response = await this.askAround(this.image.url("blobs", blob.digest.view()).view(), token)?;
+        if (response.status() != 200) {
+            return Err(PullProblem.NoLayer);
+        }
+        var part = sentence([path.view(), ".part"][..]);
+        part.add().number(Clock.monotonicNanos()).done()!;
+        let saved = await this.save(mut response, blob, part.view());
+        if (saved is Err(e)) {
+            let _ = await AsyncFiles.remove(part.view());
+            return Err(e);
+        }
+        if (await AsyncFiles.rename(part.view(), path.view()) is Err(_)) {
+            return Err(PullProblem.CannotWrite);
+        }
+        return Ok();
+    }
+
+    /// Writes the content of `response` to `path`, and fails if it is not `blob`.
+    async fn save(
+        borrow this,
+        response: borrow mut ClientResponse,
+        blob: borrow RemoteBlob,
+        path: StringView,
+    ) -> Result<void, PullProblem> {
+        var file = (await AsyncFiles.create(path)).ok() ?? { return Err(PullProblem.CannotWrite); };
+        var hash = Sha256.create();
+        var size: u64 = 0;
+        var buffer = Vector<u8>.create();
+        for (_i in 0..262144) {
+            buffer.push(0)!;
+        }
+        loop {
+            // Several reads for one write, as each write goes to a thread.
+            var filled: usize = 0;
+            var isEnd = false;
+            while (!isEnd && filled < buffer.length) {
+                let some: Result<usize, PullProblem> = await Async.timeout(
+                    REGISTRY_STALL_MS,
+                    PullProblem.Silent,
+                    async () => match (await response.read(mut buffer[filled..])) {
+                        Ok(count) => Ok(count),
+                        Err(e) => Err(PullProblem.Connection(e)),
+                    },
+                );
+                let n = some?;
+                filled += n;
+                isEnd = n == 0;
+            }
+            hash.update(buffer[..filled]);
+            size += filled as u64;
+            if (size > blob.size) {
+                return Err(PullProblem.WrongContent);
+            }
+            if (filled > 0 && await AsyncFiles.write(mut file, buffer[..filled]) is Err(_)) {
+                return Err(PullProblem.CannotWrite);
+            }
+            if (isEnd) {
+                break;
+            }
+        }
+        if (size != blob.size || digestText(hash.finish()).view() != blob.digest.view()) {
+            return Err(PullProblem.WrongContent);
+        }
+        return Ok();
+    }
+}
+
+/// Where `response` sends to; null if that is no address with HTTPS.
+fn addressAfter(response: borrow ClientResponse) -> String? {
+    let to = headerText(response, "location");
+    let next = response.url().resolve(to.view().bytes()).ok() ?? { return null; };
+    var out = Vector<u8>.create();
+    if (to.length == 0 || !next.isSecure() || next.text(mut out).isErr()) {
+        return null;
+    }
+    return Some(bytesToString(out.view()));
+}
+
+fn headerText(response: borrow ClientResponse, name: StringView) -> String {
+    let value = response.header(name) ?? { return String.create(); };
+    return String.from(StringView.fromUtf8(value.view()) ?? "")!;
+}
+
+/// The text of `answer`, which has the digest `digest` unless that is "".
+fn checkedText(answer: RegistryText, digest: StringView) -> Result<String, PullProblem> {
+    if (answer.status != 200) {
+        return Err(PullProblem.NoImage);
+    }
+    if (digest.length > 0 && digestText(Sha256.of(answer.text.view().bytes())).view() != digest) {
+        return Err(PullProblem.WrongContent);
+    }
+    return Ok(answer.text);
+}

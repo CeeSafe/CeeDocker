@@ -2863,22 +2863,23 @@ public struct LinuxNativeBackend {
         sArgs.push("copy")!;
         sArgs.push(source)!;
         sArgs.push(dst.view())!;
-        match (Process.capture(skopeo.view(), sArgs, null)) {
-            Ok(o) => {
-                if (o.status != 0) {
-                    if (old.isNull()) {
-                        let _ = cleanupDir(ociDir.view());
-                        // Only if there is nothing else.
-                        let _ = Directory.remove(imgDir.view());
-                    } else if (hasOthers) {
-                        removeOldBlobs(umoci.view(), ociDir.view());
-                    }
-                    return Err(
-                        BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
-                    );
+        if (!pulledHere(source, platform, ociDir.view())) {
+            let o = match (Process.capture(skopeo.view(), sArgs, null)) {
+                Ok(done) => done,
+                Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); },
+            };
+            if (o.status != 0) {
+                if (old.isNull()) {
+                    let _ = cleanupDir(ociDir.view());
+                    // Only if there is nothing else.
+                    let _ = Directory.remove(imgDir.view());
+                } else if (hasOthers) {
+                    removeOldBlobs(umoci.view(), ociDir.view());
                 }
+                return Err(
+                    BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
+                );
             }
-            Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
         }
         if (hasOthers) {
             removeOldBlobs(umoci.view(), ociDir.view());
@@ -3561,6 +3562,26 @@ fn isMountedFrom(mounts: StringView, folder: StringView, removing: StringView) -
         }
     }
     return false;
+}
+
+/// Downloads the image at `source` without `skopeo` to the OCI layout `ociDir`, and says whether that is done.
+fn pulledHere(source: StringView, platform: StringView, ociDir: StringView) -> bool {
+    if (!source.startsWith("docker://") || (Environment.variable("CEEDOCKER_PULL") ?? "") == "skopeo") {
+        return false;
+    }
+    let image = remoteImage(source[9..]) ?? { return false; };
+    if (needsSkopeo(image.registry.view())) {
+        return false;
+    }
+    return match (pullToLayout(image, platform, ociDir)) {
+        Ok(_) => true,
+        Err(e) => {
+            if ((Environment.variable("CEEDOCKER_PULL") ?? "") == "trace") {
+                Console.writeErrorLine($"ceedocker: {e.message}; trying skopeo");
+            }
+            false
+        },
+    };
 }
 
 /// Gives the OCI layout at `ociDir` the blobs that other images have, and says whether there are any.

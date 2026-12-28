@@ -1,0 +1,90 @@
+// Pulling from a registry without `skopeo`: names, tokens, manifests, and the settings that only `skopeo` heeds.
+
+fn placeOfImage(reference: StringView) -> String {
+    let image = remoteImage(reference) ?? { return String.from("none")!; };
+    return sentence([image.registry.view(), " ", image.repository.view(), " ", image.version.view()][..]);
+}
+
+const SOME_DIGEST: StringView = "sha256:e4ee3e03ce8f0123456789abcdef0123456789abcdef0123456789abcdef0123";
+
+@test
+fn namesLeadToTheirRegistry() -> Result<void, TestFailure> {
+    Check.equalText("docker.io library/alpine latest", placeOfImage("alpine").view())?;
+    Check.equalText("docker.io library/nginx 1.27-alpine", placeOfImage("docker.io/library/nginx:1.27-alpine").view())?;
+    Check.equalText("docker.io pgvector/pgvector pg18", placeOfImage("pgvector/pgvector:pg18").view())?;
+    Check.equalText("docker.io library/alpine 3", placeOfImage("index.docker.io/alpine:3").view())?;
+    Check.equalText("ghcr.io a/b/c latest", placeOfImage("ghcr.io/a/b/c").view())?;
+    Check.equalText("localhost:5000 mine v1", placeOfImage("localhost:5000/mine:v1").view())?;
+    let byDigest = sentence(["quay.io/a/b:tag@", SOME_DIGEST][..]);
+    return Check.equalText(sentence(["quay.io a/b ", SOME_DIGEST][..]).view(), placeOfImage(byDigest.view()).view());
+}
+
+@test
+fn oddNamesAreLeftToSkopeo() -> Result<void, TestFailure> {
+    for (name in ["", "a b", "a/../b", "a//b", "a@sha256:12", "a?x=1", "a:", "ghcr.io/", "a#b", "a%2fb"][..]) {
+        Check.equalText("none", placeOfImage(name).view())?;
+    }
+    return Ok();
+}
+
+@test
+fn aTokenIsAskedForWhereTheRegistrySays() -> Result<void, TestFailure> {
+    let ghcr = "Bearer realm=\"https://ghcr.io/token\",service=\"ghcr.io\",scope=\"repository:other:pull,push\"";
+    let asked = tokenRequest(ghcr, "a/b") ?? { return Check.fail("no request"); };
+    Check.equalText("https://ghcr.io/token?service=ghcr.io&scope=repository:a/b:pull", asked.url.view())?;
+    // Not without encryption, not with a password, and nothing that would end the address.
+    Check.isTrue(tokenRequest("Bearer realm=\"http://ghcr.io/token\",service=\"x\"", "a").isNull(), "case 1")?;
+    Check.isTrue(tokenRequest("Basic realm=\"https://ghcr.io/\"", "a").isNull(), "case 2")?;
+    Check.isTrue(tokenRequest("Bearer realm=\"https://ghcr.io/t\",service=\"a b\"", "a").isNull(), "case 3")?;
+    Check.isTrue(tokenRequest("Bearer realm=\"https://ghcr.io/t", "a").isNull(), "case 4")?;
+    return Check.isTrue(tokenRequest("", "a").isNull(), "case 5");
+}
+
+const SOME_INDEX: StringView = """
+    {"schemaVersion": 2, "manifests": [
+      {"digest": "sha256:01", "platform": {"os": "linux", "architecture": "amd64"}},
+      {"digest": "sha256:02", "platform": {"os": "linux", "architecture": "arm", "variant": "v6"}},
+      {"digest": "sha256:03", "platform": {"os": "linux", "architecture": "arm", "variant": "v7"}},
+      {"digest": "sha256:04", "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"}},
+      {"digest": "sha256:05", "platform": {"os": "unknown", "architecture": "unknown"}}
+    ]}
+    """;
+
+@test
+fn theManifestOfThePlatformIsFound() -> Result<void, TestFailure> {
+    Check.equalText("sha256:01", (manifestFor(SOME_INDEX, "linux/amd64") ?? String.create()).view())?;
+    Check.equalText("sha256:03", (manifestFor(SOME_INDEX, "linux/arm/v7") ?? String.create()).view())?;
+    Check.equalText("sha256:04", (manifestFor(SOME_INDEX, "linux/arm64") ?? String.create()).view())?;
+    Check.isTrue(manifestFor(SOME_INDEX, "linux/s390x").isNull(), "case 6")?;
+    return Check.isTrue(manifestFor("{\"config\": {}}", "linux/amd64").isNull(), "case 7");
+}
+
+@test
+fn dockersManifestsBecomeThoseOfOci() -> Result<void, TestFailure> {
+    let given = "{\"mediaType\":\"application/vnd.docker.distribution.manifest.v2+json\",\"config\":{\"mediaType\":\"application/vnd.docker.container.image.v1+json\",\"digest\":\"sha256:0a\",\"size\":5},\"layers\":[{\"mediaType\":\"application/vnd.docker.image.rootfs.diff.tar.gzip\",\"digest\":\"sha256:0b\",\"size\":7},{\"mediaType\":\"application/vnd.docker.image.rootfs.diff.tar.gzip\",\"digest\":\"sha256:0b\",\"size\":7}]}";
+    let made = ociManifest(given);
+    Check.isTrue(made.view().indexOf("docker").isNull(), "case 8")?;
+    // A layer that is there twice is downloaded once.
+    let blobs = blobsOfManifest(made.view()) ?? { return Check.fail("not understood"); };
+    Check.isTrue(blobs.length == 2, "case 9")?;
+    Check.equalText("sha256:0b", blobs[1].digest.view())?;
+    // Layers that lie elsewhere, and what is no image at all.
+    let foreign = "{\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\"},\"layers\":[{\"mediaType\":\"application/vnd.docker.image.rootfs.foreign.diff.tar.gzip\"}]}";
+    Check.isTrue(blobsOfManifest(foreign).isNull(), "case 10")?;
+    return Check.isTrue(blobsOfManifest("{\"config\":{\"mediaType\":\"application/vnd.cncf.helm.config.v1+json\"},\"layers\":[]}").isNull(), "case 11");
+}
+
+@test
+fn settingsForRegistriesAreLeftToSkopeo() -> Result<void, TestFailure> {
+    Check.isFalse(setsRegistries("# [[registry]]\n\n[aliases]\n  \"alpine\" = \"docker.io/library/alpine\"\n"), "case 12")?;
+    Check.isTrue(setsRegistries("[[registry]]\nlocation = \"docker.io\"\n"), "case 13")?;
+    Check.isTrue(setsRegistries("  [[registry.mirror]]\n"), "case 14")?;
+    Check.isTrue(acceptsAnything("{\"default\": [{\"type\": \"insecureAcceptAnything\"}]}"), "case 15")?;
+    Check.isFalse(acceptsAnything("{\"default\": [{\"type\": \"reject\"}]}"), "case 16")?;
+    Check.isFalse(acceptsAnything("{\"default\": [{\"type\": \"insecureAcceptAnything\"}], \"transports\": {\"docker\": {\"ghcr.io\": [{\"type\": \"signedBy\"}]}}}"), "case 17")?;
+    Check.isFalse(acceptsAnything("not JSON"), "case 18")?;
+    Check.isFalse(mayHaveLogin(String.from("{\"auths\": {}, \"currentContext\": \"ceedocker\"}")!), "case 19")?;
+    Check.isTrue(mayHaveLogin(String.from("{\"auths\": {\"ghcr.io\": {}}}")!), "case 20")?;
+    Check.isTrue(mayHaveLogin(String.from("{\"credsStore\": \"desktop\"}")!), "case 21")?;
+    return Check.isTrue(mayHaveLogin(String.from("broken")!), "case 22");
+}

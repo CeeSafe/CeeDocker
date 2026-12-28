@@ -11,10 +11,13 @@ frameworks = ["CoreGraphics", "CoreFoundation"]
 [dependencies]
 json = { path = "../../CeeSafeLibs/json" }
 ceetls_tls = { path = "../ceetls/tls" }
+ceetls_web = { path = "../ceetls/web" }
 ceeui = { path = "../CeeUI/ceeui" }
 ceeui_desktop = { path = "../CeeUI/ceeui-desktop" }
 ceeui_fonts = { path = "../CeeUI/ceeui-fonts" }
 sqlite = { path = "../sqlite" }
-web_core = { path = "../../CeeSafe.Web/packages/web_core" }
-web_http = { path = "../../CeeSafe.Web/packages/web_http" }
-web_http2 = { path = "../../CeeSafe.Web/packages/web_http2" }
+web_core = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "7cf72e0", dir = "packages/web_core" }
+web_http = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "7cf72e0", dir = "packages/web_http" }
+web_http2 = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "7cf72e0", dir = "packages/web_http2" }
+web_transport = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "7cf72e0", dir = "packages/web_transport" }
+web_client = { git = "https://github.com/CeeSafe/CeeSafe.Web.git", rev = "7cf72e0", dir = "packages/web_client" }

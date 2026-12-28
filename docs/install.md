@@ -8,11 +8,11 @@ CeeDocker is built from source. It is one program, `ceedocker`, for macOS and Li
 
 - [CeeSafe](https://github.com/CeeSafe/CeeSafe)'s compiler, `ceesafec`, in exactly version **0.95.127**. `ceesafe.toml` pins it. If another version is installed,
   the scripts in `tools/` use the copy `~/.ceesafe/bin/ceesafec-VERSION`, where there is one.
-- These repositories, checked out next to each other. `ceesafe.toml` finds them by path:
+- These repositories, checked out next to each other. `ceesafe.toml` finds them by path. `ceesafec fetch` downloads the
+  packages of [CeeSafe.Web](https://github.com/CeeSafe/CeeSafe.Web):
 
 ```text
 <folder>/
-├── CeeSafe.Web/          github.com/CeeSafe/CeeSafe.Web
 ├── CeeSafeLibs/          github.com/CeeSafe/CeeSafeLibs
 └── CeeSafeApps/
     ├── CeeDocker/        this repository
@@ -33,7 +33,7 @@ Works on `x86_64` and `arm64`, and in WSL2 on Windows 11.
 | Package | Needed for |
 |---|---|
 | `crun`, or `runc` | Running containers. Required; `crun` is used if you have both. |
-| `skopeo` and `umoci` | Pulling images from a registry |
+| `skopeo` and `umoci` | Pushing images, and pulling those that [CeeDocker does not download itself](image-layers-design.md#pulling) |
 | GNU `tar` and `findutils` | Images that [share their layers](image-layers-design.md), as root. Without them, each is a full copy. |
 | `containernetworking-plugins` and `iptables` | Networks and published ports, as root |
 | `passt` (for `pasta`), or `slirp4netns` | Networks and published ports, without root |
