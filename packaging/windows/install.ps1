@@ -20,7 +20,9 @@ $ownPlugins = Join-Path $folder 'plugins.txt'
 $loginLink = Join-Path ([Environment]::GetFolderPath('Startup')) 'CeeDocker.lnk'
 
 # Windows cannot replace a program that runs. Only the installed one is ended.
+$hadIcon = $false
 Get-Process ceedocker -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $program } | ForEach-Object {
+    $hadIcon = $true
     Stop-Process -Id $_.Id -Force
     $_.WaitForExit(5000) | Out-Null
 }
@@ -107,4 +109,38 @@ if ($hasClient) {
     if ($LASTEXITCODE -ne 0) { Write-Output "Docker's client is not connected yet. Once CeeDocker runs in WSL, run: ceedocker setup --use" }
     Write-Output 'Open a new terminal to use docker and ceedocker.'
 }
-Write-Output 'Open CeeDocker from the Start menu: its icon appears beside the clock, and its control panel opens.'
+
+# The icon keeps WSL on, and with it the engine and its containers: without it, they stop soon after an update.
+function Start-Icon {
+    $conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
+    $words = "--headless `"$program`" tray"
+    $desktops = @(Get-Process explorer -ErrorAction SilentlyContinue | ForEach-Object { $_.SessionId })
+    if ($desktops -contains (Get-Process -Id $PID).SessionId) {
+        Start-Process $conhost $words -WorkingDirectory $env:USERPROFILE
+        return $true
+    }
+    if (-not $desktops) { return $false }
+    # Over SSH this is another session than the desktop's, where nobody would see the icon. A task runs in the desktop's.
+    $task = 'CeeDockerStartIcon'
+    $action = New-ScheduledTaskAction -Execute $conhost -Argument $words -WorkingDirectory $env:USERPROFILE
+    $who = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive
+    # A task ends its program after three days, unless told otherwise, and on a laptop that is not plugged in.
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName $task -Action $action -Principal $who -Settings $settings -Force | Out-Null
+    Start-ScheduledTask $task
+    for ($i = 0; $i -lt 40 -and -not (Get-Process ceedocker -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $program }); $i++) {
+        Start-Sleep -Milliseconds 250
+    }
+    Unregister-ScheduledTask $task -Confirm:$false
+    return $i -lt 40
+}
+
+$isShown = $false
+if ($hadIcon -or -not $NoLogin) {
+    try { $isShown = Start-Icon } catch { Write-Output "The icon could not be started: $_" }
+}
+if ($isShown) {
+    Write-Output 'The icon is beside the clock. Its menu opens the control panel.'
+} else {
+    Write-Output 'Open CeeDocker from the Start menu: its icon appears beside the clock, and its control panel opens.'
+}

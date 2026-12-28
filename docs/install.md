@@ -115,7 +115,8 @@ tools/build-windows.sh        # on a Mac or Linux, with zig: makes out/windows/
 powershell -ExecutionPolicy Bypass -File install.ps1             # -NoLogin: do not start the icon at each login
 ```
 
-It copies `ceedocker.exe` to `%LOCALAPPDATA%\Programs\CeeDocker` and needs no administrator. Then open **CeeDocker** from the Start
+It copies `ceedocker.exe` to `%LOCALAPPDATA%\Programs\CeeDocker` and needs no administrator. It also starts the icon, again after an update,
+for WSL and its containers stop without it. Then open **CeeDocker** from the Start
 menu. [The tray icon](desktop.md#the-tray-icon-on-windows) says what it does.
 
 ### Docker's client on Windows
