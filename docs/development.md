@@ -156,7 +156,7 @@ measures the shared VM.
 | `packaging/linux/install.sh [--systemd]` | Installs on Linux |
 | `packaging/macos/install.sh [--no-login] [--remove]` | Installs the app and its menu bar icon on macOS |
 | `packaging/windows/install.ps1 [-NoLogin] [-Remove]` | Installs the tray icon and control panel on Windows |
-| `assets/tray/make.py` | Draws the tray's icons |
+| `assets/logo/make.py` | Draws the logo and all the icons |
 
 `make-app.sh` signs for your own Mac only, unless `CEEDOCKER_SIGN_IDENTITY` names a Developer ID certificate. `notarize.sh` needs
 one, and an App Store Connect key in `~/.appstoreconnect`; the comments at its top say more.

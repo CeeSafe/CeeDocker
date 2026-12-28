@@ -14,6 +14,8 @@ AGENT="$HOME/Library/LaunchAgents/$LABEL.plist"
 [ "${1:-}" = "--remove" ] || [ -d "$HERE/out/CeeDocker.app" ] || { echo "install: run tools/make-app.sh first" >&2; exit 1; }
 
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+# The icon may also have been started from Finder. A daemon that its menu started has other words, and goes on.
+pkill -U "$(id -u)" -f "^$APP/Contents/Library/LoginItems/CeeDocker Menu.app/Contents/MacOS/ceedocker tray" || true
 rm -f "$AGENT"
 if [ "${1:-}" = "--remove" ]; then
     rm -rf "$APP"

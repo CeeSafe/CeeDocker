@@ -1,4 +1,4 @@
-# CeeDocker
+# <picture><source media="(prefers-color-scheme: dark)" srcset="assets/logo/name-on-dark.svg"><img src="assets/logo/name-on-light.svg" alt="CeeDocker" height="72"></picture>
 
 CeeDocker runs containers on macOS and Linux. It is one small program with a command line, a desktop app, a Docker-compatible
 API and its own Compose, written in [CeeSafe](https://github.com/CeeSafe/CeeSafe).
