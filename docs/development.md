@@ -87,6 +87,7 @@ flowchart TD
 | `disk_usage.cee` | `docker system df`: what images, containers, volumes and builds take of the disk |
 | `build_usage.cee` | What `docker buildx du` lists and `docker builder prune` removes |
 | `image_layers.cee` | The layers that images share: [the design](image-layers-design.md) |
+| `registry_pull.cee` | Downloading images from a registry |
 | `image_push.cee` | The archives of layers for `push` |
 | `network_changes.cee` | `network connect` and `disconnect` there |
 | `linux_net.cee`, `linux_build.cee`, `oci_spec.cee`, `rootless.cee` | Its networks, image builder, OCI configuration and user IDs |

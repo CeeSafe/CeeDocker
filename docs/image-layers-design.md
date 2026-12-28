@@ -24,7 +24,17 @@ files once they are pulled again.
 
 ## Pulling
 
-`skopeo` downloads an image, except for the layers that another image has. `tar` unpacks each layer into an empty folder, and the marks for deleted
+Layers that another image has are not downloaded again. CeeDocker downloads public images itself (`src/registry_pull.cee`): one connection to
+the registry carries all requests, and up to six layers come side by side. Each file is checked against its digest before it gets its name.
+
+`skopeo` downloads in all other cases, and whenever that fails. It is used for a registry if this machine has any login (`docker login`,
+`skopeo login`), a proxy, or settings for registries, their certificates or signatures. `CEEDOCKER_PULL=skopeo` always uses it, and
+`CEEDOCKER_PULL=trace` says why it was used after a failure.
+
+Images in Docker's older format keep all their settings this way. `skopeo` rewrites those settings and drops some, so such an image has another ID
+once it is pulled again, with the same files.
+
+`tar` unpacks each layer into an empty folder, and the marks for deleted
 files are turned into those of OverlayFS.
 
 - **The key of a layer** is the SHA-256 of the key of the layer below and of the digest of its archive. That digest was checked at the download.

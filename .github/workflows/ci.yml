@@ -35,12 +35,6 @@ jobs:
           repository: CeeSafe/CeeSafeLibs
           path: ws/CeeSafeLibs
 
-      - name: Check out CeeSafe.Web
-        uses: actions/checkout@v4
-        with:
-          repository: CeeSafe/CeeSafe.Web
-          path: ws/CeeSafe.Web
-
       - name: Check out ceetls
         uses: actions/checkout@v4
         with:
@@ -74,6 +68,8 @@ jobs:
         working-directory: ws/CeeSafeApps/CeeDocker
         shell: bash
         run: |
+          ceesafec fetch
+          git diff --exit-code -- ceesafe.lock
           ceesafec check
           ceesafec fmt --check
           ceesafec test
