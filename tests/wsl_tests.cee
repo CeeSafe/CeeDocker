@@ -58,7 +58,19 @@ fn wslRunsTheChosenProgram() -> Result<void, TestFailure> {
 fn theTrayTellsTheEnginesState() -> Result<void, TestFailure> {
     Check.equalText("CeeDocker: running, 1 container", trayLine(TrayEngine.Running, 1).view())?;
     Check.equalText("CeeDocker: running, 0 containers", trayLine(TrayEngine.Running, 0).view())?;
+    Check.equalText("CeeDocker: the Docker API is stopped", trayLine(TrayEngine.NoDockerApi, 3).view())?;
     return Check.equalText("CeeDocker: stopped", trayLine(TrayEngine.Stopped, 3).view());
+}
+
+@test
+fn theAppHasAProgramForItsIcon() -> Result<void, TestFailure> {
+    let found = trayAppOf("/Applications/CeeDocker.app/Contents/MacOS/ceedocker") ?? { return Check.fail("none"); };
+    Check.equalText(
+        "/Applications/CeeDocker.app/Contents/Library/LoginItems/CeeDocker Menu.app",
+        found.view(),
+    )?;
+    Check.isTrue(trayAppOf("/A/CeeDocker Menu.app/Contents/MacOS/ceedocker").isNull(), "the icon's own program")?;
+    return Check.isTrue(trayAppOf("/Users/me/.local/bin/ceedocker").isNull(), "on the PATH");
 }
 
 @test

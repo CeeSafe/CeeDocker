@@ -5,7 +5,7 @@ fn printUsage() {
         """
         usage: ceedocker                       launch the native CeeUI desktop app
                ceedocker ui                    launch the native CeeUI desktop app
-               ceedocker tray                  Windows: an icon beside the clock, which opens the app
+               ceedocker tray [--open]         an icon in the menu bar (macOS) or beside the clock (Windows)
                ceedocker daemon [--socket PATH]  serve Docker Engine API on unix socket
                ceedocker engine start|stop|restart|status [--json]
                ceedocker engine use apple-container|shared-vm  choose the engine on macOS

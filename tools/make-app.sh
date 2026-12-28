@@ -30,12 +30,14 @@ if [ -f "$HERE/assets/CeeDocker.icns" ]; then
     cp "$HERE/assets/CeeDocker.icns" "$APP.new/Contents/Resources/CeeDocker.icns"
 fi
 
-cat > "$APP.new/Contents/Info.plist" <<EOF
+# plist FILE BUNDLE_ID EXTRA
+plist() {
+    cat > "$1" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
+    <key>CFBundleIdentifier</key><string>$2</string>
     <key>CFBundleName</key><string>CeeDocker</string>
     <key>CFBundleDisplayName</key><string>CeeDocker</string>
     <key>CFBundleExecutable</key><string>ceedocker</string>
@@ -45,15 +47,29 @@ cat > "$APP.new/Contents/Info.plist" <<EOF
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>NSHighResolutionCapable</key><true/>
+    $3
 </dict>
 </plist>
 EOF
+}
 
-if [ "$IDENTITY" = "-" ]; then
-    codesign --force --sign - "$APP.new"
-else
-    codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP.new"
-fi
+# The app inside has the icon in the menu bar and the window (src/tray.cee says why). The one around it only opens it,
+# and so has no icon in the Dock.
+MENU="$APP.new/Contents/Library/LoginItems/CeeDocker Menu.app"
+mkdir -p "$MENU/Contents"
+cp -R "$APP.new/Contents/MacOS" "$APP.new/Contents/Resources" "$MENU/Contents/"
+plist "$APP.new/Contents/Info.plist" "$BUNDLE_ID" "<key>LSUIElement</key><true/>"
+plist "$MENU/Contents/Info.plist" "$BUNDLE_ID.menu" ""
+
+sign() {
+    if [ "$IDENTITY" = "-" ]; then
+        codesign --force --sign - "$1"
+    else
+        codesign --force --options runtime --timestamp --sign "$IDENTITY" "$1"
+    fi
+}
+sign "$MENU"
+sign "$APP.new"
 rm -rf "$APP"
 mv "$APP.new" "$APP"
 codesign --verify --deep --strict "$APP"

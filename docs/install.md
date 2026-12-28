@@ -73,7 +73,11 @@ To make the desktop app as well:
 
 ```sh
 ./tools/make-app.sh          # builds, then makes out/CeeDocker.app
+./packaging/macos/install.sh # puts it in /Applications, and its icon in the menu bar at each login
 ```
+
+`install.sh --no-login` leaves the login out, and `--remove` takes both away. [The icon](desktop.md#the-icon-in-the-menu-bar-on-macos) starts
+and stops the engine.
 
 To use the faster [`shared-vm` engine](engines.md#shared-vm), build its Linux program too. Do this before
 `make-app.sh` if you want it inside the app:
