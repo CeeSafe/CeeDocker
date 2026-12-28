@@ -49,6 +49,9 @@ public struct LinuxNativePaths {
     public fn notMadePath(borrow this, id: StringView) -> String =>
         joinPath(this.containerDir(id).view(), "not-made");
 
+    /// Is there while a container waits for its first start, of which the runtime knows nothing.
+    public fn waitingPath(borrow this, id: StringView) -> String => joinPath(this.containerDir(id).view(), "waiting");
+
     /// The layers of pulled and loaded images.
     public fn layersDir(borrow this) -> String => joinPath(this.root.view(), "l");
 
@@ -247,21 +250,23 @@ fn dirSizeBytes(path: StringView) -> u64 {
     return 0;
 }
 
+/// The permission to run a file, for its owner, its group or others.
+const ANY_MAY_RUN: u32 = 0x49;
+
+/// Where the program `bin` is in the PATH, as `which` answers, without starting a program for it.
 fn findOnPath(bin: StringView) -> String? {
-    var args = Vector<StringView>.create();
-    args.push(bin)!;
-    return match (Process.capture("which", args, null)) {
-        Ok(o) => {
-            if (o.status == 0) {
-                let p = bytesToString(o.stdout.view());
-                let trimmed = p.view().trim();
-                if (trimmed.length > 0) Some(String.from(trimmed)!) else null
-            } else {
-                null
+    let folders = Environment.variable("PATH") ?? "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+    for (folder in folders.split(":")) {
+        if (folder.length > 0) {
+            let path = joinPath(folder, bin);
+            if (File.status(path.view()) is Ok(status)) {
+                if (status.kind == FileKind.File && (status.permissions & ANY_MAY_RUN) != 0) {
+                    return Some(path);
+                }
             }
         }
-        Err(_) => null,
-    };
+    }
+    return null;
 }
 
 fn firstLine(text: StringView) -> StringView {
@@ -272,7 +277,31 @@ fn firstLine(text: StringView) -> StringView {
     };
 }
 
+/// The second number in the line `name` of /proc/self/status, `text`: the user or group that this process acts as.
+public fn idInStatus(text: StringView, name: StringView) -> u32? {
+    for (line in text.split("\n")) {
+        if (line.startsWith(name)) {
+            var place = 0;
+            for (word in line[name.length..].split("\t")) {
+                if (word.trim().length > 0) {
+                    place += 1;
+                    if (place == 2) {
+                        return word.trim().parseInt<u32>();
+                    }
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// What `id` answers to `flag`, "-u" or "-g". Linux tells it in a file, so that no program has to start there.
 fn currentHostId(flag: StringView) -> u32 {
+    if (readFileText("/proc/self/status") is Ok(text)) {
+        if (idInStatus(text.view(), if (flag == "-u") "Uid:" else "Gid:") is Some(found)) {
+            return found;
+        }
+    }
     var args = Vector<StringView>.create();
     args.push(flag)!;
     return match (Process.capture("id", args, null)) {
@@ -343,6 +372,36 @@ fn placeOfName(name: StringView) -> u64 {
         place = place * 256 + (b as u64);
     }
     return place;
+}
+
+/// What to say if the runtime did not start a container and gave no reason.
+public const RUNTIME_DID_NOT_START: StringView = "the runtime could not start the container";
+
+fn sizeOfLog(path: StringView) -> usize => match (File.status(path)) {
+    Ok(status) => truncate<usize>(status.size),
+    Err(_) => 0,
+};
+
+/// Why the runtime made or started no container: what it wrote to the log at `path`, which had `before` bytes.
+fn runtimeRefusal(path: StringView, before: usize) -> BackendError {
+    let logged = readFileText(path).ok() ?? String.create();
+    let bytes = logged.view().bytes();
+    let added = bytesToString(if (before < bytes.length) bytes[before..] else bytes);
+    let said = added.view().trim();
+    let reason = dockerStartError(if (said.length > 0) said else RUNTIME_DID_NOT_START);
+    return BackendError.of(BackendErrorKind.CommandFailed, reason.view());
+}
+
+/// That container `id` does not run, in Docker's words.
+public fn notRunning(id: StringView) -> BackendError =>
+    BackendError.of(BackendErrorKind.InvalidInput, sentence(["container ", id, " is not running"][..]).view());
+
+/// What `makeNetns` made: nothing, a network namespace, or one in which 127.0.0.1 works.
+@derive(Equal)
+public enum NewNetns {
+    None,
+    Bare,
+    WithLoopback,
 }
 
 struct NewContainer {
@@ -994,17 +1053,7 @@ public struct LinuxNativeBackend {
                     known = true;
                 }
             }
-            let status = this.unlistedStatus(id.view());
-            if (known || status.length == 0) {
-                continue;
-            }
-            var json = String.from("[{")!;
-            appendJsonKvString(mut json, "id", id.view(), false);
-            appendJsonKvString(mut json, "status", status, true);
-            appendJsonKvString(mut json, "bundle", this.paths.bundleDir(id.view()).view(), true);
-            json.append("}]")!;
-            var one = parseOciRuntimeListJson(json.view(), true)?;
-            while (one.pop() is Some(info)) {
+            if (!known && this.unlistedContainer(id.view()) is Some(info)) {
                 list.push(info)!;
             }
         }
@@ -1016,11 +1065,32 @@ public struct LinuxNativeBackend {
         if (fileExists(this.paths.exitCodePath(id).view())) {
             return "stopped";
         }
+        if (this.isWaiting(id)) {
+            return "created";
+        }
         if (!fileExists(this.paths.runPath(id).view()) || !fileExists(this.paths.metaJsonPath(id).view())) {
             return "";
         }
         // The runtime writes the process ID of a run when it begins. After its end, the exit code is there in a moment.
         return if (fileExists(this.paths.pidFilePath(id).view())) "stopped" else "created";
+    }
+
+    /// Whether container `id` waits for its first start, of which the runtime knows nothing.
+    public fn isWaiting(borrow this, id: StringView) -> bool => fileExists(this.paths.waitingPath(id).view());
+
+    /// Container `id` as its files tell of it, null if they do not: then the runtime has it, or there is none.
+    fn unlistedContainer(borrow this, id: StringView) -> ContainerInfo? {
+        let status = this.unlistedStatus(id);
+        if (status.length == 0) {
+            return null;
+        }
+        var json = String.from("[{")!;
+        appendJsonKvString(mut json, "id", id, false);
+        appendJsonKvString(mut json, "status", status, true);
+        appendJsonKvString(mut json, "bundle", this.paths.bundleDir(id).view(), true);
+        json.append("}]")!;
+        var one = parseOciRuntimeListJson(json.view(), true).ok() ?? { return null; };
+        return one.pop();
     }
 
     /// Whether container `id` was created with `--rm`.
@@ -1063,6 +1133,23 @@ public struct LinuxNativeBackend {
         }
     }
 
+    /// Has the runtime create container `id` if it waits for its first start, so that a program can run in it before that, as
+    /// `docker cp` needs. The start makes it anew.
+    fn makeWaiting(borrow this, id: StringView) -> Result<void, BackendError> {
+        if (!isResourceName(id) || !this.isWaiting(id)) {
+            return Ok();
+        }
+        this.remakeEnded(id, false)?;
+        let making = this.lockContainerName(id)?;
+        if (!this.isWaiting(id)) {
+            return Ok();
+        }
+        this.joinHeldNetns(id)?;
+        this.createByRuntime(id)?;
+        let _ = File.remove(this.paths.waitingPath(id).view());
+        return Ok();
+    }
+
     /// The text that stands for the last run of container `id`, or "".
     public fn currentRun(borrow this, id: StringView) -> String =>
         readFileText(this.paths.runPath(id).view()).ok() ?? String.create();
@@ -1072,7 +1159,11 @@ public struct LinuxNativeBackend {
         if (fileExists(this.paths.exitCodePath(id).view())) {
             return true;
         }
-        // A container that waits for its start has a process already, so most starts need no more than this look.
+        if (this.isWaiting(id)) {
+            // What was made for it is gone if the machine has started since.
+            return !this.isOfThisBoot(id);
+        }
+        // One that the runtime made has a process already.
         let text = readFileText(this.paths.pidFilePath(id).view()).ok() ?? String.create();
         let pid = parseU64Simple(text.view().trim());
         var proc = String.create();
@@ -1137,7 +1228,8 @@ public struct LinuxNativeBackend {
         this.releaseNetns(id);
         this.unmountOverlayIfActive(id);
         for (path in [
-            this.paths.pidFilePath(id), this.paths.runPath(id), this.inputPath(id), this.terminalNotePath(id),
+            this.paths.pidFilePath(id), this.paths.runPath(id), this.paths.waitingPath(id), this.inputPath(id),
+            this.terminalNotePath(id),
         ][..]) {
             let _ = File.remove(path.view());
         }
@@ -1182,9 +1274,39 @@ public struct LinuxNativeBackend {
         }
     }
 
+    /// Has the runtime create container `id` from its files. Its output goes to the log.
+    fn createByRuntime(borrow this, id: StringView) -> Result<void, BackendError> {
+        let bundle = this.paths.bundleDir(id);
+        let log = this.paths.logPath(id);
+        let pidFile = this.paths.pidFilePath(id);
+        // To a regular file, as a pipe would stay open. `crun` gives the log to the container's user; this one must still
+        // read it.
+        let script =
+            "chmod 644 \"$4\"; exec \"$1\" create --bundle \"$2\" --pid-file \"$5\" \"$3\" </dev/null >>\"$4\" 2>&1";
+        let before = sizeOfLog(log.view());
+        var words = Vector<StringView>.create();
+        words.push("-c")!;
+        words.push(script)!;
+        words.push("_")!;
+        words.push(this.runtimePath.view())!;
+        words.push(bundle.view())!;
+        words.push(id)!;
+        words.push(log.view())!;
+        words.push(pidFile.view())!;
+        let out = match (Process.capture("sh", words, null)) {
+            Ok(o) => o,
+            Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+        };
+        if (out.status == 0) {
+            return Ok();
+        }
+        return Err(runtimeRefusal(log.view(), before));
+    }
+
     /// Prepare the files of container `cid` and have the runtime create it. One that is `isRemade` keeps the files and
-    /// the log it has, on the image's files at `lower`. For one that `startDetached` starts at once, the runtime need
-    /// not create it, as `startDetached` would only delete that again: `forRun` is what is left of it, its network.
+    /// the log it has, on the image's files at `lower`. The runtime does not create it if that can be left to its start,
+    /// which would have to delete that again. What is left to do now is its network. `forRun` is for one that
+    /// `startDetached` starts at once; any other is noted as waiting for its start.
     fn makeContainer(
         borrow this,
         cid: StringView,
@@ -1209,40 +1331,13 @@ public struct LinuxNativeBackend {
             } else "ceedocker0";
         var networks = spec.networks(netName);
         let needsNetns = !this.rootless && usesBridges(networks);
-        let isLeft = forRun && (!needsNetns || this.makeNetns(cid));
-        // Redirect container stdout/stderr directly to stdio.log (a regular file avoids pipe EOF hangs).
-        var shArgs = Vector<StringView>.create();
-        shArgs.push("-c")!;
-        // `crun` gives the log to the container's user; this one must still read it.
-        shArgs.push(
-            "chmod 644 \"$4\"; exec \"$1\" create --bundle \"$2\" --pid-file \"$5\" \"$3\" </dev/null >>\"$4\" 2>&1",
-        )!;
-        shArgs.push("_")!;
-        shArgs.push(this.runtimePath.view())!;
-        shArgs.push(bdir.view())!;
-        shArgs.push(cid)!;
-        shArgs.push(logFile.view())!;
+        let ready = if (needsNetns) this.makeNetns(cid) else NewNetns.WithLoopback;
+        let isLeft = ready != NewNetns.None;
         let pidFile = this.paths.pidFilePath(cid);
-        shArgs.push(pidFile.view())!;
-        var problem: BackendError? = null;
         if (isLeft) {
             let _ = File.remove(pidFile.view());
-        } else {
-            match (Process.capture("sh", shArgs, null)) {
-                Ok(o) => {
-                    if (o.status != 0) {
-                        let logErr = readFileText(logFile.view()).ok() ?? String.create();
-                        let said = logErr.view().trim();
-                        let detail = if (said.length > 0) said else "OCI runtime create failed";
-                        problem = Some(
-                            BackendError.of(BackendErrorKind.CommandFailed, dockerStartError(detail).view()),
-                        );
-                    }
-                }
-                Err(e) => { problem = Some(BackendError.of(BackendErrorKind.IoError, e.message())); }
-            }
-        }
-        if (problem is Some(e)) {
+            let _ = File.remove(this.paths.runPath(cid).view());
+        } else if (this.createByRuntime(cid) is Err(e)) {
             this.unmountOverlayIfActive(cid);
             if (this.rootless) {
                 teardownRootlessNet(this.paths.containerDir(cid).view(), 0);
@@ -1272,7 +1367,14 @@ public struct LinuxNativeBackend {
                 cniId = newCniId(cid);
                 // Its ports are for `claimPorts`, when it starts.
                 let none = Vector<PortMapping>.create();
-                match (cniSetupContainer(this.paths, cniId.view(), mut networks, netns.view(), none)) {
+                match (cniSetupContainer(
+                    this.paths,
+                    cniId.view(),
+                    mut networks,
+                    netns.view(),
+                    none,
+                    isLeft && ready == NewNetns.WithLoopback,
+                )) {
                     Ok(_) => {
                         let _ = this.holdNetns(cid, netns.view());
                     }
@@ -1295,6 +1397,11 @@ public struct LinuxNativeBackend {
         }
         let gateway = hostGateway(this.paths, netName, this.rootless) ?? String.create();
         addExtraHosts(this.paths.rootfsPath(cid).view(), spec.host.extraHosts, gateway.view());
+        if (isLeft && !forRun) {
+            if (writeFileText(this.paths.waitingPath(cid).view(), "") is Err(e)) {
+                return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+            }
+        }
         return Ok();
     }
 
@@ -1303,6 +1410,30 @@ public struct LinuxNativeBackend {
     /// created one is deleted, and its network namespace, which CNI has set up, is held by a mount for the new one.
     public fn prepareAttachedRun(borrow this, id: StringView, isTty: bool) -> Result<void, BackendError> =>
         this.prepareRun(id, isTty, true);
+
+    /// Has the configuration of container `id` name the network namespace that is held for it.
+    fn joinHeldNetns(borrow this, id: StringView) -> Result<void, BackendError> {
+        // Rootless networks already have a namespace of their own, named in the configuration.
+        let netns = this.readMetaNetns(id);
+        if (this.rootless || netns.length == 0) {
+            return Ok();
+        }
+        let path = this.paths.configJsonPath(id);
+        let config = match (readFileText(path.view())) {
+            Ok(text) => text,
+            Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+        };
+        let held = this.paths.netnsPath(id);
+        this.holdNetns(id, netns.view())?;
+        var joined = String.from("{\"type\":\"network\",\"path\":")!;
+        appendJsonString(mut joined, held.view());
+        joined.append("}")!;
+        let changed = replaceFirst(config.view(), "{\"type\":\"network\"}", joined.view());
+        return match (writeFileText(path.view(), changed.view())) {
+            Ok(_) => Ok(),
+            Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+        };
+    }
 
     /// The same for a container that the runtime may not have created.
     fn prepareRun(borrow this, id: StringView, isTty: bool, isCreated: bool) -> Result<void, BackendError> {
@@ -1324,23 +1455,14 @@ public struct LinuxNativeBackend {
                 config = replaceFirst(config.view(), "\"terminal\":true", sized.view());
             }
         }
-        // Rootless networks already have a namespace of their own, named in the configuration.
-        let netns = this.readMetaNetns(id);
-        if (!this.rootless && netns.length > 0) {
-            let held = this.paths.netnsPath(id);
-            this.holdNetns(id, netns.view())?;
-            var joined = String.from("{\"type\":\"network\",\"path\":")!;
-            appendJsonString(mut joined, held.view());
-            joined.append("}")!;
-            config = replaceFirst(config.view(), "{\"type\":\"network\"}", joined.view());
-        }
         match (writeFileText(cfgPath.view(), config.view())) {
             Ok(_) => {}
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
         }
+        this.joinHeldNetns(id)?;
         // Until this ends, and with that the run is noted.
         let ports = claimPorts(this, id)?;
-        if (isCreated) {
+        if (isCreated && !this.isWaiting(id)) {
             let _ = this.execRuntimeChecked(commandWords(["delete", "--force", id][..]))?;
         }
         let _ = File.remove(this.paths.pidFilePath(id).view());
@@ -1349,6 +1471,8 @@ public struct LinuxNativeBackend {
             Ok(_) => {}
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
         }
+        // Only now, so that it is in lists all the time.
+        let _ = File.remove(this.paths.waitingPath(id).view());
         if (ports.isSome()) {
             startHoldingPorts(id, run.view());
         }
@@ -1407,6 +1531,7 @@ public struct LinuxNativeBackend {
     /// needs somebody who holds it, that is a copy of this program (`runWithTerminal`), else a small shell.
     fn startDetached(borrow this, id: StringView, isTty: bool, isCreated: bool) -> Result<void, BackendError> {
         let _ = this.prepareRun(id, isTty, isCreated)?;
+        let before = sizeOfLog(this.paths.logPath(id).view());
         let run = this.currentRun(id);
         let exe = match (Process.executable()) {
             Ok(p) => p,
@@ -1462,14 +1587,15 @@ public struct LinuxNativeBackend {
                 return Ok();
             }
             if (fileExists(this.paths.exitCodePath(id).view()) || !fileExists(this.paths.metaJsonPath(id).view())) {
-                let logged = readFileText(log.view()).ok() ?? String.create();
-                let said = logged.view().trim();
                 // It may have run and ended already.
                 if (fileExists(pidFile.view()) || !fileExists(this.paths.metaJsonPath(id).view())) {
                     return Ok();
                 }
-                let reason = if (said.length > 0) said else "the runtime could not start the container";
-                return Err(BackendError.of(BackendErrorKind.CommandFailed, dockerStartError(reason).view()));
+                let refusal = runtimeRefusal(log.view(), before);
+                var code = String.create();
+                code.add().number(truncate<u64>(runErrorCode(refusal.message.view()))).text("\n").done()!;
+                let _ = writeFileText(this.paths.exitCodePath(id).view(), code.view());
+                return Err(refusal);
             }
             Thread.sleep(2);
         }
@@ -1573,21 +1699,26 @@ public struct LinuxNativeBackend {
         }
     }
 
-    /// Makes a network namespace for container `id`, held as by `holdNetns`. False if that does not work here.
-    fn makeNetns(borrow this, id: StringView) -> bool {
+    /// Makes a network namespace for container `id`, held as by `holdNetns`.
+    public fn makeNetns(borrow this, id: StringView) -> NewNetns {
         let held = this.paths.netnsPath(id);
-        if (writeFileText(held.view(), "").isErr()) {
-            return false;
-        }
         let option = sentence(["--net=", held.view()][..]);
-        let isMade = match (Process.capture("unshare", commandWords([option.view(), "true"][..]), null)) {
-            Ok(out) => out.status == 0,
-            Err(_) => false,
-        };
-        if (!isMade) {
+        for (withLoopback in [true, false]) {
+            if (writeFileText(held.view(), "").isErr()) {
+                return NewNetns.None;
+            }
+            // With the interface up, the kernel gives it 127.0.0.1. That needs `ip`.
+            var words = Vector<StringView>.create();
+            words.push(option.view())!;
+            for (word in (if (withLoopback) "ip link set lo up" else "true").split(" ")) {
+                words.push(word)!;
+            }
+            if (Process.capture("unshare", words, null) is Ok(out) && out.status == 0) {
+                return if (withLoopback) NewNetns.WithLoopback else NewNetns.Bare;
+            }
             releaseNetnsAt(held.view());
         }
-        return isMade;
+        return NewNetns.None;
     }
 
     /// Let go of the network namespace `holdNetns` held for container `id`.
@@ -1939,6 +2070,7 @@ public struct LinuxNativeBackend {
         cmd: borrow Vector<String>,
         input: Slice<u8>?,
     ) -> Result<ProcessOutput, BackendError> {
+        this.makeWaiting(id)?;
         // Note: crun/runc exec attaches stdin automatically without a `-i` flag.
         var args = Vector<StringView>.create();
         args.push("exec")!;
@@ -2091,7 +2223,7 @@ public struct LinuxNativeBackend {
         var args = Vector<StringView>.create();
         args.push("state")!;
         args.push(id)!;
-        if (this.execRuntime(args) is Ok(state) && state.status == 0) {
+        if (this.isWaiting(id) || this.execRuntime(args) is Ok(state) && state.status == 0) {
             // Another process has made one of this name at the same time.
             return;
         }
@@ -2181,7 +2313,10 @@ public struct LinuxNativeBackend {
             args.push("--force")!;
         }
         args.push(id)!;
-        var delRes = this.execRuntimeChecked(args);
+        // The runtime knows nothing of one that waits for its first start.
+        var delRes: Result<String, BackendError> = if (this.isWaiting(id)) Ok(
+            String.create(),
+        ) else this.execRuntimeChecked(args);
         if (delRes.isErr() && waited) {
             args.insert(1, "--force")!;
             delRes = this.execRuntimeChecked(args);
@@ -2896,6 +3031,14 @@ impl RuntimeBackend for LinuxNativeBackend {
     fn inspectContainer(borrow this, id: StringView) -> Result<ContainerInfo, BackendError> {
         // One container's state, and not a list of all of them, which takes longer the more there are.
         if (isResourceName(id)) {
+            // Its files tell of one that has not run yet, or that has ended.
+            let isIdle = this.isWaiting(id) || fileExists(this.paths.exitCodePath(id).view());
+            if (isIdle && this.unlistedContainer(id) is Some(info)) {
+                var found = info;
+                this.enrichFromMeta(mut found);
+                this.addConfigured(mut found);
+                return Ok(found);
+            }
             var args = Vector<StringView>.create();
             args.push("state")!;
             args.push(id)!;
@@ -2917,6 +3060,12 @@ impl RuntimeBackend for LinuxNativeBackend {
             }
             if (!fileExists(this.paths.containerDir(id).view())) {
                 return Err(noSuchContainer(id));
+            }
+            if (this.unlistedContainer(id) is Some(info)) {
+                var found = info;
+                this.enrichFromMeta(mut found);
+                this.addConfigured(mut found);
+                return Ok(found);
             }
         }
         var list = this.listContainers(true)?;
@@ -2964,6 +3113,9 @@ impl RuntimeBackend for LinuxNativeBackend {
     fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> => this.stopWithin(id, null);
 
     fn stopWithin(borrow this, id: StringView, seconds: i64?) -> Result<void, BackendError> {
+        if (isResourceName(id) && this.isWaiting(id)) {
+            return Ok();
+        }
         let limit = stopTime(this, id, seconds);
         let pid = this.containerPid(id);
         let image = readLinuxImageConfig(joinPath(this.paths.containerDir(id).view(), "image.json").view()) ??
@@ -2999,6 +3151,9 @@ impl RuntimeBackend for LinuxNativeBackend {
     }
 
     fn killContainer(borrow this, id: StringView, signal: StringView) -> Result<void, BackendError> {
+        if (isResourceName(id) && this.isWaiting(id)) {
+            return Err(notRunning(id));
+        }
         var args = Vector<StringView>.create();
         args.push("kill")!;
         args.push(id)!;
@@ -3432,6 +3587,12 @@ fn linkBlobs(imagesDir: StringView, ociDir: StringView) -> bool {
 
 /// Removes the blobs of an OCI layout that its image does not need.
 fn removeOldBlobs(umoci: StringView, ociDir: StringView) {
+    if (unusedBlobs(ociDir) is Some(unused)) {
+        for (path in unused.view()) {
+            let _ = File.remove(path.view());
+        }
+        return;
+    }
     let _ = Process.capture(umoci, commandWords(["gc", "--layout", ociDir][..]), null);
 }
 

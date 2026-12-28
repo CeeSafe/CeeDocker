@@ -557,13 +557,17 @@ fn outputChunk(streamType: u8, isTty: bool, bytes: Slice<u8>) -> Vector<u8> {
 }
 
 /// Send what a child writes to `tx`, and add it to the file `logPath` too unless that is empty. Returns its beginning.
+/// If `pidFile` is not empty, what the child writes before that file is there is of the runtime, and not of the container:
+/// it is sent only if the container starts all the same.
 fn pipeReaderWorker(
     output: ChildOutput,
     streamType: u8,
     isTty: bool,
     tx: Channel<Vector<u8>>,
     logPath: String,
+    pidFile: String,
 ) -> String {
+    var hasStarted = pidFile.length == 0;
     var r = output;
     var kept = Vector<u8>.create();
     var log: File? = if (logPath.length > 0) File.openAppend(logPath.view()).ok() else null;
@@ -574,11 +578,20 @@ fn pipeReaderWorker(
                 if (n == 0) {
                     break;
                 }
+                if (!hasStarted) {
+                    hasStarted = fileExists(pidFile.view());
+                    if (hasStarted && kept.length > 0) {
+                        let _ = tx.send(outputChunk(streamType, isTty, kept.view()));
+                    }
+                }
                 if (borrow mut log is Some(file)) {
                     let _ = file.write(buf[..n]);
                 }
                 if (kept.length < buf.length) {
                     let _ = kept.extend(buf[..n]);
+                }
+                if (!hasStarted) {
+                    continue;
                 }
                 match (tx.send(outputChunk(streamType, isTty, buf[..n]))) {
                     Ok() => {}
@@ -587,6 +600,9 @@ fn pipeReaderWorker(
             }
             Err(_) => { break; }
         }
+    }
+    if (!hasStarted && kept.length > 0 && fileExists(pidFile.view())) {
+        let _ = tx.send(outputChunk(streamType, isTty, kept.view()));
     }
     return bytesToString(kept.view());
 }
@@ -663,7 +679,7 @@ fn runAttached(
     let holdInput = isInteractive || isTty;
     if (!backend.isLinuxNative()) {
         let spawned = spawnAttachedStart(id, isTty, isInteractive);
-        let end = superviseChild(spawned, isTty, holdInput, "", borrow outputCh, stdinCh);
+        let end = superviseChild(spawned, isTty, holdInput, "", "", borrow outputCh, stdinCh);
         let isUnstarted = end.code != 0 && isAppleStartFailure(end.said.view());
         let code = if (isUnstarted) runErrorCode(dockerStartError(end.said.view()).view()) as i64 else end.code;
         closeTerminal(id);
@@ -690,11 +706,28 @@ fn runAttached(
     let run = backend.linux.currentRun(id);
     let spawned = spawnLinuxAttachedRun(borrow backend.linux, id, isTty);
     let logPath = backend.linux.paths.logPath(id);
-    let code = superviseChild(spawned, isTty, holdInput, logPath.view(), borrow outputCh, stdinCh).code;
+    let pidFile = backend.linux.paths.pidFilePath(id);
+    let end = superviseChild(
+        spawned,
+        isTty,
+        holdInput,
+        logPath.view(),
+        pidFile.view(),
+        borrow outputCh,
+        stdinCh,
+    );
+    var code = end.code;
+    var problem = String.create();
+    // One that was removed meanwhile has no such file either.
+    if (code != 0 && !fileExists(pidFile.view()) && fileExists(backend.linux.paths.metaJsonPath(id).view())) {
+        let said = end.said.view().trim();
+        problem = dockerStartError(if (said.length > 0) said else RUNTIME_DID_NOT_START);
+        code = runErrorCode(problem.view()) as i64;
+    }
     closeTerminal(id);
     outputCh.close();
     backend.linux.finishRun(id, run.view(), code);
-    finishAttachedRun(token, code);
+    finishUnstartedRun(token, code, problem.view());
 }
 
 /// Start container `containerId` with its stdio on pipes, by Apple's `container start --attach`.
@@ -735,6 +768,7 @@ fn superviseChild(
     isTty: bool,
     isInteractive: bool,
     logPath: StringView,
+    pidFile: StringView,
     outputCh: borrow Channel<Vector<u8>>,
     stdinCh: Channel<Vector<u8>>,
 ) -> ChildEnd {
@@ -753,7 +787,8 @@ fn superviseChild(
         Some(outPipe) => {
             let tx = outputCh.clone();
             let log = String.from(logPath)!;
-            match (Thread.spawn(move () => pipeReaderWorker(outPipe, 1, isTty, tx, log))) {
+            let pid = String.from(pidFile)!;
+            match (Thread.spawn(move () => pipeReaderWorker(outPipe, 1, isTty, tx, log, pid))) {
                 Ok(t) => { readers.push(t)!; }
                 Err(_) => {}
             }
@@ -764,7 +799,8 @@ fn superviseChild(
         Some(errPipe) => {
             let tx = outputCh.clone();
             let log = String.from(logPath)!;
-            match (Thread.spawn(move () => pipeReaderWorker(errPipe, 2, isTty, tx, log))) {
+            let pid = String.from(pidFile)!;
+            match (Thread.spawn(move () => pipeReaderWorker(errPipe, 2, isTty, tx, log, pid))) {
                 Ok(t) => { readers.push(t)!; }
                 Err(_) => {}
             }
@@ -946,7 +982,7 @@ async fn handleExecUpgrade(stream: AsyncUnixStream, target: StringView, framed: 
                             supExec.view(),
                         );
                         // As in runAttached, a TTY's input stays open while the command runs.
-                        let end = superviseChild(spawned, isTty, isInteractive || isTty, "", borrow cOut, cIn);
+                        let end = superviseChild(spawned, isTty, isInteractive || isTty, "", "", borrow cOut, cIn);
                         closeTerminal(supExec.view());
                         // The runtime itself has told the client why.
                         let code = match (startFailure(supNotes.view(), borrow end)) {
@@ -1175,7 +1211,9 @@ fn followAppleContainer(
     match (child.takeOutput()) {
         Some(pipe) => {
             let tx = outputCh.clone();
-            reader = Thread.spawn(move () => pipeReaderWorker(pipe, 1, isTty, tx, String.create())).ok();
+            reader = Thread.spawn(
+                move () => pipeReaderWorker(pipe, 1, isTty, tx, String.create(), String.create()),
+            ).ok();
         }
         null => {}
     }
@@ -2025,7 +2063,10 @@ async fn handleConnection(stream: AsyncUnixStream) -> Result<void, AsyncError> {
             req.bodyPath.view(),
             emptyStdin.view(),
         );
-        if (answer.status >= 400 && containerOfRequest(req.method.view(), req.target.view()) is Some(id)) {
+        if (answer.status >= 400 && !answer.saysWhy && containerOfRequest(
+            req.method.view(),
+            req.target.view(),
+        ) is Some(id)) {
             if (backend.inspectContainer(id.view()) is Err(e) && e.kind == BackendErrorKind.NotFound) {
                 // Noted before the engine was asked to stop it.
                 clearContainerStopped(id.view());
@@ -2117,6 +2158,7 @@ public fn runDaemon(socketOverride: StringView) -> i32 {
         Console.writeErrorLine($"ceedocker daemon: already listening on {sock}");
         return 0;
     }
+    let _metadata = keepMetaStoreOpen();
     let backend = ActiveBackend.configured();
     if (backend.isLinuxNative()) {
         backend.linux.finishPendingRemovals();

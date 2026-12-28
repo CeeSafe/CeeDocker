@@ -29,6 +29,8 @@ flowchart TD
 - **On Windows, the engine is in WSL.** `SharedVmBackend` reaches it, over `ceedocker api-bridge` there in place of the socket; other commands
   are passed on whole (`dispatchWsl`).
 - **Shared state is in `~/.ceedocker/meta.db`**, because the command line, the daemon and the app write it at the same time.
+  Commits go to a log beside it (`meta.db-wal`), and the daemon keeps a connection open so that the log is not copied back
+  after each one.
 
 ### How `shared-vm` works
 
@@ -46,7 +48,11 @@ flowchart TD
 - As root, a container's network namespace is held by a mount until it is removed, so that its address and firewall rules can be taken back after it has ended.
 - `rm` returns once the container and its ports are gone. `ceedocker linux-finish-remove` cleans up the rest in the background, and the daemon finishes what a crash left over.
 - A detached container has a small shell that waits for the runtime's `run` and then calls `ceedocker linux-ended`, which keeps the exit code or, with `--rm`, removes the container. With a terminal, a `ceedocker linux-tty-run` process does this and holds the terminal.
-- `run -d` leaves out the runtime's `create`: the engine makes the network namespace, and the runtime's `run` joins it.
+- The runtime knows nothing of a container before its first start. Creating one makes its network namespace and notes it
+  as `waiting` in its folder; the runtime's `run` joins that namespace. Only where the namespace cannot be made does the
+  runtime's `create` make it, or where a file is copied into the container first, and the start deletes that again.
+- A pull unpacks up to four layers at a time. What their marks for deleted files do depends on the layers below, so that
+  follows one layer after the other.
 
 ## Source
 

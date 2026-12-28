@@ -244,7 +244,7 @@ public fn unpackLayers(paths: borrow LinuxNativePaths, ociDir: StringView) -> Re
     let blobs = blobsOfLayout(ociDir) ?? { return Err(cannotUnpack("its manifest")); };
     let alone = lockLayers(paths, LayerLock.Unpacking, FileLock.Exclusive)?;
     var layers = Vector<String>.create();
-    var made = Vector<String>.create();
+    var missing = Vector<NewLayer>.create();
     var parent = String.create();
     for (digest in blobs.view()) {
         let blob = ociBlobPath(ociDir, digest.view()) ?? { return Err(cannotUnpack("a layer's digest")); };
@@ -254,25 +254,110 @@ public fn unpackLayers(paths: borrow LinuxNativePaths, ociDir: StringView) -> Re
         let key = keyOfLayer(parent.view(), digest.view());
         let folder = joinPath(paths.layersDir().view(), key.view());
         if (!fileExists(joinPath(folder.view(), "whole").view())) {
-            cleanupDir(folder.view())?;
-            if (unpackLayer(paths, blob.view(), folder.view(), layers) is Err(e)) {
-                unmountFolder(joinPath(folder.view(), "below").view());
-                let _ = cleanupDir(folder.view());
-                return Err(e);
-            }
-            made.push(folder)!;
+            missing.push(NewLayer { blob: blob, folder: folder, level: layers.length, listed: String.create() })!;
         }
         layers.insert(0, storedLayer(key.view()))!;
         parent = key;
     }
-    // Once for all, as it takes long.
-    finishLayers(made)?;
+    if (makeLayers(paths, mut missing, layers) is Err(e)) {
+        for (one in missing.view()) {
+            unmountFolder(joinPath(one.folder.view(), "below").view());
+            let _ = cleanupDir(one.folder.view());
+        }
+        return Err(e);
+    }
     return Ok(layers);
+}
+
+/// How many archives are unpacked at the same time.
+const UNPACKED_AT_ONCE: usize = 4;
+
+/// A layer that is not there yet.
+struct NewLayer {
+    blob: String;
+    folder: String;
+    /// How many layers are below it.
+    level: usize;
+    /// What `tar` says that the archive holds.
+    listed: String;
+}
+
+/// Makes the `missing` ones of an image's `layers`, the highest first. The archives need nothing of each other, but what
+/// follows needs the layers below.
+fn makeLayers(
+    paths: borrow LinuxNativePaths,
+    missing: borrow mut Vector<NewLayer>,
+    layers: borrow Vector<String>,
+) -> Result<void, BackendError> {
+    var from: usize = 0;
+    while (from < missing.length) {
+        let end = if (from + UNPACKED_AT_ONCE < missing.length) from + UNPACKED_AT_ONCE else missing.length;
+        var working = Vector<Thread<Result<String, BackendError>>>.create();
+        for (i in from..end) {
+            let blob = String.from(missing[i].blob.view())!;
+            let folder = String.from(missing[i].folder.view())!;
+            working.push(Thread.spawn(move () => unpackArchive(blob.view(), folder.view()))!)!;
+        }
+        var problem: BackendError? = null;
+        for (i in from..end) {
+            // All of them, so that none still writes when their folders are removed.
+            match (working.remove(0).join()) {
+                Ok(listed) => { missing[i].listed = listed; }
+                Err(e) => { problem = Some(e); }
+            }
+        }
+        if (problem is Some(e)) {
+            return Err(e);
+        }
+        from = end;
+    }
+    var made = Vector<String>.create();
+    for (one in missing.view()) {
+        var below = Vector<String>.create();
+        for (layer in layers.view()[layers.length - one.level..]) {
+            below.push(String.from(layer.view())!)!;
+        }
+        finishLayer(paths, one.folder.view(), one.listed.view(), below)?;
+        made.push(String.from(one.folder.view())!)!;
+    }
+    // Once for all, as it takes long.
+    return finishLayers(made);
 }
 
 fn keyOfLayer(parent: StringView, digest: StringView) -> String {
     let hash = digestText(Sha256.of(sentence([parent, "\n", digest][..]).view().bytes()));
     return String.from(hash.view()[7..7 + KEY_LENGTH])!;
+}
+
+/// The files in `blobs/sha256` of the OCI layout `ociDir` that its image does not need; null if that is not clear.
+public fn unusedBlobs(ociDir: StringView) -> Vector<String>? {
+    let index = readFileText(joinPath(ociDir, "index.json").view()).ok() ?? { return null; };
+    let parsedIndex = Json.parse(index.view().bytes()).ok() ?? { return null; };
+    let manifests = parsedIndex.get("manifests") ?? { return null; };
+    let images = manifests.asArray() ?? { return null; };
+    if (images.length != 1) {
+        return null;
+    }
+    var used = blobsOfLayout(ociDir) ?? { return null; };
+    let digest = jsonStr(images[0], "digest");
+    let path = ociBlobPath(ociDir, digest.view()) ?? { return null; };
+    let manifest = readFileText(path.view()).ok() ?? { return null; };
+    let parsed = Json.parse(manifest.view().bytes()).ok() ?? { return null; };
+    let config = parsed.get("config") ?? { return null; };
+    let configDigest = jsonStr(config, "digest");
+    if (configDigest.length == 0) {
+        return null;
+    }
+    used.push(digest)!;
+    used.push(configDigest)!;
+    var out = Vector<String>.create();
+    let folder = joinPath(ociDir, "blobs/sha256");
+    for (name in (Directory.list(folder.view()).ok() ?? { return null; }).view()) {
+        if (!containsName(used, sentence(["sha256:", name.view()][..]).view())) {
+            out.push(joinPath(folder.view(), name.view()))!;
+        }
+    }
+    return Some(out);
 }
 
 /// The digests of the layers in an OCI layout, the lowest first.
@@ -293,22 +378,28 @@ fn blobsOfLayout(ociDir: StringView) -> Vector<String>? {
 fn cannotUnpack(what: StringView) -> BackendError =>
     BackendError.of(BackendErrorKind.Unsupported, sentence(["cannot unpack ", what][..]));
 
-/// Unpacks the archive `blob` to `folder`/f, as the layer above `below`.
-fn unpackLayer(
-    paths: borrow LinuxNativePaths,
-    blob: StringView,
-    folder: StringView,
-    below: borrow Vector<String>,
-) -> Result<void, BackendError> {
+/// Unpacks the archive `blob` to `folder`/f, and gives the names in it.
+fn unpackArchive(blob: StringView, folder: StringView) -> Result<String, BackendError> {
+    cleanupDir(folder)?;
     let files = joinPath(folder, "f");
     ensureDir(folder);
     ensureDir(files.view());
     // Into an empty folder, so that no link of another layer leads out of it. OverlayFS has attributes of its own, which an
     // image has no business to set.
-    let listed = commandText("tar", [
+    return commandText("tar", [
         "-xpvf", blob, "-C", files.view(), "--numeric-owner", "--quoting-style=literal", "--xattrs",
         "--xattrs-include=security.capability", "--xattrs-include=user.*",
-    ][..])?;
+    ][..]);
+}
+
+/// Makes the files of an archive that `unpackArchive` put in `folder`/f the layer above `below`. `listed` are their names.
+fn finishLayer(
+    paths: borrow LinuxNativePaths,
+    folder: StringView,
+    listed: StringView,
+    below: borrow Vector<String>,
+) -> Result<void, BackendError> {
+    let files = joinPath(folder, "f");
     var fixes = LayerFixes {
         files: files,
         below: String.create(),
@@ -322,7 +413,7 @@ fn unpackLayer(
         if (!mountLayers(paths, below, "", "", fixes.below.view())) {
             return Err(cannotUnpack("so many layers"));
         }
-        fixes.takeUnlisted(listed.view())?;
+        fixes.takeUnlisted(listed)?;
     }
     fixes.applyMarks(marks)?;
     if (below.length > 0) {

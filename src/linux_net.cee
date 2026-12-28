@@ -420,6 +420,17 @@ fn parseCniResultIp(resultJson: StringView) -> String {
     return String.create();
 }
 
+/// Whether 127.0.0.1 already works in `netns`, "/proc/PID/ns/net": the runtimes set it up in a namespace they make. False if
+/// that cannot be seen, as of a namespace that no process is in.
+fn hasLoopback(netns: StringView) -> bool {
+    if (!netns.startsWith("/proc/") || !netns.endsWith("/ns/net")) {
+        return false;
+    }
+    let process = netns[..netns.length - "/ns/net".length];
+    let routes = readFileText(joinPath(process, "net/fib_trie").view()).ok() ?? { return false; };
+    return routes.view().indexOf("127.0.0.1").isSome();
+}
+
 /// Attach the container whose network namespace is `netns` to `networks`, as `eth0`, `eth1` and so on, and note its address on
 /// each, unless there are no network plugins. Its ports are on the first. `cniId` names it to the plugins: unlike its name, it is not given to the next container of the same name, whose address and rules the
 /// removal of this one, which ends after `rm` returns, must not take.
@@ -429,10 +440,13 @@ public fn cniSetupContainer(
     networks: borrow mut Vector<NetworkJoin>,
     netns: StringView,
     ports: borrow Vector<PortMapping>,
+    isLoopbackUp: bool,
 ) -> Result<void, BackendError> {
     let cniDir = cniPluginsDir() ?? { return Ok(); };
-    let loCfg = cniLoopbackConfigJson();
-    let _ = runCniPlugin(cniDir.view(), "loopback", "ADD", cniId, netns, "lo", loCfg.view())?;
+    if (!isLoopbackUp && !hasLoopback(netns)) {
+        let loCfg = cniLoopbackConfigJson();
+        let _ = runCniPlugin(cniDir.view(), "loopback", "ADD", cniId, netns, "lo", loCfg.view())?;
+    }
 
     for (i in 0..networks.length) {
         networks[i].device = networkDevice(i);

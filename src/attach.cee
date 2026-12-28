@@ -20,6 +20,8 @@ struct AttachedRun {
     id: String;
     phase: RunPhase;
     exitCode: i64;
+    /// Why it did not start, or empty.
+    problem: String;
     /// Closed when the start is requested, and when the run is forgotten.
     started: Channel<bool>;
     /// Closed when the run ends, and when it is forgotten.
@@ -76,6 +78,7 @@ public fn registerAttachedRun(id: StringView) -> u64 {
         id: String.from(id)!,
         phase: RunPhase.Attached,
         exitCode: 0,
+        problem: String.create(),
         started: Channel<bool>.create(1)!,
         ended: Channel<bool>.create(1)!,
     })!;
@@ -147,16 +150,34 @@ public fn attachedEndSignal(id: StringView) -> Channel<bool>? {
 
 /// Record the exit code the run `token` names ended with.
 public fn finishAttachedRun(token: u64, exitCode: i64) {
+    finishUnstartedRun(token, exitCode, "");
+}
+
+/// The same for one that did not start because of `problem`, unless that is empty.
+public fn finishUnstartedRun(token: u64, exitCode: i64, problem: StringView) {
     var guard = ATTACHED_RUNS.lock();
     let runs = guard.data();
     for (i in 0..runs.length) {
         if (runs[i].token == token) {
             runs[i].phase = RunPhase.Exited;
             runs[i].exitCode = exitCode;
+            runs[i].problem = String.from(problem)!;
             runs[i].ended.close();
             return;
         }
     }
+}
+
+/// Why the attached run of container `id` did not start; "" if it did, or if that is not known.
+public fn attachedProblem(id: StringView) -> String {
+    var guard = ATTACHED_RUNS.lock();
+    let runs = guard.data();
+    for (i in 0..runs.length) {
+        if (runs[i].id.view() == id) {
+            return String.from(runs[i].problem.view())!;
+        }
+    }
+    return String.create();
 }
 
 /// Forget the run `token` names: its client gave up before the container was started.

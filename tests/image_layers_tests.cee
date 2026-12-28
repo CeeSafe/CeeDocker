@@ -76,3 +76,33 @@ fn pathsInAnArchiveAreMadePlain() -> Result<void, TestFailure> {
     Check.equalText("a/b", plainPath("./a//b/").view())?;
     return Check.equalText("", plainPath("./").view());
 }
+
+@test
+fn blobsThatNoImageNeeds() -> Result<void, TestFailure> {
+    let zeros = "0000000000000000000000000000000000000000000000000000000000000000";
+    var names = Vector<String>.create();
+    for (last in ["1", "2", "3", "4"]) {
+        names.push(sentence([zeros[..63], last][..]))!;
+    }
+    let root = tree("unused-blobs", ["blobs/sha256/"][..]);
+    let folder = joinPath(root.view(), "blobs/sha256");
+    for (name in names.view()) {
+        writeFileText(joinPath(folder.view(), name.view()).view(), "x")!;
+    }
+    let (manifest, config, layer) = (names[0].view(), names[1].view(), names[2].view());
+    let text = sentence(
+        ["{\"config\":{\"digest\":\"sha256:", config, "\"},\"layers\":[{\"digest\":\"sha256:", layer, "\"}]}"][..],
+    );
+    writeFileText(joinPath(folder.view(), manifest).view(), text.view())!;
+    let one = sentence(["{\"digest\":\"sha256:", manifest, "\",\"annotations\":{\"org.opencontainers.image.ref.name\":\"latest\"}}"][..]);
+    let index = joinPath(root.view(), "index.json");
+    writeFileText(index.view(), sentence(["{\"manifests\":[", one.view(), "]}"][..]).view())!;
+    let unused = unusedBlobs(root.view()) ?? Vector<String>.create();
+    Check.equalText(joinPath(folder.view(), names[3].view()).view(), joinWords(unused, " ").view())?;
+    // With two images, or a manifest that does not name its configuration, nothing is certain.
+    writeFileText(index.view(), sentence(["{\"manifests\":[", one.view(), ",", one.view(), "]}"][..]).view())!;
+    Check.isTrue(unusedBlobs(root.view()).isNull(), "two images")?;
+    writeFileText(index.view(), sentence(["{\"manifests\":[", one.view(), "]}"][..]).view())!;
+    writeFileText(joinPath(folder.view(), manifest).view(), "{\"layers\":[{\"digest\":\"sha256:1\"}]}")!;
+    return Check.isTrue(unusedBlobs(root.view()).isNull(), "no configuration");
+}
