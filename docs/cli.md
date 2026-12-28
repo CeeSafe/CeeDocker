@@ -137,7 +137,7 @@ In a running container, `ceedocker exec -it NAME sh` works. `exec` also takes `-
 | `load -i FILE.tar [-t TAG]` | Loads an image from a file |
 
 - On `apple-container`, `build` passes all options on to `container build`. On the other engines it takes only those shown; see [what the builder supports](engines.md#building-images).
-- On `linux-native` and `shared-vm`, a saved file holds the image's files but not its name or settings. Give `load` the name with `-t`.
+- On `linux-native` and `shared-vm`, a saved file holds the image's files but not its name or settings. Give `load` the name with `-t`. A file of `docker save` from Docker itself has both, and may hold several images.
 
 ### Image IDs
 

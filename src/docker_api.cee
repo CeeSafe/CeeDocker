@@ -1430,9 +1430,14 @@ public fn routeDockerApiBytes(
         let tag = queryParam(query, "t");
         let res = backend.loadImage(bodyPath, tag.view());
         return match (res) {
-            Ok(_) => {
+            Ok(said) => {
                 var body = String.create();
-                body.append("{\"stream\":\"Loaded image\\n\"}\n")!;
+                for (line in said.view().split("\n")) {
+                    let shown = if (line.startsWith("Loaded image")) line else "Loaded image";
+                    body.add().text("{\"stream\":").done()!;
+                    appendJsonString(mut body, sentence([shown, "\n"][..]).view());
+                    body.append("}\n")!;
+                }
                 HttpResponse.json(200, "OK", body)
             }
             Err(e) => HttpResponse.error(e),

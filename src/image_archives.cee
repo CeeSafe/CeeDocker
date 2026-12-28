@@ -1,0 +1,70 @@
+// The files that `docker save` writes, and others in the same form: several images, each with its layers, settings and names.
+
+import json;
+
+/// An image in such a file.
+public struct ArchivedImage {
+    /// Where it is, in the words of `skopeo`.
+    public source: String;
+    /// At least one.
+    public names: Vector<String>;
+}
+
+/// The file `name` in the archive at `path`, "" if there is none.
+fn fileInArchive(path: StringView, name: StringView) -> String {
+    let out = Process.capture("tar", commandWords(["-xOf", path, name][..]), null).ok() ?? { return String.create(); };
+    return if (out.status == 0) bytesToString(out.stdout.view()) else String.create();
+}
+
+/// The images in the archive at `path`. None if it is something else.
+public fn archivedImages(path: StringView) -> Vector<ArchivedImage> {
+    let images = imagesInManifest(path, fileInArchive(path, "manifest.json").view());
+    return if (images.length > 0) images else imagesInIndex(path, fileInArchive(path, "index.json").view());
+}
+
+/// A name for an image that has none: the start of `digest`.
+fn nameOfDigest(digest: StringView) -> String {
+    let hex = digest[(digest.lastIndexOf("/") ?? digest.lastIndexOf(":") ?? 0)..];
+    let start = if (hex.startsWith("/") || hex.startsWith(":")) hex[1..] else hex;
+    return String.from(if (start.length > 12) start[..12] else start)!;
+}
+
+/// Reads Docker's `manifest.json`.
+public fn imagesInManifest(path: StringView, manifest: StringView) -> Vector<ArchivedImage> {
+    var images = Vector<ArchivedImage>.create();
+    let parsed = Json.parse(manifest.bytes()).ok() ?? { return images; };
+    let entries = parsed.asArray() ?? { return images; };
+    for (i in 0..entries.length) {
+        let config = jsonStr(entries[i], "Config");
+        if (config.length == 0 || entries[i].get("Layers").isNull()) {
+            return Vector<ArchivedImage>.create();
+        }
+        var names = jsonTexts(entries[i], "RepoTags");
+        if (names.length == 0) {
+            names.push(nameOfDigest(config.view()))!;
+        }
+        var source = String.create();
+        source.add().text("docker-archive:").text(path).text(":@").number(i as u64).done()!;
+        images.push(ArchivedImage { source: source, names: names })!;
+    }
+    return images;
+}
+
+/// Reads the `index.json` of an OCI layout, which has one image.
+public fn imagesInIndex(path: StringView, index: StringView) -> Vector<ArchivedImage> {
+    var images = Vector<ArchivedImage>.create();
+    let parsed = Json.parse(index.bytes()).ok() ?? { return images; };
+    let manifests = parsed.get("manifests") ?? { return images; };
+    let entries = manifests.asArray() ?? { return images; };
+    if (entries.length == 0) {
+        return images;
+    }
+    var name = String.create();
+    if (entries[0].get("annotations") is Some(notes)) {
+        name = jsonStr(notes, "io.containerd.image.name");
+    }
+    var names = Vector<String>.create();
+    names.push(if (name.length > 0) name else nameOfDigest(jsonStr(entries[0], "digest").view()))!;
+    images.push(ArchivedImage { source: sentence(["oci-archive:", path][..]), names: names })!;
+    return images;
+}

@@ -2398,8 +2398,35 @@ public struct LinuxNativeBackend {
 
     /// Load an image rootfs tarball from `tarPath` under `reference`.
     public fn loadImage(borrow this, tarPath: StringView, reference: StringView) -> Result<String, BackendError> {
-        let tag = if (reference.length > 0) reference else baseNameOf(tarPath);
-        return this.pullFromTarball(tarPath, tag);
+        let images = archivedImages(tarPath);
+        if (images.length == 0) {
+            // All files of an image, as `saveImage` writes them.
+            let tag = if (reference.length > 0) reference else baseNameOf(tarPath);
+            return this.pullFromTarball(tarPath, tag);
+        }
+        var said = String.create();
+        for (image in images.view()) {
+            var first = "";
+            for (given in image.names.view()) {
+                let name = if (reference.length > 0 && images.length == 1) reference else given.view();
+                if (first.length > 0) {
+                    this.tagImage(first, name)?;
+                } else {
+                    let stored = this.imageName(name);
+                    let lock = this.lockImage(stored.view())?;
+                    let _ = this.takeImage(image.source.view(), stored.view(), "")?;
+                    first = name;
+                }
+                if (said.length > 0) {
+                    said.append("\n")!;
+                }
+                said.add().text("Loaded image: ").text(name).done()!;
+                if (reference.length > 0 && images.length == 1) {
+                    break;
+                }
+            }
+        }
+        return Ok(said);
     }
 
     public fn buildImageStreaming(borrow this, buildArgs: borrow Vector<StringView>) -> Result<i32, BackendError> {
@@ -2638,6 +2665,18 @@ public struct LinuxNativeBackend {
         name: StringView,
         platform: StringView,
     ) -> Result<String, BackendError> {
+        var source = String.from("docker://")!;
+        source.append(reference)!;
+        return this.takeImage(source.view(), name, platform);
+    }
+
+    /// The same from `source`, in the words of `skopeo`.
+    fn takeImage(
+        borrow this,
+        source: StringView,
+        name: StringView,
+        platform: StringView,
+    ) -> Result<String, BackendError> {
         let skopeo = findOnPath("skopeo") ?? {
             return Err(
                 BackendError.of(
@@ -2671,8 +2710,6 @@ public struct LinuxNativeBackend {
         // Layers that another image has need no download.
         let hasOthers = linkBlobs(this.paths.imagesDir.view(), ociDir.view());
 
-        var src = String.from("docker://")!;
-        src.append(reference)!;
         var dst = String.from("oci:")!;
         dst.append(ociDir.view())!;
         dst.append(":latest")!;
@@ -2689,7 +2726,7 @@ public struct LinuxNativeBackend {
             }
         }
         sArgs.push("copy")!;
-        sArgs.push(src.view())!;
+        sArgs.push(source)!;
         sArgs.push(dst.view())!;
         match (Process.capture(skopeo.view(), sArgs, null)) {
             Ok(o) => {
