@@ -189,6 +189,16 @@ fn networkState(backend: borrow LinuxNativeBackend, id: StringView) -> Result<Ne
 
 /// Finds the network namespace of a container that was made without a network, and keeps it as others are kept.
 fn giveNamespace(backend: borrow LinuxNativeBackend, state: borrow mut NetworkState) -> Result<void, BackendError> {
+    if (backend.isWaiting(state.id.view())) {
+        // No process has begun, so there is no namespace yet either.
+        if (backend.makeNetns(state.id.view()) == NewNetns.None) {
+            return Err(refused(["cannot make a network for container ", state.id.view()][..]));
+        }
+        state.netns = backend.paths.netnsPath(state.id.view());
+        state.cniId = newCniId(state.id.view());
+        state.live = backend.paths.netnsPath(state.id.view());
+        return Ok();
+    }
     let pid = backend.containerPid(state.id.view());
     if (pid == 0) {
         return Err(refused(["container ", state.id.view(), " has no process: start it first"][..]));

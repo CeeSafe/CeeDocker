@@ -93,6 +93,9 @@ public fn parseU64Simple(text: StringView) -> u64 {
     return v;
 }
 
+/// The schema's version after all the upgrades above.
+const META_VERSION: i64 = 9;
+
 /// The metadata database in one directory. Each operation is one transaction.
 public struct MetaStore {
     connection: Connection;
@@ -101,6 +104,10 @@ public struct MetaStore {
     public fn open(root: StringView) -> Result<MetaStore, SqliteError> {
         let path = joinPath(root, "meta.db");
         var store = MetaStore { connection: Connection.openWaiting(path.view(), META_BUSY_TIMEOUT)? };
+        store.useLog();
+        if (store.schemaVersion()? == META_VERSION) {
+            return Ok(store);
+        }
         if (store.schemaVersion()? == 0) {
             store.initialize(root)?;
         }
@@ -129,6 +136,19 @@ public struct MetaStore {
             store.upgrade(8, META_UPGRADE_9)?;
         }
         return Ok(store);
+    }
+
+    /// Commits go to a log beside the database (SQLite's WAL mode), without waiting for the disk. A power cut can undo the last
+    /// ones, never damage the database, and nothing here is worth 8 ms of each start of a container. Where the mode
+    /// cannot change now, because another process uses the database, the old one works too.
+    fn useLog(borrow mut this) {
+        let none = Params.create();
+        if (this.connection.scalar("PRAGMA journal_mode", borrow none) is Ok(Some(SqliteValue.Text(mode)))) {
+            if (mode.view() != "wal") {
+                let _ = this.connection.executeScript("PRAGMA journal_mode = WAL");
+            }
+        }
+        let _ = this.connection.executeScript("PRAGMA synchronous = NORMAL");
     }
 
     fn schemaVersion(borrow mut this) -> Result<i64, SqliteError> {
@@ -427,6 +447,10 @@ fn openMetaStore() -> Result<MetaStore, SqliteError> {
     paths.ensureDirs();
     return MetaStore.open(paths.root.view());
 }
+
+/// The database, for the daemon to keep open as long as it runs: the connection that closes last copies the log into the
+/// database, waiting for the disk, and each operation has a connection of its own.
+public fn keepMetaStoreOpen() -> MetaStore? => openMetaStore().ok();
 
 /// Metadata is secondary to the container operation it follows, so a failure is reported and does not stop it.
 fn warnMeta(what: StringView, error: borrow SqliteError) {

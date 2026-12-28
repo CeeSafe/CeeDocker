@@ -6,7 +6,7 @@ fn freshRoot(name: StringView) -> String {
     let root = joinPath("out/test-meta", name);
     ensureDir(root.view());
     for (leaf in [
-        "meta.db", "meta.db-journal", "created.tsv", "stopped.tsv", "exec.tsv", "created.tsv.bak", "stopped.tsv.bak",
+        "meta.db", "meta.db-journal", "meta.db-wal", "meta.db-shm", "created.tsv", "stopped.tsv", "exec.tsv", "created.tsv.bak", "stopped.tsv.bak",
         "exec.tsv.bak",
     ]) {
         let path = joinPath(root.view(), leaf);
@@ -224,4 +224,28 @@ fn volumesKeepTheirLabels() -> Result<void, TestFailure> {
         labelsOfVolume(after.view(), "a").length == 0 && labelsOfVolume(after.view(), "b").length == 2,
         "forgotten",
     );
+}
+
+@test
+fn aStoreKeptOpenSeesOtherWriters() -> Result<void, TestFailure> {
+    let root = freshRoot("kept-open");
+    var kept = MetaStore.open(root.view())!;
+    for (i in 0..20) {
+        // Each closes again, as each operation does; the one that stays open keeps the log in use.
+        var store = MetaStore.open(root.view())!;
+        store.setCreated("web", truncate<u64>(i) + 1)!;
+    }
+    Check.equalU64(20, kept.created("web")!)?;
+    Check.isTrue(fileExists(joinPath(root.view(), "meta.db-wal").view()), "the log is in use")?;
+    kept.setStopped("web")!;
+    var later = MetaStore.open(root.view())!;
+    return Check.isTrue(later.isStopped("web")!, "a later one sees what the kept one wrote");
+}
+
+@test
+fn idsOfTheProcess() -> Result<void, TestFailure> {
+    let status = "Name:\tceedocker\nUid:\t1000\t1001\t1002\t1003\nGid:\t20\t0\t20\t20\nGroups:\t20 1000\n";
+    Check.isTrue(idInStatus(status, "Uid:") == Some(1001), "the effective user")?;
+    Check.isTrue(idInStatus(status, "Gid:") == Some(0), "the effective group")?;
+    return Check.isTrue(idInStatus("Name:\tx\n", "Uid:").isNull(), "none");
 }

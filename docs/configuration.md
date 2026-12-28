@@ -98,7 +98,7 @@ Everything is under `~/.ceedocker`:
 
 | Path | What it is |
 |---|---|
-| `meta.db` | SQLite: when containers were made, which ones you stopped, which ones their restart policy has started again and which ones used up its tries, their health, which volumes have no name of yours, the chosen engine |
+| `meta.db` | SQLite: when containers were made, which ones you stopped, which ones their restart policy has started again and which ones used up its tries, their health, which volumes have no name of yours, the chosen engine. `meta.db-wal` and `meta.db-shm` belong to it: copy or remove all three together, and with CeeDocker stopped |
 | `log-times/` | When containers wrote what is in their logs, for `-t`, `--since` and `--until` of `logs` |
 | `run/` | `docker.sock`, and the process IDs of the daemon and proxies |
 | `logs/` | Logs of background programs |
