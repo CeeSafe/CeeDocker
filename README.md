@@ -66,7 +66,7 @@ is usually the better choice. It takes [a few commands to set up](docs/engines.m
 | [Compose](docs/compose.md) | Supported keys, and what differs from Docker Compose |
 | [Docker API](docs/docker-api.md) | Which Docker commands and options work |
 | [Local domains](docs/domains.md) | Addresses and HTTPS for containers |
-| [Desktop app](docs/desktop.md) | What each tab does, and the tray icon on Windows |
+| [Desktop app](docs/desktop.md) | What each tab does, and its icon in the menu bar on macOS or beside the clock on Windows |
 | [Configuration](docs/configuration.md) | Variables, labels, restart policies and files |
 | [Limitations](docs/limitations.md) | What does not work, and what it was tested on |
 | [Development](docs/development.md) | Architecture, source, tests and releases |

@@ -10,9 +10,16 @@
 fn main() -> i32 {
     keepRuntimeFilesOffSharedTmp();
     var noTray = Tray.none();
-    let command = Process.argument(1) ?? { return runDesktopUi(mut noTray); };
+    let command = Process.argument(1) ?? {
+        if (Process.executable() is Ok(program)) {
+            if (trayAppOf(program.view()) is Some(trayApp)) {
+                return openTrayApp(trayApp.view());
+            }
+        }
+        return runDesktopUi(mut noTray);
+    };
     if (command == "tray") {
-        return cmdTray();
+        return cmdTray(hasFlag("--open"));
     }
     if (command == "ui") {
         var shot = String.create();

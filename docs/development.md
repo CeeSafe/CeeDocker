@@ -108,7 +108,8 @@ flowchart TD
 | `extras.cee` | `diag`, `import`, `share` and `k8s` |
 | `desktop.cee` | The desktop app |
 | `tls_api.cee` | `ceedocker tls`, and the daemon's TLS port |
-| `wsl.cee`, `tray.cee` | Windows: the way to the engine in WSL, and the icon beside the clock |
+| `wsl.cee` | Windows: the way to the engine in WSL |
+| `tray.cee` | The icon in the menu bar on macOS, and beside the clock on Windows |
 | `meta.cee`, `paths.cee`, `json_helpers.cee` | `meta.db`, file paths and JSON |
 
 ## Check a change
@@ -152,6 +153,7 @@ measures the shared VM.
 | `tools/make-app.sh [--no-build]` | Makes and signs `out/CeeDocker.app`, with the Linux program if it has been built |
 | `tools/notarize.sh [--build]` | Signs the app for others, and has Apple notarize it |
 | `packaging/linux/install.sh [--systemd]` | Installs on Linux |
+| `packaging/macos/install.sh [--no-login] [--remove]` | Installs the app and its menu bar icon on macOS |
 | `packaging/windows/install.ps1 [-NoLogin] [-Remove]` | Installs the tray icon and control panel on Windows |
 | `assets/tray/make.py` | Draws the tray's icons |
 

@@ -18,6 +18,20 @@ Containers that belong to the system, such as Apple's image builder and the shar
 
 Closing the window leaves the engine, the containers and the Docker API running.
 
+## The icon in the menu bar on macOS
+
+Opening `CeeDocker.app` also puts an icon, a box, in the menu bar. `ceedocker tray` puts it there without the window.
+[packaging/macos/install.sh](install.md#install-on-macos) has it start at each login.
+
+| Icon | Engine |
+|---|---|
+| Filled box | Runs, and Docker's client can use it |
+| Box with an arrow | Starting or stopping |
+| Empty box | Stopped, or its Docker API is; the menu's first line says which |
+
+Its menu opens the control panel and starts and stops the engine with its Docker API. **Stop engine and all containers** does so at
+once, without a question. Closing the panel leaves the icon. **Quit** takes the icon away and leaves the engine as it is.
+
 ## The tray icon on Windows
 
 `ceedocker tray` puts an icon beside the clock. [install.ps1](install.md#install-on-windows) has it start at each login. Windows may

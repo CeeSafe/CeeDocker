@@ -1,5 +1,6 @@
-// `ceedocker tray`, on Windows: an icon beside the clock that shows whether the engine in WSL runs. Its menu opens the
-// control panel (desktop.cee) in this same process, and starts and stops the engine. Quit leaves the engine as it is.
+// `ceedocker tray`: an icon beside the clock on Windows and in the menu bar on macOS, which shows whether the engine
+// runs. Its menu opens the control panel (desktop.cee) in this same process, and starts and stops the engine. Quit
+// leaves the engine as it is. On macOS, opening CeeDocker.app does the same as `ceedocker tray --open`.
 //
 // `wsl.exe` is a console program, and Windows opens a console window for each one that a program without a console
 // starts. So this is not a windowed program: packaging/windows/install.ps1 makes a shortcut that starts it in a console
@@ -25,8 +26,10 @@ const TRAY_WAIT_MS: u32 = 500;
 @derive(Equal)
 public enum TrayEngine {
     Unknown,
-    /// WSL, or CeeDocker in it, cannot be reached.
+    /// WSL, or CeeDocker in it, cannot be reached; on macOS, the engine's program is not installed.
     Missing,
+    /// macOS: the engine runs, and Docker's client cannot reach it.
+    NoDockerApi,
     Stopped,
     Starting,
     Stopping,
@@ -54,7 +57,8 @@ static TRAY_NEWS: Mutex<TrayNews> = Mutex<TrayNews>.constant(
 public fn trayLine(engine: TrayEngine, containers: usize) -> String {
     var line = String.from(match (engine) {
         TrayEngine.Unknown => "CeeDocker: looking for the engine...",
-        TrayEngine.Missing => "CeeDocker: not found in WSL",
+        TrayEngine.Missing => if (isWindowsHost()) "CeeDocker: not found in WSL" else "CeeDocker: no engine installed",
+        TrayEngine.NoDockerApi => "CeeDocker: the Docker API is stopped",
         TrayEngine.Stopped => "CeeDocker: stopped",
         TrayEngine.Starting => "CeeDocker: starting...",
         TrayEngine.Stopping => "CeeDocker: stopping...",
@@ -72,12 +76,17 @@ fn isChanging(engine: TrayEngine) -> bool => engine == TrayEngine.Starting || en
 
 /// Looks at the engine once. While it is being started or stopped, that thread says how it is.
 fn lookAtEngine() {
-    let backend = SharedVmBackend.inWsl();
+    let backend = ActiveBackend.configured();
     var containers: usize = 0;
     let engine = match (backend.listContainers(false)) {
         Ok(list) => {
-            containers = list.length;
-            TrayEngine.Running
+            for (container in list) {
+                if (!isSystemContainer(container)) {
+                    containers += 1;
+                }
+            }
+            if (isWindowsHost() || daemonIsListening(CeeDockerPaths.default().socketPath.view())) TrayEngine.Running
+                else TrayEngine.NoDockerApi
         }
         Err(e) => if (e.kind == BackendErrorKind.NotInstalled) TrayEngine.Missing else TrayEngine.Stopped,
     };
@@ -115,8 +124,21 @@ fn takeWish() -> bool? {
 }
 
 fn changeEngine(starts: bool) {
-    let backend = SharedVmBackend.inWsl();
+    // The Docker API ends first and starts last, as with `ceedocker engine`. In WSL it is the engine's own.
+    if (!starts && !isWindowsHost()) {
+        if (stopDaemonBackground() is Err(why)) {
+            setTrayEngine(TrayEngine.Unknown, why.view());
+            return;
+        }
+    }
+    let backend = ActiveBackend.configured();
     let done = if (starts) backend.startEngine() else backend.stopEngine();
+    if (starts && done.isOk()) {
+        if (startDaemonBackground() is Err(why)) {
+            setTrayEngine(TrayEngine.Unknown, why.view());
+            return;
+        }
+    }
     match (done) {
         Ok(_) => { setTrayEngine(TrayEngine.Unknown, ""); }
         Err(e) => { setTrayEngine(TrayEngine.Unknown, e.message.view()); }
@@ -196,12 +218,21 @@ public struct Tray {
 
 fn showEngine(item: borrow mut StatusItem, engine: TrayEngine, containers: usize, detail: StringView) {
     let line = trayLine(engine, containers);
-    let _ = item.setImage(match (engine) {
-        TrayEngine.Running => ICON_RUNNING,
-        TrayEngine.Unknown | TrayEngine.Starting | TrayEngine.Stopping => ICON_BUSY,
-        _ => ICON_OFF,
-    }, false);
-    item.setTitle(line.view());
+    if (isWindowsHost()) {
+        let _ = item.setImage(match (engine) {
+            TrayEngine.Running => ICON_RUNNING,
+            TrayEngine.Unknown | TrayEngine.Starting | TrayEngine.Stopping => ICON_BUSY,
+            _ => ICON_OFF,
+        }, false);
+        item.setTitle(line.view());
+    } else {
+        // In the menu bar's own colour, as its other icons. A title would stand beside the icon there.
+        let _ = item.setSymbol(match (engine) {
+            TrayEngine.Running => "shippingbox.fill",
+            TrayEngine.Unknown | TrayEngine.Starting | TrayEngine.Stopping => "shippingbox.and.arrow.backward",
+            _ => "shippingbox",
+        });
+    }
     var menu = Menu.create();
     let _ = menu.addMenu("CeeDocker");
     let _ = menu.addItem(TRAY_STATE_LINE, line.view(), null);
@@ -214,19 +245,46 @@ fn showEngine(item: borrow mut StatusItem, engine: TrayEngine, containers: usize
     let _ = menu.addItem(TRAY_OPEN, "Open control panel", null);
     let _ = menu.addSeparator();
     let _ = menu.addItem(TRAY_START, "Start engine", null);
-    menu.setEnabled(TRAY_START, engine == TrayEngine.Stopped);
-    let _ = menu.addItem(TRAY_STOP, "Stop engine", null);
-    menu.setEnabled(TRAY_STOP, engine == TrayEngine.Running);
+    menu.setEnabled(TRAY_START, engine == TrayEngine.Stopped || engine == TrayEngine.NoDockerApi);
+    let _ = menu.addItem(TRAY_STOP, if (isWindowsHost()) "Stop engine" else "Stop engine and all containers", null);
+    menu.setEnabled(TRAY_STOP, engine == TrayEngine.Running || engine == TrayEngine.NoDockerApi);
     let _ = menu.addSeparator();
     let _ = menu.addItem(TRAY_QUIT, "Quit", null);
     let _ = item.setMenu(borrow menu);
 }
 
-public fn cmdTray() -> i32 {
-    if (!isWindowsHost()) {
-        Console.writeErrorLine("ceedocker tray: only on Windows; here 'ceedocker' opens the app");
-        return 1;
+/// The app inside CeeDocker.app that has the icon and the window, when `program` is CeeDocker.app's own. macOS starts no
+/// second process for an app that runs, and the program is not told: so CeeDocker.app itself only asks for the panel and
+/// ends, and each time that it is opened it can ask again.
+public fn trayAppOf(program: StringView) -> String? {
+    let end = "/CeeDocker.app/Contents/MacOS/ceedocker";
+    if (!program.endsWith(end)) {
+        return null;
     }
+    var path = String.from(program[0..program.length - "MacOS/ceedocker".length])!;
+    path.append("Library/LoginItems/CeeDocker Menu.app")!;
+    return Some(path);
+}
+
+/// Has the app with the icon open its panel, and starts it first if it does not run. `open` brings it to the front.
+public fn openTrayApp(app: StringView) -> i32 {
+    let paths = CeeDockerPaths.default();
+    paths.ensureDirs();
+    let askPath = joinPath(paths.runDir.view(), "tray.open");
+    let _ = writeFileText(askPath.view(), "");
+    var words = Vector<StringView>.create();
+    words.push(app)!;
+    words.push("--args")!;
+    words.push("tray")!;
+    words.push("--open")!;
+    return match (Process.capture("/usr/bin/open", words, null)) {
+        Ok(done) => if (done.status == 0) 0 else 1,
+        Err(_) => 1,
+    };
+}
+
+/// `opensPanel` is for a start that the user asked for; at login only the icon appears.
+public fn cmdTray(opensPanel: bool) -> i32 {
     let paths = CeeDockerPaths.default();
     paths.ensureDirs();
     let askPath = joinPath(paths.runDir.view(), "tray.open");
@@ -241,7 +299,7 @@ public fn cmdTray() -> i32 {
     }
     let _ = File.remove(askPath.view());
     let icon = StatusItem.create().ok() ?? {
-        Console.writeErrorLine("ceedocker tray: there is no notification area here");
+        Console.writeErrorLine("ceedocker tray: there is no place for an icon here");
         return 1;
     };
     var icons = Vector<StatusItem>.create();
@@ -255,7 +313,7 @@ public fn cmdTray() -> i32 {
     }
     // The icon and its menu are there from the start.
     tray.show();
-    var ask = if (hasFlag("--open")) TrayAsk.OpenPanel else TrayAsk.Nothing;
+    var ask = if (opensPanel) TrayAsk.OpenPanel else TrayAsk.Nothing;
     loop {
         if (ask == TrayAsk.OpenPanel) {
             let _ = runDesktopUi(mut tray);
