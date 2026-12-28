@@ -427,6 +427,7 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
     appendJsonStrArray(mut out, c.host.capDrop);
     out.append(",\"ExtraHosts\":")!;
     appendJsonStrArray(mut out, c.host.extraHosts);
+    appendJsonKvBool(mut out, "Init", c.host.init, true);
     out.append(",\"Dns\":")!;
     appendJsonStrArray(mut out, c.host.dns);
     out.append(",\"PortBindings\":")!;
@@ -623,6 +624,7 @@ fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, Str
     }
 
     readNetworks(parsed, mut spec)?;
+    spec.host.stopSeconds = stopSecondsIn(parsed, "StopTimeout");
     match (parsed.get("HostConfig")) {
         Some(hc) => {
             spec.removeAfter = jsonBool(hc, "AutoRemove");
@@ -1428,9 +1430,14 @@ public fn routeDockerApiBytes(
         let tag = queryParam(query, "t");
         let res = backend.loadImage(bodyPath, tag.view());
         return match (res) {
-            Ok(_) => {
+            Ok(said) => {
                 var body = String.create();
-                body.append("{\"stream\":\"Loaded image\\n\"}\n")!;
+                for (line in said.view().split("\n")) {
+                    let shown = if (line.startsWith("Loaded image")) line else "Loaded image";
+                    body.add().text("{\"stream\":").done()!;
+                    appendJsonString(mut body, sentence([shown, "\n"][..]).view());
+                    body.append("}\n")!;
+                }
                 HttpResponse.json(200, "OK", body)
             }
             Err(e) => HttpResponse.error(e),
@@ -1814,7 +1821,7 @@ public fn routeDockerApi(
         }
         if (sub == "/stop" && method == "POST") {
             markContainerStopped(id.view());
-            return match (backend.stopContainer(id.view())) {
+            return match (backend.stopWithin(id.view(), queryParam(query, "t").view().parseInt<i64>())) {
                 Ok(_) => HttpResponse.empty(204, "No Content"),
                 Err(e) => HttpResponse.error(e),
             };
@@ -1822,7 +1829,7 @@ public fn routeDockerApi(
         if (sub == "/restart" && method == "POST") {
             // Until it runs again its restart policy is not to act on it.
             markContainerStopped(id.view());
-            let _ = backend.stopContainer(id.view());
+            let _ = backend.stopWithin(id.view(), queryParam(query, "t").view().parseInt<i64>());
             forgetAttachedRuns(id.view());
             let started = backend.startContainer(id.view());
             clearContainerStopped(id.view());

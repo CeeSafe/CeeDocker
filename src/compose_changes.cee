@@ -103,18 +103,28 @@ fn unchangedContainer(containers: borrow Vector<ContainerInfo>, name: StringView
 /// How often to try again while Apple's `container` still ends the last run.
 const START_TRIES: u32 = 20;
 
-/// Starts container `id` again, on its own files. With `isRestart` it is stopped first if it runs.
-fn startAgain(backend: borrow ActiveBackend, id: StringView, isRestart: bool) -> Result<void, BackendError> {
+/// Starts container `id` again, on its own files. With `isRestart` it is stopped first if it runs, within `seconds`.
+fn startAgain(
+    backend: borrow ActiveBackend,
+    id: StringView,
+    isRestart: bool,
+    seconds: i64?,
+) -> Result<void, BackendError> {
     // Meanwhile its restart policy must not act on it.
     markContainerStopped(id);
-    let result = stopAndStart(backend, id, isRestart);
+    let result = stopAndStart(backend, id, isRestart, seconds);
     clearContainerStopped(id);
     return result;
 }
 
-fn stopAndStart(backend: borrow ActiveBackend, id: StringView, isRestart: bool) -> Result<void, BackendError> {
+fn stopAndStart(
+    backend: borrow ActiveBackend,
+    id: StringView,
+    isRestart: bool,
+    seconds: i64?,
+) -> Result<void, BackendError> {
     if (isRestart) {
-        backend.stopContainer(id)?;
+        backend.stopWithin(id, seconds)?;
     }
     var tries: u32 = 0;
     loop {

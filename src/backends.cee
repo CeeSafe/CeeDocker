@@ -142,7 +142,9 @@ public struct ActiveBackend {
 
     /// What `spec` asks for that this engine cannot do, a sentence for each.
     public fn withoutEffect(borrow this, spec: borrow CreateSpec) -> Vector<String> =>
-        if (this.isShared || this.isLinux) Vector<String>.create() else this.apple.withoutEffect(spec);
+        if (this.isShared) Vector<String>.create() else if (this.isLinux) this.linux.withoutEffect(
+            spec,
+        ) else this.apple.withoutEffect(spec);
 
     public fn createContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> =>
         if (this.isShared) this.shared.createContainer(
@@ -163,6 +165,12 @@ public struct ActiveBackend {
         if (this.isShared) this.shared.stopContainer(
             id,
         ) else if (this.isLinux) this.linux.stopContainer(id) else this.apple.stopContainer(id);
+
+    public fn stopWithin(borrow this, id: StringView, seconds: i64?) -> Result<void, BackendError> =>
+        if (this.isShared) this.shared.stopWithin(
+            id,
+            seconds,
+        ) else if (this.isLinux) this.linux.stopWithin(id, seconds) else this.apple.stopWithin(id, seconds);
 
     public fn killContainer(borrow this, id: StringView, signal: StringView) -> Result<void, BackendError> =>
         if (this.isShared) this.shared.killContainer(

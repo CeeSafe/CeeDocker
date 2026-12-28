@@ -36,6 +36,7 @@ fn main() -> i32 {
         }
         return runDesktopUi(mut noTray);
     }
+    keepRuntimeStateInOnePlace();
     // It may be about files that the Mac has just written.
     forgetSharedFiles();
     return dispatchCli(command);

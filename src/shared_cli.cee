@@ -50,7 +50,7 @@ fn isFlagGroup(option: StringView) -> bool {
 fn takesValue(option: StringView) -> bool =>
     !isFlagGroup(option) && option.indexOf("=").isNull() && option != "--detach" && option != "--rm" &&
         option != "--interactive" && option != "--tty" && option != "--publish-all" && option != "--read-only" &&
-        option != "--no-healthcheck";
+        option != "--no-healthcheck" && option != "--init";
 
 /// Run this process's own command line in the VM and return its exit code.
 fn runInSharedVm(backend: borrow SharedVmBackend, command: StringView, isAgreedPrune: bool) -> i32 {

@@ -1,0 +1,26 @@
+import json;
+
+@test
+fn savedImagesKeepTheirNames() -> Result<void, TestFailure> {
+    let found = imagesInManifest("/a.tar", """
+        [{"Config":"blobs/sha256/329938ef459e4c7ccaf8","Layers":["x"],"RepoTags":["debian:trixie","mine/debian:1"]},
+         {"Config":"0123456789abcdef.json","Layers":["y"],"RepoTags":null}]
+        """);
+    Check.isTrue(found.length == 2, "both images")?;
+    Check.equalText("docker-archive:/a.tar:@0", found[0].source.view())?;
+    Check.equalText("debian:trixie,mine/debian:1", joinWords(found[0].names, ",").view())?;
+    Check.equalText("docker-archive:/a.tar:@1", found[1].source.view())?;
+    Check.equalText("0123456789ab", found[1].names[0].view())?;
+    let layout = imagesInIndex("/b.tar", """
+        {"manifests":[{"digest":"sha256:44d3090379a2b9c3","annotations":{"io.containerd.image.name":"docker.io/library/a:1"}}]}
+        """);
+    Check.equalText("oci-archive:/b.tar", layout[0].source.view())?;
+    return Check.equalText("docker.io/library/a:1", layout[0].names[0].view());
+}
+
+@test
+fn otherFilesAreNoSavedImages() -> Result<void, TestFailure> {
+    Check.isTrue(imagesInManifest("/a.tar", "").length == 0, "nothing")?;
+    Check.isTrue(imagesInManifest("/a.tar", "[{\"name\":\"an app's own\"}]").length == 0, "another manifest.json")?;
+    return Check.isTrue(imagesInIndex("/a.tar", "{\"files\":[]}").length == 0, "another index.json");
+}

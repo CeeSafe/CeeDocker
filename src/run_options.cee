@@ -158,6 +158,8 @@ fn setRunFlag(spec: borrow mut CreateSpec, option: StringView, on: bool) -> bool
         spec.publishAll = on;
     } else if (option == "--read-only") {
         spec.host.readOnlyRoot = on;
+    } else if (option == "--init") {
+        spec.host.init = on;
     } else if (option == "--no-healthcheck") {
         if (on) {
             spec.health = HealthSettings.empty();
@@ -249,6 +251,11 @@ fn setRunOption(spec: borrow mut CreateSpec, option: StringView, value: StringVi
         spec.host.extraHosts.push(parseExtraHost(value)?)!;
     } else if (option == "--dns") {
         spec.host.dns.push(parseDnsServer(value)?)!;
+    } else if (option == "--stop-timeout") {
+        spec.host.stopSeconds = value.parseInt<i64>();
+        if (spec.host.stopSeconds.isNull()) {
+            return Err(notAValue(option, value, "a number of seconds"));
+        }
     } else if (option == "--cap-add") {
         spec.host.capAdd.push(capabilityNamed(value)?)!;
     } else if (option == "--cap-drop") {
@@ -468,6 +475,7 @@ fn octal(value: u64) -> String {
 /// What `HostConfig` of Docker's API says about mounts, names and rights.
 public fn readHostSettings(host: borrow JsonValue, spec: borrow mut CreateSpec) -> Result<void, String> {
     spec.host.readOnlyRoot = jsonBool(host, "ReadonlyRootfs");
+    spec.host.init = jsonBool(host, "Init");
     for (word in jsonTexts(host, "CapAdd").view()) {
         spec.host.capAdd.push(capabilityNamed(word.view())?)!;
     }
@@ -582,7 +590,6 @@ const HOST_OPTIONS: StringView = """
     DnsOptions --dns-option
     DnsSearch --dns-search
     GroupAdd --group-add
-    Init --init
     IpcMode --ipc
     Links --link
     LogConfig --log-driver
@@ -608,7 +615,7 @@ const HOST_OPTIONS: StringView = """
 
 /// Fields of `HostConfig` that are carried out, are for the client itself, or are for Windows.
 const KNOWN_HOST_FIELDS: StringView =
-    " Binds Mounts Tmpfs CapAdd CapDrop ReadonlyRootfs ExtraHosts Dns ContainerIDFile NetworkMode PortBindings PublishAllPorts RestartPolicy AutoRemove ConsoleSize Memory NanoCpus Isolation MaskedPaths ReadonlyPaths CpuCount CpuPercent IOMaximumIOps IOMaximumBandwidth ";
+    " Binds Mounts Tmpfs CapAdd CapDrop ReadonlyRootfs ExtraHosts Dns Init ContainerIDFile NetworkMode PortBindings PublishAllPorts RestartPolicy AutoRemove ConsoleSize Memory NanoCpus Isolation MaskedPaths ReadonlyPaths CpuCount CpuPercent IOMaximumIOps IOMaximumBandwidth ";
 
 /// The same for the other settings, which are not in `HostConfig`. Others there only describe the container.
 const CONFIG_OPTIONS: StringView = """
@@ -616,7 +623,6 @@ const CONFIG_OPTIONS: StringView = """
     MacAddress --mac-address
     NetworkDisabled NetworkDisabled
     StopSignal --stop-signal
-    StopTimeout --stop-timeout
     """;
 
 const ENDPOINT_OPTIONS: StringView = """

@@ -1256,7 +1256,7 @@ fn composeUp(
                 }
                 continue;
             }
-            if (startAgain(backend, cname.view(), false) is Err(e)) {
+            if (startAgain(backend, cname.view(), false, null) is Err(e)) {
                 // Not made anew for this, as that loses its files.
                 Console.writeErrorLine($"ceedocker compose: failed to start {cname}: {e.message}");
                 return 1;
@@ -1376,7 +1376,7 @@ fn composeRestart(backend: borrow ActiveBackend, cf: borrow ComposeFile, command
                 continue;
             }
             isFound = true;
-            if (startAgain(backend, c.id.view(), c.isRunning()) is Err(e)) {
+            if (startAgain(backend, c.id.view(), c.isRunning(), null) is Err(e)) {
                 Console.writeErrorLine($"ceedocker compose: failed to restart {c.id}: {e.message}");
                 code = 1;
                 continue;

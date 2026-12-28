@@ -317,6 +317,14 @@ fn foundRuntime() -> String {
     return found;
 }
 
+/// `crun` keeps what it knows of containers under XDG_RUNTIME_DIR, also for root. A login of root's has that variable and a
+/// service has not, so each would know only its own containers: for root it is always /run.
+public fn keepRuntimeStateInOnePlace() {
+    if (Environment.variable("XDG_RUNTIME_DIR").isSome() && fileExists("/proc/version") && !isRootlessProcess()) {
+        let _ = Environment.removeVariable(OsStringView.fromText("XDG_RUNTIME_DIR"));
+    }
+}
+
 fn isRootlessProcess() -> bool {
     var guard = ROOTLESS.lock();
     let known = guard.data();
@@ -776,6 +784,10 @@ public struct LinuxNativeBackend {
         appendJsonStrArray(mut b, spec.host.extraHosts);
         b.append(",\"dns\":")!;
         appendJsonStrArray(mut b, spec.host.dns);
+        appendJsonKvBool(mut b, "init", spec.host.init, true);
+        if (spec.host.stopSeconds is Some(seconds)) {
+            b.format($",\"stopSeconds\":{seconds}");
+        }
         b.append(",\"args\":[")!;
         for (i in 0..spec.args.length) {
             if (i > 0) {
@@ -866,6 +878,8 @@ public struct LinuxNativeBackend {
             readOnlyRoot: jsonBool(parsed, "readOnlyRoot"),
             extraHosts: jsonTexts(parsed, "extraHosts"),
             dns: jsonTexts(parsed, "dns"),
+            init: jsonBool(parsed, "init"),
+            stopSeconds: stopSecondsIn(parsed, "stopSeconds"),
         };
         // Beside its process: a container is made anew for each start, and a process ID may come again.
         info.run.add().text(" ").number(jsonU64(parsed, "created")).done()!;
@@ -947,7 +961,7 @@ public struct LinuxNativeBackend {
         let raw = readFileText(this.paths.configJsonPath(info.id.view()).view()).ok() ?? { return; };
         let parsed = Json.parse(raw.view().bytes()).ok() ?? { return; };
         if (parsed.get("process") is Some(process)) {
-            info.words = jsonTexts(process, "args");
+            info.words = withoutInit(jsonTexts(process, "args"));
             info.command = shownCommand(info.words);
         }
         let annotations = parsed.get("annotations") ?? { return; };
@@ -2089,6 +2103,15 @@ public struct LinuxNativeBackend {
         removeContainerCreated(id);
     }
 
+    /// See `ActiveBackend.withoutEffect`.
+    public fn withoutEffect(borrow this, spec: borrow CreateSpec) -> Vector<String> {
+        var out = Vector<String>.create();
+        if (spec.host.init && initProgram().length == 0) {
+            out.push(String.from("--init needs the package tini-static or catatonit in Linux, so it has no effect")!)!;
+        }
+        return out;
+    }
+
     /// See `ActiveBackend.replaceContainer`.
     public fn replaceContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError> {
         let id = spec.name.view();
@@ -2375,8 +2398,35 @@ public struct LinuxNativeBackend {
 
     /// Load an image rootfs tarball from `tarPath` under `reference`.
     public fn loadImage(borrow this, tarPath: StringView, reference: StringView) -> Result<String, BackendError> {
-        let tag = if (reference.length > 0) reference else baseNameOf(tarPath);
-        return this.pullFromTarball(tarPath, tag);
+        let images = archivedImages(tarPath);
+        if (images.length == 0) {
+            // All files of an image, as `saveImage` writes them.
+            let tag = if (reference.length > 0) reference else baseNameOf(tarPath);
+            return this.pullFromTarball(tarPath, tag);
+        }
+        var said = String.create();
+        for (image in images.view()) {
+            var first = "";
+            for (given in image.names.view()) {
+                let name = if (reference.length > 0 && images.length == 1) reference else given.view();
+                if (first.length > 0) {
+                    this.tagImage(first, name)?;
+                } else {
+                    let stored = this.imageName(name);
+                    let lock = this.lockImage(stored.view())?;
+                    let _ = this.takeImage(image.source.view(), stored.view(), "")?;
+                    first = name;
+                }
+                if (said.length > 0) {
+                    said.append("\n")!;
+                }
+                said.add().text("Loaded image: ").text(name).done()!;
+                if (reference.length > 0 && images.length == 1) {
+                    break;
+                }
+            }
+        }
+        return Ok(said);
     }
 
     public fn buildImageStreaming(borrow this, buildArgs: borrow Vector<StringView>) -> Result<i32, BackendError> {
@@ -2615,6 +2665,18 @@ public struct LinuxNativeBackend {
         name: StringView,
         platform: StringView,
     ) -> Result<String, BackendError> {
+        var source = String.from("docker://")!;
+        source.append(reference)!;
+        return this.takeImage(source.view(), name, platform);
+    }
+
+    /// The same from `source`, in the words of `skopeo`.
+    fn takeImage(
+        borrow this,
+        source: StringView,
+        name: StringView,
+        platform: StringView,
+    ) -> Result<String, BackendError> {
         let skopeo = findOnPath("skopeo") ?? {
             return Err(
                 BackendError.of(
@@ -2648,8 +2710,6 @@ public struct LinuxNativeBackend {
         // Layers that another image has need no download.
         let hasOthers = linkBlobs(this.paths.imagesDir.view(), ociDir.view());
 
-        var src = String.from("docker://")!;
-        src.append(reference)!;
         var dst = String.from("oci:")!;
         dst.append(ociDir.view())!;
         dst.append(":latest")!;
@@ -2666,7 +2726,7 @@ public struct LinuxNativeBackend {
             }
         }
         sArgs.push("copy")!;
-        sArgs.push(src.view())!;
+        sArgs.push(source)!;
         sArgs.push(dst.view())!;
         match (Process.capture(skopeo.view(), sArgs, null)) {
             Ok(o) => {
@@ -2901,7 +2961,10 @@ impl RuntimeBackend for LinuxNativeBackend {
         return started;
     }
 
-    fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> {
+    fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> => this.stopWithin(id, null);
+
+    fn stopWithin(borrow this, id: StringView, seconds: i64?) -> Result<void, BackendError> {
+        let limit = stopTime(this, id, seconds);
         let pid = this.containerPid(id);
         let image = readLinuxImageConfig(joinPath(this.paths.containerDir(id).view(), "image.json").view()) ??
             LinuxImageConfig.empty();
@@ -2911,15 +2974,15 @@ impl RuntimeBackend for LinuxNativeBackend {
             return if (this.inspectContainer(id) is Ok(info) && !info.isRunning()) Ok() else Err(e);
         }
         if (pid > 0) {
-            if (!waitForExit(pid, 10000)) {
+            if (!waitForExit(pid, limit)) {
                 let _ = this.killContainer(id, "KILL");
                 let _ = waitForExit(pid, 2000);
             }
             this.awaitExitCode(id);
             return Ok();
         }
-        var tries: usize = 0;
-        while (tries < 100) {
+        var tries: u64 = 0;
+        while (tries < limit / 100) {
             match (this.inspectContainer(id)) {
                 Ok(info) => {
                     if (!info.isRunning()) {
@@ -3286,14 +3349,37 @@ fn processEnded(pid: u64) -> bool {
 }
 
 /// Wait up to `limitMs` for process `pid` to end; whether it did.
+const USUAL_STOP_SECONDS: i64 = 10;
+
+/// Ten years, for one that is to wait for ever.
+const LONGEST_STOP_SECONDS: i64 = 315360000;
+
+/// The number in the field `name` of `parsed`, null if it has none.
+public fn stopSecondsIn(parsed: borrow JsonValue, name: StringView) -> i64? {
+    let value = parsed.get(name) ?? { return null; };
+    return value.asI64();
+}
+
+/// How long a stop of container `id` waits, in milliseconds.
+fn stopTime(backend: borrow LinuxNativeBackend, id: StringView, seconds: i64?) -> u64 {
+    var time = seconds;
+    if (time.isNull() && readFileText(backend.paths.metaJsonPath(id).view()) is Ok(text)) {
+        if (Json.parse(text.view().bytes()) is Ok(meta)) {
+            time = stopSecondsIn(meta, "stopSeconds");
+        }
+    }
+    let given = time ?? USUAL_STOP_SECONDS;
+    return if (given < 0 || given > LONGEST_STOP_SECONDS) truncate<u64>(LONGEST_STOP_SECONDS) * 1000
+        else truncate<u64>(given) * 1000;
+}
+
 fn waitForExit(pid: u64, limitMs: u64) -> bool {
-    var waited: u64 = 0;
-    while (waited < limitMs) {
+    let from = Clock.monotonicNanos();
+    while ((Clock.monotonicNanos() - from) / 1000000 < limitMs) {
         if (processEnded(pid)) {
             return true;
         }
         Thread.sleep(2);
-        waited += 2;
     }
     return processEnded(pid);
 }
