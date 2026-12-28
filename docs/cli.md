@@ -37,7 +37,7 @@
 | `run [OPTIONS] IMAGE [CMD...]` | Makes and starts a container |
 | `create [OPTIONS] IMAGE [CMD...]` | Makes a container. `linux-native` and `shared-vm` only. |
 | `ps [-a]` | Lists running containers, with their [health](configuration.md#health-checks); `-a` lists all |
-| `start\|stop\|restart\|kill NAME...` | Starts, stops, restarts or kills containers. `restart` stops a container that runs and starts it: it stays the same container, with its files. |
+| `start\|stop\|restart\|kill NAME...` | Starts, stops, restarts or kills containers. `stop` and `restart` give each 10 seconds to end before it is killed (5 on `apple-container`), or as many as `-t SECONDS` says; `-t -1` waits for ever. `restart` stops a container that runs and starts it: it stays the same container, with its files. |
 | `rm [-f] [-v] NAME...` | Removes containers; `-f` also running ones, `-v` also their [volumes without a name](configuration.md#volumes-without-a-name) |
 | `logs [OPTIONS] NAME` | Shows [what a container wrote](#logs) |
 | `exec [OPTIONS] NAME CMD...` | Runs a command in a running container |
@@ -67,6 +67,8 @@ characters of it. A container's name must be complete. On `apple-container` the 
 | `--read-only` | The container cannot change its own files, only what is mounted |
 | `--cap-add NAME`, `--cap-drop NAME` | Give or take a capability, such as `NET_RAW` for `ping`, or `ALL` |
 | `--add-host NAME:IP` | Let it know a host by name. The IP `host-gateway` is your machine, also from the shared VM; a server there must listen on more than `127.0.0.1`. |
+| `--init` | Runs a small program as the first process, which passes signals on and cleans up after ended processes. On Linux it needs the package `tini-static` or `catatonit`. |
+| `--stop-timeout SECONDS` | How long a stop waits before it kills. Not on `apple-container`. |
 | `--dns IP` | Ask this DNS server for names, such as one of your company's network. Can be given several times. The container must be able to reach it. |
 | `-h`, `--hostname NAME` | Its name for itself. Not on `apple-container`, where that is always the container's name. |
 | `-l KEY=VALUE` | Set a label |

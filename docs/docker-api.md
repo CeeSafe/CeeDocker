@@ -34,7 +34,7 @@ These have no support: `pause`, `unpause`, `update`, `commit`, `export` and `dif
 | `-e`, `-u`, `-w`, `--entrypoint`, `-i`, `-t`, `-d` | |
 | `--hostname` | Not on `apple-container`, where it is always the container's name |
 | `-v`, `--mount`, `--tmpfs` | Of `--mount`, the types `bind`, `volume` and `tmpfs`, without options for propagation and drivers. `-v` [without a source](configuration.md#volumes-without-a-name), gives the folder a new volume. |
-| `--read-only`, `--cap-add`, `--cap-drop`, `--add-host`, `--dns` | See [`run`](cli.md#options-of-run-and-create) |
+| `--read-only`, `--cap-add`, `--cap-drop`, `--add-host`, `--dns`, `--init`, `--stop-timeout` | See [`run`](cli.md#options-of-run-and-create) |
 | `-p`, `-P`, `--expose` | Without a port of the host, as in `-p 80`, a [free one](cli.md#free-ports) is chosen. `docker port` and `docker inspect` show it. Only IPv4 is shown. |
 | `--network`, `--network-alias` | Several networks too. [`network connect`](cli.md#networks-and-volumes) adds others later. The first has the ports and the way to the internet. On `apple-container`, only the containers of Compose find others by name, also those of `docker compose`. |
 | `--memory`, `--cpus` | Parts of a CPU are rounded up |

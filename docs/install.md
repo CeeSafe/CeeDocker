@@ -38,6 +38,7 @@ Works on `x86_64` and `arm64`, and in WSL2 on Windows 11.
 | `containernetworking-plugins` and `iptables` | Networks and published ports, as root |
 | `passt` (for `pasta`), or `slirp4netns` | Networks and published ports, without root |
 | `uidmap` | Users other than root in containers, without root |
+| `tini-static`, or `catatonit` | `--init` |
 | `util-linux` (for `script`) | Terminals: `-t` |
 
 ### Optional, on both

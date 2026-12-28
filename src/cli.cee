@@ -74,12 +74,13 @@ fn dieContainer(id: StringView, err: BackendError) -> i32 {
 /// `restart`: stops each of the containers `names` that runs, and starts each. They stay the same containers.
 fn cmdRestart(names: borrow Vector<String>) -> i32 {
     let backend = ActiveBackend.configured();
+    let seconds = stopSecondsFromCli();
     var code: i32 = 0;
     for (name in names.view()) {
         let id = name.view();
         match (backend.inspectContainer(id)) {
             Ok(c) => {
-                match (startAgain(backend, id, c.isRunning())) {
+                match (startAgain(backend, id, c.isRunning(), seconds)) {
                     Ok(_) => { Console.writeLine(id); }
                     Err(e) => { code = dieContainer(id, e); }
                 }
@@ -319,13 +320,37 @@ fn cmdSetup() -> i32 {
     return 0;
 }
 
+fn isStopTime(option: StringView) -> bool => option == "-t" || option == "--time" || option == "--timeout";
+
+/// The seconds of `stop -t`, null without it. What is no number ends the program.
+fn stopSecondsFromCli() -> i64? {
+    for (i in 2..Process.argumentCount()) {
+        if (isStopTime(Process.argument(i) ?? "")) {
+            let text = Process.argument(i + 1) ?? "";
+            let seconds = text.parseInt<i64>();
+            if (seconds.isNull()) {
+                Console.writeErrorLine($"ceedocker: -t takes a number of seconds, not '{text}'");
+                Process.exit(1);
+            }
+            return seconds;
+        }
+    }
+    return null;
+}
+
 /// The names a command such as `rm` was given, from argument `from` on. Null, once it has said why, if there are none
 /// or there is an option it does not know.
 fn namesFromCli(from: usize, isRemoval: bool) -> Vector<String>? {
     var names = Vector<String>.create();
+    let command = Process.argument(1) ?? "";
+    var isTime = false;
     for (i in from..Process.argumentCount()) {
         let a = Process.argument(i) ?? "";
-        if (!a.startsWith("-")) {
+        if (isTime) {
+            isTime = false;
+        } else if (isStopTime(a) && (command == "stop" || command == "restart")) {
+            isTime = true;
+        } else if (!a.startsWith("-")) {
             names.push(String.from(a)!)!;
         } else if (!(isRemoval && (a == "-f" || a == "--force" || a == "-v" || a == "--volumes"))) {
             Console.writeErrorLine($"ceedocker: unknown option '{a}'");
@@ -1232,6 +1257,9 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
     }
     if (command == "create") {
         let spec = parseCreateSpecFromCli() ?? { return 1; };
+        for (text in backend.withoutEffect(spec).view()) {
+            warnOption(text.view());
+        }
         if (pullMissingLinuxImage(backend, spec.image.view()) is Err(e)) {
             return dieBackend(e);
         }
@@ -1242,6 +1270,9 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
     }
     if (command == "run") {
         let spec = parseCreateSpecFromCli() ?? { return 1; };
+        for (text in backend.withoutEffect(spec).view()) {
+            warnOption(text.view());
+        }
         if (pullMissingLinuxImage(backend, spec.image.view()) is Err(e)) {
             return dieBackend(e);
         }
@@ -1294,12 +1325,13 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         return 0;
     }
     if (command == "stop") {
+        let seconds = stopSecondsFromCli();
         let names = linuxNamesFromCli(backend, false) ?? { return 1; };
         var code: i32 = 0;
         for (name in names.view()) {
             let id = name.view();
             markContainerStopped(id);
-            match (backend.stopContainer(id)) {
+            match (backend.stopWithin(id, seconds)) {
                 Ok(_) => { Console.writeLine(id); }
                 Err(e) => { code = dieContainer(id, e); }
             }
@@ -1814,12 +1846,13 @@ public fn dispatchCli(command: StringView) -> i32 {
         return cmdRestart(names);
     }
     if (command == "stop") {
+        let seconds = stopSecondsFromCli();
         let names = namesFromCli(2, false) ?? { return 1; };
         var code: i32 = 0;
         for (name in names.view()) {
             let id = name.view();
             markContainerStopped(id);
-            match (backend.stopContainer(id)) {
+            match (backend.stopWithin(id, seconds)) {
                 Ok(_) => { Console.writeLine(id); }
                 Err(e) => { code = dieContainer(id, e); }
             }

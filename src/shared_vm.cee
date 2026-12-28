@@ -475,8 +475,15 @@ public struct SharedVmBackend {
         }
     }
 
-    public fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> =>
-        this.change("POST", "/containers/", id, "/stop");
+    public fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> => this.stopWithin(id, null);
+
+    public fn stopWithin(borrow this, id: StringView, seconds: i64?) -> Result<void, BackendError> {
+        var after = String.from("/stop")!;
+        if (seconds is Some(time)) {
+            after.format($"?t={time}");
+        }
+        return this.change("POST", "/containers/", id, after.view());
+    }
 
     public fn killContainer(borrow this, id: StringView, signal: StringView) -> Result<void, BackendError> {
         var after = String.from("/kill")!;

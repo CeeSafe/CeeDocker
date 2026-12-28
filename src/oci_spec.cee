@@ -279,6 +279,33 @@ fn blockedCalls(granted: borrow Vector<String>) -> Vector<String> {
 }
 
 /// Generate a complete OCI Runtime Spec v1.0.2 `config.json` document for `crun` / `runc`.
+const INIT_IN_CONTAINER: StringView = "/sbin/docker-init";
+
+/// The program for `--init`, on this machine. It has to be static, as the container may have no libraries. "" without one.
+public fn initProgram() -> StringView<static> {
+    for (path in [
+        "/usr/libexec/docker/docker-init", "/usr/bin/docker-init", "/usr/bin/tini-static", "/usr/bin/catatonit",
+        "/usr/libexec/podman/catatonit",
+    ]) {
+        if (fileExists(path)) {
+            return path;
+        }
+    }
+    return "";
+}
+
+/// The command of a container, without the program that `--init` puts before it.
+public fn withoutInit(words: Vector<String>) -> Vector<String> {
+    if (words.length < 3 || words[0].view() != INIT_IN_CONTAINER) {
+        return words;
+    }
+    var own = Vector<String>.create();
+    for (i in 2..words.length) {
+        own.push(String.from(words[i].view())!)!;
+    }
+    return own;
+}
+
 public fn generateOciConfigJson(spec: borrow CreateSpec, opts: borrow OciOptions) -> String {
     var out = String.create();
     out.append("{")!;
@@ -291,14 +318,20 @@ public fn generateOciConfigJson(spec: borrow CreateSpec, opts: borrow OciOptions
         opts.processGid as u64,
     ).text("}").done()!;
 
+    let init = if (spec.host.init) initProgram() else "";
     var procArgs = Vector<String>.create();
+    if (init.length > 0) {
+        procArgs.push(String.from(INIT_IN_CONTAINER)!)!;
+        procArgs.push(String.from("--")!)!;
+    }
+    let before = procArgs.length;
     if (spec.entrypoint.length > 0) {
         procArgs.push(String.from(spec.entrypoint.view())!)!;
     }
     for (a in spec.args.view()) {
         procArgs.push(String.from(a.view())!)!;
     }
-    if (procArgs.length == 0) {
+    if (procArgs.length == before) {
         procArgs.push(String.from("/bin/sh")!)!;
     }
     out.append(",\"args\":")!;
@@ -375,6 +408,9 @@ public fn generateOciConfigJson(spec: borrow CreateSpec, opts: borrow OciOptions
         if (m.destination.length > 0) {
             appendUserMount(mut out, m, true);
         }
+    }
+    if (init.length > 0) {
+        appendDefaultMount(mut out, INIT_IN_CONTAINER, "bind", init, "bind,ro,nosuid,nodev", true);
     }
     out.append("]")!;
 

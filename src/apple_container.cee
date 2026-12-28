@@ -271,6 +271,9 @@ public struct AppleContainerBackend {
         if (spec.hostname.length > 0) {
             out.push(String.from("--hostname has no effect on apple-container, where it is the container's name")!)!;
         }
+        if (spec.host.stopSeconds.isSome()) {
+            out.push(String.from("--stop-timeout has no effect on apple-container: give the time to `stop`")!)!;
+        }
         if (spec.host.extraHosts.length > 0 && !canMountNames(this.version().view())) {
             out.push(String.from("--add-host needs version 1.0 or later of Apple's container, so it has no effect")!)!;
         }
@@ -368,6 +371,9 @@ public struct AppleContainerBackend {
         }
         if (spec.host.readOnlyRoot) {
             args.push(String.from("--read-only")!)!;
+        }
+        if (spec.host.init) {
+            args.push(String.from("--init")!)!;
         }
         for (server in spec.host.dns.view()) {
             args.push(String.from("--dns")!)!;
@@ -969,9 +975,19 @@ impl RuntimeBackend for AppleContainerBackend {
         }
     }
 
-    fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> {
+    fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> => this.stopWithin(id, null);
+
+    fn stopWithin(borrow this, id: StringView, seconds: i64?) -> Result<void, BackendError> {
         var args = Vector<StringView>.create();
         args.push("stop")!;
+        var time = String.create();
+        if (seconds is Some(given)) {
+            // It knows no time without an end.
+            let shown = if (given < 0) 86400i64 else given;
+            time.format($"{shown}");
+            args.push("--time")!;
+            args.push(time.view())!;
+        }
         args.push(id)!;
         let _ = this.endChecked(args)?;
         refreshNames(this);

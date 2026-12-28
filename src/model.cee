@@ -75,6 +75,10 @@ public struct HostSettings {
     public extraHosts: Vector<String>;
     /// The addresses of its DNS servers. Without any it has the engine's.
     public dns: Vector<String>;
+    /// Whether a small program runs as the container's first process, which passes signals on and cleans up after others.
+    public init: bool;
+    /// How long a stop waits before it kills: null for the usual time, and a negative number for ever.
+    public stopSeconds: i64?;
 
     public fn empty() -> HostSettings => HostSettings {
         capAdd: Vector<String>.create(),
@@ -82,6 +86,8 @@ public struct HostSettings {
         readOnlyRoot: false,
         extraHosts: Vector<String>.create(),
         dns: Vector<String>.create(),
+        init: false,
+        stopSeconds: null,
     };
 
     public fn copy(borrow this) -> HostSettings => HostSettings {
@@ -90,6 +96,8 @@ public struct HostSettings {
         readOnlyRoot: this.readOnlyRoot,
         extraHosts: copyWords(this.extraHosts),
         dns: copyWords(this.dns),
+        init: this.init,
+        stopSeconds: this.stopSeconds,
     };
 }
 
@@ -389,6 +397,8 @@ public interface RuntimeBackend {
     fn runContainer(borrow this, spec: borrow CreateSpec) -> Result<String, BackendError>;
     fn startContainer(borrow this, id: StringView) -> Result<void, BackendError>;
     fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError>;
+    /// `seconds` is how long it may take before it is killed: null as the container says, and a negative number for ever.
+    fn stopWithin(borrow this, id: StringView, seconds: i64?) -> Result<void, BackendError>;
     fn killContainer(borrow this, id: StringView, signal: StringView) -> Result<void, BackendError>;
     fn removeContainer(borrow this, id: StringView, force: bool) -> Result<void, BackendError>;
     fn containerLogs(borrow this, id: StringView, tail: u32) -> Result<String, BackendError>;

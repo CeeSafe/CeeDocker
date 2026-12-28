@@ -271,3 +271,26 @@ fn onlyAShortMountMakesItsFolder() -> Result<void, TestFailure> {
     spec.newFolders[0] = String.from("out/host-folders-test/file/sub")!;
     return Check.isTrue(makeHostFolders(spec).isErr(), "one in a file cannot be made");
 }
+
+@test
+fn theTimeOfAStopAndTheInitProgramAreRead() -> Result<void, TestFailure> {
+    let spec = runWords("--init --stop-timeout 3 img").ok()!;
+    Check.isTrue(spec.host.init && spec.host.stopSeconds == Some(3), "from options")?;
+    let usual = runWords("img").ok()!;
+    Check.isTrue(!usual.host.init && usual.host.stopSeconds.isNull(), "without them")?;
+    Check.isTrue(runWords("--stop-timeout soon img").isErr(), "no number")?;
+    let parsed = Json.parse("{\"t\":-1,\"n\":null}".bytes()).ok()!;
+    Check.isTrue(stopSecondsIn(parsed, "t") == Some(-1i64), "for ever")?;
+    return Check.isTrue(stopSecondsIn(parsed, "n").isNull() && stopSecondsIn(parsed, "x").isNull(), "none given");
+}
+
+@test
+fn aCommandIsShownWithoutTheInitProgram() -> Result<void, TestFailure> {
+    var words = Vector<String>.create();
+    for (word in ["/sbin/docker-init", "--", "sleep", "9"][..]) {
+        words.push(String.from(word)!)!;
+    }
+    let own = withoutInit(words);
+    Check.equalText("sleep 9", joinWords(own, " ").view())?;
+    return Check.equalText("sleep 9", joinWords(withoutInit(own), " ").view());
+}
