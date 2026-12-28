@@ -109,6 +109,7 @@ flowchart TD
 | `desktop.cee` | The desktop app |
 | `tls_api.cee` | `ceedocker tls`, and the daemon's TLS port |
 | `wsl.cee` | Windows: the way to the engine in WSL |
+| `login_session.cee` | macOS: `ceedocker engine` over SSH, done in the session that has Apple's engine |
 | `tray.cee` | The icon in the menu bar on macOS, and beside the clock on Windows |
 | `meta.cee`, `paths.cee`, `json_helpers.cee` | `meta.db`, file paths and JSON |
 

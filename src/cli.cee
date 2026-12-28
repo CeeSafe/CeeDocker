@@ -1723,6 +1723,11 @@ public fn dispatchCli(command: StringView) -> i32 {
     if (command == BRIDGE_COMMAND) {
         return cmdApiBridge();
     }
+    if (command == "engine" && !isWindowsHost()) {
+        if (runInLoginSession() is Some(status)) {
+            return status;
+        }
+    }
     let bkind = configuredBackendKind();
     match (bkind) {
         BackendKind.Wsl => { return dispatchWsl(command); }

@@ -51,6 +51,8 @@ leaves the engine as it is.
 The panel is the one above, without **Machines**, **K8s & Share** and the proxies, which would act on Windows and not on the engine. A
 build folder may be a Windows path, such as `C:\Users\me\app`.
 
+With [an engine on another computer](install.md#an-engine-on-another-computer) the icon shows that one. Stopping it stops its containers too.
+
 ## Pictures without a window
 
 The app can draw a tab into a file, without a screen. This is useful in tests:
