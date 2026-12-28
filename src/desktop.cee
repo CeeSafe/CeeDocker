@@ -1880,7 +1880,7 @@ public fn runDesktopUi(tray: borrow mut Tray) -> i32 {
                 }
             } else if (a.buildImage) {
                 let typed = inputTextOf(buildCtxBuf[..], buildCtxLen);
-                let ctx = if (isWindowsHost()) wslPath(typed) else String.from(typed)!;
+                let ctx = if (isWindowsHost()) pathForEngine(typed) else String.from(typed)!;
                 let tag = String.from(inputTextOf(buildTagBuf[..], buildTagLen))!;
                 if (ctx.length > 0 && tag.length > 0) {
                     statusMsg = String.from("Building image…")!;

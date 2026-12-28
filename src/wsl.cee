@@ -1,5 +1,6 @@
 // CeeDocker on Windows: the engine is `linux-native` in a WSL2 distribution, and this program is its command line, its
-// tray icon (tray.cee) and its control panel (desktop.cee).
+// tray icon (tray.cee) and its control panel (desktop.cee). With CEEDOCKER_SSH_HOST the engine is on another computer,
+// such as the Mac that a virtual machine runs on, and `ssh` takes the place of `wsl.exe`.
 //
 // Windows cannot open the engine's Unix socket. So `ceedocker api-bridge` runs in WSL with its input and output piped to
 // this side: each request goes to it, and each answer comes back, with its length before it. One bridge stays open for
@@ -28,6 +29,15 @@ public fn isWindowsHost() -> bool {
     return false;
 }
 
+/// Where the engine is, if it is not in WSL: another computer, as `ssh` takes it (`user@host`).
+fn sshHost() -> StringView => Environment.variable("CEEDOCKER_SSH_HOST") ?? "";
+
+/// Whether this program is on Windows, and its engine on another computer.
+public fn isEngineOverSsh() -> bool => isWindowsHost() && sshHost().length > 0;
+
+/// What the control panel calls the engine.
+fn wslBackendName() -> StringView => if (isEngineOverSsh()) "ssh" else "wsl";
+
 /// `wsl.exe`'s arguments that run `script` with CeeDocker as `$0` and `words` after it.
 public fn wslArguments(
     distribution: StringView,
@@ -49,12 +59,55 @@ public fn wslArguments(
     return args;
 }
 
-fn ownWslArguments(script: StringView, words: borrow Vector<StringView>) -> Vector<String> => wslArguments(
-    Environment.variable("CEEDOCKER_WSL_DISTRO") ?? "",
-    Environment.variable("CEEDOCKER_WSL_PROGRAM") ?? "",
-    script,
-    words,
-);
+/// A login shell of `sh` does not read the files in which other shells set PATH, such as zsh's on a Mac.
+const SSH_PATH: StringView = "PATH=\"$HOME/.local/bin:$PATH:/usr/local/bin:/opt/homebrew/bin\"; ";
+
+/// `ssh`'s arguments that run `script` on `host`, with CeeDocker as `$0` and `words` after it. It never asks: the key has
+/// to be accepted there, and the host known here.
+public fn sshArguments(
+    host: StringView,
+    script: StringView,
+    words: borrow Vector<StringView>,
+    wantsTerminal: bool,
+) -> Vector<String> {
+    var args = Vector<String>.create();
+    for (word in [
+        if (wantsTerminal) "-t" else "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o",
+        "ServerAliveInterval=15", "--", host,
+    ][..]) {
+        args.push(String.from(word)!)!;
+    }
+    // The other side's shell takes one text, and not words.
+    var command = String.from("sh -lc ")!;
+    var whole = String.from(SSH_PATH)!;
+    whole.append(script)!;
+    command.append(shellQuote(whole.view()).view())!;
+    command.append(" ceedocker")!;
+    for (word in words.view()) {
+        command.append(" ")!;
+        command.append(shellQuote(word).view())!;
+    }
+    args.push(command)!;
+    return args;
+}
+
+/// The program that reaches the engine's computer.
+fn engineReacher() -> StringView => if (isEngineOverSsh()) "ssh.exe" else "wsl.exe";
+
+fn ownWslArguments(script: StringView, words: borrow Vector<StringView>) -> Vector<String> {
+    if (isEngineOverSsh()) {
+        return sshArguments(sshHost(), script, words, false);
+    }
+    return wslArguments(
+        Environment.variable("CEEDOCKER_WSL_DISTRO") ?? "",
+        Environment.variable("CEEDOCKER_WSL_PROGRAM") ?? "",
+        script,
+        words,
+    );
+}
+
+/// A folder for a build that was typed on Windows, as the engine's computer has it.
+public fn pathForEngine(path: StringView) -> String => if (isEngineOverSsh()) String.from(path)! else wslPath(path);
 
 /// Where WSL sees a Windows path: `C:\Users\me` is `/mnt/c/Users/me`. Another path stays as it is.
 public fn wslPath(path: StringView) -> String {
@@ -232,7 +285,7 @@ struct WslBridge {
             args.push(arg.view())!;
         }
         let options = ChildOptions.streams(ChildStream.Piped, ChildStream.Piped, ChildStream.Null);
-        var child = Process.spawn("wsl.exe", args, options).ok() ?? { return null; };
+        var child = Process.spawn(engineReacher(), args, options).ok() ?? { return null; };
         let input = child.takeInput() ?? { return null; };
         let output = child.takeOutput() ?? { return null; };
         var bridge = WslBridge { child: child, input: input, output: output, messages: BridgeMessages.create() };
@@ -305,12 +358,14 @@ public fn exchangeWithWsl(request: StringView, isReadOnly: bool) -> Vector<u8>? 
 
 public fn wslNotReached() -> BackendError => BackendError.of(
     BackendErrorKind.NotInstalled,
-    "WSL has no CeeDocker that this program can use: install or update it there (docs/install.md)",
+    if (isEngineOverSsh()) "CeeDocker cannot be reached over SSH: see CEEDOCKER_SSH_HOST in docs/install.md"
+        else "WSL has no CeeDocker that this program can use: install or update it there (docs/install.md)",
 );
 
 public fn wslEngineNotRunning() -> BackendError => BackendError.of(
     BackendErrorKind.NotRunning,
-    "the engine in WSL is not running; start it with 'ceedocker engine start'",
+    if (isEngineOverSsh()) "the engine is not running; start it with 'ceedocker engine start'"
+        else "the engine in WSL is not running; start it with 'ceedocker engine start'",
 );
 
 fn captureScript(script: StringView, words: borrow Vector<StringView>) -> Result<ProcessOutput, BackendError> {
@@ -319,7 +374,7 @@ fn captureScript(script: StringView, words: borrow Vector<StringView>) -> Result
     for (arg in owned.view()) {
         args.push(arg.view())!;
     }
-    return match (Process.capture("wsl.exe", args, "".bytes())) {
+    return match (Process.capture(engineReacher(), args, "".bytes())) {
         Ok(out) => Ok(out),
         Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
     };
@@ -332,14 +387,16 @@ public fn captureInWsl(words: borrow Vector<StringView>) -> Result<ProcessOutput
 /// Starts or stops the engine: the user service, if CeeDocker was installed with one, else the daemon by itself.
 public fn controlWslEngine(starts: bool) -> Result<void, BackendError> {
     let none = Vector<StringView>.create();
-    let out = captureScript(if (starts) WSL_START_ENGINE else WSL_STOP_ENGINE, none)?;
+    // Over SSH the engine may be on a Mac, where `engine` starts and stops Apple's too.
+    let out = if (isEngineOverSsh()) captureInWsl(commandWords(["engine", if (starts) "start" else "stop"][..]))?
+        else captureScript(if (starts) WSL_START_ENGINE else WSL_STOP_ENGINE, none)?;
     if (out.status == 0) {
         return Ok();
     }
     let said = bytesToString(out.stderr.view());
     return Err(BackendError.of(
         BackendErrorKind.CommandFailed,
-        if (said.view().trim().length > 0) said.view().trim() else "WSL could not do that",
+        if (said.view().trim().length > 0) said.view().trim() else "the engine's computer could not do that",
     ));
 }
 
@@ -472,6 +529,10 @@ fn makeDockerContext(settings: StringView) -> Result<void, String> {
 }
 
 fn cmdSetupOnWindows() -> i32 {
+    if (isEngineOverSsh()) {
+        Console.writeErrorLine("ceedocker setup: only for an engine in WSL; docs/install.md has the way over SSH");
+        return 1;
+    }
     if (setupOnWindows() is Err(why)) {
         Console.writeErrorLine($"ceedocker setup: {why}");
         return 1;
@@ -502,23 +563,25 @@ fn dispatchWsl(command: StringView) -> i32 {
         if ((if (sub == "start") backend.startEngine() else backend.stopEngine()) is Err(e)) {
             return dieBackend(e);
         }
-        Console.writeLine(if (sub == "start") "CeeDocker engine started in WSL." else "CeeDocker engine stopped.");
+        Console.writeLine(if (sub == "start") "CeeDocker engine started." else "CeeDocker engine stopped.");
         return 0;
     }
     var words = Vector<StringView>.create();
     for (i in 1..Process.argumentCount()) {
         words.push(Process.argument(i) ?? "")!;
     }
-    let owned = ownWslArguments(WSL_RUN, words);
+    let owned = if (isEngineOverSsh()) sshArguments(sshHost(), WSL_RUN, words, Console.isTerminal(ConsoleStream.Input))
+        else ownWslArguments(WSL_RUN, words);
     var args = Vector<StringView>.create();
     for (arg in owned.view()) {
         args.push(arg.view())!;
     }
-    return match (Process.run("wsl.exe", args)) {
+    let reacher = engineReacher();
+    return match (Process.run(reacher, args)) {
         Ok(code) => code,
         Err(e) => {
             let reason = e.message();
-            Console.writeErrorLine($"ceedocker: cannot run wsl.exe: {reason}");
+            Console.writeErrorLine($"ceedocker: cannot run {reacher}: {reason}");
             1
         }
     };

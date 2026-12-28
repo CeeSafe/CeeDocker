@@ -84,7 +84,7 @@ public struct SharedVmBackend {
         return backend;
     }
 
-    public fn backendName(borrow this) -> StringView => if (this.isWsl) "wsl" else "shared-vm";
+    public fn backendName(borrow this) -> StringView => if (this.isWsl) wslBackendName() else "shared-vm";
 
     public fn default() -> SharedVmBackend {
         let paths = CeeDockerPaths.default();
@@ -181,7 +181,7 @@ public struct SharedVmBackend {
         if (this.isWsl) {
             return Err(BackendError.of(
                 BackendErrorKind.NotRunning,
-                "the engine in WSL did not start: see ~/.ceedocker/logs/daemon.log there",
+                "the engine did not start: see ~/.ceedocker/logs/daemon.log on its side",
             ));
         }
         var msg = String.from("the engine in the shared VM did not start. It said:\n")!;
@@ -395,7 +395,7 @@ public struct SharedVmBackend {
             }
         }
         return EngineStatus {
-            backendName: String.from("wsl")!,
+            backendName: String.from(wslBackendName())!,
             installed: !isMissing,
             running: isRunning,
             cliVersion: String.create(),

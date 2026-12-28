@@ -140,6 +140,21 @@ It installs them, puts its folder into your `PATH`, and runs `ceedocker setup --
 | `CEEDOCKER_WSL_DISTRO` | The distribution with the engine; without it, WSL's default one |
 | `CEEDOCKER_WSL_PROGRAM` | CeeDocker's path there; without it, `ceedocker` in the login shell's `PATH` |
 
+### An engine on another computer
+
+`ceedocker.exe` can use an engine that is not in WSL, for example on the Mac that a Windows virtual machine runs on. It goes there over
+SSH, and Windows needs no WSL. The other computer needs CeeDocker of the same version, and has to accept this one's SSH key without a
+password. Connect once with `ssh me@mac` to make the computer known, and then set the variable before you run `install.ps1`:
+
+```powershell
+[Environment]::SetEnvironmentVariable('CEEDOCKER_SSH_HOST', 'me@mac', 'User')
+```
+
+The icon, the control panel and `ceedocker` then act on that engine. **Paths are the other computer's**, also in `-v` and for a build, and
+its containers' ports are on its address. `ceedocker setup` does not work this way: for Docker's client, forward a port to
+`~/.ceedocker/run/docker.sock` there with `ssh -L 127.0.0.1:2375:/path/to/docker.sock`, and set `DOCKER_HOST` to `tcp://127.0.0.1:2375`.
+Every program on this Windows computer can use that port.
+
 ## Start it
 
 ```sh

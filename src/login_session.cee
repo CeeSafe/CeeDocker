@@ -1,0 +1,146 @@
+// Apple's engine belongs to the session of the user who is logged in at the Mac. A command that comes over SSH is in
+// another one, where `container system` finds no engine, and would start a second one or leave the first. So `ceedocker
+// engine` hands itself to launchd there, as a job of the login session, and gives back what the job wrote.
+
+/// `engine start` may first install Linux for the VMs.
+const LOGIN_JOB_TIMEOUT_MS: u64 = 300000;
+
+/// `$0` is the folder for what the job writes, and the rest the command. The status comes last, and at once.
+const LOGIN_JOB_SCRIPT: StringView =
+    "\"$@\" > \"$0/out\" 2> \"$0/err\" < /dev/null; echo $? > \"$0/status.new\"; mv \"$0/status.new\" \"$0/status\"";
+
+/// `text` within an element of XML.
+public fn xmlText(text: StringView) -> String {
+    var out = String.create();
+    var start: usize = 0;
+    for (i in 0..text.length) {
+        let entity = match (text[i]) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            _ => "",
+        };
+        if (entity.length > 0) {
+            out.append(text[start..i])!;
+            out.append(entity)!;
+            start = i + 1;
+        }
+    }
+    out.append(text[start..])!;
+    return out;
+}
+
+fn addPlistText(out: borrow mut String, element: StringView, text: StringView) {
+    out.add().text("<").text(element).text(">").text(xmlText(text).view()).text("</").text(element).text(">").done()!;
+}
+
+/// The job that runs `command`. AbandonProcessGroup: the daemon that `engine start` starts goes on when the job ends.
+public fn loginJob(
+    label: StringView,
+    folder: StringView,
+    command: borrow Vector<StringView>,
+    variables: borrow Vector<LabelEntry>,
+) -> String {
+    var out = String.from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>")!;
+    addPlistText(mut out, "key", "Label");
+    addPlistText(mut out, "string", label);
+    addPlistText(mut out, "key", "ProgramArguments");
+    out.append("<array>")!;
+    for (word in ["/bin/sh", "-c", LOGIN_JOB_SCRIPT, folder][..]) {
+        addPlistText(mut out, "string", word);
+    }
+    for (word in command.view()) {
+        addPlistText(mut out, "string", word);
+    }
+    out.append("</array>")!;
+    addPlistText(mut out, "key", "EnvironmentVariables");
+    out.append("<dict>")!;
+    for (variable in variables) {
+        addPlistText(mut out, "key", variable.key.view());
+        addPlistText(mut out, "string", variable.value.view());
+    }
+    out.append("</dict><key>RunAtLoad</key><true/><key>AbandonProcessGroup</key><true/></dict></plist>\n")!;
+    return out;
+}
+
+fn launchctl(words: borrow Vector<StringView>) -> String? {
+    let done = Process.capture("/bin/launchctl", words, "".bytes()).ok() ?? { return null; };
+    return if (done.status == 0) Some(bytesToString(done.stdout.view())) else null;
+}
+
+/// The login session's name for launchd, if this program runs on a Mac outside of it and there is one.
+fn otherLoginSession() -> String? {
+    if (!fileExists("/bin/launchctl")) {
+        return null;
+    }
+    let manager = launchctl(commandWords(["managername"][..])) ?? { return null; };
+    if (manager.view().trim() == "Aqua") {
+        return null;
+    }
+    let none = commandWords(["-u"][..]);
+    let user = Process.capture("/usr/bin/id", none, null).ok() ?? { return null; };
+    var session = String.from("gui/")!;
+    session.append(bytesToString(user.stdout.view()).view().trim())!;
+    let _ = launchctl(commandWords(["print", session.view()][..])) ?? { return null; };
+    return Some(session);
+}
+
+/// Runs this same command in the login session. Null if it is to run here: there is no other session, or no job.
+public fn runInLoginSession() -> i32? {
+    let session = otherLoginSession() ?? { return null; };
+    let program = Process.executable().ok() ?? { return null; };
+    let paths = CeeDockerPaths.default();
+    paths.ensureDirs();
+    var label = String.from("com.ceedocker.command.")!;
+    label.add().number(Clock.monotonicNanos()).done()!;
+    let folder = joinPath(paths.runDir.view(), label.view());
+    if (Directory.create(folder.view()).isErr()) {
+        return null;
+    }
+    var command = Vector<StringView>.create();
+    command.push(program.view())!;
+    for (i in 1..Process.argumentCount()) {
+        command.push(Process.argument(i) ?? "")!;
+    }
+    var variables = Vector<LabelEntry>.create();
+    if (Environment.variables() is Ok(all)) {
+        for (v in all) {
+            if (v.name == "HOME" || v.name == "PATH" || v.name.startsWith("CEEDOCKER_")) {
+                variables.push(LabelEntry { key: String.from(v.name)!, value: String.from(v.value)! })!;
+            }
+        }
+    }
+    let plist = joinPath(folder.view(), "job.plist");
+    let job = loginJob(label.view(), folder.view(), command, variables);
+    var status: i32? = null;
+    if (writeFileText(plist.view(), job.view()).isOk() && launchctl(
+        commandWords(["bootstrap", session.view(), plist.view()][..]),
+    ).isSome()) {
+        status = Some(awaitLoginJob(folder.view()));
+        var name = String.from(session.view())!;
+        name.append("/")!;
+        name.append(label.view())!;
+        let _ = launchctl(commandWords(["bootout", name.view()][..]));
+    }
+    for (name in ["job.plist", "out", "err", "status"][..]) {
+        let _ = File.remove(joinPath(folder.view(), name).view());
+    }
+    let _ = Directory.remove(folder.view());
+    return status;
+}
+
+fn awaitLoginJob(folder: StringView) -> i32 {
+    let statusPath = joinPath(folder, "status");
+    let started = Clock.monotonicNanos();
+    while (!fileExists(statusPath.view())) {
+        if ((Clock.monotonicNanos() - started) / 1000000 > LOGIN_JOB_TIMEOUT_MS) {
+            Console.writeErrorLine("ceedocker: the command did not end in the Mac's login session");
+            return 1;
+        }
+        Thread.sleep(50);
+    }
+    Console.write((readFileText(joinPath(folder, "out").view()).ok() ?? String.create()).view());
+    Console.writeError((readFileText(joinPath(folder, "err").view()).ok() ?? String.create()).view());
+    let text = readFileText(statusPath.view()).ok() ?? String.create();
+    return text.view().trim().parseInt<i32>() ?? 1;
+}

@@ -55,6 +55,21 @@ fn wslRunsTheChosenProgram() -> Result<void, TestFailure> {
 }
 
 @test
+fn sshRunsTheProgramOfTheOtherComputer() -> Result<void, TestFailure> {
+    var words = Vector<StringView>.create();
+    words.push("logs")!;
+    words.push("it's; ls")!;
+    let args = sshArguments("me@mac", "exec \"$0\" \"$@\"", words, false);
+    Check.equalText("-T", args[0].view())?;
+    Check.equalText("--", args[args.length - 3].view())?;
+    Check.equalText("me@mac", args[args.length - 2].view())?;
+    let command = args[args.length - 1].view();
+    Check.isTrue(command.startsWith("sh -lc 'PATH="), command)?;
+    Check.isTrue(command.endsWith("exec \"$0\" \"$@\"' ceedocker 'logs' 'it'\\''s; ls'"), command)?;
+    return Check.equalText("-t", sshArguments("me@mac", "", words, true)[0].view());
+}
+
+@test
 fn theTrayTellsTheEnginesState() -> Result<void, TestFailure> {
     Check.equalText("CeeDocker: running, 1 container", trayLine(TrayEngine.Running, 1).view())?;
     Check.equalText("CeeDocker: running, 0 containers", trayLine(TrayEngine.Running, 0).view())?;
@@ -83,4 +98,19 @@ fn aWindowsFolderCanBeMounted() -> Result<void, TestFailure> {
     Check.equalText("/mnt/c/Users/me/my app:/data:ro", windowsMountInWsl("C:\\Users\\me\\my app:/data:ro").view())?;
     Check.equalText("/mnt/d/x:/data", windowsMountInWsl("d:/x:/data").view())?;
     return Check.equalText("/mnt/d/x", windowsMountInWsl("D:\\x").view());
+}
+
+@test
+fn aJobOfTheLoginSessionKeepsItsWords() -> Result<void, TestFailure> {
+    var words = Vector<StringView>.create();
+    words.push("/A B/ceedocker")!;
+    words.push("a<b>&c")!;
+    var variables = Vector<LabelEntry>.create();
+    variables.push(LabelEntry { key: String.from("HOME")!, value: String.from("/Users/me")! })!;
+    let job = loginJob("com.x.1", "/run/x", words, variables);
+    Check.isTrue(
+        job.view().contains("<string>/run/x</string><string>/A B/ceedocker</string><string>a&lt;b&gt;&amp;c</string></array>"),
+        job.view(),
+    )?;
+    return Check.isTrue(job.view().contains("<dict><key>HOME</key><string>/Users/me</string></dict>"), job.view());
 }

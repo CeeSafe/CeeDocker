@@ -57,7 +57,9 @@ static TRAY_NEWS: Mutex<TrayNews> = Mutex<TrayNews>.constant(
 public fn trayLine(engine: TrayEngine, containers: usize) -> String {
     var line = String.from(match (engine) {
         TrayEngine.Unknown => "CeeDocker: looking for the engine...",
-        TrayEngine.Missing => if (isWindowsHost()) "CeeDocker: not found in WSL" else "CeeDocker: no engine installed",
+        TrayEngine.Missing => if (isEngineOverSsh()) "CeeDocker: not reached over SSH"
+            else if (isWindowsHost()) "CeeDocker: not found in WSL"
+            else "CeeDocker: no engine installed",
         TrayEngine.NoDockerApi => "CeeDocker: the Docker API is stopped",
         TrayEngine.Stopped => "CeeDocker: stopped",
         TrayEngine.Starting => "CeeDocker: starting...",
@@ -246,7 +248,11 @@ fn showEngine(item: borrow mut StatusItem, engine: TrayEngine, containers: usize
     let _ = menu.addSeparator();
     let _ = menu.addItem(TRAY_START, "Start engine", null);
     menu.setEnabled(TRAY_START, engine == TrayEngine.Stopped || engine == TrayEngine.NoDockerApi);
-    let _ = menu.addItem(TRAY_STOP, if (isWindowsHost()) "Stop engine" else "Stop engine and all containers", null);
+    let _ = menu.addItem(
+        TRAY_STOP,
+        if (isWindowsHost() && !isEngineOverSsh()) "Stop engine" else "Stop engine and all containers",
+        null,
+    );
     menu.setEnabled(TRAY_STOP, engine == TrayEngine.Running || engine == TrayEngine.NoDockerApi);
     let _ = menu.addSeparator();
     let _ = menu.addItem(TRAY_QUIT, "Quit", null);
