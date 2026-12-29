@@ -1,0 +1,203 @@
+// `docker update` on `linux-native`: another limit of memory or CPUs, or another restart policy, for a container that is there.
+
+import json;
+
+public struct ContainerUpdate {
+    /// In bytes. Null leaves what it has, in all of these.
+    public memoryBytes: u64?;
+    public cpus: u32?;
+    /// Such as `on-failure:3`, or "no".
+    public restart: String?;
+}
+
+impl ContainerUpdate {
+    public fn nothing() -> ContainerUpdate => ContainerUpdate { memoryBytes: null, cpus: null, restart: null };
+}
+
+/// Whether `policy` is a restart policy as `docker run --restart` takes it.
+public fn isRestartPolicy(policy: StringView) -> bool {
+    if (policy.startsWith("on-failure:")) {
+        return policy[11..].parseInt<u32>().isSome();
+    }
+    return policy == "no" || policy == "always" || policy == "unless-stopped" || policy == "on-failure";
+}
+
+/// What the body of `POST /containers/{id}/update` asks for.
+public fn updateFromJson(parsed: borrow JsonValue) -> Result<ContainerUpdate, BackendError> {
+    var out = ContainerUpdate.nothing();
+    // 0 and "" are what a client sends for what nobody asked for.
+    let memory = jsonU64(parsed, "Memory");
+    if (memory > 0) {
+        out.memoryBytes = Some(memory);
+    }
+    let nanos = jsonU64(parsed, "NanoCpus");
+    if (nanos > 0) {
+        out.cpus = Some(wholeCpus(nanos));
+    }
+    if (parsed.get("RestartPolicy") is Some(asked)) {
+        var policy = jsonStr(asked, "Name");
+        let tries = jsonU64(asked, "MaximumRetryCount");
+        if (tries > 0) {
+            if (policy.view() != "on-failure") {
+                let why = "a maximum of restarts is only for the restart policy on-failure";
+                return Err(BackendError.of(BackendErrorKind.InvalidInput, why));
+            }
+            policy.add().text(":").number(tries).done()!;
+        }
+        if (policy.length > 0) {
+            checkRestartPolicy(policy.view())?;
+            out.restart = Some(policy);
+        }
+    }
+    return Ok(out);
+}
+
+/// The body that `updateFromJson` reads.
+public fn updateJson(change: borrow ContainerUpdate) -> String {
+    var out = String.from("{")!;
+    appendJsonKvU64(mut out, "Memory", change.memoryBytes ?? 0, false);
+    appendJsonKvU64(mut out, "NanoCpus", (change.cpus ?? 0) as u64 * NANOS_PER_CPU, true);
+    if (borrow change.restart is Some(policy)) {
+        out.append(",\"RestartPolicy\":")!;
+        appendRestartPolicy(mut out, policy.view());
+    }
+    out.append("}")!;
+    return out;
+}
+
+public fn checkRestartPolicy(policy: StringView) -> Result<void, BackendError> {
+    if (isRestartPolicy(policy)) {
+        return Ok();
+    }
+    let why = sentence(["invalid restart policy: ", policy][..]);
+    return Err(BackendError.of(BackendErrorKind.InvalidInput, why.view()));
+}
+
+/// The text of a `meta.json` with `change`. Null if it is not one.
+public fn metaWithUpdate(meta: StringView, change: borrow ContainerUpdate) -> String? {
+    var parsed = Json.parse(meta.bytes()).ok() ?? { return null; };
+    if (!parsed.isObject()) {
+        return null;
+    }
+    if (change.memoryBytes is Some(bytes)) {
+        parsed.insert("memoryBytes", JsonValue.fromU64(bytes))!;
+    }
+    if (change.cpus is Some(count)) {
+        parsed.insert("cpus", JsonValue.fromU64(count as u64))!;
+    }
+    if (borrow change.restart is Some(policy)) {
+        parsed.insert("restart", JsonValue.string(policy.view())!)!;
+    }
+    return jsonText(parsed);
+}
+
+/// The text of a container's `config.json` with the limits of `change`, for one that has not run yet.
+public fn configWithUpdate(config: StringView, change: borrow ContainerUpdate) -> String? {
+    var parsed = Json.parse(config.bytes()).ok() ?? { return null; };
+    let linux = parsed.getMut("linux") ?? { return null; };
+    if (linux.get("resources").isNull()) {
+        linux.insert("resources", JsonValue.object())!;
+    }
+    let resources = linux.getMut("resources") ?? { return null; };
+    if (change.memoryBytes is Some(bytes)) {
+        var memory = JsonValue.object();
+        memory.insert("limit", JsonValue.fromU64(bytes))!;
+        resources.insert("memory", memory)!;
+    }
+    if (change.cpus is Some(count)) {
+        var cpu = JsonValue.object();
+        cpu.insert("quota", JsonValue.fromU64(count as u64 * CPU_PERIOD))!;
+        cpu.insert("period", JsonValue.fromU64(CPU_PERIOD))!;
+        resources.insert("cpu", cpu)!;
+    }
+    return jsonText(parsed);
+}
+
+/// Of `cpu.max`, in microseconds.
+public const CPU_PERIOD: u64 = 100000;
+
+fn jsonText(value: borrow JsonValue) -> String? {
+    var bytes = Vector<u8>.create();
+    if (value.write(mut bytes).isErr()) {
+        return null;
+    }
+    return Some(bytesToString(bytes.view()));
+}
+
+/// Changes container `id`, now if it runs, and for all its next starts.
+public fn updateContainer(
+    backend: borrow LinuxNativeBackend,
+    id: StringView,
+    change: borrow ContainerUpdate,
+) -> Result<void, BackendError> {
+    let _ = backend.inspectContainer(id)?;
+    let making = backend.lockContainerName(id)?;
+    // `docker network connect` writes the same file.
+    let changing = lockedFile(joinPath(backend.paths.root.view(), "network-changes.lock").view(), 0)?;
+    let info = backend.inspectContainer(id)?;
+    if (info.autoRemove && borrow change.restart is Some(policy) && policy.view() != "no") {
+        let why = "a container that is removed when it ends cannot have a restart policy";
+        return Err(BackendError.of(BackendErrorKind.InvalidInput, why));
+    }
+    let hasLimits = change.memoryBytes.isSome() || change.cpus.isSome();
+    if (info.isRunning() && hasLimits) {
+        limitRunning(backend, id, change)?;
+    }
+    let path = backend.paths.metaJsonPath(id);
+    let meta = readFileText(path.view()).ok() ?? String.create();
+    let changed = metaWithUpdate(meta.view(), change) ?? {
+        return Err(BackendError.of(BackendErrorKind.ParseError, "the container's details cannot be read"));
+    };
+    if (hasLimits && backend.isWaiting(id)) {
+        let configPath = backend.paths.configJsonPath(id);
+        let config = readFileText(configPath.view()).ok() ?? String.create();
+        let limited = configWithUpdate(config.view(), change) ?? {
+            return Err(BackendError.of(BackendErrorKind.ParseError, "the container's settings cannot be read"));
+        };
+        replaceText(configPath.view(), limited.view())?;
+    }
+    return replaceText(path.view(), changed.view());
+}
+
+fn limitRunning(
+    backend: borrow LinuxNativeBackend,
+    id: StringView,
+    change: borrow ContainerUpdate,
+) -> Result<void, BackendError> {
+    var words = Vector<String>.create();
+    words.push(String.from("update")!)!;
+    if (change.memoryBytes is Some(bytes)) {
+        var word = String.create();
+        word.format($"--memory={bytes}");
+        words.push(word)!;
+    }
+    if (change.cpus is Some(count)) {
+        let quota = count as u64 * CPU_PERIOD;
+        var word = String.create();
+        word.format($"--cpu-quota={quota}");
+        words.push(word)!;
+        var period = String.create();
+        period.format($"--cpu-period={CPU_PERIOD}");
+        words.push(period)!;
+    }
+    words.push(String.from(id)!)!;
+    var args = Vector<StringView>.create();
+    for (word in words.view()) {
+        args.push(word.view())!;
+    }
+    let _ = backend.execRuntimeChecked(args)?;
+    return Ok();
+}
+
+/// Writes `text` to `path` in one step, as others read it meanwhile.
+fn replaceText(path: StringView, text: StringView) -> Result<void, BackendError> {
+    let fresh = sentence([path, ".new"][..]);
+    let written = match (writeFileText(fresh.view(), text)) {
+        Ok(_) => File.rename(fresh.view(), path),
+        Err(e) => Err(e),
+    };
+    return match (written) {
+        Ok(_) => Ok(),
+        Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+    };
+}

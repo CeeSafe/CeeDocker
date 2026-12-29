@@ -44,6 +44,11 @@
 | `inspect NAME` | Shows a container's details as JSON |
 | `port NAME [PORT[/PROTO]]` | Shows which ports of your machine lead to the container's |
 | `rename OLD NEW` | Renames a stopped container. `linux-native` and `shared-vm` only. |
+| `pause\|unpause NAME...` | Stops the processes of a container where they are, or has them go on. `linux-native` and `shared-vm` only. |
+| `update [-m SIZE] [--cpus N] [--restart POLICY] NAME...` | Gives a container another limit or [restart policy](docker-api.md#pause-diff-commit-and-update), now and for its next starts. `linux-native` and `shared-vm` only. |
+| `diff NAME` | What a container changed in the files of its image: `A` is new, `C` changed and `D` gone. `linux-native` and `shared-vm` only. |
+| `export -o FILE.tar NAME` | Saves all files of a container, without those in volumes |
+| `commit [-c CHANGE] [--pause=false] NAME [IMAGE]` | Makes an image of a container. A `CHANGE` is a line of a Dockerfile, such as `'CMD ["sh"]'`; not on `apple-container`. |
 | `container prune` | Removes the containers that do not run, but not their volumes. See [Pruning](#pruning). |
 
 On `linux-native` and `shared-vm`, these commands also take a container's ID, as `ps` shows it, or at least the first four

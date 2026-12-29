@@ -246,6 +246,106 @@ fn appendContainerSummaryJson(out: borrow mut String, c: borrow ContainerInfo) {
     out.append("}")!;
 }
 
+fn bytesOfFile(path: StringView) -> Result<Vector<u8>, IoError> {
+    var file = File.open(path)?;
+    var data = Vector<u8>.create();
+    var buf = [0u8; 65536];
+    loop {
+        let n = file.read(mut buf[..])?;
+        if (n == 0) {
+            return Ok(data);
+        }
+        data.extend(buf[..n])!;
+    }
+}
+
+/// Answers with the archive at `path`, which is removed.
+fn sentArchive(path: StringView) -> HttpResponse {
+    let read = bytesOfFile(path);
+    let _ = File.remove(path);
+    return match (read) {
+        Ok(data) => HttpResponse.raw(200, "OK", "application/x-tar", data),
+        Err(e) => HttpResponse.error(BackendError.of(BackendErrorKind.IoError, e.message())),
+    };
+}
+
+/// What `docker diff` reads. Docker has null for none.
+fn changesJson(changes: borrow Vector<FileChange>) -> String {
+    if (changes.length == 0) {
+        return String.from("null")!;
+    }
+    var out = String.from("[")!;
+    for (i in 0..changes.length) {
+        out.append(if (i > 0) ",{" else "{")!;
+        appendJsonKvString(mut out, "Path", changes[i].path.view(), false);
+        appendJsonKvU64(mut out, "Kind", changes[i].kind as u64, true);
+        out.append("}")!;
+    }
+    out.append("]")!;
+    return out;
+}
+
+fn updateFromApi(backend: borrow ActiveBackend, id: StringView, body: StringView) -> HttpResponse {
+    let parsed = Json.parse(body.bytes()).ok() ?? { return HttpResponse.badRequest("Invalid JSON body"); };
+    let change = match (updateFromJson(parsed)) {
+        Ok(asked) => asked,
+        Err(e) => { return HttpResponse.error(e); }
+    };
+    if (backend.updateContainer(id, change) is Err(e)) {
+        return HttpResponse.error(e);
+    }
+    var warnings = Vector<String>.create();
+    noteHostOptions(mut warnings, parsed);
+    noteCpus(mut warnings, parsed);
+    var out = String.from("{\"Warnings\":")!;
+    appendJsonStrArray(mut out, warnings);
+    out.append("}")!;
+    return HttpResponse.json(200, "OK", out);
+}
+
+/// `POST /commit?container=ID&repo=NAME&tag=TAG&pause=1&changes=LINE`
+fn commitFromApi(backend: borrow ActiveBackend, query: StringView) -> HttpResponse {
+    let given = queryParam(query, "container");
+    var id = String.from(given.view())!;
+    if (backend.isLinuxNative()) {
+        match (containerNamed(backend.linux.paths, given.view())) {
+            Ok(name) => { id = name; }
+            Err(e) => { return HttpResponse.error(e); }
+        }
+    }
+    if (id.length == 0) {
+        return HttpResponse.badRequest("Missing container query parameter");
+    }
+    let pause = queryParam(query, "pause");
+    var ask = CommitAsk {
+        tag: queryParam(query, "repo"),
+        changes: Vector<String>.create(),
+        pauses: pause.view() != "0" && pause.view() != "false",
+    };
+    if (ask.tag.length > 0) {
+        let tag = queryParam(query, "tag");
+        ask.tag.add().text(":").text(if (tag.length > 0) tag.view() else "latest").done()!;
+    }
+    for (pair in query.split("&")) {
+        if (pair.startsWith("changes=")) {
+            for (line in urlDecode(pair[8..]).view().split("\n")) {
+                if (line.trim().length > 0) {
+                    ask.changes.push(String.from(line)!)!;
+                }
+            }
+        }
+    }
+    return match (backend.commitContainer(id.view(), ask)) {
+        Ok(made) => {
+            var out = String.from("{")!;
+            appendJsonKvString(mut out, "Id", made.view(), false);
+            out.append("}")!;
+            HttpResponse.json(201, "Created", out)
+        }
+        Err(e) => HttpResponse.error(e),
+    };
+}
+
 /// `appendContainerSummaryJson` without the closing brace, for more fields.
 fn appendContainerFields(out: borrow mut String, c: borrow ContainerInfo) {
     out.append("{")!;
@@ -371,7 +471,7 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
     out.append(",\"State\":{")!;
     appendJsonKvString(mut out, "Status", dockerState(c.status.view()), false);
     appendJsonKvBool(mut out, "Running", c.isRunning(), true);
-    appendJsonKvBool(mut out, "Paused", false, true);
+    appendJsonKvBool(mut out, "Paused", c.isPaused(), true);
     appendJsonKvBool(mut out, "Restarting", false, true);
     appendJsonKvBool(mut out, "Dead", false, true);
     appendJsonKvU64(mut out, "ExitCode", exitCode, true);
@@ -1218,7 +1318,7 @@ fn handleArchiveGet(
     };
     if (statOut.status != 0) {
         // Apple's `container` runs nothing in a container that has ended.
-        if (backend.inspectContainer(id) is Ok(info) && info.status.view() != "running") {
+        if (backend.inspectContainer(id) is Ok(info) && !info.isRunning()) {
             let why = sentence(["container ", id, " is not running, which this engine needs for docker cp"][..]);
             return HttpResponse.error(BackendError.of(BackendErrorKind.Conflict, why.view()));
         }
@@ -1523,30 +1623,10 @@ public fn routeDockerApiBytes(
             Ok(_) => {}
             Err(e) => { return HttpResponse.error(e); }
         }
-        var data = Vector<u8>.create();
-        match (File.open(tmpTar.view())) {
-            Ok(opened) => {
-                var f = opened;
-                var buf = [0u8; 4096];
-                loop {
-                    match (f.read(mut buf[..])) {
-                        Ok(n) => {
-                            if (n == 0) {
-                                break;
-                            }
-                            let _ = data.extend(buf[..n]);
-                        }
-                        Err(_) => { break; }
-                    }
-                }
-            }
-            Err(e) => {
-                let _ = File.remove(tmpTar.view());
-                return HttpResponse.error(BackendError.of(BackendErrorKind.IoError, e.message()));
-            }
-        }
-        let _ = File.remove(tmpTar.view());
-        return HttpResponse.raw(200, "OK", "application/x-tar", data);
+        return sentArchive(tmpTar.view());
+    }
+    if (cleanPath == "/commit" && method == "POST") {
+        return commitFromApi(backend, query);
     }
     if (cleanPath.startsWith("/containers/")) {
         let rest = cleanPath[12..];
@@ -1726,8 +1806,11 @@ public fn routeDockerApi(
         let imgs = backend.listImages().ok() ?? Vector<ImageInfo>.create();
         var runningCount: u64 = 0;
         var stoppedCount: u64 = 0;
+        var pausedCount: u64 = 0;
         for (c in all.view()) {
-            if (c.isRunning()) {
+            if (c.isPaused()) {
+                pausedCount += 1;
+            } else if (c.isRunning()) {
                 runningCount += 1;
             } else {
                 stoppedCount += 1;
@@ -1737,7 +1820,7 @@ public fn routeDockerApi(
         b.append("{")!;
         appendJsonKvU64(mut b, "Containers", all.length as u64, false);
         appendJsonKvU64(mut b, "ContainersRunning", runningCount, true);
-        appendJsonKvU64(mut b, "ContainersPaused", 0, true);
+        appendJsonKvU64(mut b, "ContainersPaused", pausedCount, true);
         appendJsonKvU64(mut b, "ContainersStopped", stoppedCount, true);
         appendJsonKvU64(mut b, "Images", imgs.length as u64, true);
         appendJsonKvString(mut b, "Driver", backend.backendName(), true);
@@ -2041,6 +2124,33 @@ public fn routeDockerApi(
             }
             b.append("]}")!;
             return HttpResponse.json(200, "OK", b);
+        }
+        if (method == "POST" && (sub == "/pause" || sub == "/unpause")) {
+            let done = if (sub == "/pause") backend.pauseContainer(id.view()) else backend.unpauseContainer(id.view());
+            return match (done) {
+                Ok(_) => HttpResponse.empty(204, "No Content"),
+                Err(e) => HttpResponse.error(e),
+            };
+        }
+        if (sub == "/changes" && method == "GET") {
+            return match (backend.containerChanges(id.view())) {
+                Ok(changes) => HttpResponse.json(200, "OK", changesJson(changes)),
+                Err(e) => HttpResponse.error(e),
+            };
+        }
+        if (sub == "/export" && method == "GET") {
+            var packed = String.create();
+            packed.add().text(tempRoot()).text("/ceedocker-export-").number(
+                Clock.monotonicNanos(),
+            ).text(".tar").done()!;
+            if (backend.exportContainer(id.view(), packed.view()) is Err(e)) {
+                let _ = File.remove(packed.view());
+                return HttpResponse.error(e);
+            }
+            return sentArchive(packed.view());
+        }
+        if (sub == "/update" && method == "POST") {
+            return updateFromApi(backend, id.view(), body);
         }
         if (sub == "/rename" && method == "POST") {
             let newName = queryParam(query, "name");

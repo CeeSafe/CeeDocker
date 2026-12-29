@@ -1,0 +1,202 @@
+// `docker commit` on `linux-native`: an image of a container's files and settings.
+
+import json;
+
+public struct CommitAsk {
+    /// The name of the new image, or "" for none.
+    public tag: String;
+    /// Lines of a Dockerfile, such as `CMD ["sh"]`.
+    public changes: Vector<String>;
+    /// Whether a running container has to wait meanwhile, so that its files go together.
+    public pauses: bool;
+}
+
+/// The instructions that `--change` takes.
+const COMMIT_CHANGES: StringView = " CMD ENTRYPOINT ENV EXPOSE HEALTHCHECK LABEL STOPSIGNAL USER VOLUME WORKDIR ";
+
+/// Makes the image, and gives its ID.
+public fn commitContainer(
+    backend: borrow LinuxNativeBackend,
+    id: StringView,
+    ask: borrow CommitAsk,
+) -> Result<String, BackendError> {
+    let info = backend.inspectContainer(id)?;
+    var state = commitState(backend, info, ask.tag.view())?;
+    // Before anything is copied, as a line may be wrong.
+    for (change in ask.changes.view()) {
+        changeCommit(change.view(), mut state)?;
+    }
+    let folder = BuildFolder.create(backend.paths.buildsDir().view())?;
+    state.folder = String.from(folder.path.view())!;
+    state.layerLock = lockLayers(backend.paths, LayerLock.Layers, FileLock.Shared).ok();
+    // Without root there may be no cgroup, and nothing to pause with. Then its files are taken as it goes on.
+    let pauses = ask.pauses && info.isRunning() && !info.isPaused() && backend.pauseContainer(id).isOk();
+    let taken = stageOfContainer(backend, id, folder.path.view());
+    // It goes on whatever happened.
+    let resumed = if (pauses) backend.unpauseContainer(id) else Ok();
+    let saved = match (taken) {
+        Ok(stage) => {
+            state.stages.push(stage)!;
+            saveBuiltImage(backend, mut state)
+        }
+        Err(e) => Err(e),
+    };
+    state.stages.clear();
+    folder.remove();
+    state.layerLock = null;
+    let image = saved?;
+    backend.retireRootfs(image.oldRootfs.view(), image.rootfs.view());
+    resumed?;
+    let made = backend.findImage(backend.imageName(state.tag.view()).view()) ?? {
+        return Err(BackendError.of(BackendErrorKind.CommandFailed, "the image was removed as soon as it was made"));
+    };
+    return Ok(backend.imageId(made));
+}
+
+/// A build that has done all its steps, but for the files.
+fn commitState(
+    backend: borrow LinuxNativeBackend,
+    info: borrow ContainerInfo,
+    tag: StringView,
+) -> Result<BuildState, BackendError> {
+    let native = nativePlatform();
+    var name = String.from(tag)!;
+    if (name.length == 0) {
+        name.add().text(UNNAMED_IMAGE).number(Clock.monotonicNanos()).done()!;
+    }
+    var variables = BuildVariables.create(Vector<LabelEntry>.create());
+    variables.beginStage(Vector<LabelEntry>.create());
+    return Ok(BuildState {
+        folder: String.create(),
+        tag: name,
+        native: String.from(native.view())!,
+        platform: String.create(),
+        log: BuildLog { text: String.create(), isShown: false },
+        variables: variables,
+        rules: IgnoreRules.none(),
+        stageNames: Vector<String>.create(),
+        stages: Vector<BuiltStage>.create(),
+        cfg: commitSettings(backend, info, native.view()),
+        // As in Docker, a new entrypoint leaves the command.
+        hasCmd: true,
+        store: null,
+        noCache: true,
+        layerLock: null,
+        stepLock: null,
+    });
+}
+
+/// The settings of the container's image, with those that the container was made with.
+fn commitSettings(
+    backend: borrow LinuxNativeBackend,
+    info: borrow ContainerInfo,
+    native: StringView,
+) -> LinuxImageConfig {
+    let id = info.id.view();
+    var cfg = readLinuxImageConfig(backend.imageConfigPath(id).view()) ?? LinuxImageConfig.empty();
+    cfg.created = 0;
+    if (cfg.platform.length == 0) {
+        cfg.platform = String.from(native)!;
+    }
+    let meta = readFileText(backend.paths.metaJsonPath(id).view()).ok() ?? String.create();
+    if (Json.parse(meta.view().bytes()).ok() is Some(parsed)) {
+        let entrypoint = jsonStr(parsed, "entrypoint");
+        let words = jsonStrList(parsed, "args");
+        if (entrypoint.length > 0) {
+            cfg.entrypoint = Vector<String>.create();
+            cfg.entrypoint.push(entrypoint)!;
+            cfg.cmd = words;
+        } else if (words.length > 0) {
+            cfg.cmd = words;
+        }
+        for (entry in jsonStrList(parsed, "env").view()) {
+            setEnv(mut cfg.env, entry.view());
+        }
+    }
+    if (info.workingDir.length > 0) {
+        cfg.workdir = String.from(info.workingDir.view())!;
+    }
+    if (info.user.length > 0) {
+        cfg.user = String.from(info.user.view())!;
+    }
+    if (info.health.isCheck()) {
+        cfg.health = info.health.copy();
+    }
+    for (port in info.ports.view()) {
+        addOnce(mut cfg.ports, portKey(port).view());
+    }
+    for (label in info.labels.view()) {
+        // Such as its restart policy, which is no label for the user.
+        let key = label.key.view();
+        if (!key.startsWith("com.ceedocker.") && !key.startsWith("io.ceedocker.")) {
+            setLabel(mut cfg.labels, label.key.view(), label.value.view());
+        }
+    }
+    return cfg;
+}
+
+/// Carries out a `--change`.
+fn changeCommit(line: StringView, state: borrow mut BuildState) -> Result<void, BackendError> {
+    let (keyword, rest) = splitInstruction(line.trim());
+    if (keyword.length == 0 || !COMMIT_CHANGES.contains(sentence([" ", keyword.view(), " "][..]).view())) {
+        let why = sentence([keyword.view(), " is not a valid change command"][..]);
+        return Err(BackendError.of(BackendErrorKind.InvalidInput, why.view()));
+    }
+    if (keyword == "WORKDIR") {
+        // In a build this also makes the folder. Here the next container does, as with Docker.
+        let filled = state.variables.fill(rest, state.cfg.env);
+        state.cfg.workdir = containerPath(state.cfg.workdir.view(), stripOuterQuotes(filled.view()));
+        return checkVariables(state.variables);
+    }
+    return changeSettings(keyword.view(), rest, mut state);
+}
+
+/// The files of container `id`, as those of a build's last stage: a new layer on those of its image, or a copy of all.
+fn stageOfContainer(
+    backend: borrow LinuxNativeBackend,
+    id: StringView,
+    folder: StringView,
+) -> Result<BuiltStage, BackendError> {
+    let files = filesOfContainer(backend, id)?;
+    let place = joinPath(folder, "stage-0");
+    let store = backend.paths.buildLayersDir();
+    ensureDir(store.view());
+    let known = if (canShareLayers(backend.paths, backend.rootless)) layersOfImage(files.image.view()) else null;
+    var stage = StageFiles.empty(place.view(), store.view(), false);
+    if (known is Some(layers)) {
+        stage = StageFiles.onFolder(place.view(), files.image.view(), layers, store.view(), true)?;
+    }
+    if (stage.hasLayers()) {
+        let changes = joinPath(folder, "changes");
+        ensureDir(changes.view());
+        copyDirContents(joinPath(backend.paths.containerDir(id).view(), "upper").view(), changes.view())?;
+        dropOwnFiles(changes.view())?;
+        stage.addLayer(changes.view())?;
+    } else {
+        copyDirContents(files.rootfs.view(), stage.rootfs.view())?;
+    }
+    return Ok(BuiltStage {
+        files: stage,
+        layer: newLayerId(id),
+        config: String.create(),
+        args: Vector<LabelEntry>.create(),
+    });
+}
+
+/// Takes out of the changes in the folder `changes` what is only for that one container: the names and addresses of others.
+fn dropOwnFiles(changes: StringView) -> Result<void, BackendError> {
+    let hosts = joinPath(changes, "etc/hosts");
+    let name = joinPath(changes, "etc/hostname");
+    let servers = joinPath(changes, "etc/resolv.conf");
+    let given = ["-f", "--", hosts.view(), name.view(), servers.view()];
+    // A container may have made a link of `etc`, which must not lead out of the folder.
+    if (File.kind(joinPath(changes, "etc").view()).ok() != Some(Some(PathKind.Directory))) {
+        return Ok();
+    }
+    return match (Process.capture("rm", commandWords(given[..]), null)) {
+        Ok(o) => if (o.status == 0) Ok() else Err(
+            BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()),
+        ),
+        Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+    };
+}

@@ -1,0 +1,87 @@
+// `docker diff`, `docker pause` and `docker update`.
+
+fn fileEntry(path: StringView, sign: StringView) -> FileEntry =>
+    FileEntry { path: String.from(path)!, sign: String.from(sign)! };
+
+fn shownChanges(before: borrow Vector<FileEntry>, after: borrow Vector<FileEntry>) -> String {
+    var out = String.create();
+    for (change in changesBetween(before, after).view()) {
+        out.add().text(change.letter()).text(" ").text(change.path.view()).text(";").done()!;
+    }
+    return out;
+}
+
+@test
+fn aDiffNamesWhatChangedAndItsFolders() -> Result<void, TestFailure> {
+    var before = Vector<FileEntry>.create();
+    var after = Vector<FileEntry>.create();
+    // `find` gives them in any order, and "a-b" sorts between "a" and "a/b" as text.
+    for (path in ["etc", "etc/hosts", "etc/motd", "etc/passwd", "a/b", "a/b/c", "a", "a-b", "bin", "bin/sh"][..]) {
+        before.push(fileEntry(path, "1"))!;
+    }
+    Check.equalText("", shownChanges(before, before).view())?;
+    for (path in ["bin/sh", "bin", "a-b", "a", "etc", "etc/hosts", "etc/resolv.conf", "dev/null", "new", "new/x/y", "new/x"][..]) {
+        after.push(fileEntry(path, if (path == "etc/hosts") "2" else "1"))!;
+    }
+    after.push(fileEntry("etc/passwd", "2"))!;
+    return Check.equalText(
+        "C /a;D /a/b;C /etc;D /etc/motd;C /etc/passwd;A /new;A /new/x;A /new/x/y;",
+        shownChanges(before, after).view(),
+    );
+}
+
+@test
+fn onlyWhatCeeDockerWroteIsNoChange() -> Result<void, TestFailure> {
+    var before = Vector<FileEntry>.create();
+    before.push(fileEntry("etc", "1"))!;
+    var after = Vector<FileEntry>.create();
+    for (path in ["etc", "etc/hosts", "etc/resolv.conf", "proc", "sys", "dev", "dev/pts"][..]) {
+        after.push(fileEntry(path, "1"))!;
+    }
+    Check.equalText("", shownChanges(before, after).view())?;
+    after.push(fileEntry("etc/hosts.allow", "1"))!;
+    return Check.equalText("C /etc;A /etc/hosts.allow;", shownChanges(before, after).view());
+}
+
+@test
+fn aPausedContainerCountsAsRunning() -> Result<void, TestFailure> {
+    let json = "[{\"id\":\"a\",\"status\":\"paused\"},{\"id\":\"b\",\"status\":\"stopped\"}]";
+    let all = parseOciRuntimeListJson(json, false).ok() ?? Vector<ContainerInfo>.create();
+    Check.isTrue(all.length == 1, "one is listed")?;
+    Check.isTrue(all[0].isRunning() && all[0].isPaused(), "it runs and is paused")?;
+    return Check.equalText("Up (Paused)", statusText(all[0], "healthy", 0).view());
+}
+
+@test
+fn anUpdateChangesOnlyWhatItNames() -> Result<void, TestFailure> {
+    let meta = "{\"id\":\"web\",\"memoryBytes\":0,\"cpus\":2,\"networks\":[],\"bootId\":\"x\"}";
+    var change = ContainerUpdate.nothing();
+    change.memoryBytes = Some(1048576u64);
+    change.restart = Some(String.from("on-failure:3")!);
+    Check.equalText(
+        "{\"id\":\"web\",\"memoryBytes\":1048576,\"cpus\":2,\"networks\":[],\"bootId\":\"x\",\"restart\":\"on-failure:3\"}",
+        (metaWithUpdate(meta, change) ?? String.create()).view(),
+    )?;
+    Check.isTrue(metaWithUpdate("[]", change).isNull(), "no details")?;
+    change.cpus = Some(3u32);
+    let limits = "{\"memory\":{\"limit\":1048576},\"cpu\":{\"quota\":300000,\"period\":100000}}";
+    Check.equalText(
+        sentence(["{\"linux\":{\"resources\":", limits, "}}"][..]).view(),
+        (configWithUpdate("{\"linux\":{}}", change) ?? String.create()).view(),
+    )?;
+    return Check.equalText(
+        "{\"Memory\":1048576,\"NanoCpus\":3000000000,\"RestartPolicy\":{\"Name\":\"on-failure\",\"MaximumRetryCount\":3}}",
+        updateJson(change).view(),
+    );
+}
+
+@test
+fn restartPoliciesAreChecked() -> Result<void, TestFailure> {
+    for (policy in ["no", "always", "unless-stopped", "on-failure", "on-failure:5"][..]) {
+        Check.isTrue(isRestartPolicy(policy), policy)?;
+    }
+    for (policy in ["", "never", "always:3", "on-failure:", "on-failure:x"][..]) {
+        Check.isFalse(isRestartPolicy(policy), policy)?;
+    }
+    return Ok();
+}

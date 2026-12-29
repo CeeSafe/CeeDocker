@@ -61,7 +61,9 @@ fn statusText(c: borrow ContainerInfo, health: StringView, now: u64) -> String {
         if (c.started > 0) {
             out.add().text(" ").text(durationText(if (now > c.started) now - c.started else 0).view()).done()!;
         }
-        if (health.length > 0) {
+        if (c.isPaused()) {
+            out.append(" (Paused)")!;
+        } else if (health.length > 0) {
             out.add().text(if (health == "starting") " (health: " else " (").text(health).text(")").done()!;
         }
         return out;

@@ -705,28 +705,39 @@ public fn unsupportedOptions(parsed: borrow JsonValue) -> Vector<String> {
             }
         }
     }
-    if (parsed.get("HostConfig") is Some(host) && host.asObject() is Some(hostFields)) {
-        for (member in hostFields.members()) {
-            let field = member.key.view();
-            let isKnown = isAmong(KNOWN_HOST_FIELDS, field);
-            if (!isKnown && !isUnset(member.value) && !isUsual(field, member.value)) {
-                let option = optionOf(HOST_OPTIONS, field) ?? String.from(field)!;
-                noteIgnored(mut out, option.view());
-            }
-        }
+    if (parsed.get("HostConfig") is Some(host)) {
+        noteHostOptions(mut out, host);
         noteUnpublished(mut out, host);
         noteMountOptions(mut out, host);
-        let nanos = jsonU64(host, "NanoCpus");
-        if (nanos % NANOS_PER_CPU > 0) {
-            var asked = String.create();
-            let thousandths = nanos % NANOS_PER_CPU / 1000000;
-            let whole = nanos / NANOS_PER_CPU;
-            asked.format($"{whole}.{thousandths:03}");
-            out.push(cpusRounded(asked.view(), wholeCpus(nanos)))!;
-        }
+        noteCpus(mut out, host);
     }
     noteNetworks(mut out, parsed);
     return out;
+}
+
+/// The same for the settings that `docker run` and `docker update` have in common.
+public fn noteHostOptions(out: borrow mut Vector<String>, host: borrow JsonValue) {
+    let fields = host.asObject() ?? { return; };
+    for (member in fields.members()) {
+        let field = member.key.view();
+        let isKnown = isAmong(KNOWN_HOST_FIELDS, field);
+        if (!isKnown && !isUnset(member.value) && !isUsual(field, member.value)) {
+            let option = optionOf(HOST_OPTIONS, field) ?? String.from(field)!;
+            noteIgnored(mut out, option.view());
+        }
+    }
+}
+
+/// The same for a part of a CPU.
+public fn noteCpus(out: borrow mut Vector<String>, host: borrow JsonValue) {
+    let nanos = jsonU64(host, "NanoCpus");
+    if (nanos % NANOS_PER_CPU > 0) {
+        var asked = String.create();
+        let thousandths = nanos % NANOS_PER_CPU / 1000000;
+        let whole = nanos / NANOS_PER_CPU;
+        asked.format($"{whole}.{thousandths:03}");
+        out.push(cpusRounded(asked.view(), wholeCpus(nanos)))!;
+    }
 }
 
 /// Whether the object `options` sets anything but `known`.

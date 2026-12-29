@@ -274,6 +274,54 @@ public struct ActiveBackend {
             newName,
         ) else this.apple.renameContainer(oldId, newName);
 
+    public fn pauseContainer(borrow this, id: StringView) -> Result<void, BackendError> =>
+        if (this.isShared) this.shared.change("POST", "/containers/", id, "/pause")
+            else if (this.isLinux) this.linux.pauseContainer(id)
+            else Err(notOnApple("pause"));
+
+    public fn unpauseContainer(borrow this, id: StringView) -> Result<void, BackendError> =>
+        if (this.isShared) this.shared.change("POST", "/containers/", id, "/unpause")
+            else if (this.isLinux) this.linux.unpauseContainer(id)
+            else Err(notOnApple("unpause"));
+
+    /// What container `id` has changed in the files of its image.
+    public fn containerChanges(borrow this, id: StringView) -> Result<Vector<FileChange>, BackendError> =>
+        if (this.isShared) this.shared.containerChanges(id)
+            else if (this.isLinux) containerChanges(this.linux, id)
+            else Err(notOnApple("diff"));
+
+    /// Writes the files of container `id` to the tar archive `outPath`.
+    public fn exportContainer(borrow this, id: StringView, outPath: StringView) -> Result<void, BackendError> =>
+        if (this.isShared) this.shared.exportContainer(id, outPath)
+            else if (this.isLinux) exportContainer(this.linux, id, outPath)
+            else this.apple.exportContainer(id, outPath);
+
+    /// Makes an image of container `id`, and gives its ID.
+    public fn commitContainer(borrow this, id: StringView, ask: borrow CommitAsk) -> Result<String, BackendError> =>
+        if (this.isShared) this.shared.commitContainer(id, ask)
+            else if (this.isLinux) commitContainer(this.linux, id, ask)
+            else this.apple.commitContainer(id, ask);
+
+    public fn updateContainer(
+        borrow this,
+        id: StringView,
+        change: borrow ContainerUpdate,
+    ) -> Result<void, BackendError> {
+        if (this.isShared) {
+            return this.shared.updateContainer(id, change);
+        }
+        if (!this.isLinux) {
+            return Err(notOnApple("update"));
+        }
+        let before = this.linux.inspectContainer(id)?;
+        updateContainer(this.linux, id, change)?;
+        if (change.restart.isSome() && before.status.view() == "stopped" && !startsAgain(this, before)) {
+            // As in Docker, one that has ended stays so until a client starts it.
+            markRestartsSpent(id);
+        }
+        return Ok();
+    }
+
     public fn buildImageStreaming(borrow this, buildArgs: borrow Vector<StringView>) -> Result<i32, BackendError> =>
         if (this.isShared) this.shared.buildImageStreaming(
             buildArgs,
@@ -515,3 +563,8 @@ fn networksAreFixed() -> BackendError =>
         BackendErrorKind.Unsupported,
         "on apple-container, a container keeps the networks it was made with: make it with --network for each",
     );
+
+fn notOnApple(command: StringView) -> BackendError => BackendError.of(
+    BackendErrorKind.Unsupported,
+    sentence(["Apple's container engine has nothing for ", command, ": the shared VM's engine has"][..]).view(),
+);

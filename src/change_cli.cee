@@ -1,0 +1,154 @@
+// The commands `pause`, `unpause`, `export`, `diff`, `commit` and `update`, for `linux-native` and `apple-container`.
+
+const CHANGE_COMMANDS: StringView = " pause unpause export diff commit update ";
+
+/// Carries out one of these commands. Null if `command` is another one.
+public fn runChangeCommand(command: StringView) -> i32? {
+    if (command.contains(" ") || !CHANGE_COMMANDS.contains(sentence([" ", command, " "][..]).view())) {
+        return null;
+    }
+    let backend = ActiveBackend.configured();
+    return Some(
+        match (changeCommand(backend, command)) {
+            Ok(_) => 0,
+            Err(e) => {
+                Console.writeErrorLine($"ceedocker: {e.message}");
+                1
+            }
+        },
+    );
+}
+
+/// The options and names of a command.
+struct ChangeWords {
+    names: Vector<String>;
+    output: String;
+    commit: CommitAsk;
+    update: ContainerUpdate;
+}
+
+fn wrongUsage(text: StringView) -> BackendError =>
+    BackendError.of(BackendErrorKind.InvalidInput, sentence(["usage: ceedocker ", text][..]).view());
+
+fn badValue(option: StringView, value: StringView, wanted: StringView) -> BackendError =>
+    BackendError.of(BackendErrorKind.InvalidInput, notAValue(option, value, wanted).view());
+
+fn usageOf(command: StringView) -> StringView => if (command == "export") "export -o OUT.tar ID"
+    else if (command == "diff") "diff ID"
+    else if (command == "commit") "commit [-c CHANGE] [--pause=false] ID [IMAGE]"
+    else if (command == "update") "update [-m SIZE] [--cpus N] [--restart POLICY] ID..."
+    else if (command == "pause") "pause ID..."
+    else "unpause ID...";
+
+fn readChangeWords(command: StringView) -> Result<ChangeWords, BackendError> {
+    var out = ChangeWords {
+        names: Vector<String>.create(),
+        output: String.create(),
+        commit: CommitAsk { tag: String.create(), changes: Vector<String>.create(), pauses: true },
+        update: ContainerUpdate.nothing(),
+    };
+    var i: usize = 2;
+    while (Process.argument(i) is Some(word)) {
+        i += 1;
+        if (!word.startsWith("-")) {
+            out.names.push(String.from(word)!)!;
+            continue;
+        }
+        let equals = if (word.startsWith("--")) word.indexOf("=") else null;
+        let option = word[..equals ?? word.length];
+        if (command == "commit" && (option == "--pause" || option == "-p")) {
+            let value = if (equals is Some(at)) word[at + 1..] else "true";
+            out.commit.pauses = value != "false" && value != "0";
+            continue;
+        }
+        var value: StringView = "";
+        if (equals is Some(at)) {
+            value = word[at + 1..];
+        } else {
+            value = Process.argument(i) ?? { return Err(wrongUsage(usageOf(command))); };
+            i += 1;
+        }
+        if (command == "export" && (option == "-o" || option == "--output")) {
+            out.output = String.from(value)!;
+        } else if (command == "commit" && (option == "-c" || option == "--change")) {
+            out.commit.changes.push(String.from(value)!)!;
+        } else if (command == "update" && (option == "-m" || option == "--memory")) {
+            let bytes = parseMemoryBytes(value);
+            if (bytes == 0) {
+                return Err(badValue(option, value, "an amount such as 512m"));
+            }
+            out.update.memoryBytes = Some(bytes);
+        } else if (command == "update" && option == "--cpus") {
+            let nanos = parseNanoCpus(value) ?? { return Err(badValue(option, value, "a number of CPUs")); };
+            out.update.cpus = Some(wholeCpus(nanos));
+            if (nanos % NANOS_PER_CPU > 0) {
+                warnOption(cpusRounded(value, wholeCpus(nanos)).view());
+            }
+        } else if (command == "update" && option == "--restart") {
+            checkRestartPolicy(value)?;
+            out.update.restart = Some(String.from(value)!);
+        } else {
+            return Err(wrongUsage(usageOf(command)));
+        }
+    }
+    let count = out.names.length;
+    let isUpdate = out.update.memoryBytes.isSome() || out.update.cpus.isSome() || out.update.restart.isSome();
+    let isWrong = count == 0 || command == "export" && (count > 1 || out.output.length == 0) ||
+        command == "diff" && count > 1 || command == "commit" && count > 2 || command == "update" && !isUpdate;
+    return if (isWrong) Err(wrongUsage(usageOf(command))) else Ok(out);
+}
+
+fn changeCommand(backend: borrow ActiveBackend, command: StringView) -> Result<void, BackendError> {
+    var words = readChangeWords(command)?;
+    if (command == "commit" && words.names.length == 2) {
+        // Without a tag it is `latest`, as in Docker.
+        words.commit.tag = imageRefWithTag(words.names[1].view(), "");
+        let _ = words.names.pop();
+    }
+    var problem: BackendError? = null;
+    for (given in words.names.view()) {
+        let id = if (backend.isLinuxNative()) containerNamed(backend.linux.paths, given.view())?
+            else String.from(given.view())!;
+        if (changeOne(backend, command, id.view(), words) is Err(e)) {
+            if (words.names.length == 1) {
+                return Err(e);
+            }
+            // The others can still be done.
+            Console.writeErrorLine($"ceedocker: {e.message}");
+            problem = Some(BackendError.of(e.kind, sentence([command, " did not work for all of them"][..]).view()));
+        }
+    }
+    return if (problem is Some(e)) Err(e) else Ok();
+}
+
+fn changeOne(
+    backend: borrow ActiveBackend,
+    command: StringView,
+    id: StringView,
+    words: borrow ChangeWords,
+) -> Result<void, BackendError> {
+    if (command == "diff") {
+        for (change in backend.containerChanges(id)?.view()) {
+            let letter = change.letter();
+            Console.writeLine($"{letter} {change.path}");
+        }
+        return Ok();
+    }
+    if (command == "commit") {
+        let made = backend.commitContainer(id, words.commit)?;
+        Console.writeLine(made.view());
+        return Ok();
+    }
+    if (command == "export") {
+        return backend.exportContainer(id, words.output.view());
+    }
+    if (command == "pause") {
+        backend.pauseContainer(id)?;
+    } else if (command == "unpause") {
+        backend.unpauseContainer(id)?;
+    } else {
+        backend.updateContainer(id, words.update)?;
+    }
+    Console.writeLine(id);
+    return Ok();
+}

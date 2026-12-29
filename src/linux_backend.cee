@@ -52,6 +52,9 @@ public struct LinuxNativePaths {
     /// Is there while a container waits for its first start, of which the runtime knows nothing.
     public fn waitingPath(borrow this, id: StringView) -> String => joinPath(this.containerDir(id).view(), "waiting");
 
+    /// There while the container is paused.
+    public fn pausedPath(borrow this, id: StringView) -> String => joinPath(this.containerDir(id).view(), "paused");
+
     /// The layers of pulled and loaded images.
     public fn layersDir(borrow this) -> String => joinPath(this.root.view(), "l");
 
@@ -144,14 +147,14 @@ public fn parseOciRuntimeListJson(rawJson: StringView, all: bool) -> Result<Vect
             for (item in arr.view()) {
                 let id = jsonStr(item, "id");
                 let rawStatus = jsonStr(item, "status");
-                let status = if (rawStatus == "running") {
-                    String.from("running")!
+                let status = if (rawStatus == "running" || rawStatus == "paused") {
+                    String.from(rawStatus.view())!
                 } else if (rawStatus == "created") {
                     String.from("created")!
                 } else {
                     String.from("stopped")!
                 };
-                if (!all && status.view() != "running") {
+                if (!all && status.view() != "running" && status.view() != "paused") {
                     continue;
                 }
                 let bundle = jsonStr(item, "bundle");
@@ -911,6 +914,11 @@ public struct LinuxNativeBackend {
         }
         info.imageDigest = this.containerImageId(info.id.view(), info.image.view());
         info.uid = uidOf(this.paths, info.id.view());
+        // That of `docker update`. The runtime knows the first one.
+        let policy = jsonStr(parsed, "restart");
+        if (policy.length > 0) {
+            setLabel(mut info.labels, "com.ceedocker.restart", policy.view());
+        }
         info.memoryBytes = jsonU64(parsed, "memoryBytes");
         info.cpus = truncate<u32>(jsonU64(parsed, "cpus"));
         info.networks = networksInMeta(parsed);
@@ -2116,6 +2124,7 @@ public struct LinuxNativeBackend {
         id: StringView,
         options: borrow ExecOptions,
     ) -> Result<Vector<String>, BackendError> {
+        this.refusePaused(id)?;
         var user = this.execUser(id);
         if (options.user.length > 0) {
             let ids = imageUserIds(options.user.view(), this.paths.rootfsPath(id).view(), false)?;
@@ -2177,6 +2186,49 @@ public struct LinuxNativeBackend {
             ),
             Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
         };
+    }
+
+    /// Stops the processes of container `id` where they are, until `unpauseContainer`.
+    public fn pauseContainer(borrow this, id: StringView) -> Result<void, BackendError> {
+        let info = this.inspectContainer(id)?;
+        if (info.isPaused() || !info.isRunning()) {
+            let state = if (info.isPaused()) " is already paused" else " is not running";
+            let why = sentence(["container ", id, state][..]);
+            return Err(BackendError.of(BackendErrorKind.Conflict, why.view()));
+        }
+        // Before it is: a stop has to know it.
+        let note = this.paths.pausedPath(id);
+        let _ = writeFileText(note.view(), "");
+        if (this.execRuntimeChecked(commandWords(["pause", id][..])) is Err(e)) {
+            let _ = File.remove(note.view());
+            return Err(e);
+        }
+        return Ok();
+    }
+
+    public fn unpauseContainer(borrow this, id: StringView) -> Result<void, BackendError> {
+        let note = this.paths.pausedPath(id);
+        let info = this.inspectContainer(id)?;
+        if (!info.isPaused()) {
+            let _ = File.remove(note.view());
+            let why = sentence(["container ", id, " is not paused"][..]);
+            return Err(BackendError.of(BackendErrorKind.Conflict, why.view()));
+        }
+        let _ = this.execRuntimeChecked(commandWords(["resume", id][..]))?;
+        let _ = File.remove(note.view());
+        return Ok();
+    }
+
+    /// An error if container `id` is paused, as nothing can start in it.
+    fn refusePaused(borrow this, id: StringView) -> Result<void, BackendError> {
+        if (!isResourceName(id) || !fileExists(this.paths.pausedPath(id).view())) {
+            return Ok();
+        }
+        if (this.inspectContainer(id) is Ok(info) && info.isPaused()) {
+            let why = sentence(["container ", id, " is paused, unpause the container before exec"][..]);
+            return Err(BackendError.of(BackendErrorKind.Conflict, why.view()));
+        }
+        return Ok();
     }
 
     public fn renameContainer(borrow this, oldId: StringView, newName: StringView) -> Result<void, BackendError> {
@@ -3297,6 +3349,10 @@ impl RuntimeBackend for LinuxNativeBackend {
         let known = runtimeSignal(if (signal.length > 0) signal else "KILL");
         args.push(known.view())!;
         let _ = this.execRuntimeChecked(args)?;
+        if (fileExists(this.paths.pausedPath(id).view())) {
+            // Only a process that goes on can end by a signal.
+            let _ = this.unpauseContainer(id);
+        }
         return Ok();
     }
 
@@ -3311,6 +3367,7 @@ impl RuntimeBackend for LinuxNativeBackend {
     }
 
     fn execContainer(borrow this, id: StringView, cmd: borrow Vector<String>) -> Result<String, BackendError> {
+        this.refusePaused(id)?;
         var args = Vector<StringView>.create();
         args.push("exec")!;
         let user = this.execUser(id);
