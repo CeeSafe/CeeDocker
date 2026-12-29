@@ -622,8 +622,7 @@ fn cmdMachine() -> i32 {
             let nm = padRight(c.name.view(), 20);
             let st = padRight(c.status.view(), 9);
             let os = padRight(c.platformOs.view(), 9);
-            var cpuStr = String.create();
-            cpuStr.add().number(c.cpus as u64).done()!;
+            let cpuStr = cpusText(c.nanoCpus);
             let cp = padRight(cpuStr.view(), 5);
             let mem = padRight(formatBytes(c.memoryBytes).view(), 10);
             var ports = String.create();
@@ -1015,7 +1014,7 @@ fn cmdOciSpec() -> i32 {
             opts.hostname = String.from(nm)!;
             i += 2;
         } else if (!imageFound && a == "--cpus" && i + 1 < n) {
-            spec.cpus = parseU32(Process.argument(i + 1) ?? "0");
+            spec.nanoCpus = parseNanoCpus(Process.argument(i + 1) ?? "") ?? 0;
             i += 2;
         } else if (!imageFound && (a == "-m" || a == "--memory") && i + 1 < n) {
             spec.memoryBytes = parseMemoryBytes(Process.argument(i + 1) ?? "");
@@ -1313,7 +1312,8 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         appendJsonKvString(mut out, "bundle", backend.paths.bundleDir(c.id.view()).view(), true);
         appendJsonKvString(mut out, "ipAddress", c.ipAddress.view(), true);
         appendJsonKvU64(mut out, "memoryBytes", c.memoryBytes, true);
-        appendJsonKvU64(mut out, "cpus", c.cpus as u64, true);
+        appendJsonKvU64(mut out, "cpus", wholeCpus(c.nanoCpus) as u64, true);
+        appendJsonKvU64(mut out, "nanoCpus", c.nanoCpus, true);
         out.append("}")!;
         Console.writeLine(out.view());
         return 0;

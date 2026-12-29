@@ -429,6 +429,7 @@ public struct SharedVmBackend {
     fn runNew(borrow this, command: StringView, spec: borrow CreateSpec) -> Result<String, BackendError> {
         var args = this.apple.buildContainerArgs(command, spec);
         nameNetworkAliases(mut args, spec);
+        limitCpusExactly(mut args, spec);
         nameEmptyVolumes(mut args, spec);
         var words = Vector<StringView>.create();
         for (arg in args.view()) {
@@ -1151,6 +1152,19 @@ fn nameEmptyVolumes(args: borrow mut Vector<String>, spec: borrow CreateSpec) {
             if (args[i - 1].view() == "--volume" && args[i].view() == given.view()) {
                 args[i].append(if (m.readOnly) ",nocopy" else ":nocopy")!;
             }
+        }
+    }
+}
+
+/// Puts the CPUs of `spec` into `args`, where they are rounded for Apple's `container`.
+fn limitCpusExactly(args: borrow mut Vector<String>, spec: borrow CreateSpec) {
+    if (spec.nanoCpus == 0) {
+        return;
+    }
+    for (i in 0..args.length - 1) {
+        if (args[i].view() == "--cpus") {
+            args[i + 1] = cpusText(spec.nanoCpus);
+            return;
         }
     }
 }

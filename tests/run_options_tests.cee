@@ -27,7 +27,7 @@ fn runOptionsAreRead() -> Result<void, TestFailure> {
     Check.isTrue(spec.mounts[1].readOnly, "ro among other options")?;
     Check.equalText("b=c", spec.labels[0].value.view())?;
     Check.equalText("", spec.labels[1].value.view())?;
-    Check.equalU64(1, spec.cpus as u64)?;
+    Check.equalU64(500000000, spec.nanoCpus)?;
     Check.equalU64(1073741824, spec.memoryBytes)?;
     // What follows the image is the command's.
     Check.equalU64(2, spec.args.length as u64)?;
@@ -182,7 +182,6 @@ fn aClientIsToldWhatHasNoEffect() -> Result<void, TestFailure> {
         --dns-search is not supported, so it has no effect
         Unheard is not supported, so it has no effect
         port 82/tcp is not published, as only one port of the host can be given
-        --cpus 1.500 is rounded up to 2, as only whole CPUs are supported
 
         """, unsupportedIn("""
         {"StopSignal":"INT","HostConfig":{"Privileged":true,"Dns":["1.1.1.1"],"DnsSearch":["a.b"],"Unheard":5,"NanoCpus":1500000000,
@@ -227,7 +226,7 @@ fn aClientsVolumesAreRead() -> Result<void, TestFailure> {
     let spec = parseCreateSpec("n", """
         {"Image":"i","Hostname":"box","Volumes":{"/data":{}},"HostConfig":{"Binds":["v:/x:ro,z"],"NanoCpus":500000000}}
         """).ok()!;
-    Check.isTrue(isNewVolume(spec.mounts[0]) && spec.mounts[1].readOnly && spec.cpus == 1, "mounts and cpus")?;
+    Check.isTrue(isNewVolume(spec.mounts[0]) && spec.mounts[1].readOnly && spec.nanoCpus == 500000000, "mounts and cpus")?;
     Check.equalText("box", spec.hostname.view())?;
     Check.isTrue(parseCreateSpec("n", "{\"Image\":\"i\",\"Volumes\":{\"x:y\":{}}}").isErr(), "no folder")?;
     return Check.isTrue(parseCreateSpec("n", "{\"Image\":\"i\",\"HostConfig\":{\"Binds\":[\"x:y\"]}}").isErr(), "not absolute");
@@ -293,4 +292,33 @@ fn aCommandIsShownWithoutTheInitProgram() -> Result<void, TestFailure> {
     let own = withoutInit(words);
     Check.equalText("sleep 9", joinWords(own, " ").view())?;
     return Check.equalText("sleep 9", joinWords(withoutInit(own), " ").view());
+}
+
+@test
+fn partsOfACpuAreExact() -> Result<void, TestFailure> {
+    Check.equalText("1.5", cpusText(1500000000).view())?;
+    Check.equalText("0.25", cpusText(250000000).view())?;
+    Check.equalText("20", cpusText(20000000000).view())?;
+    Check.equalText("0", cpusText(0).view())?;
+    Check.equalU64(1000, cpuQuota(LEAST_NANO_CPUS))?;
+    Check.equalU64(50000, cpuQuota(500000000))?;
+    Check.equalText("--cpus takes 0.01 or more", runMistake("--cpus 0.001 img").view())?;
+    Check.isTrue(cpusRounded(2000000000).isNull(), "whole ones need no word")?;
+    Check.equalText(
+        "--cpus 1.5 is rounded up to 2, as this engine only limits whole CPUs",
+        (cpusRounded(1500000000) ?? String.create()).view(),
+    )?;
+    let old = Json.parse("{\"cpus\":2}".bytes()).ok()!;
+    let new = Json.parse("{\"cpus\":1,\"nanoCpus\":500000000}".bytes()).ok()!;
+    return Check.isTrue(nanoCpusInMeta(old) == 2000000000 && nanoCpusInMeta(new) == 500000000, "an old container's too");
+}
+
+@test
+fn onlyApplesEngineRoundsCpus() -> Result<void, TestFailure> {
+    let spec = runWords("--cpus 0.5 img --cpus 3").ok()!;
+    var args = AppleContainerBackend.default().buildContainerArgs("run", spec);
+    Check.isTrue(joinWords(args, " ").view().contains("--cpus 1 "), "rounded for it")?;
+    limitCpusExactly(mut args, spec);
+    let text = joinWords(args, " ");
+    return Check.isTrue(text.view().contains("--cpus 0.5 ") && text.view().endsWith("--cpus 3"), "exact in the shared VM");
 }

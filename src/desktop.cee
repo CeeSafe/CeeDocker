@@ -703,7 +703,7 @@ fn machinesView(
         ui.close();
 
         var specs = String.create();
-        specs.add().number(vm.cpus as u64).text(" CPUs  |  ").text(
+        specs.add().text(cpusText(vm.nanoCpus).view()).text(" CPUs  |  ").text(
             formatBytes(vm.memoryBytes).view(),
         ).text("  |  ").text(
             vm.platformOs.view(),

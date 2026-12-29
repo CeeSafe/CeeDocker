@@ -296,7 +296,6 @@ fn updateFromApi(backend: borrow ActiveBackend, id: StringView, body: StringView
     }
     var warnings = Vector<String>.create();
     noteHostOptions(mut warnings, parsed);
-    noteCpus(mut warnings, parsed);
     var out = String.from("{\"Warnings\":")!;
     appendJsonStrArray(mut out, warnings);
     out.append("}")!;
@@ -525,7 +524,7 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
     appendJsonKvU64(mut out, "Memory", c.memoryBytes, false);
     out.append(",\"RestartPolicy\":")!;
     appendRestartPolicy(mut out, policy);
-    appendJsonKvU64(mut out, "NanoCpus", (c.cpus as u64) * 1000000000, true);
+    appendJsonKvU64(mut out, "NanoCpus", c.nanoCpus, true);
     appendJsonKvBool(mut out, "ReadonlyRootfs", c.host.readOnlyRoot, true);
     out.append(",\"CapAdd\":")!;
     appendJsonStrArray(mut out, c.host.capAdd);
@@ -736,7 +735,10 @@ fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, Str
             spec.removeAfter = jsonBool(hc, "AutoRemove");
             readHostSettings(hc, mut spec)?;
             spec.memoryBytes = jsonU64(hc, "Memory");
-            spec.cpus = wholeCpus(jsonU64(hc, "NanoCpus"));
+            spec.nanoCpus = match (nanoCpusIn(hc)) {
+                Ok(nanos) => nanos,
+                Err(e) => { return Err(String.from(e.message.view())!); }
+            };
             match (hc.get("RestartPolicy")) {
                 Some(rp) => {
                     let rpName = jsonStr(rp, "Name");

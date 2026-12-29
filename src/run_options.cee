@@ -218,10 +218,10 @@ fn setRunOption(spec: borrow mut CreateSpec, option: StringView, value: StringVi
         })!;
     } else if (option == "--cpus") {
         let nanos = parseNanoCpus(value) ?? { return Err(notAValue(option, value, "a number of CPUs")); };
-        spec.cpus = wholeCpus(nanos);
-        if (nanos % NANOS_PER_CPU > 0) {
-            warnOption(cpusRounded(value, spec.cpus).view());
+        if (nanos < LEAST_NANO_CPUS) {
+            return Err(String.from(TOO_FEW_CPUS)!);
         }
+        spec.nanoCpus = nanos;
     } else if (option == "-m" || option == "--memory") {
         spec.memoryBytes = parseMemoryBytes(value);
         if (spec.memoryBytes == 0 && value != "0") {
@@ -538,6 +538,9 @@ public fn jsonTexts(object: borrow JsonValue, key: StringView) -> Vector<String>
 }
 
 const NANOS_PER_CPU: u64 = 1000000000;
+/// As Docker has it. The kernel takes no less.
+const LEAST_NANO_CPUS: u64 = 10000000;
+const TOO_FEW_CPUS: StringView = "--cpus takes 0.01 or more";
 
 /// `1.5` as Docker's API gives it, in billionths. Null if it is not a number above 0.
 fn parseNanoCpus(text: StringView) -> u64? {
@@ -557,13 +560,36 @@ fn parseNanoCpus(text: StringView) -> u64? {
     return if (nanos > 0) Some(nanos) else null;
 }
 
-/// The engines limit whole CPUs. Rounded up, so that a small part is not taken for no limit.
+/// For an engine that limits whole CPUs only. Rounded up, so that a small part is not taken for no limit.
 fn wholeCpus(nanos: u64) -> u32 => saturatingTruncate<u32>((nanos + NANOS_PER_CPU - 1) / NANOS_PER_CPU);
 
-fn cpusRounded(asked: StringView, cpus: u32) -> String {
+/// Billionths of a CPU as a number of CPUs, such as `1.5`.
+public fn cpusText(nanos: u64) -> String {
+    let whole = nanos / NANOS_PER_CPU;
+    let part = nanos % NANOS_PER_CPU;
     var out = String.create();
-    out.format($"--cpus {asked} is rounded up to {cpus}, as only whole CPUs are supported");
-    return out;
+    if (part == 0) {
+        out.format($"{whole}");
+        return out;
+    }
+    out.format($"{whole}.{part:09}");
+    var end = out.length;
+    while (out.view()[..end].endsWith("0")) {
+        end -= 1;
+    }
+    return String.from(out.view()[..end])!;
+}
+
+/// What to say where only whole CPUs are limited. Null if `nanos` are.
+public fn cpusRounded(nanos: u64) -> String? {
+    if (nanos % NANOS_PER_CPU == 0) {
+        return null;
+    }
+    let asked = cpusText(nanos);
+    let cpus = wholeCpus(nanos);
+    var out = String.create();
+    out.format($"--cpus {asked} is rounded up to {cpus}, as this engine only limits whole CPUs");
+    return Some(out);
 }
 
 /// The options of `docker run` behind the fields of `HostConfig` that have no effect here.
@@ -709,7 +735,6 @@ public fn unsupportedOptions(parsed: borrow JsonValue) -> Vector<String> {
         noteHostOptions(mut out, host);
         noteUnpublished(mut out, host);
         noteMountOptions(mut out, host);
-        noteCpus(mut out, host);
     }
     noteNetworks(mut out, parsed);
     return out;
@@ -725,18 +750,6 @@ public fn noteHostOptions(out: borrow mut Vector<String>, host: borrow JsonValue
             let option = optionOf(HOST_OPTIONS, field) ?? String.from(field)!;
             noteIgnored(mut out, option.view());
         }
-    }
-}
-
-/// The same for a part of a CPU.
-public fn noteCpus(out: borrow mut Vector<String>, host: borrow JsonValue) {
-    let nanos = jsonU64(host, "NanoCpus");
-    if (nanos % NANOS_PER_CPU > 0) {
-        var asked = String.create();
-        let thousandths = nanos % NANOS_PER_CPU / 1000000;
-        let whole = nanos / NANOS_PER_CPU;
-        asked.format($"{whole}.{thousandths:03}");
-        out.push(cpusRounded(asked.view(), wholeCpus(nanos)))!;
     }
 }
 
