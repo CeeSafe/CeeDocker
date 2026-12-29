@@ -16,15 +16,28 @@ your home folder.
 
 | Area | Docker commands |
 |---|---|
-| Containers | `run`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `rename`, `ps`, `port`, `inspect`, `wait`, `container prune` |
-| Input and output | `logs`, `attach`, `exec`, `cp`, `top`, `stats`, `events` |
-| Images | `images`, `pull`, `push`, `build`, `tag`, `rmi`, `save`, `load`, `image prune`, `builder prune`, `buildx du` |
+| Containers | `run`, `create`, `start`, `stop`, `restart`, `kill`, `pause`, `unpause`, `update`, `rm`, `rename`, `ps`, `port`, `inspect`, `wait`, `container prune` |
+| Input and output | `logs`, `attach`, `exec`, `cp`, `diff`, `export`, `top`, `stats`, `events` |
+| Images | `images`, `pull`, `push`, `build`, `tag`, `rmi`, `save`, `load`, `commit`, `image prune`, `builder prune`, `buildx du` |
 | Networks, volumes | `ls`, `create`, `inspect`, `rm`; `network connect`, `network disconnect`; `network prune`, `volume prune` |
 | Engine | `version`, `info`, `system prune` |
 
+## Pause, diff, commit and update
+
+- **`pause`**: a paused container counts as running. Nothing can start in it, so `exec`, `top` and `cp` give an error, and its health checks wait. `stop` and
+  `kill` have it go on, so that it can end. `events` are found by looking now and then, so a pause of a moment may be missing there.
+- **`diff`** compares the container's files with its image's. It leaves out what the engine itself writes: `/etc/hosts`, `/etc/resolv.conf`, `/etc/hostname`, `/dev`, `/proc` and `/sys`.
+  A new time alone does not make a folder a changed one.
+- **`export`** has all files but those in volumes. The daemon makes the whole archive before it sends it.
+- **`commit`** adds one layer to those of the container's image. It takes `--change` with `CMD`, `ENTRYPOINT`, `ENV`, `EXPOSE`, `HEALTHCHECK`, `LABEL`, `STOPSIGNAL`, `USER`, `VOLUME` and
+  `WORKDIR`. `--author` and `--message` have no effect. On `apple-container` it takes only the name of the image.
+- **`update`** changes `--memory`, `--cpus` and `--restart`, and warns about the other options. Another policy does not start a container that has already ended.
+
+Without root, `pause` and the limits of `update` need a cgroup that the user may change. Where there is none, they give an error, and `commit` does not pause the container.
+
 ## What does not
 
-These have no support: `pause`, `unpause`, `update`, `commit`, `export` and `diff`.
+On `apple-container`, `pause`, `unpause`, `update` and `diff` have no support.
 
 `docker run` warns about options that have no effect, and starts the container all the same. These work:
 
@@ -95,7 +108,9 @@ cannot give secrets.
 | `/containers/{id}` | DELETE |
 | `/containers/prune` | POST |
 | `/containers/{id}/json`, `logs`, `top`, `stats` | GET |
-| `/containers/{id}/start`, `stop`, `restart`, `kill`, `wait`, `rename`, `attach`, `resize`, `exec` | POST |
+| `/containers/{id}/start`, `stop`, `restart`, `kill`, `pause`, `unpause`, `update`, `wait`, `rename`, `attach`, `resize`, `exec` | POST |
+| `/containers/{id}/changes`, `export` | GET |
+| `/commit` | POST |
 | `/containers/{id}/archive` | HEAD, GET, PUT |
 | `/exec/{id}/start`, `resize`; `/exec/{id}/json` | POST; GET |
 | `/build`; `/session`, `/grpc` (BuildKit) | POST |

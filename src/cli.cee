@@ -26,6 +26,11 @@ fn printUsage() {
                ceedocker port ID [PORT]        the published ports of a container
                ceedocker run [-d] [--rm] [--name N] [-p H:C] [-v S:D] [-e K=V] [--network NET] [--health-cmd CMD] IMAGE [CMD...]
                ceedocker start|stop|restart|kill|rm [-f] [-v] ID
+               ceedocker pause|unpause ID      stop the processes of a container where they are, or have them go on
+               ceedocker update [-m SIZE] [--cpus N] [--restart POLICY] ID   change a container
+               ceedocker diff ID               what a container changed in the files of its image
+               ceedocker export -o OUT.tar ID  save the files of a container to a tar archive
+               ceedocker commit [-c CHANGE] ID [IMAGE]   make an image of a container
                ceedocker logs [-f] [-t] [-n N] [--since TIME] [--until TIME] ID   fetch container logs
                ceedocker exec ID CMD...        run a command in a running container
                ceedocker images                list images
@@ -1393,6 +1398,9 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         }
         return code;
     }
+    if (runChangeCommand(command) is Some(status)) {
+        return status;
+    }
     if (command == "kill") {
         let names = linuxNamesFromCli(backend, false) ?? { return 1; };
         var code: i32 = 0;
@@ -1893,6 +1901,9 @@ public fn dispatchCli(command: StringView) -> i32 {
             }
         }
         return code;
+    }
+    if (runChangeCommand(command) is Some(status)) {
+        return status;
     }
     if (command == "kill") {
         let names = namesFromCli(2, false) ?? { return 1; };

@@ -554,6 +554,50 @@ public struct SharedVmBackend {
         };
     }
 
+    public fn containerChanges(borrow this, id: StringView) -> Result<Vector<FileChange>, BackendError> {
+        let raw = this.call("GET", sentence(["/containers/", id, "/changes"][..]).view(), "")?;
+        let parsed = parseApi(raw.view())?;
+        var out = Vector<FileChange>.create();
+        if (parsed.asArray() is Some(items)) {
+            for (item in items.view()) {
+                out.push(FileChange { kind: truncate<u8>(jsonU64(item, "Kind")), path: jsonStr(item, "Path") })!;
+            }
+        }
+        return Ok(out);
+    }
+
+    public fn exportContainer(borrow this, id: StringView, outPath: StringView) -> Result<void, BackendError> {
+        requireShared(outPath)?;
+        let _ = this.capture(commandWords(["export", "-o", outPath, id][..]))?;
+        return Ok();
+    }
+
+    public fn commitContainer(borrow this, id: StringView, ask: borrow CommitAsk) -> Result<String, BackendError> {
+        var words = commandWords(["commit"][..]);
+        if (!ask.pauses) {
+            words.push("--pause=false")!;
+        }
+        for (change in ask.changes.view()) {
+            words.push("--change")!;
+            words.push(change.view())!;
+        }
+        words.push(id)!;
+        if (ask.tag.length > 0) {
+            words.push(ask.tag.view())!;
+        }
+        let said = this.capture(words)?;
+        return Ok(String.from(said.view().trim())!);
+    }
+
+    public fn updateContainer(
+        borrow this,
+        id: StringView,
+        change: borrow ContainerUpdate,
+    ) -> Result<void, BackendError> {
+        let _ = this.call("POST", sentence(["/containers/", id, "/update"][..]).view(), updateJson(change).view())?;
+        return Ok();
+    }
+
     public fn renameContainer(borrow this, oldId: StringView, newName: StringView) -> Result<void, BackendError> {
         var after = String.from("/rename?name=")!;
         after.append(newName)!;

@@ -1,0 +1,225 @@
+// `docker diff` and `docker export` on `linux-native`: what a container has changed in its image's files, and all its files.
+
+/// A file, a folder or a link.
+public struct FileEntry {
+    /// Without a slash at its start.
+    public path: String;
+    /// Another one if it changes: its kind, mode and owner, and of all but a folder also its size, time and target.
+    public sign: String;
+}
+
+public struct FileChange {
+    /// As Docker numbers them: 0 is changed, 1 is new and 2 is gone.
+    public kind: u8;
+    /// From the container's root, with a slash at its start.
+    public path: String;
+}
+
+impl FileChange {
+    /// As `docker diff` shows it.
+    public fn letter(borrow this) -> StringView => if (this.kind == 0) "C" else if (this.kind == 1) "A" else "D";
+}
+
+/// What CeeDocker and the runtime put into the files of a container, which Docker does not show either.
+const OWN_FILES: StringView = " etc/hosts etc/hostname etc/resolv.conf dev proc sys ";
+
+fn isOwnFile(path: StringView) -> bool {
+    let top = path[..path.indexOf("/") ?? path.length];
+    return top == "dev" || top == "proc" || top == "sys" || OWN_FILES.contains(sentence([" ", path, " "][..]).view());
+}
+
+/// Whether `path` comes before `other`, with what a folder has right after it.
+fn comparePaths(path: StringView, other: StringView) -> i32 {
+    let a = path.bytes();
+    let b = other.bytes();
+    var i: usize = 0;
+    while (i < a.length && i < b.length) {
+        if (a[i] != b[i]) {
+            let isBefore = a[i] == '/' || b[i] != '/' && a[i] < b[i];
+            return if (isBefore) -1 else 1;
+        }
+        i += 1;
+    }
+    return if (a.length == b.length) 0 else if (a.length < b.length) -1 else 1;
+}
+
+fn isInFolder(path: StringView, folder: StringView) -> bool =>
+    path.length > folder.length && path.startsWith(folder) && path[folder.length] == '/';
+
+/// Adds a change, after the folders it is in: they count as changed.
+fn addChange(out: borrow mut Vector<FileChange>, kind: u8, path: StringView) {
+    var at: usize = 0;
+    while (path[at..].indexOf("/") is Some(next)) {
+        let folder = path[..at + next];
+        at += next + 1;
+        // All that is in a folder comes right after it, so only the last one tells.
+        let isThere = if (out.length > 0) {
+            let last = out[out.length - 1].path.view()[1..];
+            last == folder || isInFolder(last, folder)
+        } else false;
+        if (!isThere) {
+            out.push(FileChange { kind: 0, path: sentence(["/", folder][..]) })!;
+        }
+    }
+    out.push(FileChange { kind: kind, path: sentence(["/", path][..]) })!;
+}
+
+/// What has to change in the files `before` to get `after`, sorted by path. Of a folder that is gone, only itself is named.
+public fn changesBetween(before: borrow Vector<FileEntry>, after: borrow Vector<FileEntry>) -> Vector<FileChange> {
+    var out = Vector<FileChange>.create();
+    let old = sortedPlaces(before);
+    let new = sortedPlaces(after);
+    var gone = String.create();
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < old.length || j < new.length) {
+        let order: i32 = if (i == old.length) 1 else if (j == new.length) -1 else comparePaths(
+            before[old[i]].path.view(),
+            after[new[j]].path.view(),
+        );
+        if (order < 0) {
+            let path = before[old[i]].path.view();
+            if (!isOwnFile(path) && !(gone.length > 0 && isInFolder(path, gone.view()))) {
+                gone = String.from(path)!;
+                addChange(mut out, 2, path);
+            }
+        } else {
+            let path = after[new[j]].path.view();
+            let isNew = order > 0;
+            if (!isOwnFile(path) && (isNew || before[old[i]].sign.view() != after[new[j]].sign.view())) {
+                addChange(mut out, if (isNew) 1 else 0, path);
+            }
+        }
+        i += if (order <= 0) 1 else 0;
+        j += if (order >= 0) 1 else 0;
+    }
+    return out;
+}
+
+fn sortedPlaces(files: borrow Vector<FileEntry>) -> Vector<usize> {
+    var places = Vector<usize>.create();
+    for (i in 0..files.length) {
+        places.push(i)!;
+    }
+    places.sortBy((a, b) => comparePaths(files[*a].path.view(), files[*b].path.view()));
+    return places;
+}
+
+/// All that is in the folder `root`.
+public fn filesIn(root: StringView) -> Result<Vector<FileEntry>, BackendError> {
+    let given = [
+        root, "-xdev", "-mindepth", "1", "(", "-type", "d", "-printf", "%P\\0%y %m %U:%G\\0", "-o", "-printf",
+        "%P\\0%y %m %U:%G %s %T@ %l\\0", ")",
+    ];
+    let words = commandWords(given[..]);
+    let out = match (captureMapped("find", words)) {
+        Ok(o) => o,
+        Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+    };
+    // A running container may remove a file while it is looked at, so an error alone says little.
+    if (out.status != 0 && out.stdout.length == 0) {
+        let said = bytesToString(out.stderr.view());
+        return Err(BackendError.of(BackendErrorKind.CommandFailed, said.view().trim()));
+    }
+    let text = bytesToString(out.stdout.view());
+    var files = Vector<FileEntry>.create();
+    var path: StringView? = null;
+    for (part in text.view().split("\0")) {
+        if (path is Some(known)) {
+            files.push(FileEntry { path: String.from(known)!, sign: String.from(part)! })!;
+            path = null;
+        } else {
+            path = Some(part);
+        }
+    }
+    return Ok(files);
+}
+
+/// The files of a container, where this machine sees them.
+public struct ContainerFiles {
+    public rootfs: String;
+    /// Those of its image.
+    public image: String;
+    public isRunning: bool;
+    /// Keeps one that does not run from being started or removed meanwhile.
+    lock: File?;
+}
+
+/// Finds the files of container `id`, and those of its image.
+public fn filesOfContainer(
+    backend: borrow LinuxNativeBackend,
+    id: StringView,
+) -> Result<ContainerFiles, BackendError> {
+    var info = backend.inspectContainer(id)?;
+    var lock: File? = null;
+    if (!info.isRunning()) {
+        lock = Some(backend.lockContainerName(id)?);
+        info = backend.inspectContainer(id)?;
+    }
+    if (!info.isRunning()) {
+        backend.showEnded(id)?;
+    }
+    let flag = readFileText(
+        joinPath(backend.paths.bundleDir(id).view(), "overlay.flag").view(),
+    ).ok() ?? String.create();
+    var image = String.from(flag.view().trim())!;
+    if (!image.view().startsWith("/")) {
+        // It has a copy of the image's files.
+        image = String.create();
+        if (backend.findImage(info.image.view()) is Some(found)) {
+            let now = backend.imageId(found);
+            if (now.view() == info.imageDigest.view()) {
+                image = String.from(found.rootfs.view())!;
+            }
+        }
+    }
+    return Ok(ContainerFiles {
+        rootfs: backend.paths.rootfsPath(id),
+        image: image,
+        isRunning: info.isRunning(),
+        lock: lock,
+    });
+}
+
+/// `docker diff` of container `id`.
+public fn containerChanges(
+    backend: borrow LinuxNativeBackend,
+    id: StringView,
+) -> Result<Vector<FileChange>, BackendError> {
+    let files = filesOfContainer(backend, id)?;
+    if (files.image.length == 0 || !fileExists(files.image.view())) {
+        let why = sentence(["the image of container ", id, " is not here any more, so nothing tells what changed"][..]);
+        return Err(BackendError.of(BackendErrorKind.Conflict, why.view()));
+    }
+    showImage(backend.paths, files.image.view())?;
+    return Ok(changesBetween(filesIn(files.image.view())?, filesIn(files.rootfs.view())?));
+}
+
+/// `docker export` of container `id` to the tar archive `outPath`. As with Docker, what is in volumes is not in it.
+public fn exportContainer(
+    backend: borrow LinuxNativeBackend,
+    id: StringView,
+    outPath: StringView,
+) -> Result<void, BackendError> {
+    let files = filesOfContainer(backend, id)?;
+    let names = match (Directory.list(files.rootfs.view())) {
+        Ok(found) => found,
+        Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+    };
+    // The last is for no names at all: without one tar makes no archive.
+    let given = ["--numeric-owner", "-C", files.rootfs.view(), "-cf", outPath, "-T", "/dev/null", "--"];
+    var words = commandWords(given[..]);
+    for (name in names.view()) {
+        words.push(name.view())!;
+    }
+    let out = match (captureMapped("tar", words)) {
+        Ok(o) => o,
+        Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+    };
+    // 1 is for a file that changed while it was read.
+    if (out.status == 0 || out.status == 1 && files.isRunning) {
+        return Ok();
+    }
+    let said = bytesToString(out.stderr.view());
+    return Err(BackendError.of(BackendErrorKind.CommandFailed, said.view().trim()));
+}

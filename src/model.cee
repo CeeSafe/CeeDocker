@@ -181,7 +181,10 @@ public struct ContainerInfo {
     public started: u64;
     public finished: u64;
 
-    public fn isRunning(borrow this) -> bool => this.status == "running";
+    /// Also while it is paused: it has its processes, its network and its memory.
+    public fn isRunning(borrow this) -> bool => this.status == "running" || this.isPaused();
+
+    public fn isPaused(borrow this) -> bool => this.status == "paused";
 
     public fn shortId(borrow this) -> StringView {
         let v = this.fullId();

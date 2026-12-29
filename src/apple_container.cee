@@ -486,6 +486,31 @@ public struct AppleContainerBackend {
         };
     }
 
+    public fn exportContainer(borrow this, id: StringView, outPath: StringView) -> Result<void, BackendError> {
+        let _ = this.execChecked(commandWords(["export", "-o", outPath, id][..]))?;
+        return Ok();
+    }
+
+    /// Apple's engine takes a name for the image, and nothing else.
+    public fn commitContainer(borrow this, id: StringView, ask: borrow CommitAsk) -> Result<String, BackendError> {
+        if (ask.changes.length > 0) {
+            return Err(
+                BackendError.of(BackendErrorKind.Unsupported, "Apple's container engine has no commit --change"),
+            );
+        }
+        var tag = String.from(ask.tag.view())!;
+        if (tag.length == 0) {
+            tag.add().text(UNNAMED_IMAGE).number(Clock.monotonicNanos()).done()!;
+        }
+        let _ = this.execChecked(commandWords(["commit", id, tag.view()][..]))?;
+        for (image in this.listImages()?.view()) {
+            if (sameImageRef(image.reference.view(), tag.view())) {
+                return Ok(String.from(image.digest.view())!);
+            }
+        }
+        return Ok(tag);
+    }
+
     public fn renameContainer(borrow this, oldId: StringView, newName: StringView) -> Result<void, BackendError> {
         let info = this.inspectContainer(oldId)?;
         if (info.isRunning()) {

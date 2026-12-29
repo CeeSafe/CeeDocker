@@ -445,11 +445,11 @@ struct HealthMonitor {
     isProbing: bool;
 }
 
-/// The running containers of `all` that have a check.
+/// The running containers of `all` that have a check. In a paused one, none can run.
 public fn healthTargets(all: borrow Vector<ContainerInfo>) -> Vector<HealthTarget> {
     var out = Vector<HealthTarget>.create();
     for (c in all.view()) {
-        if (c.isRunning() && c.health.isCheck()) {
+        if (c.isRunning() && !c.isPaused() && c.health.isCheck()) {
             out.push(HealthTarget {
                 id: String.from(c.id.view())!,
                 run: String.from(c.run.view())!,
