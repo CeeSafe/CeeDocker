@@ -19,7 +19,33 @@ fn fileInArchive(path: StringView, name: StringView) -> String {
 /// The images in the archive at `path`. None if it is something else.
 public fn archivedImages(path: StringView) -> Vector<ArchivedImage> {
     let images = imagesInManifest(path, fileInArchive(path, "manifest.json").view());
-    return if (images.length > 0) images else imagesInIndex(path, fileInArchive(path, "index.json").view());
+    let index = fileInArchive(path, "index.json");
+    return if (images.length > 0) withLayouts(path, images, index.view()) else imagesInIndex(path, index.view());
+}
+
+/// `images`, read from the OCI layout in the same archive where that has them under their whole names, as `saveImages`
+/// writes it: `skopeo` takes from there also the settings that only Docker has, such as health checks.
+public fn withLayouts(path: StringView, images: Vector<ArchivedImage>, index: StringView) -> Vector<ArchivedImage> {
+    var refs = Vector<String>.create();
+    if (Json.parse(index.bytes()).ok() is Some(parsed) && parsed.get("manifests") is Some(manifests)) {
+        for (entry in (manifests.asArray() ?? { return images; }).view()) {
+            if (entry.get("annotations") is Some(notes)) {
+                refs.push(jsonStr(notes, "org.opencontainers.image.ref.name"))!;
+            }
+        }
+    }
+    var out = Vector<ArchivedImage>.create();
+    for (image in images.view()) {
+        let name = image.names[0].view();
+        var times: usize = 0;
+        for (known in refs.view()) {
+            times += if (known.view() == name) 1 else 0;
+        }
+        let source = if (times == 1 && name.contains(":")) sentence(["oci-archive:", path, ":", name][..])
+            else String.from(image.source.view())!;
+        out.push(ArchivedImage { source: source, names: copyWords(image.names) })!;
+    }
+    return out;
 }
 
 /// A name for an image that has none: the start of `digest`.

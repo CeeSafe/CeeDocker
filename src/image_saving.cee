@@ -1,0 +1,132 @@
+// The archive that `docker save` writes, on `linux-native`: an OCI layout with the images' own layers and settings, and Docker's
+// `manifest.json` with their names. `image_archives.cee` reads it.
+
+import json;
+
+/// An image to save.
+public struct ImageToSave {
+    /// An OCI layout in which it is `latest`.
+    public layout: String;
+    /// With a tag; "" if it has none.
+    public name: String;
+}
+
+/// The words for an image in `index.json` and `manifest.json`, and the files it consists of.
+public struct ImageInArchive {
+    index: String;
+    manifest: String;
+    blobs: Vector<String>;
+}
+
+/// The name that an archive gives the image `reference`: as Docker's client shows it.
+public fn savedName(reference: StringView) -> String {
+    if (isDangling(reference) || reference.contains("@")) {
+        return String.create();
+    }
+    let hub: StringView = "docker.io/";
+    let official: StringView = "docker.io/library/";
+    let short = if (reference.startsWith(official)) reference[official.length..]
+        else if (reference.startsWith(hub)) reference[hub.length..] else reference;
+    return withTag(short);
+}
+
+/// Reads `image`. Null if a part of it is missing.
+public fn describeImage(image: borrow ImageToSave) -> ImageInArchive? {
+    let layout = image.layout.view();
+    let index = readFileText(joinPath(layout, "index.json").view()).ok() ?? { return null; };
+    let digest = ociLayoutDigest(index.view());
+    let place = ociBlobPath(layout, digest.view()) ?? { return null; };
+    let text = readFileText(place.view()).ok() ?? { return null; };
+    let parsed = Json.parse(text.view().bytes()).ok() ?? { return null; };
+    let config = jsonStr(parsed.get("config") ?? { return null; }, "digest");
+    let layers = (parsed.get("layers") ?? { return null; }).asArray() ?? { return null; };
+    var blobs = Vector<String>.create();
+    blobs.push(place)!;
+    blobs.push(ociBlobPath(layout, config.view()) ?? { return null; })!;
+
+    var manifest = String.create();
+    manifest.add().text("{\"Config\":\"").text(blobInArchive(config.view()).view()).text("\",\"RepoTags\":").done()!;
+    if (image.name.length > 0) {
+        manifest.append("[")!;
+        appendJsonString(mut manifest, image.name.view());
+        manifest.append("]")!;
+    } else {
+        manifest.append("null")!;
+    }
+    manifest.append(",\"Layers\":[")!;
+    for (i in 0..layers.length) {
+        let layer = jsonStr(layers[i], "digest");
+        blobs.push(ociBlobPath(layout, layer.view()) ?? { return null; })!;
+        manifest.append(if (i > 0) "," else "")!;
+        appendJsonString(mut manifest, blobInArchive(layer.view()).view());
+    }
+    manifest.append("]}")!;
+    for (blob in blobs.view()) {
+        if (!fileExists(blob.view())) {
+            return null;
+        }
+    }
+
+    var kind = jsonStr(parsed, "mediaType");
+    if (kind.length == 0) {
+        kind = String.from("application/vnd.oci.image.manifest.v1+json")!;
+    }
+    var entry = ociDescriptor(kind.view(), digest.view(), text.length as u64);
+    if (image.name.length > 0) {
+        entry = String.from(entry.view()[..entry.length - 1])!;
+        entry.append(",\"annotations\":{")!;
+        appendJsonKvString(mut entry, "io.containerd.image.name", canonicalImageRef(image.name.view()).view(), false);
+        appendJsonKvString(mut entry, "org.opencontainers.image.ref.name", image.name.view(), true);
+        entry.append("}}")!;
+    }
+    return Some(ImageInArchive { index: entry, manifest: manifest, blobs: blobs });
+}
+
+fn blobInArchive(digest: StringView) -> String =>
+    joinPath("blobs/sha256", if (digest.startsWith("sha256:")) digest[7..] else digest);
+
+/// Writes the archive `path` of `images`. `dir` is a new folder for this alone.
+public fn writeSavedImages(
+    images: borrow Vector<ImageInArchive>,
+    dir: StringView,
+    path: StringView,
+) -> Result<void, BackendError> {
+    let blobs = joinPath(dir, "blobs/sha256");
+    ensureDir(blobs.view());
+    var index = Vector<String>.create();
+    var manifest = Vector<String>.create();
+    for (image in images.view()) {
+        index.push(String.from(image.index.view())!)!;
+        manifest.push(String.from(image.manifest.view())!)!;
+        var args = Vector<StringView>.create();
+        // `tar` follows the links, so that nothing is copied before.
+        args.push("-sf")!;
+        args.push("--")!;
+        for (blob in image.blobs.view()) {
+            args.push(blob.view())!;
+        }
+        args.push(blobs.view())!;
+        runMapped("ln", args.view())?;
+    }
+    writeLayoutFile(joinPath(dir, "oci-layout").view(), "{\"imageLayoutVersion\":\"1.0.0\"}")?;
+    writeLayoutFile(
+        joinPath(dir, "index.json").view(),
+        sentence(
+            [
+                "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[",
+                joinWords(index, ",").view(), "]}",
+            ][..],
+        ).view(),
+    )?;
+    writeLayoutFile(
+        joinPath(dir, "manifest.json").view(),
+        sentence(["[", joinWords(manifest, ",").view(), "]"][..]).view(),
+    )?;
+    return runMapped(
+        "tar",
+        [
+            "--numeric-owner", "--owner=0", "--group=0", "-chf", path, "-C", dir, "oci-layout", "index.json",
+            "manifest.json", "blobs",
+        ][..],
+    );
+}

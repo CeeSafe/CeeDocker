@@ -18,7 +18,7 @@ A version of an image is a folder with a list of its layers, the topmost first. 
 | `l/<key>/f` | Images that were pulled or loaded | With the last image that has them |
 | `build-layers/<id>/f` | [Builds](layer-cache-design.md) | By the limit of the build cache or `docker builder prune`. While an image has them they stay, but after `prune` no build uses them again |
 
-A container is an OverlayFS mount of the layers and a folder for what it writes. What only reads an image, such as `save`, gets a read-only
+A container is an OverlayFS mount of the layers and a folder for what it writes. What only reads an image gets a read-only
 mount of it. A list with `<image>/<version>/rootfs` for all files is still read, so images of older versions work as before. They share their
 files once they are pulled again.
 
@@ -61,12 +61,11 @@ files are turned into those of OverlayFS.
 ## What must not go too early
 
 `l/lock` has three places. Pulls, loads and builds hold the first together, and unused layers are only removed when none runs. The second lets one
-pull unpack at a time. Containers that are being made, `tag`, `push` until it has the archives, and the
+pull unpack at a time. Containers that are being made, `tag`, `save`, `push` until it has the archives, and the
 trimming of the build cache hold the third, and removing an image waits for them.
 
 An image that a container has is not removed, also if the container is stopped.
 
 ## Not part of this
 
-- `save` still writes one layer with all files.
 - `docker images` shows the size of all layers of an image, as Docker does, and not how much of it is shared.

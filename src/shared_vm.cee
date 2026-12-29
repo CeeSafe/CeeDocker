@@ -643,11 +643,17 @@ public struct SharedVmBackend {
         return Ok();
     }
 
-    public fn saveImage(borrow this, reference: StringView, outPath: StringView) -> Result<void, BackendError> {
+    public fn saveImages(
+        borrow this,
+        references: borrow Vector<String>,
+        outPath: StringView,
+    ) -> Result<void, BackendError> {
         requireShared(outPath)?;
         var words = commandWords(["save", "-o"][..]);
         words.push(outPath)!;
-        words.push(reference)!;
+        for (reference in references.view()) {
+            words.push(reference.view())!;
+        }
         let _ = this.capture(words)?;
         return Ok();
     }

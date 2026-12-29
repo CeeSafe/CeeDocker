@@ -133,11 +133,11 @@ In a running container, `ceedocker exec -it NAME sh` works. `exec` also takes `-
 | `image prune [-a]` | Removes the images that were built without a name and that no container uses; `-a` all that no container uses. See [Pruning](#pruning). |
 | `tag IMAGE NEW` | Gives an image another name |
 | `rmi [-f] IMAGE...` | Removes images, or one name of an image that has several. By its [ID](#image-ids), an image with several names is only removed with `-f`. With `linux-native` and `shared-vm`, not one that a container or a running build uses |
-| `save -o FILE.tar IMAGE` | Saves an image to a file |
+| `save -o FILE.tar IMAGE...` | Saves images to a file |
 | `load -i FILE.tar [-t TAG]` | Loads an image from a file |
 
 - On `apple-container`, `build` passes all options on to `container build`. On the other engines it takes only those shown; see [what the builder supports](engines.md#building-images).
-- On `linux-native` and `shared-vm`, a saved file holds the image's files but not its name or settings. Give `load` the name with `-t`. A file of `docker save` from Docker itself has both, and may hold several images.
+- A saved file has the names, settings and layers of its images, in the form of `docker save`, so Docker can load it too. On `linux-native` and `shared-vm`, files that CeeDocker saved before 30 December 2026 hold only the files of one image: give `load` its name with `-t`.
 
 ### Image IDs
 
