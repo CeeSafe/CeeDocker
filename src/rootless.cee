@@ -213,7 +213,8 @@ public fn captureRuntime(
     args: borrow Vector<StringView>,
     input: Slice<u8>?,
 ) -> Result<ProcessOutput, IoError> {
-    if (args.length == 0 || args[0] != "run" && args[0] != "exec" || containerIds().isNull()) {
+    let isOfContainer = args.length > 0 && (args[0] == "run" || args[0] == "exec" || runtime.endsWith("/prlimit"));
+    if (!isOfContainer || containerIds().isNull()) {
         return Process.capture(runtime, args, input);
     }
     var shArgs = Vector<StringView>.create();

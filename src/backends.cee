@@ -140,6 +140,16 @@ public struct ActiveBackend {
     public fn containerUid(borrow this, name: StringView) -> String =>
         if (this.isLinux) uidOf(this.linux.paths, name) else String.from(name)!;
 
+    /// The first words of a command that puts a process into container `id`.
+    public fn execProgram(borrow this, id: StringView) -> Vector<String> {
+        if (this.isLinuxNative()) {
+            return execProgram(this.linux, id);
+        }
+        var words = Vector<String>.create();
+        words.push(String.from(this.binaryPath())!)!;
+        return words;
+    }
+
     /// What `spec` asks for that this engine cannot do, a sentence for each.
     public fn withoutEffect(borrow this, spec: borrow CreateSpec) -> Vector<String> =>
         if (this.isShared) Vector<String>.create() else if (this.isLinux) this.linux.withoutEffect(
@@ -166,11 +176,17 @@ public struct ActiveBackend {
             id,
         ) else if (this.isLinux) this.linux.stopContainer(id) else this.apple.stopContainer(id);
 
-    public fn stopWithin(borrow this, id: StringView, seconds: i64?) -> Result<void, BackendError> =>
-        if (this.isShared) this.shared.stopWithin(
+    public fn stopWithin(
+        borrow this,
+        id: StringView,
+        seconds: i64?,
+        signal: StringView,
+    ) -> Result<void, BackendError> =>
+        if (this.isShared) this.shared.stopWithin(id, seconds, signal) else if (this.isLinux) this.linux.stopWithin(
             id,
             seconds,
-        ) else if (this.isLinux) this.linux.stopWithin(id, seconds) else this.apple.stopWithin(id, seconds);
+            signal,
+        ) else this.apple.stopWithin(id, seconds, signal);
 
     public fn killContainer(borrow this, id: StringView, signal: StringView) -> Result<void, BackendError> =>
         if (this.isShared) this.shared.killContainer(

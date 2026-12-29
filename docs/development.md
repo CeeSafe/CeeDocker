@@ -93,6 +93,7 @@ flowchart TD
 | `registry_pull.cee` | Downloading images from a registry |
 | `image_push.cee` | The archives of layers for `push` |
 | `network_changes.cee` | `network connect` and `disconnect` there |
+| `ulimits.cee` | `--ulimit` |
 | `linux_net.cee`, `linux_build.cee`, `oci_spec.cee`, `rootless.cee`, `rootless_limits.cee` | Its networks, image builder, OCI configuration, user IDs, and cgroups without root |
 | `ceevm_backend.cee` | `ceevm` |
 | `daemon.cee`, `docker_api.cee`, `http_body.cee` | The daemon, the Docker API, and request bodies |

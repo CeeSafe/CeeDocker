@@ -83,6 +83,8 @@ characters of it. A container's name must be complete. On `apple-container` the 
 | `--network NAME` | Network to join. May be given more than once: the first has the ports and the way to the internet. `--network name=NAME,alias=ALIAS` gives the container another name there. |
 | `--network-alias ALIAS` | Another name on the first network |
 | `--cpus N`, `-m MEMORY` | Limits, such as `--cpus 2 -m 512m`. Parts of a CPU, such as `0.5`, are exact on `linux-native` and `shared-vm`, and rounded up on `apple-container`, with a warning. |
+| `--ulimit NAME=SOFT[:HARD]` | A limit for its processes, such as `nofile=1024:2048`; `-1` is none |
+| `--stop-signal SIGNAL` | What a stop sends instead of the image's signal or `SIGTERM`. Not on `apple-container`. |
 | `--platform OS/ARCH` | Platform of the image, such as `linux/amd64` |
 | `-i`, `-t` | Keep input open; give it a terminal |
 | `--health-cmd COMMAND`, `--no-healthcheck` | Another [health check](configuration.md#health-checks) than the image's, or none |

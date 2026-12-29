@@ -853,6 +853,9 @@ public struct LinuxNativeBackend {
         if (spec.host.stopSeconds is Some(seconds)) {
             b.format($",\"stopSeconds\":{seconds}");
         }
+        appendJsonKvString(mut b, "stopSignal", spec.host.stopSignal.view(), true);
+        b.append(",\"ulimits\":")!;
+        appendJsonStrArray(mut b, spec.host.ulimits);
         b.append(",\"args\":[")!;
         for (i in 0..spec.args.length) {
             if (i > 0) {
@@ -950,6 +953,8 @@ public struct LinuxNativeBackend {
             dns: jsonTexts(parsed, "dns"),
             init: jsonBool(parsed, "init"),
             stopSeconds: stopSecondsIn(parsed, "stopSeconds"),
+            stopSignal: jsonStr(parsed, "stopSignal"),
+            ulimits: jsonTexts(parsed, "ulimits"),
         };
         // Beside its process: a container is made anew for each start, and a process ID may come again.
         info.run.add().text(" ").number(jsonU64(parsed, "created")).done()!;
@@ -2177,7 +2182,11 @@ public struct LinuxNativeBackend {
     ) -> Result<ProcessOutput, BackendError> {
         this.makeWaiting(id)?;
         // Note: crun/runc exec attaches stdin automatically without a `-i` flag.
+        let program = execProgram(this, id);
         var args = Vector<StringView>.create();
+        for (word in program.view()[1..]) {
+            args.push(word.view())!;
+        }
         args.push("exec")!;
         let flags = this.execFlags(id, options)?;
         for (flag in flags.view()) {
@@ -2187,7 +2196,7 @@ public struct LinuxNativeBackend {
         for (c in cmd.view()) {
             args.push(c.view())!;
         }
-        return match (captureRuntime(this.runtimePath.view(), args, input)) {
+        return match (captureRuntime(program[0].view(), args, input)) {
             Ok(out) => Ok(out),
             Err(IoError.NotFound) => Err(
                 BackendError.of(
@@ -3310,9 +3319,9 @@ impl RuntimeBackend for LinuxNativeBackend {
         return started;
     }
 
-    fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> => this.stopWithin(id, null);
+    fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> => this.stopWithin(id, null, "");
 
-    fn stopWithin(borrow this, id: StringView, seconds: i64?) -> Result<void, BackendError> {
+    fn stopWithin(borrow this, id: StringView, seconds: i64?, signal: StringView) -> Result<void, BackendError> {
         if (isResourceName(id) && this.isWaiting(id)) {
             return Ok();
         }
@@ -3320,7 +3329,9 @@ impl RuntimeBackend for LinuxNativeBackend {
         let pid = this.containerPid(id);
         let image = readLinuxImageConfig(joinPath(this.paths.containerDir(id).view(), "image.json").view()) ??
             LinuxImageConfig.empty();
-        let hasSignal = image.stopSignal.length > 0 && this.killContainer(id, image.stopSignal.view()).ok().isSome();
+        let own = ownStopSignal(this, id);
+        let wanted = if (signal.length > 0) signal else if (own.length > 0) own.view() else image.stopSignal.view();
+        let hasSignal = wanted.length > 0 && this.killContainer(id, wanted).ok().isSome();
         if (!hasSignal && this.killContainer(id, "TERM") is Err(e)) {
             // It may have ended by itself, even just now.
             return if (this.inspectContainer(id) is Ok(info) && !info.isRunning()) Ok() else Err(e);
@@ -3724,6 +3735,13 @@ const LONGEST_STOP_SECONDS: i64 = 315360000;
 public fn stopSecondsIn(parsed: borrow JsonValue, name: StringView) -> i64? {
     let value = parsed.get(name) ?? { return null; };
     return value.asI64();
+}
+
+/// That of `--stop-signal`, "" without it.
+fn ownStopSignal(backend: borrow LinuxNativeBackend, id: StringView) -> String {
+    let text = readFileText(backend.paths.metaJsonPath(id).view()).ok() ?? { return String.create(); };
+    let meta = Json.parse(text.view().bytes()).ok() ?? { return String.create(); };
+    return jsonStr(meta, "stopSignal");
 }
 
 /// How long a stop of container `id` waits, in milliseconds.

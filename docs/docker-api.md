@@ -51,9 +51,11 @@ On `apple-container`, `pause`, `unpause`, `update` and `diff` have no support.
 | `-p`, `-P`, `--expose` | Without a port of the host, as in `-p 80`, a [free one](cli.md#free-ports) is chosen. `docker port` and `docker inspect` show it. Only IPv4 is shown. |
 | `--network`, `--network-alias` | Several networks too. [`network connect`](cli.md#networks-and-volumes) adds others later. The first has the ports and the way to the internet. On `apple-container`, only the containers of Compose find others by name, also those of `docker compose`. |
 | `--memory`, `--cpus` | Parts of a CPU, such as `0.5`, are exact, but `apple-container` rounds them up, with a warning. The least is 0.01, as in Docker |
+| `--ulimit` | As in Docker. Without one for `nofile`, `linux-native` and `shared-vm` allow 65536 open files. |
+| `--stop-signal` | Also `docker stop --signal`. On `apple-container` only that, and `--stop-signal` has no effect, with a warning. |
 | `--health-cmd` and the other `--health-…`, `--no-healthcheck` | See [health checks](configuration.md#health-checks) |
 
-So `--privileged`, `--security-opt`, `--dns-search`, `--device` and `--ulimit`, among others, have no effect.
+So `--privileged`, `--security-opt`, `--dns-search` and `--device`, among others, have no effect.
 **A container may have more rights than you asked for**, so look at the warnings.
 
 ## Notes

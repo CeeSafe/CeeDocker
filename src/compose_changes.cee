@@ -57,6 +57,18 @@ fn settingsKey(spec: borrow CreateSpec, image: StringView) -> StepKey {
     if (spec.nanoCpus > 0) {
         addNumber(mut key, "cpus", spec.nanoCpus);
     }
+    if (spec.host.init) {
+        key.add("init", "yes");
+    }
+    if (spec.host.stopSignal.length > 0) {
+        key.add("stop-signal", spec.host.stopSignal.view());
+    }
+    if (spec.host.stopSeconds is Some(seconds)) {
+        addNumber(mut key, "stop-seconds", saturatingTruncate<u64>(seconds));
+    }
+    if (spec.host.ulimits.length > 0) {
+        key.addAll("ulimits", spec.host.ulimits);
+    }
     return key;
 }
 
@@ -127,7 +139,7 @@ fn stopAndStart(
     seconds: i64?,
 ) -> Result<void, BackendError> {
     if (isRestart) {
-        backend.stopWithin(id, seconds)?;
+        backend.stopWithin(id, seconds, "")?;
     }
     var tries: u32 = 0;
     loop {

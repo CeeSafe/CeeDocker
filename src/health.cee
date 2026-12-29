@@ -338,7 +338,10 @@ fn startProbe(
     args.push("-c")!;
     args.push("exec \"$@\" </dev/null >>\"$0\" 2>&1")!;
     args.push(said)!;
-    args.push(backend.binaryPath())!;
+    let program = backend.execProgram(id);
+    for (word in program.view()) {
+        args.push(word.view())!;
+    }
     args.push("exec")!;
     if (backend.isLinuxNative()) {
         args.push("--pid-file")!;

@@ -498,6 +498,12 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
     appendJsonKvString(mut out, "User", c.user.view(), true);
     appendJsonKvBool(mut out, "Tty", c.tty, true);
     appendJsonKvBool(mut out, "OpenStdin", c.openStdin, true);
+    if (c.host.stopSignal.length > 0) {
+        appendJsonKvString(mut out, "StopSignal", c.host.stopSignal.view(), true);
+    }
+    if (c.host.stopSeconds is Some(seconds)) {
+        out.format($",\"StopTimeout\":{seconds}");
+    }
     if (c.health.test.length > 0) {
         out.append(",\"Healthcheck\":")!;
         appendHealthSettings(mut out, c.health);
@@ -535,6 +541,7 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
     out.append(",\"ExtraHosts\":")!;
     appendJsonStrArray(mut out, c.host.extraHosts);
     appendJsonKvBool(mut out, "Init", c.host.init, true);
+    appendUlimits(mut out, c.host.ulimits);
     out.append(",\"Dns\":")!;
     appendJsonStrArray(mut out, c.host.dns);
     out.append(",\"PortBindings\":")!;
@@ -732,6 +739,10 @@ fn parseCreateSpec(name: StringView, body: StringView) -> Result<CreateSpec, Str
 
     readNetworks(parsed, mut spec)?;
     spec.host.stopSeconds = stopSecondsIn(parsed, "StopTimeout");
+    spec.host.stopSignal = jsonStr(parsed, "StopSignal");
+    if (spec.host.stopSignal.length > 0 && !isSignal(spec.host.stopSignal.view())) {
+        return Err(sentence(["invalid signal: ", spec.host.stopSignal.view()][..]));
+    }
     match (parsed.get("HostConfig")) {
         Some(hc) => {
             spec.removeAfter = jsonBool(hc, "AutoRemove");
@@ -1971,16 +1982,24 @@ public fn routeDockerApi(
             };
         }
         if (sub == "/stop" && method == "POST") {
+            let signal = queryParam(query, "signal");
+            if (signal.length > 0 && !isSignal(signal.view())) {
+                return HttpResponse.badRequest(sentence(["invalid signal: ", signal.view()][..]).view());
+            }
             markContainerStopped(id.view());
-            return match (backend.stopWithin(id.view(), queryParam(query, "t").view().parseInt<i64>())) {
+            return match (backend.stopWithin(id.view(), queryParam(query, "t").view().parseInt<i64>(), signal.view())) {
                 Ok(_) => HttpResponse.empty(204, "No Content"),
                 Err(e) => HttpResponse.error(e),
             };
         }
         if (sub == "/restart" && method == "POST") {
+            let signal = queryParam(query, "signal");
+            if (signal.length > 0 && !isSignal(signal.view())) {
+                return HttpResponse.badRequest(sentence(["invalid signal: ", signal.view()][..]).view());
+            }
             // Until it runs again its restart policy is not to act on it.
             markContainerStopped(id.view());
-            let _ = backend.stopWithin(id.view(), queryParam(query, "t").view().parseInt<i64>());
+            let _ = backend.stopWithin(id.view(), queryParam(query, "t").view().parseInt<i64>(), signal.view());
             forgetAttachedRuns(id.view());
             let started = backend.startContainer(id.view());
             clearContainerStopped(id.view());

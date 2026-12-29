@@ -1394,7 +1394,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         for (name in names.view()) {
             let id = name.view();
             markContainerStopped(id);
-            match (backend.stopWithin(id, seconds)) {
+            match (backend.stopWithin(id, seconds, "")) {
                 Ok(_) => { Console.writeLine(id); }
                 Err(e) => { code = dieContainer(id, e); }
             }
@@ -1493,7 +1493,11 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
         }
         let noteLog = notesFile(notes.view(), ".log");
         let notePid = notesFile(notes.view(), ".pid");
+        let program = execProgram(backend, id);
         var args = Vector<StringView>.create();
+        for (word in program.view()[1..]) {
+            args.push(word.view())!;
+        }
         if (notes.length > 0) {
             args.push("--log")!;
             args.push(noteLog.view())!;
@@ -1521,7 +1525,7 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             i += 1;
         }
         let opts = ChildOptions.inherit();
-        var code = match (Process.runWith(backend.runtimePath.view(), args, opts)) {
+        var code = match (Process.runWith(program[0].view(), args, opts)) {
             Ok(code) => code,
             Err(e) => {
                 Console.writeErrorLine(e.message());
@@ -1898,7 +1902,7 @@ public fn dispatchCli(command: StringView) -> i32 {
         for (name in names.view()) {
             let id = name.view();
             markContainerStopped(id);
-            match (backend.stopWithin(id, seconds)) {
+            match (backend.stopWithin(id, seconds, "")) {
                 Ok(_) => { Console.writeLine(id); }
                 Err(e) => { code = dieContainer(id, e); }
             }

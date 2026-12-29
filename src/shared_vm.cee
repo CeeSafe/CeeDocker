@@ -446,6 +446,15 @@ public struct SharedVmBackend {
             words.insert(1, entry.view())!;
             words.insert(1, "--add-host")!;
         }
+        if (spec.host.stopSignal.length > 0) {
+            words.insert(1, spec.host.stopSignal.view())!;
+            words.insert(1, "--stop-signal")!;
+        }
+        var stopTime = String.create();
+        if (spec.host.stopSeconds is Some(seconds)) {
+            stopTime.format($"--stop-timeout={seconds}");
+            words.insert(1, stopTime.view())!;
+        }
         if (spec.hostname.length > 0) {
             words.insert(1, spec.hostname.view())!;
             words.insert(1, "--hostname")!;
@@ -476,12 +485,17 @@ public struct SharedVmBackend {
         }
     }
 
-    public fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> => this.stopWithin(id, null);
+    public fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> => this.stopWithin(id, null, "");
 
-    public fn stopWithin(borrow this, id: StringView, seconds: i64?) -> Result<void, BackendError> {
-        var after = String.from("/stop")!;
+    public fn stopWithin(borrow this, id: StringView, seconds: i64?, signal: StringView) -> Result<void, BackendError> {
+        var after = String.from("/stop?")!;
         if (seconds is Some(time)) {
-            after.format($"?t={time}");
+            after.format($"t={time}&");
+        }
+        if (isSignal(signal)) {
+            // Of a `+` in it, a query would make a space.
+            after.append("signal=")!;
+            after.append(runtimeSignal(signal).view())!;
         }
         return this.change("POST", "/containers/", id, after.view());
     }
