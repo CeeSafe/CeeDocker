@@ -83,6 +83,7 @@ flowchart TD
 | `build_copy.cee`, `docker_ignore.cee` | `COPY` and `ADD`, paths inside an image, and `.dockerignore` |
 | `build_files.cee` | The folder of a build, and the files of its stages |
 | `build_cache.cee` | The steps that builds reuse: [the design](layer-cache-design.md) |
+| `container_files.cee` | `docker cp` with a container there that has ended |
 | `container_texts.cee` | The command and the times that `docker ps` shows |
 | `disk_usage.cee` | `docker system df`: what images, containers, volumes and builds take of the disk |
 | `build_usage.cee` | What `docker buildx du` lists and `docker builder prune` removes |

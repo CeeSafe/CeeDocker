@@ -18,6 +18,10 @@ fn main() -> i32 {
         }
         return runDesktopUi(mut noTray);
     };
+    if (command == "linux-files") {
+        // Not for users: `filesOfEnded` starts it. In a user namespace it has no home folder.
+        return filesCommand();
+    }
     if (command == "tray") {
         return cmdTray(hasFlag("--open"));
     }

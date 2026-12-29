@@ -1183,6 +1183,11 @@ public struct LinuxNativeBackend {
         if (!isResourceName(id) || !this.hasEnded(id)) {
             return Ok();
         }
+        // Until `docker cp` is done with its files.
+        let making = this.lockContainerName(id)?;
+        if (!this.hasEnded(id)) {
+            return Ok();
+        }
         let info = this.inspectContainer(id)?;
         checkPorts(this, id, info.ports)?;
         let created = lookupContainerCreated(id);
@@ -1208,6 +1213,86 @@ public struct LinuxNativeBackend {
         }
         let _ = File.remove(this.paths.exitCodePath(id).view());
         return Ok();
+    }
+
+    /// Does `task` at `path` of container `id` if it has ended; `archive` is what to unpack. Null for any other container, in
+    /// which a program can run. While this lasts, the container does not start.
+    public fn filesOfEnded(
+        borrow this,
+        id: StringView,
+        task: FilesTask,
+        path: StringView,
+        archive: Slice<u8>,
+    ) -> Result<Vector<u8>?, BackendError> {
+        if (!isResourceName(id) || !this.hasEnded(id)) {
+            return Ok(null);
+        }
+        let making = this.lockContainerName(id)?;
+        if (!this.hasEnded(id)) {
+            return Ok(null);
+        }
+        let info = this.inspectContainer(id)?;
+        if (task == FilesTask.Write && info.host.readOnlyRoot) {
+            return Err(BackendError.of(BackendErrorKind.InvalidInput, "container rootfs is marked read-only"));
+        }
+        this.showEnded(id)?;
+        var mounts = Vector<MountInfo>.create();
+        for (mount in info.mounts.view()) {
+            mounts.push(MountInfo {
+                source: this.mountSource(mount)?,
+                destination: String.from(mount.destination.view())!,
+                mountType: String.from(mount.mountType.view())!,
+                readOnly: mount.readOnly,
+                noCopy: mount.noCopy,
+            })!;
+        }
+        let packed = joinPath(this.paths.containerDir(id).view(), "copy.tar");
+        if (task == FilesTask.Write && writeBytes(packed.view(), archive) is Err(e)) {
+            let _ = File.remove(packed.view());
+            return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
+        }
+        let program = match (Process.executable()) {
+            Ok(found) => found,
+            Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+        };
+        let words = filesWords(task, this.paths.rootfsPath(id).view(), path, packed.view(), mounts, !this.rootless);
+        var args = Vector<StringView>.create();
+        if (!this.rootless) {
+            args.push("--mount")!;
+            args.push("--propagation")!;
+            args.push("private")!;
+            args.push(program.view())!;
+        }
+        for (word in words.view()) {
+            args.push(word.view())!;
+        }
+        let ran = if (this.rootless) captureMapped(program.view(), args) else Process.capture("unshare", args, null);
+        if (task == FilesTask.Write) {
+            let _ = File.remove(packed.view());
+        }
+        return match (ran) {
+            Ok(out) => Ok(Some(filesAnswer(out, id, path)?)),
+            Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+        };
+    }
+
+    /// Mounts the files of container `id`, which has ended, if a restart of the machine has taken that away. Its next start
+    /// does that anew.
+    fn showEnded(borrow this, id: StringView) -> Result<void, BackendError> {
+        let bundle = this.paths.bundleDir(id);
+        let rootfs = this.paths.rootfsPath(id);
+        let flag = readFileText(joinPath(bundle.view(), "overlay.flag").view()).ok() ?? { return Ok(); };
+        if (isMountPoint(rootfs.view())) {
+            return Ok();
+        }
+        let lower = flag.view().trim();
+        if (lower.startsWith("/") && fileExists(lower)) {
+            showImage(this.paths, lower)?;
+            if (this.tryMountOverlay(this.paths.containerDir(id).view(), bundle.view(), lower, rootfs.view())) {
+                return Ok();
+            }
+        }
+        return Err(BackendError.of(BackendErrorKind.CommandFailed, "the container's files cannot be mounted again"));
     }
 
     /// Takes back all that a container has apart from its files: its network, what is mounted for it, and what was
