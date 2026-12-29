@@ -126,7 +126,7 @@ In a running container, `ceedocker exec -it NAME sh` works. `exec` also takes `-
 | Command | What it does |
 |---|---|
 | `images` | Lists images |
-| `pull IMAGE` | Pulls an image. On `linux-native`, also takes the path of a `.tar` file system. |
+| `pull [--platform OS/ARCH] IMAGE` | Pulls an image, for this machine or for the platform you name. On `linux-native`, also takes the path of a `.tar` file system. |
 | `push IMAGE` | Pushes an image to its registry |
 | `build [-t TAG] [-f FILE] [--target STAGE] [--build-arg NAME=VALUE] [--label NAME=VALUE] [--platform OS/ARCH] [--secret id=NAME,src=FILE] [--no-cache] [FOLDER]` | Builds an image from a Dockerfile |
 | `builder prune` | Removes the steps and caches that builds keep for each other. Not on `apple-container`, where `container builder delete --force` does. |

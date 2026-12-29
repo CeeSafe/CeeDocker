@@ -106,8 +106,55 @@ public fn platformVariant(platform: StringView) -> StringView {
     return rest[slash + 1..];
 }
 
+/// `text`, which `--platform` had, in that form; an error if it does not name one Linux platform.
+public fn askedPlatform(text: StringView) -> Result<String, BackendError> {
+    if (platformNamed(text, nativePlatform().view()) is Some(named)) {
+        return Ok(named);
+    }
+    let what = sentence(["'", text, "' is not a platform for images. Name one, such as linux/amd64"][..]);
+    return Err(BackendError.of(BackendErrorKind.InvalidInput, what.view()));
+}
+
+/// An error if the image `reference` with `config` is not for `platform`, a name that `platformNamed` gave. It is as when the
+/// image is missing, for which Docker's client pulls the right one.
+public fn checkPlatform(
+    reference: StringView,
+    config: borrow LinuxImageConfig?,
+    platform: StringView,
+) -> Result<void, BackendError> {
+    let known = config ?? { return Ok(); };
+    if (platform.length == 0 || known.platform.length == 0 || known.platform.view() == platform) {
+        return Ok();
+    }
+    let what = sentence(
+        ["the image ", reference, " is for ", known.platform.view(), " and not for the platform ", platform][..],
+    );
+    return Err(BackendError.of(BackendErrorKind.NotFound, what.view()));
+}
+
+/// What to say about running the image with `config` without having asked for its platform, if it is not `native`.
+public fn foreignPlatform(config: borrow LinuxImageConfig?, native: StringView) -> String? {
+    let known = config ?? { return null; };
+    if (known.platform.length == 0 || known.platform.view() == native) {
+        return null;
+    }
+    return Some(
+        sentence(
+            [
+                "the image is for ", known.platform.view(), ", and this machine is ", native,
+                ". Without emulation it does not run",
+            ][..],
+        ),
+    );
+}
+
 /// This machine's platform.
 public fn nativePlatform() -> String {
+    // Linux tells it without a program.
+    let machine = readFileText("/proc/sys/kernel/arch").ok() ?? String.create();
+    if (machine.view().trim().length > 0) {
+        return platformNamed(sentence(["linux/", machine.view().trim()][..]).view(), "") ?? String.from("linux/amd64")!;
+    }
     var args = Vector<StringView>.create();
     args.push("-m")!;
     let out = match (Process.capture("uname", args, null)) {

@@ -2098,7 +2098,7 @@ public fn routeDockerApi(
             return HttpResponse.badRequest("Missing fromImage parameter");
         }
         let refStr = imageRefWithTag(fromImage.view(), tag.view());
-        match (backend.pullImage(refStr.view())) {
+        match (backend.pullImageFor(refStr.view(), queryParam(query, "platform").view())) {
             Ok(_) => {
                 var b = String.create();
                 b.append("{")!;
@@ -2303,6 +2303,9 @@ public fn routeDockerApi(
                 appendJsonKvString(mut b, "Os", "linux", true);
                 let known = backend.imageConfig(img);
                 appendJsonKvString(mut b, "Architecture", architectureOf(known).view(), true);
+                if (borrow known is Some(settings) && platformVariant(settings.platform.view()).length > 0) {
+                    appendJsonKvString(mut b, "Variant", platformVariant(settings.platform.view()), true);
+                }
                 appendJsonKvU64(mut b, "Size", img.sizeBytes, true);
                 if (known is Some(config)) {
                     b.append(",\"Config\":")!;

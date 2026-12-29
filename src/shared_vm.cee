@@ -627,6 +627,9 @@ public struct SharedVmBackend {
     public fn pullImage(borrow this, reference: StringView) -> Result<String, BackendError> =>
         this.imageCommand("pull", reference, "");
 
+    public fn pullImageFor(borrow this, reference: StringView, platform: StringView) -> Result<String, BackendError> =>
+        this.capture(commandWords(["pull", "--platform", platform, reference][..]));
+
     public fn pushImage(borrow this, reference: StringView) -> Result<String, BackendError> =>
         this.imageCommand("push", reference, "");
 
