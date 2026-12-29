@@ -2572,27 +2572,53 @@ public struct LinuxNativeBackend {
         return pushRes;
     }
 
-    /// Save an image rootfs into a tar archive at `outPath`.
-    public fn saveImage(borrow this, reference: StringView, outPath: StringView) -> Result<void, BackendError> {
-        let rootfs = this.lookupImageRootfs(reference) ?? {
-            return Err(BackendError.of(BackendErrorKind.NotFound, "Image not found"));
-        };
-        var args = Vector<StringView>.create();
-        args.push("-cf")!;
-        args.push(outPath)!;
-        args.push("-C")!;
-        args.push(rootfs.view())!;
-        args.push(".")!;
-        return match (captureMapped("tar", args)) {
-            Ok(o) => {
-                if (o.status != 0) {
-                    Err(BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()))
-                } else {
-                    Ok()
-                }
+    /// Writes an archive of the images `references` at `outPath`, as `docker save` does.
+    public fn saveImages(
+        borrow this,
+        references: borrow Vector<String>,
+        outPath: StringView,
+    ) -> Result<void, BackendError> {
+        // No image goes while its files are read.
+        let using = lockLayers(this.paths, LayerLock.Images, FileLock.Shared)?;
+        var dir = String.create();
+        dir.add().text(tempRoot()).text("/ceedocker-save-").number(Clock.monotonicNanos()).text(".d").done()!;
+        let saved = this.saveImagesIn(dir.view(), references, outPath);
+        let _ = cleanupDir(dir.view());
+        return saved;
+    }
+
+    fn saveImagesIn(
+        borrow this,
+        dir: StringView,
+        references: borrow Vector<String>,
+        outPath: StringView,
+    ) -> Result<void, BackendError> {
+        var images = Vector<ImageInArchive>.create();
+        for (i in 0..references.length) {
+            let reference = references[i].view();
+            let stored = this.findImage(reference) ?? {
+                let what = sentence(["No such image: ", reference][..]);
+                return Err(BackendError.of(BackendErrorKind.NotFound, what.view()));
+            };
+            let folder = joinPath(this.paths.imagesDir.view(), safeImageDirName(stored.name.view()).view());
+            // As it was pulled, if all of that is still there.
+            let pulled = ImageToSave {
+                layout: joinPath(folder.view(), "oci"),
+                name: savedName(stored.name.view()),
+            };
+            if (describeImage(pulled) is Some(image)) {
+                images.push(image)!;
+                continue;
             }
-            Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
-        };
+            var place = String.from(dir)!;
+            place.add().text("/made-").number(i as u64).done()!;
+            this.writeLayoutToPush(reference, place.view())?;
+            let made = ImageToSave { layout: joinPath(place.view(), "oci"), name: savedName(stored.name.view()) };
+            images.push(describeImage(made) ?? {
+                return Err(BackendError.of(BackendErrorKind.CommandFailed, "the image's files cannot be read"));
+            })!;
+        }
+        return writeSavedImages(images, joinPath(dir, "archive").view(), outPath);
     }
 
     /// Removes what builds keep for each other.
@@ -2626,7 +2652,7 @@ public struct LinuxNativeBackend {
     public fn loadImage(borrow this, tarPath: StringView, reference: StringView) -> Result<String, BackendError> {
         let images = archivedImages(tarPath);
         if (images.length == 0) {
-            // All files of an image, as `saveImage` writes them.
+            // All files of an image, as older versions saved them.
             let tag = if (reference.length > 0) reference else baseNameOf(tarPath);
             return this.pullFromTarball(tarPath, tag);
         }

@@ -351,11 +351,18 @@ public struct ActiveBackend {
             reference,
         ) else if (this.isLinux) this.linux.pushImage(reference) else this.apple.pushImage(reference);
 
-    public fn saveImage(borrow this, reference: StringView, outPath: StringView) -> Result<void, BackendError> =>
-        if (this.isShared) this.shared.saveImage(
-            reference,
+    public fn saveImages(
+        borrow this,
+        references: borrow Vector<String>,
+        outPath: StringView,
+    ) -> Result<void, BackendError> =>
+        if (this.isShared) this.shared.saveImages(
+            references,
             outPath,
-        ) else if (this.isLinux) this.linux.saveImage(reference, outPath) else this.apple.saveImage(reference, outPath);
+        ) else if (this.isLinux) this.linux.saveImages(
+            references,
+            outPath,
+        ) else this.apple.saveImages(references, outPath);
 
     public fn loadImage(borrow this, tarPath: StringView, reference: StringView) -> Result<String, BackendError> =>
         if (this.isShared) this.shared.loadImage(

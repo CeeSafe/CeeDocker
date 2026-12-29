@@ -1,0 +1,89 @@
+// The archives of `docker save`.
+
+/// An OCI layout with one image at `dir`, whose only layer is `text`.
+fn makeLayout(dir: StringView, text: StringView) -> Result<void, BackendError> {
+    ensureDir(dir);
+    let layer = joinPath(dir, "layer");
+    let _ = writeFileText(layer.view(), text);
+    var settings = LinuxImageConfig.empty();
+    settings.cmd.push(String.from("sh")!)!;
+    return writeOciLayout(joinPath(dir, "oci").view(), settings, layer.view());
+}
+
+@test
+fn anArchiveHasNamesLayersAndSettings() -> Result<void, TestFailure> {
+    let root = "out/tests/image-saving";
+    let _ = Process.capture("rm", commandWords(["-rf", root][..]), null);
+    var images = Vector<ImageInArchive>.create();
+    for (name in ["web:1", ""]) {
+        let place = joinPath(root, if (name.length > 0) "a" else "b");
+        Check.isTrue(makeLayout(place.view(), if (name.length > 0) "one" else "two").isOk(), "a layout")?;
+        // The archive links to them.
+        let here = match (Process.capture("sh", commandWords(["-c", "cd \"$0/oci\" && pwd", place.view()][..]), null)) {
+            Ok(out) => String.from(bytesToString(out.stdout.view()).view().trim())!,
+            Err(_) => String.create(),
+        };
+        let image = ImageToSave { layout: here, name: String.from(name)! };
+        images.push(describeImage(image) ?? { return Check.fail("the image is not found"); })!;
+    }
+    let path = joinPath(root, "all.tar");
+    if (writeSavedImages(images, joinPath(root, "archive").view(), path.view()) is Err(e)) {
+        return Check.fail(e.message.view());
+    }
+    let found = archivedImages(path.view());
+    Check.isTrue(found.length == 2, "both images")?;
+    // From the layout, which keeps all settings.
+    Check.equalText("oci-archive:out/tests/image-saving/all.tar:web:1", found[0].source.view())?;
+    Check.equalText("web:1", joinWords(found[0].names, ",").view())?;
+    Check.equalText("docker-archive:out/tests/image-saving/all.tar:@1", found[1].source.view())?;
+    let listed = Process.capture("tar", commandWords(["-tvf", path.view()][..]), null);
+    let text = match (listed) {
+        Ok(out) => bytesToString(out.stdout.view()),
+        Err(_) => String.create(),
+    };
+    Check.isFalse(text.view().contains("->"), "files, not links")?;
+    // Two layers, settings and manifests.
+    var files: usize = 0;
+    for (line in text.view().split("\n")) {
+        files += if (line.contains("blobs/sha256/") && !line.trim().endsWith("/")) 1 else 0;
+    }
+    return Check.isTrue(files == 6, "every blob once");
+}
+
+@test
+fn anImageWithoutAllItsFilesIsNotSaved() -> Result<void, TestFailure> {
+    let root = "out/tests/image-saving-part";
+    let _ = Process.capture("rm", commandWords(["-rf", root][..]), null);
+    Check.isTrue(makeLayout(root, "one").isOk(), "a layout")?;
+    let image = ImageToSave { layout: joinPath(root, "oci"), name: String.from("a:1")! };
+    Check.isTrue(describeImage(image).isSome(), "whole")?;
+    // The digest of "one".
+    let layer = ociBlobPath(image.layout.view(), digestText(Sha256.of("one".bytes())).view()) ?? { return Check.fail("path"); };
+    let _ = File.remove(layer.view());
+    return Check.isTrue(describeImage(image).isNull(), "without its layer");
+}
+
+@test
+fn onlyRealNamesAreSaved() -> Result<void, TestFailure> {
+    Check.equalText("alpine:latest", savedName("alpine").view())?;
+    Check.equalText("r.example:5000/a/b:2", savedName("r.example:5000/a/b:2").view())?;
+    Check.equalText("alpine:3", savedName("docker.io/library/alpine:3").view())?;
+    Check.equalText("grafana/grafana:latest", savedName("docker.io/grafana/grafana").view())?;
+    Check.equalText("", savedName("ceedocker-local:123").view())?;
+    return Check.equalText("", savedName("docker.io/library/alpine:3.22@linux/amd64").view());
+}
+
+/// Docker gives a layout only the tag, which several images may have.
+@test
+fn dockersOwnArchivesAreReadAsBefore() -> Result<void, TestFailure> {
+    var images = Vector<ArchivedImage>.create();
+    var names = Vector<String>.create();
+    names.push(String.from("debian:trixie")!)!;
+    images.push(ArchivedImage { source: String.from("docker-archive:/a.tar:@0")!, names: names })!;
+    let found = withLayouts(
+        "/a.tar",
+        images,
+        "{\"manifests\":[{\"annotations\":{\"org.opencontainers.image.ref.name\":\"trixie\"}}]}",
+    );
+    return Check.equalText("docker-archive:/a.tar:@0", found[0].source.view());
+}

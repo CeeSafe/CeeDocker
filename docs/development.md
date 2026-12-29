@@ -65,7 +65,7 @@ flowchart TD
 | `prune_cli.cee` | The `prune` commands of `ceedocker`, which ask for the same as Docker's client |
 | `image_ids.cee` | Images named by their ID, and their removal |
 | `free_ports.cee` | The choice of a free port, and `ceedocker port` |
-| `image_archives.cee` | What is in a file of `docker save` |
+| `image_archives.cee`, `image_saving.cee` | Reading and writing the files of `docker save` |
 | `port_claims.cee` | The published ports on `linux-native`, which a container has while it runs. In WSL as root, `ceedocker linux-hold-ports` listens on them, as Windows reaches no others |
 | `shared_vm.cee` | `shared-vm`: its image, start and stop, and calls to the engine in it |
 | `shared_relay.cee`, `shared_ports.cee`, `udp_ports.cee`, `shared_cli.cee` | Its Docker API connections, published ports and commands |

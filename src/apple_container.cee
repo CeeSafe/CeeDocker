@@ -646,13 +646,19 @@ public struct AppleContainerBackend {
     public fn pullImageFor(borrow this, reference: StringView, platform: StringView) -> Result<String, BackendError> =>
         this.execChecked(commandWords(["image", "pull", "--platform", platform, reference][..]));
 
-    public fn saveImage(borrow this, reference: StringView, outPath: StringView) -> Result<void, BackendError> {
+    public fn saveImages(
+        borrow this,
+        references: borrow Vector<String>,
+        outPath: StringView,
+    ) -> Result<void, BackendError> {
         var args = Vector<StringView>.create();
         args.push("image")!;
         args.push("save")!;
         args.push("-o")!;
         args.push(outPath)!;
-        args.push(reference)!;
+        for (reference in references.view()) {
+            args.push(reference.view())!;
+        }
         match (this.execChecked(args)) {
             Ok(_) => { return Ok(); }
             Err(firstErr) => {
@@ -662,7 +668,7 @@ public struct AppleContainerBackend {
                     return Err(firstErr);
                 }
                 // Multi-arch OCI index where Apple `container` only cached the local/pulled platform.
-                let plat = this.firstImagePlatform(reference);
+                let plat = this.firstImagePlatform(references[0].view());
                 if (plat.length == 0) {
                     return Err(firstErr);
                 }
@@ -673,7 +679,9 @@ public struct AppleContainerBackend {
                 pArgs.push(plat.view())!;
                 pArgs.push("-o")!;
                 pArgs.push(outPath)!;
-                pArgs.push(reference)!;
+                for (reference in references.view()) {
+                    pArgs.push(reference.view())!;
+                }
                 let _ = this.execChecked(pArgs)?;
                 return Ok();
             }

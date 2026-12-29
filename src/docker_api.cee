@@ -977,7 +977,7 @@ fn removedJson(removed: borrow RemovedImage) -> String {
 }
 
 /// Docker's client leaves out a name without a tag.
-fn withTag(reference: StringView) -> String {
+public fn withTag(reference: StringView) -> String {
     var out = String.from(reference)!;
     if (reference.length > 0 && baseNameOf(reference).indexOf(":").isNull()) {
         out.append(":latest")!;
@@ -1493,28 +1493,33 @@ public fn routeDockerApiBytes(
             Err(e) => HttpResponse.error(e),
         };
     }
-    // `docker save` asks for `/images/get?names=NAME`, once for each image.
+    // `docker save` asks for `/images/get?names=NAME&names=…`.
     let isSaveByName = cleanPath == "/images/get";
     let imageToSave = nameBetween(cleanPath, "/images/", "/get");
     if (method == "GET" && (isSaveByName || imageToSave.isSome())) {
-        let imgRef = if (isSaveByName) queryParam(query, "names") else urlDecode(imageToSave ?? "");
-        var names: usize = 0;
+        var asked = Vector<String>.create();
+        if (imageToSave is Some(name)) {
+            asked.push(urlDecode(name))!;
+        }
         for (pair in query.split("&")) {
-            if (pair.startsWith("names=")) {
-                names += 1;
+            if (isSaveByName && pair.startsWith("names=")) {
+                asked.push(urlDecode(pair[6..]))!;
             }
         }
-        if (isSaveByName && names != 1) {
-            return HttpResponse.error(BackendError.of(BackendErrorKind.InvalidInput, "name one image to save"));
+        if (asked.length == 0) {
+            return HttpResponse.error(BackendError.of(BackendErrorKind.InvalidInput, "name an image to save"));
         }
-        let toSave = match (imageNamed(backend, imgRef.view())) {
-            Ok(named) => named,
-            Err(e) => { return HttpResponse.error(e); }
-        };
+        var toSave = Vector<String>.create();
+        for (name in asked.view()) {
+            match (imageNamed(backend, name.view())) {
+                Ok(named) => { toSave.push(named)!; }
+                Err(e) => { return HttpResponse.error(e); }
+            }
+        }
         let nanos = Clock.monotonicNanos();
         var tmpTar = String.create();
         tmpTar.add().text(tempRoot()).text("/ceedocker-save-").number(nanos).text(".tar").done()!;
-        match (backend.saveImage(toSave.view(), tmpTar.view())) {
+        match (backend.saveImages(toSave, tmpTar.view())) {
             Ok(_) => {}
             Err(e) => { return HttpResponse.error(e); }
         }
