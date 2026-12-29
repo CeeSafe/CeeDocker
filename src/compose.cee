@@ -1155,6 +1155,7 @@ fn composeUp(
         }
         spec.platform = String.from(svc.platform.view())!;
         spec.memoryBytes = svc.memoryBytes;
+        spec.nanoCpus = svc.nanoCpus;
         spec.health = svc.healthcheck.copy();
         for (a in svc.command.view()) {
             spec.args.push(String.from(a.view())!)!;

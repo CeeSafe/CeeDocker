@@ -768,3 +768,27 @@ fn buildsGetTheirSecrets() -> Result<void, TestFailure> {
     }
     return Ok();
 }
+
+fn cpusIn(settings: StringView, problem: borrow mut String) -> u64 {
+    var vars = testVariables();
+    let text = sentence(["services:\n  web: {image: a, ", settings, "}\n"][..]);
+    let cf = parseComposeYaml("p", ".", text.view(), mut vars);
+    problem.clear();
+    problem.append(vars.problem.view())!;
+    return cf.services[0].nanoCpus;
+}
+
+@test
+fn cpusAreLimited() -> Result<void, TestFailure> {
+    var problem = String.create();
+    Check.equalU64(500000000, cpusIn("cpus: 0.5", mut problem))?;
+    Check.equalU64(1500000000, cpusIn("deploy: {resources: {limits: {cpus: '1.50'}}}", mut problem))?;
+    Check.equalU64(2000000000, cpusIn("cpus: ${CDT_NOT_SET:-2}", mut problem))?;
+    Check.equalU64(0, cpusIn("cpus: 0", mut problem))?;
+    Check.equalText("", problem.view())?;
+    for (wrong in ["cpus: two", "cpus: 0.001", "cpus: -1"]) {
+        let _ = cpusIn(wrong, mut problem);
+        Check.isTrue(problem.view().startsWith("web: cpus is '"), wrong)?;
+    }
+    return Ok();
+}

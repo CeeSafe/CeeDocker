@@ -98,3 +98,11 @@ fn theContentOfAConfigCounts() -> Result<void, TestFailure> {
     Check.equalText(first.view(), same.view())?;
     return Check.isTrue(first.view() != other.view(), "another content");
 }
+
+@test
+fn aLimitOfCpusCountsOnlyIfThereIsOne() -> Result<void, TestFailure> {
+    var spec = exampleSpec();
+    let none = specKey(spec);
+    spec.nanoCpus = 500000000;
+    return Check.isTrue(specKey(spec).view() != none.view(), "another limit");
+}
