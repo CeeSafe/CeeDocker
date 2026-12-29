@@ -1,0 +1,90 @@
+// Limits and pauses for containers without root: the user's systemd makes a cgroup for each, as only it may.
+
+/// The option for a runtime that makes a container's cgroup by systemd, or "" where that cannot be. Without it, a runtime
+/// without root makes none. Only the command that makes the container takes it: the runtime notes it for the others.
+public fn cgroupOption(backend: borrow LinuxNativeBackend) -> StringView {
+    if (!backend.rootless) {
+        return "";
+    }
+    let uid = currentHostId("-u");
+    let user = Environment.variable("USER") ?? "";
+    let bus = joinPath(Environment.variable("XDG_RUNTIME_DIR") ?? "/nowhere", "bus");
+    if (!canUseSystemd("/", uid, user, bus.view())) {
+        return "";
+    }
+    if (backend.runtimeName.view() == "crun") {
+        // It can be built without this.
+        let version = backend.execRuntime(commandWords(["--version"][..])).ok() ?? { return ""; };
+        if (!bytesToString(version.stdout.view()).view().contains("+SYSTEMD")) {
+            return "";
+        }
+    }
+    return "--systemd-cgroup";
+}
+
+/// Whether the systemd of user `uid` answers at `bus`, may give limits, and goes on after a logout. Where it ends with
+/// the last login, so would the containers. `root` is where the file system is.
+public fn canUseSystemd(root: StringView, uid: u32, user: StringView, bus: StringView) -> bool {
+    if (user.length == 0 || user.contains("/") || !fileExists(bus)) {
+        return false;
+    }
+    if (!fileExists(joinPath(joinPath(root, "var/lib/systemd/linger").view(), user).view())) {
+        return false;
+    }
+    var path = String.from("sys/fs/cgroup/user.slice/user-")!;
+    path.format($"{uid}.slice/user@{uid}.service/cgroup.controllers");
+    let given = readFileText(joinPath(root, path.view()).view()).ok() ?? { return false; };
+    var hasMemory = false;
+    var hasCpu = false;
+    for (name in given.view().trim().split(" ")) {
+        hasMemory = hasMemory || name == "memory";
+        hasCpu = hasCpu || name == "cpu";
+    }
+    return hasMemory && hasCpu;
+}
+
+/// The commands that may put a process into a container that runs.
+const COMMANDS_WITH_EXEC: StringView = " exec daemon compose ";
+
+/// Set for the program that `runInUserScope` starts.
+const IN_SCOPE: StringView = "CEEDOCKER_IN_SCOPE";
+
+/// Has `command` run again in a cgroup of the user's systemd, and gives its exit code. From another one, such as that of a
+/// login, nothing may move into a container's. Null if the command is to go on here.
+public fn runInUserScope(backend: borrow LinuxNativeBackend, command: StringView) -> i32? {
+    if (!backend.rootless || !COMMANDS_WITH_EXEC.contains(sentence([" ", command, " "][..]).view()) ||
+        Environment.variable(IN_SCOPE).isSome()) {
+        return null;
+    }
+    let own = readFileText("/proc/self/cgroup").ok() ?? { return null; };
+    if (isInUserCgroup(own.view(), currentHostId("-u")) || cgroupOption(backend).length == 0) {
+        return null;
+    }
+    let runner = findOnPath("systemd-run") ?? { return null; };
+    let program = Process.executable().ok() ?? { return null; };
+    let options = ["--user", "--scope", "--quiet", "--collect", "--"];
+    // It may refuse, and then the command can still do much of its work here.
+    if (Process.capture(
+        runner.view(),
+        commandWords([options[0], options[1], options[2], options[3], "true"][..]),
+        null,
+    ) is
+        Ok(o) && o.status == 0) {
+        var args = commandWords(options[..]);
+        args.push(program.view())!;
+        for (i in 1..Process.argumentCount()) {
+            args.push(Process.argument(i) ?? "")!;
+        }
+        var opts = ChildOptions.inherit();
+        opts.setEnvironment(IN_SCOPE, "1")!;
+        return Process.runWith(runner.view(), args, opts).ok();
+    }
+    return null;
+}
+
+/// Whether the text of a `/proc/PID/cgroup` names one that the systemd of user `uid` made.
+public fn isInUserCgroup(text: StringView, uid: u32) -> bool {
+    var part = String.create();
+    part.format($"/user@{uid}.service/");
+    return text.contains(part.view());
+}

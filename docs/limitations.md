@@ -58,6 +58,7 @@ Version 1.8.0 has none of these problems:
 - **Files made by other users** of a container belong to IDs from your ranges. In a mounted folder, you need `sudo` or a container to delete them.
 - **Without ID ranges, builds stop at files that their owner cannot read**, such as after `chmod 000`: your own user has to copy them.
 - **Containers cannot reach each other by name**, and not the host's `127.0.0.1`. `--add-host NAME:host-gateway` does not work.
+- **Limits and `pause` need your user's systemd**, and that it goes on after you log out. [What it takes](engines.md#limits-without-root). Without it, `--memory` and `--cpus` have no effect.
 - **Images pulled by an old version** have all files owned by root. Pull them again.
 
 ## Windows
