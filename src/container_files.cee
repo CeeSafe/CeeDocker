@@ -1,0 +1,200 @@
+// `docker cp` with a container of `linux-native` that has ended: no program can run in it, so this one reads and writes
+// its files from outside.
+
+/// How the program ends that `filesCommand` starts.
+const FILES_MISSING: i32 = 3;
+const FILES_NO_FOLDER: i32 = 4;
+const FILES_READ_ONLY: i32 = 5;
+const FILES_NOT_SHOWN: i32 = 6;
+
+/// What to do with the files of a container.
+@derive(Equal)
+public enum FilesTask {
+    /// Say what there is, as `pathStatHeader` takes it.
+    Look,
+    /// Write a tar archive to the output.
+    Read,
+    /// Unpack a tar archive in a folder.
+    Write,
+}
+
+impl FilesTask {
+    public fn word(borrow this) -> StringView => match (this) {
+        FilesTask.Look => "look",
+        FilesTask.Read => "read",
+        FilesTask.Write => "write",
+    };
+}
+
+/// Runs `tar` with the words from $3 on in the folder $2, if that is in the file system $1. Another container may change a
+/// link in a volume at any time, so this asks where the folder is once it is in it.
+const TAR_IN_ROOT_SCRIPT: StringView = """
+    root=$(cd "$1" && pwd -P) && cd "$2" || exit 3
+    case "$(pwd -P)/" in
+        "$root"/*) ;;
+        *) exit 3 ;;
+    esac
+    shift 2
+    exec tar "$@"
+    """;
+
+/// Where the last name of `path` is found, and that name. A folder of the container's root has no name but ".".
+public fn placeInRoot(root: StringView, path: StringView) -> (String, String)? {
+    var end = path.length;
+    while (end > 0 && path[end - 1] == '/') {
+        end -= 1;
+    }
+    let name = baseNameOf(path[..end]);
+    if (end == 0 || name == "." || name == "..") {
+        // The folder itself, wherever a link leads.
+        return Some((pathInRoot(root, path[..end])?, String.from(".")!));
+    }
+    // A link is copied as one.
+    let folder = pathInRoot(root, dirNameOf(path[..end]))?;
+    return Some((folder, String.from(name)!));
+}
+
+/// The words that have this program do `task` in the file system `root`, with the folders of `mounts` in their places. The
+/// archive to unpack is at `archive`. Without root nothing can be mounted, and `canMount` is false.
+public fn filesWords(
+    task: FilesTask,
+    root: StringView,
+    path: StringView,
+    archive: StringView,
+    mounts: borrow Vector<MountInfo>,
+    canMount: bool,
+) -> Vector<String> {
+    var out = Vector<String>.create();
+    for (word in ["linux-files", task.word(), root, path, archive][..]) {
+        out.push(String.from(word)!)!;
+    }
+    for (mount in mounts.view()) {
+        // What was in the memory of a container is gone.
+        if (mount.mountType.view() != "tmpfs" && mount.destination.length > 0) {
+            out.push(String.from(if (!canMount) "none" else if (mount.readOnly) "ro" else "rw")!)!;
+            out.push(String.from(mount.source.view())!)!;
+            out.push(String.from(mount.destination.view())!)!;
+        }
+    }
+    return out;
+}
+
+/// `linux-files`, which `filesWords` describes. What it mounts is for this process only, so it goes when this ends.
+fn filesCommand() -> i32 {
+    let task = Process.argument(2) ?? "";
+    let root = Process.argument(3) ?? { return 1; };
+    let path = Process.argument(4) ?? { return 1; };
+    let archive = Process.argument(5) ?? "";
+    // Where only the container sees files.
+    var hidden = Vector<String>.create();
+    var i: usize = 6;
+    while (Process.argument(i + 2) is Some(destination)) {
+        let isReadOnly = Process.argument(i) == Some("ro");
+        let isHidden = Process.argument(i) == Some("none");
+        let source = Process.argument(i + 1) ?? "";
+        i += 3;
+        let place = pathInRoot(root, destination) ?? { continue; };
+        if (!fileExists(source) || !fileExists(place.view())) {
+            continue;
+        }
+        if (isHidden) {
+            hidden.push(place)!;
+            continue;
+        }
+        let options = if (isReadOnly) "rbind,ro" else "rbind";
+        let status = Process.run("mount", commandWords(["-o", options, source, place.view()][..])).ok() ?? 1;
+        if (status != 0) {
+            Console.writeErrorLine($"what the container has at {destination} cannot be shown");
+            return 1;
+        }
+    }
+    if (task == "write") {
+        let folder = pathInRoot(root, path) ?? { return FILES_MISSING; };
+        if (isUnderAny(hidden, folder.view())) {
+            return FILES_NOT_SHOWN;
+        }
+        let kind = File.kind(folder.view()).ok() ?? null;
+        if (kind != Some(PathKind.Directory)) {
+            return if (kind.isNull()) FILES_MISSING else FILES_NO_FOLDER;
+        }
+        if (Process.capture("test", commandWords(["-w", folder.view()][..]), null) is Ok(o) && o.status != 0) {
+            return FILES_READ_ONLY;
+        }
+        return tarInRoot(root, folder.view(), ["--numeric-owner", "-xpf", archive][..]);
+    }
+    let (folder, name) = placeInRoot(root, path) ?? { return FILES_MISSING; };
+    let whole = joinPath(folder.view(), name.view());
+    if (isUnderAny(hidden, whole.view())) {
+        return FILES_NOT_SHOWN;
+    }
+    let isLink = name.view() != "." && File.readSymbolicLink(whole.view()).isOk();
+    if (!isLink && !fileExists(whole.view())) {
+        return FILES_MISSING;
+    }
+    if (task == "look") {
+        if (isLink) {
+            let real = pathInRoot(root, path) ?? { return FILES_MISSING; };
+            let inside = if (real.length > root.length) real.view()[root.length..] else "/";
+            Console.writeLine($"link {inside}");
+            return 0;
+        }
+        let isFolder = File.kind(whole.view()).ok() == Some(Some(PathKind.Directory));
+        Console.writeLine(if (isFolder) "dir" else "file");
+        return 0;
+    }
+    return tarInRoot(root, folder.view(), ["--numeric-owner", "-cf", "-", "--", name.view()][..]);
+}
+
+/// Whether `path` is one of `folders` or in it.
+public fn isUnderAny(folders: borrow Vector<String>, path: StringView) -> bool {
+    for (folder in folders.view()) {
+        if (path == folder.view() || path.startsWith(joinPath(folder.view(), "").view())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn tarInRoot(root: StringView, folder: StringView, words: Slice<StringView>) -> i32 {
+    let script = ["-c", TAR_IN_ROOT_SCRIPT, "sh", root, folder];
+    var args = commandWords(script[..]);
+    for (word in words) {
+        args.push(word)!;
+    }
+    return Process.run("sh", args).ok() ?? 1;
+}
+
+/// What `filesCommand` said, or the error that its end stands for.
+public fn filesAnswer(out: ProcessOutput, id: StringView, path: StringView) -> Result<Vector<u8>, BackendError> {
+    if (out.status == 0) {
+        return Ok(out.stdout);
+    }
+    return Err(
+        match (out.status) {
+            FILES_MISSING => BackendError.of(
+                BackendErrorKind.NotFound,
+                sentence(["Could not find the file ", path, " in container ", id][..]).view(),
+            ),
+            FILES_NO_FOLDER => BackendError.of(
+                BackendErrorKind.InvalidInput,
+                sentence([path, " in container ", id, " is not a folder"][..]).view(),
+            ),
+            FILES_READ_ONLY => BackendError.of(
+                BackendErrorKind.InvalidInput,
+                sentence([path, " in container ", id, " is read-only"][..]).view(),
+            ),
+            FILES_NOT_SHOWN => BackendError.of(
+                BackendErrorKind.Conflict,
+                sentence(
+                    [
+                        path,
+                        " is in a volume, and without root that can only be copied while container ",
+                        id,
+                        " runs",
+                    ][..],
+                ).view(),
+            ),
+            _ => BackendError.of(BackendErrorKind.CommandFailed, bytesToString(out.stderr.view()).view().trim()),
+        },
+    );
+}

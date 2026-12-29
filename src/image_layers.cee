@@ -140,7 +140,7 @@ public fn hideImage(rootfs: StringView) {
     }
 }
 
-fn isMountPoint(path: StringView) -> bool {
+public fn isMountPoint(path: StringView) -> bool {
     let mounts = readFileText("/proc/self/mountinfo").ok() ?? { return false; };
     return mounts.view().contains(sentence([" ", path, " "][..]).view());
 }

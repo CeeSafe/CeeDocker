@@ -255,6 +255,16 @@ public struct ActiveBackend {
         ) else if (this.isLinux) this.linux.execContainerRaw(id, options, interactive, cmd, input)
             else this.apple.execContainerRaw(id, options, interactive, cmd, input);
 
+    /// See `LinuxNativeBackend.filesOfEnded`. In the shared VM, that is done by the daemon there.
+    public fn filesOfEnded(
+        borrow this,
+        id: StringView,
+        task: FilesTask,
+        path: StringView,
+        archive: Slice<u8>,
+    ) -> Result<Vector<u8>?, BackendError> =>
+        if (this.isLinux && !this.isShared) this.linux.filesOfEnded(id, task, path, archive) else Ok(null);
+
     public fn renameContainer(borrow this, oldId: StringView, newName: StringView) -> Result<void, BackendError> =>
         if (this.isShared) this.shared.renameContainer(
             oldId,

@@ -1,0 +1,98 @@
+// `docker cp` with a container that has ended.
+
+fn placeText(root: StringView, path: StringView) -> String {
+    let (folder, name) = placeInRoot(root, path) ?? { return String.from("none")!; };
+    return sentence([folder.view(), " ", name.view()][..]);
+}
+
+@test
+fn aPathIsSplitInTheFilesOfTheContainer() -> Result<void, TestFailure> {
+    let root = "out/tests/container-files-root";
+    let made = Process.capture(
+        "sh",
+        commandWords(
+            [
+                "-c", "rm -rf \"$1\"; mkdir -p \"$1/usr/lib\" && ln -s usr/lib \"$1/lib\" && ln -s /../../.. \"$1/out\"",
+                "sh", root,
+            ][..],
+        ),
+        null,
+    );
+    Check.isTrue(made is Ok(o) && o.status == 0, "the folders")?;
+    Check.equalText("out/tests/container-files-root/usr/lib a", placeText(root, "/lib/a").view())?;
+    // The link itself, but with a slash and a dot, what it leads to.
+    Check.equalText("out/tests/container-files-root lib", placeText(root, "/lib").view())?;
+    Check.equalText("out/tests/container-files-root/usr/lib .", placeText(root, "/lib/.").view())?;
+    // Nothing leads out of the container.
+    Check.equalText("out/tests/container-files-root etc", placeText(root, "/out/etc").view())?;
+    Check.equalText("out/tests/container-files-root etc", placeText(root, "/../../etc").view())?;
+    Check.equalText("out/tests/container-files-root .", placeText(root, "/usr/../..").view())?;
+    return Check.equalText("out/tests/container-files-root .", placeText(root, "/").view());
+}
+
+fn mountOf(source: StringView, destination: StringView, kind: StringView, readOnly: bool) -> MountInfo => MountInfo {
+    source: String.from(source)!,
+    destination: String.from(destination)!,
+    mountType: String.from(kind)!,
+    readOnly: readOnly,
+    noCopy: false,
+};
+
+@test
+fn volumesAreShownInTheirPlaces() -> Result<void, TestFailure> {
+    var mounts = Vector<MountInfo>.create();
+    mounts.push(mountOf("/v/data", "/data", "volume", false))!;
+    mounts.push(mountOf("size=1m", "/tmp", "tmpfs", false))!;
+    mounts.push(mountOf("/home/a b", "/in", "bind", true))!;
+    let words = filesWords(FilesTask.Read, "/r", "/data/x", "", mounts, true);
+    return Check.equalText(
+        "linux-files|read|/r|/data/x||rw|/v/data|/data|ro|/home/a b|/in",
+        joinWords(words, "|").view(),
+    );
+}
+
+fn answerOf(status: i32) -> Result<Vector<u8>, BackendError> {
+    let out = Process.capture("sh", commandWords(["-c", "echo said >&2", "sh"][..]), null);
+    return match (out) {
+        Ok(found) => {
+            var changed = found;
+            changed.status = status;
+            filesAnswer(changed, "web", "/a")
+        }
+        Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
+    };
+}
+
+@test
+fn whatIsMissingIsNamed() -> Result<void, TestFailure> {
+    Check.isTrue(answerOf(0).isOk(), "it worked")?;
+    match (answerOf(3)) {
+        Ok(_) => { return Check.fail("the file is missing"); }
+        Err(e) => {
+            Check.isTrue(e.kind == BackendErrorKind.NotFound, "as Docker's client expects")?;
+            Check.equalText("Could not find the file /a in container web", e.message.view())?;
+        }
+    }
+    return match (answerOf(1)) {
+        Ok(_) => Check.fail("it failed"),
+        Err(e) => Check.equalText("said", e.message.view()),
+    };
+}
+
+@test
+fn aLinkSaysWhereItLeads() -> Result<void, TestFailure> {
+    // {"name":"l","size":0,"mode":134218239,"mtime":"2026-01-01T00:00:00Z","linkTarget":"/etc/x"}
+    return Check.equalText(
+        "X-Docker-Container-Path-Stat: eyJuYW1lIjoibCIsInNpemUiOjAsIm1vZGUiOjEzNDIxODIzOSwibXRpbWUiOiIyMDI2LTAxLTAxVDAwOjAwOjAwWiIsImxpbmtUYXJnZXQiOiIvZXRjL3gifQ==",
+        pathStatHeader("l", "link /etc/x").view(),
+    );
+}
+
+@test
+fn aVolumeThatCannotBeShownIsFound() -> Result<void, TestFailure> {
+    var folders = Vector<String>.create();
+    folders.push(String.from("/r/data")!)!;
+    Check.isTrue(isUnderAny(folders, "/r/data"), "itself")?;
+    Check.isTrue(isUnderAny(folders, "/r/data/a/b"), "in it")?;
+    return Check.isFalse(isUnderAny(folders, "/r/database"), "beside it");
+}

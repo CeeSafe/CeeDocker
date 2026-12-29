@@ -1142,14 +1142,18 @@ fn base64Encode(data: Slice<u8>) -> String {
     return bytesToString(out.view());
 }
 
-fn pathStatHeader(name: StringView, size: u64, isDir: bool) -> String {
+/// The header that tells a client about `name`. `look` is "dir", "file", or "link " and where the link leads.
+public fn pathStatHeader(name: StringView, look: StringView) -> String {
+    let isLink = look.startsWith("link ");
+    // As Go writes them: a folder, a link, or a file, and what users may do with it.
+    let mode: u64 = if (look == "dir") 2147484141 else if (isLink) 134218239 else 420;
     var jsonStat = String.create();
     jsonStat.append("{")!;
     appendJsonKvString(mut jsonStat, "name", name, false);
-    appendJsonKvU64(mut jsonStat, "size", size, true);
-    appendJsonKvU64(mut jsonStat, "mode", if (isDir) 2147484141 else 420, true);
+    appendJsonKvU64(mut jsonStat, "size", 0, true);
+    appendJsonKvU64(mut jsonStat, "mode", mode, true);
     appendJsonKvString(mut jsonStat, "mtime", "2026-01-01T00:00:00Z", true);
-    appendJsonKvString(mut jsonStat, "linkTarget", "", true);
+    appendJsonKvString(mut jsonStat, "linkTarget", if (isLink) look[5..] else "", true);
     jsonStat.append("}")!;
     var hdr = String.create();
     hdr.append("X-Docker-Container-Path-Stat: ")!;
@@ -1173,14 +1177,38 @@ fn handleArchiveGet(
     }
     let cleanTarget = if (rawPath.length > 1 && rawPath[rawPath.length - 1] == '/') rawPath[..rawPath.length - 1]
         else rawPath;
-    let base = baseNameOf(cleanTarget);
+    let base = if (cleanTarget == "/") "." else baseNameOf(cleanTarget);
     let parent = dirNameOf(cleanTarget);
+
+    match (backend.filesOfEnded(id, FilesTask.Look, rawPath, "".bytes())) {
+        Ok(null) => {}
+        Ok(Some(kind)) => {
+            let hdr = pathStatHeader(base, bytesToString(kind.view()).view().trim());
+            var r = HttpResponse.empty(200, "OK");
+            if (!isHead) {
+                match (backend.filesOfEnded(id, FilesTask.Read, rawPath, "".bytes())) {
+                    Ok(Some(files)) => { r = HttpResponse.raw(200, "OK", "application/x-tar", files); }
+                    Ok(null) => {
+                        return HttpResponse.error(
+                            BackendError.of(BackendErrorKind.Conflict, "the container has just started, so try again"),
+                        );
+                    }
+                    Err(e) => { return HttpResponse.error(e); }
+                }
+            }
+            r.extraHeader = hdr;
+            return r;
+        }
+        Err(e) => { return HttpResponse.error(e); }
+    }
 
     var statCmd = Vector<String>.create();
     statCmd.push(String.from("sh")!)!;
     statCmd.push(String.from("-c")!)!;
     var statScript = String.create();
-    statScript.append("if [ -d \"$1\" ]; then echo dir; elif [ -e \"$1\" ]; then echo file; else exit 1; fi")!;
+    statScript.append(
+        "if [ -L \"$1\" ]; then echo \"link $(readlink -f \"$1\" || readlink \"$1\")\"; elif [ -d \"$1\" ]; then echo dir; elif [ -e \"$1\" ]; then echo file; else exit 1; fi",
+    )!;
     statCmd.push(statScript)!;
     statCmd.push(String.from("_")!)!;
     statCmd.push(String.from(cleanTarget)!)!;
@@ -1189,11 +1217,16 @@ fn handleArchiveGet(
         Err(e) => { return HttpResponse.error(e); }
     };
     if (statOut.status != 0) {
-        return HttpResponse.notFound("Could not find the file in container");
+        // Apple's `container` runs nothing in a container that has ended.
+        if (backend.inspectContainer(id) is Ok(info) && info.status.view() != "running") {
+            let why = sentence(["container ", id, " is not running, which this engine needs for docker cp"][..]);
+            return HttpResponse.error(BackendError.of(BackendErrorKind.Conflict, why.view()));
+        }
+        let what = sentence(["Could not find the file ", rawPath, " in container ", id][..]);
+        return HttpResponse.notFound(what.view());
     }
     let kindText = bytesToString(statOut.stdout.view());
-    let isDir = kindText.view().trim() == "dir";
-    let hdr = pathStatHeader(base, 0, isDir);
+    let hdr = pathStatHeader(base, kindText.view().trim());
     if (isHead) {
         var r = HttpResponse.empty(200, "OK");
         r.extraHeader = hdr;
@@ -1202,6 +1235,12 @@ fn handleArchiveGet(
 
     var tarCmd = Vector<String>.create();
     tarCmd.push(String.from("tar")!)!;
+    if (cleanTarget == "/") {
+        // The kernel's, whose files change and have no end.
+        for (word in ["--exclude", "./proc", "--exclude", "./sys"][..]) {
+            tarCmd.push(String.from(word)!)!;
+        }
+    }
     tarCmd.push(String.from("-cf")!)!;
     tarCmd.push(String.from("-")!)!;
     tarCmd.push(String.from("-C")!)!;
@@ -1228,6 +1267,11 @@ fn handleArchivePut(
     tarBytes: Slice<u8>,
 ) -> HttpResponse {
     let dest = if (rawPath.length > 0) rawPath else "/";
+    match (backend.filesOfEnded(id, FilesTask.Write, dest, tarBytes)) {
+        Ok(null) => {}
+        Ok(Some(_)) => { return HttpResponse.empty(200, "OK"); }
+        Err(e) => { return HttpResponse.error(e); }
+    }
     var tarCmd = Vector<String>.create();
     tarCmd.push(String.from("tar")!)!;
     tarCmd.push(String.from("-xf")!)!;
