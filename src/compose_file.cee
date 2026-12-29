@@ -41,6 +41,8 @@ struct ComposeService {
     containerName: String;
     platform: String;
     memoryBytes: u64;
+    /// As `CreateSpec` has it.
+    nanoCpus: u64;
     entrypoint: Vector<String>;
     user: String;
     restartPolicy: String;
@@ -103,6 +105,7 @@ fn emptyService(name: StringView) -> ComposeService => ComposeService {
     containerName: String.create(),
     platform: String.create(),
     memoryBytes: 0,
+    nanoCpus: 0,
     entrypoint: Vector<String>.create(),
     user: String.create(),
     restartPolicy: String.create(),
@@ -231,6 +234,8 @@ fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut Compose
             svc.restartPolicy = readText(key, value, mut ignored, mut vars);
         } else if (key == "mem_limit") {
             svc.memoryBytes = parseMemoryBytes(readText(key, value, mut ignored, mut vars).view());
+        } else if (key == "cpus") {
+            svc.nanoCpus = readCpus(name, readText(key, value, mut ignored, mut vars).view(), mut vars);
         } else if (key == "command") {
             svc.command = readCommand(key, value, mut ignored, mut vars);
         } else if (key == "entrypoint") {
@@ -320,7 +325,7 @@ fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut Compose
         } else if (key == "healthcheck") {
             svc.healthcheck = readHealthcheck(name, value, mut ignored, mut vars);
         } else if (key == "deploy") {
-            readDeploy(mut svc, value, mut ignored, mut vars);
+            readDeploy(name, mut svc, value, mut ignored, mut vars);
         } else if (key != "expose" && !key.startsWith("x-")) {
             // `expose` only says which ports others use: containers on a network reach all of them.
             ignore(mut ignored, key, "", "");
@@ -412,8 +417,21 @@ fn parseDurationMs(text: StringView) -> u64? {
     return if (text.length == 0) null else Some(saturatingTruncate<u64>(if (total > 3.2e10) 3.2e10 else total));
 }
 
-/// Takes `resources.limits.memory`, and notes the rest.
+/// The limit of CPUs in `text`, in billionths. 0 is none, as in Docker.
+fn readCpus(service: StringView, text: StringView, vars: borrow mut ComposeVariables) -> u64 {
+    let nanos = parseNanoCpus(text) ?? 0;
+    let isNone = text.length == 0 || text.parseFloat<f64>() == Some(0.0);
+    if (nanos < LEAST_NANO_CPUS && !isNone && vars.problem.length == 0) {
+        vars.problem.add().text(service).text(": cpus is '").text(text).text(
+            "', not a number of CPUs of 0.01 or more",
+        ).done()!;
+    }
+    return nanos;
+}
+
+/// Takes the memory and the CPUs of `resources.limits`, and notes the rest.
 fn readDeploy(
+    service: StringView,
     svc: borrow mut ComposeService,
     deploy: borrow YamlNode,
     ignored: borrow mut Vector<String>,
@@ -434,6 +452,9 @@ fn readDeploy(
             for (n in 0..limits.keys.length) {
                 if (limits.keys[n].view() == "memory") {
                     svc.memoryBytes = parseMemoryBytes(vars.fill(limits.items[n].text.view()).view());
+                } else if (limits.keys[n].view() == "cpus") {
+                    let asked = vars.fill(limits.items[n].text.view());
+                    svc.nanoCpus = readCpus(service, asked.view(), mut vars);
                 } else {
                     ignore(mut ignored, "deploy.resources.limits", limits.keys[n].view(), "");
                 }

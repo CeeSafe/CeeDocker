@@ -447,7 +447,8 @@ fn appendRestartPolicy(out: borrow mut String, policy: StringView) {
     out.append("}")!;
 }
 
-fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, exitCode: u64) {
+/// `pid` is of its first process, on the computer or in the VM where it runs, 0 if there is none or it is not known.
+fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, exitCode: u64, pid: u64) {
     out.append("{")!;
     appendJsonKvString(mut out, "Id", c.fullId(), false);
     var slashName = String.create();
@@ -473,6 +474,7 @@ fn appendContainerInspectJson(out: borrow mut String, c: borrow ContainerInfo, e
     appendJsonKvBool(mut out, "Paused", c.isPaused(), true);
     appendJsonKvBool(mut out, "Restarting", false, true);
     appendJsonKvBool(mut out, "Dead", false, true);
+    appendJsonKvU64(mut out, "Pid", pid, true);
     appendJsonKvU64(mut out, "ExitCode", exitCode, true);
     appendJsonKvString(mut out, "StartedAt", inspectedTime(c.started).view(), true);
     appendJsonKvString(mut out, "FinishedAt", inspectedTime(c.finished).view(), true);
@@ -1948,7 +1950,8 @@ public fn routeDockerApi(
                     _ => {}
                 }
             }
-            appendContainerInspectJson(mut b, info, truncate<u64>(exitCode));
+            let pid = if (info.isRunning() && backend.isLinuxNative()) backend.linux.firstProcess(id.view()) else 0u64;
+            appendContainerInspectJson(mut b, info, truncate<u64>(exitCode), pid);
             return HttpResponse.json(200, "OK", b);
         }
         if (sub == "/start" && method == "POST") {
