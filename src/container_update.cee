@@ -5,13 +5,13 @@ import json;
 public struct ContainerUpdate {
     /// In bytes. Null leaves what it has, in all of these.
     public memoryBytes: u64?;
-    public cpus: u32?;
+    public nanoCpus: u64?;
     /// Such as `on-failure:3`, or "no".
     public restart: String?;
 }
 
 impl ContainerUpdate {
-    public fn nothing() -> ContainerUpdate => ContainerUpdate { memoryBytes: null, cpus: null, restart: null };
+    public fn nothing() -> ContainerUpdate => ContainerUpdate { memoryBytes: null, nanoCpus: null, restart: null };
 }
 
 /// Whether `policy` is a restart policy as `docker run --restart` takes it.
@@ -30,9 +30,9 @@ public fn updateFromJson(parsed: borrow JsonValue) -> Result<ContainerUpdate, Ba
     if (memory > 0) {
         out.memoryBytes = Some(memory);
     }
-    let nanos = jsonU64(parsed, "NanoCpus");
+    let nanos = nanoCpusIn(parsed)?;
     if (nanos > 0) {
-        out.cpus = Some(wholeCpus(nanos));
+        out.nanoCpus = Some(nanos);
     }
     if (parsed.get("RestartPolicy") is Some(asked)) {
         var policy = jsonStr(asked, "Name");
@@ -56,7 +56,7 @@ public fn updateFromJson(parsed: borrow JsonValue) -> Result<ContainerUpdate, Ba
 public fn updateJson(change: borrow ContainerUpdate) -> String {
     var out = String.from("{")!;
     appendJsonKvU64(mut out, "Memory", change.memoryBytes ?? 0, false);
-    appendJsonKvU64(mut out, "NanoCpus", (change.cpus ?? 0) as u64 * NANOS_PER_CPU, true);
+    appendJsonKvU64(mut out, "NanoCpus", change.nanoCpus ?? 0, true);
     if (borrow change.restart is Some(policy)) {
         out.append(",\"RestartPolicy\":")!;
         appendRestartPolicy(mut out, policy.view());
@@ -82,8 +82,9 @@ public fn metaWithUpdate(meta: StringView, change: borrow ContainerUpdate) -> St
     if (change.memoryBytes is Some(bytes)) {
         parsed.insert("memoryBytes", JsonValue.fromU64(bytes))!;
     }
-    if (change.cpus is Some(count)) {
-        parsed.insert("cpus", JsonValue.fromU64(count as u64))!;
+    if (change.nanoCpus is Some(nanos)) {
+        parsed.insert("cpus", JsonValue.fromU64(wholeCpus(nanos) as u64))!;
+        parsed.insert("nanoCpus", JsonValue.fromU64(nanos))!;
     }
     if (borrow change.restart is Some(policy)) {
         parsed.insert("restart", JsonValue.string(policy.view())!)!;
@@ -104,9 +105,9 @@ public fn configWithUpdate(config: StringView, change: borrow ContainerUpdate) -
         memory.insert("limit", JsonValue.fromU64(bytes))!;
         resources.insert("memory", memory)!;
     }
-    if (change.cpus is Some(count)) {
+    if (change.nanoCpus is Some(nanos)) {
         var cpu = JsonValue.object();
-        cpu.insert("quota", JsonValue.fromU64(count as u64 * CPU_PERIOD))!;
+        cpu.insert("quota", JsonValue.fromU64(cpuQuota(nanos)))!;
         cpu.insert("period", JsonValue.fromU64(CPU_PERIOD))!;
         resources.insert("cpu", cpu)!;
     }
@@ -115,6 +116,18 @@ public fn configWithUpdate(config: StringView, change: borrow ContainerUpdate) -
 
 /// Of `cpu.max`, in microseconds.
 public const CPU_PERIOD: u64 = 100000;
+
+/// The microseconds of each period for `nanos` billionths of a CPU.
+public fn cpuQuota(nanos: u64) -> u64 => nanos / (NANOS_PER_CPU / CPU_PERIOD);
+
+/// `NanoCpus` of a client's request, 0 for no limit.
+public fn nanoCpusIn(parsed: borrow JsonValue) -> Result<u64, BackendError> {
+    let nanos = jsonU64(parsed, "NanoCpus");
+    if (nanos > 0 && nanos < LEAST_NANO_CPUS) {
+        return Err(BackendError.of(BackendErrorKind.InvalidInput, TOO_FEW_CPUS));
+    }
+    return Ok(nanos);
+}
 
 fn jsonText(value: borrow JsonValue) -> String? {
     var bytes = Vector<u8>.create();
@@ -139,7 +152,7 @@ public fn updateContainer(
         let why = "a container that is removed when it ends cannot have a restart policy";
         return Err(BackendError.of(BackendErrorKind.InvalidInput, why));
     }
-    let hasLimits = change.memoryBytes.isSome() || change.cpus.isSome();
+    let hasLimits = change.memoryBytes.isSome() || change.nanoCpus.isSome();
     if (info.isRunning() && hasLimits) {
         limitRunning(backend, id, change)?;
     }
@@ -171,8 +184,8 @@ fn limitRunning(
         word.format($"--memory={bytes}");
         words.push(word)!;
     }
-    if (change.cpus is Some(count)) {
-        let quota = count as u64 * CPU_PERIOD;
+    if (change.nanoCpus is Some(nanos)) {
+        let quota = cpuQuota(nanos);
         var word = String.create();
         word.format($"--cpu-quota={quota}");
         words.push(word)!;
@@ -200,4 +213,10 @@ fn replaceText(path: StringView, text: StringView) -> Result<void, BackendError>
         Ok(_) => Ok(),
         Err(e) => Err(BackendError.of(BackendErrorKind.IoError, e.message())),
     };
+}
+
+/// The limit in a `meta.json`. One of an old version has whole CPUs only.
+public fn nanoCpusInMeta(parsed: borrow JsonValue) -> u64 {
+    let nanos = jsonU64(parsed, "nanoCpus");
+    return if (nanos > 0) nanos else jsonU64(parsed, "cpus") * NANOS_PER_CPU;
 }

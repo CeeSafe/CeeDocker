@@ -271,6 +271,9 @@ public struct AppleContainerBackend {
         if (spec.hostname.length > 0) {
             out.push(String.from("--hostname has no effect on apple-container, where it is the container's name")!)!;
         }
+        if (cpusRounded(spec.nanoCpus) is Some(text)) {
+            out.push(text)!;
+        }
         if (spec.host.stopSeconds.isSome()) {
             out.push(String.from("--stop-timeout has no effect on apple-container: give the time to `stop`")!)!;
         }
@@ -338,9 +341,9 @@ public struct AppleContainerBackend {
             args.push(String.from("--platform")!)!;
             args.push(String.from(spec.platform.view())!)!;
         }
-        if (spec.cpus > 0) {
+        if (spec.nanoCpus > 0) {
             var cs = String.create();
-            cs.add().number(spec.cpus as u64).done()!;
+            cs.add().number(wholeCpus(spec.nanoCpus) as u64).done()!;
             args.push(String.from("--cpus")!)!;
             args.push(cs)!;
         }
@@ -527,7 +530,7 @@ public struct AppleContainerBackend {
         spec.user = String.from(info.user.view())!;
         spec.tty = info.tty;
         spec.openStdin = info.openStdin;
-        spec.cpus = info.cpus;
+        spec.nanoCpus = info.nanoCpus;
         spec.memoryBytes = info.memoryBytes;
         spec.health = info.health.copy();
         if (info.platformOs.length > 0 && info.platformArch.length > 0) {
@@ -1328,7 +1331,7 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
         initArgs: Vector<String>.create(),
         workingDir: String.create(),
         user: String.create(),
-        cpus: 0,
+        nanoCpus: 0,
         memoryBytes: 0,
         platformOs: String.create(),
         platformArch: String.create(),
@@ -1399,7 +1402,7 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
 
             match (cfg.get("resources")) {
                 Some(res) => {
-                    info.cpus = truncate<u32>(jsonU64(res, "cpus"));
+                    info.nanoCpus = jsonU64(res, "cpus") * NANOS_PER_CPU;
                     info.memoryBytes = jsonU64(res, "memoryInBytes");
                 }
                 null => {}

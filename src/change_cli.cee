@@ -80,10 +80,10 @@ fn readChangeWords(command: StringView) -> Result<ChangeWords, BackendError> {
             out.update.memoryBytes = Some(bytes);
         } else if (command == "update" && option == "--cpus") {
             let nanos = parseNanoCpus(value) ?? { return Err(badValue(option, value, "a number of CPUs")); };
-            out.update.cpus = Some(wholeCpus(nanos));
-            if (nanos % NANOS_PER_CPU > 0) {
-                warnOption(cpusRounded(value, wholeCpus(nanos)).view());
+            if (nanos < LEAST_NANO_CPUS) {
+                return Err(BackendError.of(BackendErrorKind.InvalidInput, TOO_FEW_CPUS));
             }
+            out.update.nanoCpus = Some(nanos);
         } else if (command == "update" && option == "--restart") {
             checkRestartPolicy(value)?;
             out.update.restart = Some(String.from(value)!);
@@ -92,7 +92,7 @@ fn readChangeWords(command: StringView) -> Result<ChangeWords, BackendError> {
         }
     }
     let count = out.names.length;
-    let isUpdate = out.update.memoryBytes.isSome() || out.update.cpus.isSome() || out.update.restart.isSome();
+    let isUpdate = out.update.memoryBytes.isSome() || out.update.nanoCpus.isSome() || out.update.restart.isSome();
     let isWrong = count == 0 || command == "export" && (count > 1 || out.output.length == 0) ||
         command == "diff" && count > 1 || command == "commit" && count > 2 || command == "update" && !isUpdate;
     return if (isWrong) Err(wrongUsage(usageOf(command))) else Ok(out);

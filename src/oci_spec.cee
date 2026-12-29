@@ -469,7 +469,7 @@ public fn generateOciConfigJson(spec: borrow CreateSpec, opts: borrow OciOptions
             }
         }
     }
-    if (spec.memoryBytes > 0 || spec.cpus > 0) {
+    if (spec.memoryBytes > 0 || spec.nanoCpus > 0) {
         out.append(",\"resources\":{")!;
         var wroteRes = false;
         if (spec.memoryBytes > 0) {
@@ -478,15 +478,13 @@ public fn generateOciConfigJson(spec: borrow CreateSpec, opts: borrow OciOptions
             out.append("}")!;
             wroteRes = true;
         }
-        if (spec.cpus > 0) {
+        if (spec.nanoCpus > 0) {
             if (wroteRes) {
                 out.append(",")!;
             }
-            let period: u64 = 100000;
-            let quota: u64 = (spec.cpus as u64) * period;
             out.append("\"cpu\":{")!;
-            appendJsonKvU64(mut out, "quota", quota, false);
-            appendJsonKvU64(mut out, "period", period, true);
+            appendJsonKvU64(mut out, "quota", cpuQuota(spec.nanoCpus), false);
+            appendJsonKvU64(mut out, "period", CPU_PERIOD, true);
             out.append("}")!;
         }
         out.append("}")!;

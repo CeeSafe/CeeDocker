@@ -129,7 +129,7 @@ public struct CeeVmBackend {
             initArgs: Vector<String>.create(),
             workingDir: String.create(),
             user: String.create(),
-            cpus: 0,
+            nanoCpus: 0,
             memoryBytes: 0,
             platformOs: String.from(os)!,
             platformArch: String.from("arm64")!,
@@ -153,7 +153,7 @@ public struct CeeVmBackend {
         for (rawPart in details.split(",")) {
             let part = rawPart.trim();
             if (part.endsWith(" CPUs") || part.endsWith(" CPU")) {
-                info.cpus = truncate<u32>(CeeVmBackend.parseLeadingU64(part));
+                info.nanoCpus = CeeVmBackend.parseLeadingU64(part) * NANOS_PER_CPU;
                 inForward = false;
             } else if (part.endsWith(" MiB")) {
                 info.memoryBytes = CeeVmBackend.parseLeadingU64(part) * 1024 * 1024;
@@ -478,10 +478,10 @@ impl RuntimeBackend for CeeVmBackend {
         args.push(String.from("ctl")!)!;
         args.push(String.from("create")!)!;
         args.push(String.from(spec.name.view())!)!;
-        if (spec.cpus > 0) {
+        if (spec.nanoCpus > 0) {
             args.push(String.from("--cpus")!)!;
             var cs = String.create();
-            cs.add().number(spec.cpus as u64).done()!;
+            cs.add().number(wholeCpus(spec.nanoCpus) as u64).done()!;
             args.push(cs)!;
         }
         if (spec.memoryBytes >= 1024 * 1024) {

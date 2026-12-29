@@ -63,14 +63,14 @@ fn anUpdateChangesOnlyWhatItNames() -> Result<void, TestFailure> {
         (metaWithUpdate(meta, change) ?? String.create()).view(),
     )?;
     Check.isTrue(metaWithUpdate("[]", change).isNull(), "no details")?;
-    change.cpus = Some(3u32);
-    let limits = "{\"memory\":{\"limit\":1048576},\"cpu\":{\"quota\":300000,\"period\":100000}}";
+    change.nanoCpus = Some(1500000000u64);
+    let limits = "{\"memory\":{\"limit\":1048576},\"cpu\":{\"quota\":150000,\"period\":100000}}";
     Check.equalText(
         sentence(["{\"linux\":{\"resources\":", limits, "}}"][..]).view(),
         (configWithUpdate("{\"linux\":{}}", change) ?? String.create()).view(),
     )?;
     return Check.equalText(
-        "{\"Memory\":1048576,\"NanoCpus\":3000000000,\"RestartPolicy\":{\"Name\":\"on-failure\",\"MaximumRetryCount\":3}}",
+        "{\"Memory\":1048576,\"NanoCpus\":1500000000,\"RestartPolicy\":{\"Name\":\"on-failure\",\"MaximumRetryCount\":3}}",
         updateJson(change).view(),
     );
 }

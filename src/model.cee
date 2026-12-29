@@ -153,7 +153,8 @@ public struct ContainerInfo {
     public workingDir: String;
     /// The user it was made to run as, or "" for its image's.
     public user: String;
-    public cpus: u32;
+    /// Billionths of a CPU, as Docker's API has them. 0 for no limit.
+    public nanoCpus: u64;
     public memoryBytes: u64;
     public platformOs: String;
     public platformArch: String;
@@ -271,7 +272,7 @@ public struct CreateSpec {
     public aliases: Vector<String>;
     public moreNetworks: Vector<NetworkJoin>;
     public platform: String;
-    public cpus: u32;
+    public nanoCpus: u64;
     public memoryBytes: u64;
     public tty: bool;
     public interactive: bool;
@@ -302,7 +303,7 @@ public struct CreateSpec {
         aliases: Vector<String>.create(),
         moreNetworks: Vector<NetworkJoin>.create(),
         platform: String.create(),
-        cpus: 0,
+        nanoCpus: 0,
         memoryBytes: 0,
         tty: false,
         interactive: false,
@@ -374,7 +375,7 @@ public struct CreateSpec {
         }
         out.setNetworks(this.networks("").view());
         out.platform = String.from(this.platform.view())!;
-        out.cpus = this.cpus;
+        out.nanoCpus = this.nanoCpus;
         out.memoryBytes = this.memoryBytes;
         out.tty = this.tty;
         out.interactive = this.interactive;

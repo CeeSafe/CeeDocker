@@ -199,7 +199,7 @@ public fn parseOciRuntimeListJson(rawJson: StringView, all: bool) -> Result<Vect
                     initArgs: Vector<String>.create(),
                     workingDir: String.create(),
                     user: String.create(),
-                    cpus: 0,
+                    nanoCpus: 0,
                     memoryBytes: 0,
                     platformOs: String.from("linux")!,
                     platformArch: String.from("unknown")!,
@@ -436,7 +436,7 @@ public fn specOfContainer(info: borrow ContainerInfo) -> CreateSpec {
     spec.hostname = String.from(info.hostname.view())!;
     spec.tty = info.tty;
     spec.openStdin = info.openStdin;
-    spec.cpus = info.cpus;
+    spec.nanoCpus = info.nanoCpus;
     spec.memoryBytes = info.memoryBytes;
     spec.health = info.health.copy();
     spec.host = info.host.copy();
@@ -824,7 +824,9 @@ public struct LinuxNativeBackend {
         appendJsonKvString(mut b, "image", spec.image.view(), true);
         appendJsonKvU64(mut b, "created", metaNowUnixSeconds(), true);
         appendJsonKvU64(mut b, "memoryBytes", spec.memoryBytes, true);
-        appendJsonKvU64(mut b, "cpus", spec.cpus as u64, true);
+        // The first is for a version from before the second.
+        appendJsonKvU64(mut b, "cpus", wholeCpus(spec.nanoCpus) as u64, true);
+        appendJsonKvU64(mut b, "nanoCpus", spec.nanoCpus, true);
         appendNetworkFields(mut b, networks, netns, cniId);
         appendJsonKvString(mut b, "bootId", currentBootId().view(), true);
         appendJsonKvString(mut b, "workdir", spec.workdir.view(), true);
@@ -921,7 +923,7 @@ public struct LinuxNativeBackend {
             setLabel(mut info.labels, "com.ceedocker.restart", policy.view());
         }
         info.memoryBytes = jsonU64(parsed, "memoryBytes");
-        info.cpus = truncate<u32>(jsonU64(parsed, "cpus"));
+        info.nanoCpus = nanoCpusInMeta(parsed);
         info.networks = networksInMeta(parsed);
         if (info.networks.length > 0) {
             info.ipAddress = String.from(info.networks[0].ip.view())!;
@@ -2848,7 +2850,7 @@ public struct LinuxNativeBackend {
         effSpec.workdir = String.from(spec.workdir.view())!;
         effSpec.network = String.from(netName)!;
         effSpec.platform = String.from(spec.platform.view())!;
-        effSpec.cpus = spec.cpus;
+        effSpec.nanoCpus = spec.nanoCpus;
         effSpec.memoryBytes = spec.memoryBytes;
         // A detached container has no terminal to give; prepareAttachedRun turns it on for a client that has one.
         effSpec.tty = false;
