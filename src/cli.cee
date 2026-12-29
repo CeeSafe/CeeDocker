@@ -1112,6 +1112,9 @@ fn parseCreateSpecFromCli() -> CreateSpec? {
 
 fn dispatchLinuxNative(command: StringView) -> i32 {
     let backend = LinuxNativeBackend.default();
+    if (runInUserScope(backend, command) is Some(status)) {
+        return status;
+    }
     if (pruneOf(command, Process.argument(2) ?? "") is Some(kind)) {
         return cmdPrune(ActiveBackend.configured(), kind);
     }

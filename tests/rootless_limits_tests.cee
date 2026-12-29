@@ -1,0 +1,25 @@
+// When containers without root get their cgroups from systemd.
+
+@test
+fn systemdIsUsedOnlyWhereItCanGiveLimits() -> Result<void, TestFailure> {
+    let root = "out/tests/limits-root";
+    let script = "rm -rf \"$1\"; u=\"$1/sys/fs/cgroup/user.slice/user-7.slice/user@7.service\"; mkdir -p \"$u\" \"$1/var/lib/systemd/linger\" && echo \"$2\" >\"$u/cgroup.controllers\" && : >\"$1/bus\" && : >\"$1/var/lib/systemd/linger/ann\"";
+    let bus = "out/tests/limits-root/bus";
+    Check.isTrue(Process.run("sh", commandWords(["-c", script, "sh", root, "cpu memory pids"][..])).ok() == Some(0), "made")?;
+    Check.isTrue(canUseSystemd(root, 7, "ann", bus), "all is there")?;
+    Check.isFalse(canUseSystemd(root, 8, "ann", bus), "another user's cgroup")?;
+    Check.isFalse(canUseSystemd(root, 7, "bob", bus), "ends with the login")?;
+    Check.isFalse(canUseSystemd(root, 7, "", bus), "no name")?;
+    Check.isFalse(canUseSystemd(root, 7, "ann", "out/tests/limits-root/nobus"), "no bus")?;
+    Check.isTrue(Process.run("sh", commandWords(["-c", script, "sh", root, "pids"][..])).ok() == Some(0), "made again")?;
+    return Check.isFalse(canUseSystemd(root, 7, "ann", bus), "no limits");
+}
+
+@test
+fn aLoginIsOutsideTheUsersCgroup() -> Result<void, TestFailure> {
+    let inside = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/ceedocker-daemon.service\n";
+    Check.isTrue(isInUserCgroup(inside, 1000), "a service of the user")?;
+    Check.isFalse(isInUserCgroup(inside, 100), "another user")?;
+    Check.isFalse(isInUserCgroup("0::/user.slice/user-1000.slice/session-3.scope\n", 1000), "a login")?;
+    return Check.isFalse(isInUserCgroup("0::/non-systemd\n", 1000), "WSL");
+}

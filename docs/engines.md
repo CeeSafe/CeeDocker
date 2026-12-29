@@ -112,6 +112,17 @@ Without root, other users in a container get IDs from your ranges in `/etc/subui
 distributions set these up, and `ceedocker doctor` tells you if they are missing. Without them, a container has only
 root: `USER` in an image is ignored, and images that switch users when they start, such as nginx and redis, fail.
 
+#### Limits without root
+
+`--memory`, `--cpus`, `pause` and `update` need a cgroup for the container. Without root, your user's systemd makes it, if:
+
+- it goes on after you log out: `sudo loginctl enable-linger $USER`. Otherwise the containers would end with your login.
+- it may set limits for memory and CPU, as on most distributions with cgroup v2.
+- `crun` is built with systemd, as on most distributions (`crun --version` shows `+SYSTEMD`).
+
+Otherwise containers run without limits and cannot be paused. A container that was started without a cgroup gets one at its next
+start.
+
 ### Networks
 
 As root, containers without `--network` are on `ceedocker0` (`10.88.0.0/16`). Each network you make gets a range of its own.

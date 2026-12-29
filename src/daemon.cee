@@ -643,18 +643,23 @@ fn spawnLinuxAttachedRun(
         // script(1) makes the terminal. It takes one command line for $SHELL, so the values go by the environment.
         opts.setEnvironment("SHELL", "/bin/sh")!;
         opts.setEnvironment("CEEDOCKER_RUN_RUNTIME", backend.runtimePath.view())!;
+        opts.setEnvironment("CEEDOCKER_RUN_CGROUP", cgroupOption(backend))!;
         opts.setEnvironment("CEEDOCKER_RUN_BUNDLE", bundle.view())!;
         opts.setEnvironment("CEEDOCKER_RUN_ID", containerId)!;
         opts.setEnvironment("CEEDOCKER_RUN_PID", pidFile.view())!;
         setTerminalEnvironment(mut opts, openTerminal(containerId));
         script.append(TERMINAL_PRELUDE)!;
         script.append(
-            "exec \"$CEEDOCKER_RUN_RUNTIME\" run --bundle \"$CEEDOCKER_RUN_BUNDLE\" --pid-file \"$CEEDOCKER_RUN_PID\" \"$CEEDOCKER_RUN_ID\"",
+            "exec \"$CEEDOCKER_RUN_RUNTIME\" $CEEDOCKER_RUN_CGROUP run --bundle \"$CEEDOCKER_RUN_BUNDLE\" --pid-file \"$CEEDOCKER_RUN_PID\" \"$CEEDOCKER_RUN_ID\"",
         )!;
         args.push("-qec")!;
         args.push(script.view())!;
         args.push("/dev/null")!;
         return Process.spawn("script", args, opts);
+    }
+    let cgroup = cgroupOption(backend);
+    if (cgroup.length > 0) {
+        args.push(cgroup)!;
     }
     args.push("run")!;
     args.push("--bundle")!;

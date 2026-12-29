@@ -33,7 +33,7 @@ your home folder.
   `WORKDIR`. `--author` and `--message` have no effect. On `apple-container` it takes only the name of the image.
 - **`update`** changes `--memory`, `--cpus` and `--restart`, and warns about the other options. Another policy does not start a container that has already ended.
 
-Without root, `pause` and the limits of `update` need a cgroup that the user may change. Where there is none, they give an error, and `commit` does not pause the container.
+Without root, `pause` and the limits of `update` [need your user's systemd](engines.md#limits-without-root). Where it cannot be used, they give an error, and `commit` does not pause the container.
 
 ## What does not
 

@@ -418,11 +418,12 @@ struct NewContainer {
 }
 
 /// Runs container $1 of the bundle $7 by the runtime $6, in a session of its own, and has this program ($0) note the end of
-/// the run $5. Without root, the log $8 may belong to another user of the container since the last run.
+/// the run $5. Without root, the log $8 may belong to another user of the container since the last run. ${10} is of
+/// `cgroupOption`.
 const DETACHED_RUN_SCRIPT: StringView = """
     [ -w "$8" ] || { cp "$8" "$8.new" && mv -f "$8.new" "$8"; }
-    setsid sh -c '"$3" run --bundle "$4" --pid-file "$6" "$1" </dev/null >>"$5" 2>&1; exec "$0" linux-ended "$1" "$2" $?' \
-        "$0" "$1" "$5" "$6" "$7" "$8" "$9" </dev/null >/dev/null 2>&1 &
+    setsid sh -c '"$3" $7 run --bundle "$4" --pid-file "$6" "$1" </dev/null >>"$5" 2>&1; exec "$0" linux-ended "$1" "$2" $?' \
+        "$0" "$1" "$5" "$6" "$7" "$8" "$9" "${10}" </dev/null >/dev/null 2>&1 &
     """;
 
 /// What to make container `info` from again.
@@ -1375,7 +1376,7 @@ public struct LinuxNativeBackend {
         // To a regular file, as a pipe would stay open. `crun` gives the log to the container's user; this one must still
         // read it.
         let script =
-            "chmod 644 \"$4\"; exec \"$1\" create --bundle \"$2\" --pid-file \"$5\" \"$3\" </dev/null >>\"$4\" 2>&1";
+            "chmod 644 \"$4\"; exec \"$1\" $6 create --bundle \"$2\" --pid-file \"$5\" \"$3\" </dev/null >>\"$4\" 2>&1";
         let before = sizeOfLog(log.view());
         var words = Vector<StringView>.create();
         words.push("-c")!;
@@ -1386,6 +1387,7 @@ public struct LinuxNativeBackend {
         words.push(id)!;
         words.push(log.view())!;
         words.push(pidFile.view())!;
+        words.push(cgroupOption(this))!;
         let out = match (Process.capture("sh", words, null)) {
             Ok(o) => o,
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
@@ -1660,6 +1662,7 @@ public struct LinuxNativeBackend {
         args.push(bundle.view())!;
         args.push(log.view())!;
         args.push(pidFile.view())!;
+        args.push(cgroupOption(this))!;
         match (Process.capture("sh", args, null)) {
             Ok(o) => {
                 if (o.status != 0) {
@@ -1711,11 +1714,12 @@ public struct LinuxNativeBackend {
         let pidFile = this.paths.pidFilePath(id);
         var inner = String.from(TERMINAL_PRELUDE)!;
         inner.append(
-            "exec \"$CEEDOCKER_RUN_RUNTIME\" run --bundle \"$CEEDOCKER_RUN_BUNDLE\" --pid-file \"$CEEDOCKER_RUN_PID\" \"$CEEDOCKER_RUN_ID\"",
+            "exec \"$CEEDOCKER_RUN_RUNTIME\" $CEEDOCKER_RUN_CGROUP run --bundle \"$CEEDOCKER_RUN_BUNDLE\" --pid-file \"$CEEDOCKER_RUN_PID\" \"$CEEDOCKER_RUN_ID\"",
         )!;
         var opts = ChildOptions.inherit();
         opts.setEnvironment("SHELL", "/bin/sh")!;
         opts.setEnvironment("CEEDOCKER_RUN_RUNTIME", this.runtimePath.view())!;
+        opts.setEnvironment("CEEDOCKER_RUN_CGROUP", cgroupOption(this))!;
         opts.setEnvironment("CEEDOCKER_RUN_BUNDLE", bundle.view())!;
         opts.setEnvironment("CEEDOCKER_RUN_ID", id)!;
         opts.setEnvironment("CEEDOCKER_RUN_PID", pidFile.view())!;
