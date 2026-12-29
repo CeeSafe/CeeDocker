@@ -1,5 +1,7 @@
 // Platforms of images, and the variables that a Dockerfile has for them.
 
+import json;
+
 fn named(text: StringView) -> String => platformNamed(text, "linux/arm64") ?? String.from("none")!;
 
 @test
@@ -111,4 +113,45 @@ fn anImageHasItsOwnArchitecture() -> Result<void, TestFailure> {
     Check.equalText(platformArchitecture(native.view()), architectureOf(null).view())?;
     let silent = parseOciImageConfig("{\"config\":{}}");
     return Check.equalText(platformArchitecture(native.view()), architectureOf(silent).view());
+}
+
+@test
+fn anImageForAnotherPlatformCountsAsMissing() -> Result<void, TestFailure> {
+    let config = parseOciImageConfig("{\"os\":\"linux\",\"architecture\":\"arm64\",\"variant\":\"v8\",\"config\":{}}");
+    Check.isTrue(checkPlatform("a:1", config, "linux/arm64").isOk(), "the same")?;
+    Check.isTrue(checkPlatform("a:1", config, "").isOk(), "none asked for")?;
+    match (checkPlatform("a:1", config, "linux/amd64")) {
+        Ok(_) => { return Check.fail("it is for another platform"); }
+        Err(e) => {
+            Check.isTrue(e.kind == BackendErrorKind.NotFound, "Docker's client pulls after this kind only")?;
+            Check.equalText(
+                "the image a:1 is for linux/arm64 and not for the platform linux/amd64",
+                e.message.view(),
+            )?;
+        }
+    }
+    // One made here by an old version does not say what it is for.
+    let silent = parseOciImageConfig("{\"config\":{}}");
+    Check.isTrue(checkPlatform("a:1", silent, "linux/amd64").isOk(), "unknown")?;
+    Check.isTrue(foreignPlatform(config, "linux/arm64").isNull(), "no warning")?;
+    Check.isTrue(foreignPlatform(silent, "linux/arm64").isNull(), "no warning for an unknown one")?;
+    return Check.isTrue(foreignPlatform(config, "linux/amd64").isSome(), "a warning");
+}
+
+@test
+fn onlyPlatformsForImagesCanBeAskedFor() -> Result<void, TestFailure> {
+    Check.equalText("linux/amd64", (askedPlatform("linux/amd64").ok() ?? String.create()).view())?;
+    Check.isTrue(askedPlatform("windows/amd64").isErr(), "windows")?;
+    return Check.isTrue(askedPlatform("linux/amd64,linux/arm64").isErr(), "two at once");
+}
+
+/// A container that is made again must not ask for a platform that its engine only guessed.
+@test
+fn anUnknownPlatformIsNotAskedForAgain() -> Result<void, TestFailure> {
+    var info = parseContainerObject(Json.parse("{}".bytes()).ok() ?? { return Check.fail("JSON"); });
+    info.platformOs = String.from("linux")!;
+    info.platformArch = String.from("unknown")!;
+    Check.equalText("", specOfContainer(info).platform.view())?;
+    info.platformArch = String.from("amd64")!;
+    return Check.equalText("linux/amd64", specOfContainer(info).platform.view());
 }

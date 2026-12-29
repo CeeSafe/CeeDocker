@@ -436,7 +436,7 @@ public fn specOfContainer(info: borrow ContainerInfo) -> CreateSpec {
     spec.memoryBytes = info.memoryBytes;
     spec.health = info.health.copy();
     spec.host = info.host.copy();
-    if (info.platformOs.length > 0 && info.platformArch.length > 0) {
+    if (info.platformOs.length > 0 && info.platformArch.length > 0 && info.platformArch.view() != "unknown") {
         var plat = String.create();
         plat.append(info.platformOs.view())!;
         plat.append("/")!;
@@ -2241,6 +2241,12 @@ public struct LinuxNativeBackend {
         if (spec.host.init && initProgram().length == 0) {
             out.push(String.from("--init needs the package tini-static or catatonit in Linux, so it has no effect")!)!;
         }
+        if (spec.platform.length == 0) {
+            let config = loadLinuxImageConfig(this.paths, this.imageName(spec.image.view()).view());
+            if (foreignPlatform(config, nativePlatform().view()) is Some(text)) {
+                out.push(text)!;
+            }
+        }
         return out;
     }
 
@@ -2607,6 +2613,9 @@ public struct LinuxNativeBackend {
         let configPath = this.imageConfigPath(id);
         let keptConfig: LinuxImageConfig? = if (isRemade) readLinuxImageConfig(configPath.view()) else null;
         let imageConfig = keptConfig ?? loadLinuxImageConfig(this.paths, this.imageName(spec.image.view()).view());
+        if (!isRemade && spec.platform.length > 0) {
+            checkPlatform(spec.image.view(), imageConfig, askedPlatform(spec.platform.view())?.view())?;
+        }
         if (borrow imageConfig is Some(cfg)) {
             writeLinuxImageConfig(configPath.view(), cfg);
         }
@@ -2792,6 +2801,22 @@ public struct LinuxNativeBackend {
 
     public fn pullWithSkopeoUmoci(borrow this, reference: StringView) -> Result<String, BackendError> =>
         this.pullForPlatform(reference, this.imageName(reference).view(), "");
+
+    /// Pulls `reference` for `platform` in the place of the one that is here. A registry may have it for one platform only,
+    /// without saying so before: that is an error, and nothing stays that was not here.
+    public fn pullImageFor(borrow this, reference: StringView, platform: StringView) -> Result<String, BackendError> {
+        let isNew = this.imageFolder(reference).isNull();
+        let name = this.imageName(reference);
+        let rootfs = this.pullForPlatform(reference, name.view(), platform)?;
+        let config = loadLinuxImageConfig(this.paths, name.view());
+        if (checkPlatform(reference, config, platform) is Err(e)) {
+            if (isNew) {
+                let _ = this.removeImage(name.view());
+            }
+            return Err(e);
+        }
+        return Ok(rootfs);
+    }
 
     /// Pulls `reference` for `platform`, or for this machine if it is "", and stores it as `name`.
     public fn pullForPlatform(
@@ -3451,12 +3476,18 @@ impl RuntimeBackend for LinuxNativeBackend {
 public fn pullMissingLinuxImage(
     backend: borrow LinuxNativeBackend,
     reference: StringView,
+    asked: StringView,
 ) -> Result<void, BackendError> {
+    let platform = if (asked.length > 0) askedPlatform(asked)? else String.create();
     if (backend.imageFolder(reference).isSome()) {
-        return Ok();
+        let config = loadLinuxImageConfig(backend.paths, backend.imageName(reference).view());
+        if (checkPlatform(reference, config, platform.view()).isOk()) {
+            return Ok();
+        }
     }
     Console.writeErrorLine($"[+] Pulling {reference}");
-    let _ = backend.pullWithSkopeoUmoci(reference)?;
+    let _ = if (platform.length > 0) backend.pullImageFor(reference, platform.view())?
+        else backend.pullWithSkopeoUmoci(reference)?;
     return Ok();
 }
 

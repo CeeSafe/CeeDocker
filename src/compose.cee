@@ -468,7 +468,7 @@ fn pullImages(
 ) -> Result<void, BackendError> {
     for (svc in cf.services.view()) {
         if (serviceMatchesProfile(svc, activeProfile) && svc.buildContext.length == 0 && svc.image.length > 0) {
-            backend.pullIfMissing(svc.image.view())?;
+            backend.pullIfMissing(svc.image.view(), svc.platform.view())?;
         }
     }
     return Ok();

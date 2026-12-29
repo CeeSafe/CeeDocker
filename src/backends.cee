@@ -294,6 +294,21 @@ public struct ActiveBackend {
             reference,
         ) else if (this.isLinux) this.linux.pullImage(reference) else this.apple.pullImage(reference);
 
+    /// The same for the platform `asked`, or for this machine if that is "".
+    public fn pullImageFor(borrow this, reference: StringView, asked: StringView) -> Result<String, BackendError> {
+        if (asked.length == 0) {
+            return this.pullImage(reference);
+        }
+        let platform = askedPlatform(asked)?;
+        return if (this.isShared) this.shared.pullImageFor(
+            reference,
+            platform.view(),
+        ) else if (this.isLinux) this.linux.pullImageFor(
+            reference,
+            platform.view(),
+        ) else this.apple.pullImageFor(reference, platform.view());
+    }
+
     /// Whether a container can have a hostname other than its name.
     public fn canSetHostname(borrow this) -> bool => this.isShared || this.isLinux;
 
@@ -303,9 +318,9 @@ public struct ActiveBackend {
 
     /// Pulls an image that a container needs and that is not here. Apple's `container` does that by itself, and what
     /// makes containers in the shared VM runs there, as `linux-native`.
-    public fn pullIfMissing(borrow this, reference: StringView) -> Result<void, BackendError> {
+    public fn pullIfMissing(borrow this, reference: StringView, platform: StringView) -> Result<void, BackendError> {
         if (this.isLinux && !this.isShared) {
-            return pullMissingLinuxImage(this.linux, reference);
+            return pullMissingLinuxImage(this.linux, reference, platform);
         }
         return Ok();
     }

@@ -643,6 +643,9 @@ public struct AppleContainerBackend {
         return String.create();
     }
 
+    public fn pullImageFor(borrow this, reference: StringView, platform: StringView) -> Result<String, BackendError> =>
+        this.execChecked(commandWords(["image", "pull", "--platform", platform, reference][..]));
+
     public fn saveImage(borrow this, reference: StringView, outPath: StringView) -> Result<void, BackendError> {
         var args = Vector<StringView>.create();
         args.push("image")!;
@@ -1070,13 +1073,8 @@ impl RuntimeBackend for AppleContainerBackend {
         return parseImageList(raw.view());
     }
 
-    fn pullImage(borrow this, reference: StringView) -> Result<String, BackendError> {
-        var args = Vector<StringView>.create();
-        args.push("image")!;
-        args.push("pull")!;
-        args.push(reference)!;
-        return this.execChecked(args);
-    }
+    fn pullImage(borrow this, reference: StringView) -> Result<String, BackendError> =>
+        this.execChecked(commandWords(["image", "pull", reference][..]));
 
     fn removeImage(borrow this, reference: StringView) -> Result<void, BackendError> {
         var args = Vector<StringView>.create();
