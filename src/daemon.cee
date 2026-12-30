@@ -1902,7 +1902,9 @@ fn superviseRestartPoliciesLoop() {
             // Also one that is stopped, so that its next start is noticed soon.
             anySupervised = anySupervised || c.health.isCheck();
             // Apple's runtime removes `--rm` containers itself. An attached run removes its own.
-            if (backend.isLinuxNative() && backend.linux.isAutoRemove(c.id.view())) {
+            if (backend.isLinuxNative() && backend.linux.isAutoRemove(c.id.view()) && !backend.linux.isRestarting(
+                c.id.view(),
+            )) {
                 anySupervised = true;
                 match (attachedState(c.id.view())) {
                     AttachedState.Unknown => {

@@ -38,6 +38,54 @@ const TAR_IN_ROOT_SCRIPT: StringView = """
     exec tar "$@"
     """;
 
+/// Unpacks the archive $3 in the folder $2 of the file system $1, with that as the root, so that no link in it leads out.
+/// The machine's `tar` and its libraries are there for that long, as the container may have none. A user without IDs for
+/// containers may not change the root: then each folder that the archive names is looked at before.
+const UNTAR_IN_ROOT_SCRIPT: StringView = """
+    root=$(cd "$1" && pwd -P) && folder=$(cd "$2" && pwd -P) || exit 3
+    case "$folder/" in
+        "$root"/*) ;;
+        *) exit 3 ;;
+    esac
+    exec < "$3" || exit 1
+    if chroot / true 2>/dev/null; then
+        tar=$(readlink -f "$(command -v tar)") && tools=$(mktemp -d "$root/.ceedocker-XXXXXXXX") || exit 1
+        trap 'rm -rf "$tools"' EXIT
+        trap 'exit 1' HUP INT TERM
+        files=$(ldd "$tar" 2>/dev/null | tr ' \t' '\n\n' | grep '^/' | sort -u)
+        cp -L -- "$tar" "$tools/tar" || exit 1
+        loader=
+        for file in $files; do
+            cp -L -- "$file" "$tools/" || exit 1
+            case "${file##*/}" in
+                ld-*|ld64*) loader=${file##*/} ;;
+            esac
+        done
+        inside=/${tools##*/}
+        within=${folder#"$root"}
+        set -- "$inside/tar" --numeric-owner -C "${within:-/}" -xpf -
+        [ -z "$loader" ] || set -- "$inside/$loader" --library-path "$inside" "$@"
+        chroot "$root" "$@"
+        exit
+    fi
+    names=$(tar --quoting-style=escape -tf -) || exit 1
+    exec < "$3" || exit 1
+    case "$names" in
+        *\\*) echo "the archive has names that cannot be checked without root" >&2; exit 1 ;;
+    esac
+    printf '%s\n' "$names" | while IFS= read -r name; do
+        case "$name" in
+            */*) place=$(readlink -m -- "$folder/${name%/*}") || exit 1 ;;
+            *) continue ;;
+        esac
+        case "$place/" in
+            "$root"/*) ;;
+            *) echo "$name in the archive leads out of the container" >&2; exit 1 ;;
+        esac
+    done || exit 1
+    cd "$folder" && exec tar --numeric-owner -xpf -
+    """;
+
 /// Where the last name of `path` is found, and that name. A folder of the container's root has no name but ".".
 public fn placeInRoot(root: StringView, path: StringView) -> (String, String)? {
     var end = path.length;
@@ -120,7 +168,8 @@ fn filesCommand() -> i32 {
         if (Process.capture("test", commandWords(["-w", folder.view()][..]), null) is Ok(o) && o.status != 0) {
             return FILES_READ_ONLY;
         }
-        return tarInRoot(root, folder.view(), ["--numeric-owner", "-xpf", archive][..]);
+        let words = ["-c", UNTAR_IN_ROOT_SCRIPT, "sh", root, folder.view(), archive];
+        return Process.run("sh", commandWords(words[..])).ok() ?? 1;
     }
     let (folder, name) = placeInRoot(root, path) ?? { return FILES_MISSING; };
     let whole = joinPath(folder.view(), name.view());

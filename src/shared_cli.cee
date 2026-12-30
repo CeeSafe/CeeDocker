@@ -4,7 +4,7 @@
 
 /// Commands after which a published port may have to be opened or closed.
 fn changesPorts(command: StringView) -> bool {
-    for (one in ["run", "start", "stop", "kill", "rm", "delete", "compose"]) {
+    for (one in ["run", "start", "restart", "stop", "kill", "rm", "delete", "compose"]) {
         if (command == one) {
             return true;
         }
@@ -117,8 +117,9 @@ fn runInSharedVm(backend: borrow SharedVmBackend, command: StringView, isAgreedP
     args.push(SHARED_VM_PROGRAM)!;
     args.push(command)!;
     // The VM has the time of UTC.
-    let sent = if (isLogs) withoutLocalTimes(words.view()) else Vector<String>.create();
-    if (isLogs) {
+    let hasTimes = isLogs || pruneOf(command, Process.argument(2) ?? "").isSome();
+    let sent = if (hasTimes) withoutLocalTimes(words.view()) else Vector<String>.create();
+    if (hasTimes) {
         for (word in sent.view()) {
             args.push(word.view())!;
         }

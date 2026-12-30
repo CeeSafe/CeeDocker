@@ -173,7 +173,7 @@ public fn captureMapped(program: StringView, args: borrow Vector<StringView>) ->
     appendJsonKvString(mut config, "cwd", cwd, true);
     config.append(",\"user\":{\"uid\":0,\"gid\":0},\"noNewPrivileges\":true,\"capabilities\":{")!;
     let caps =
-        "[\"CAP_CHOWN\",\"CAP_DAC_OVERRIDE\",\"CAP_FOWNER\",\"CAP_FSETID\",\"CAP_MKNOD\",\"CAP_SETFCAP\",\"CAP_SETGID\",\"CAP_SETUID\"]";
+        "[\"CAP_CHOWN\",\"CAP_DAC_OVERRIDE\",\"CAP_FOWNER\",\"CAP_FSETID\",\"CAP_MKNOD\",\"CAP_SETFCAP\",\"CAP_SETGID\",\"CAP_SETUID\",\"CAP_SYS_CHROOT\"]";
     config.add().text("\"bounding\":").text(caps).text(",\"effective\":").text(caps).text(",\"permitted\":").text(
         caps,
     ).text("}},\"mounts\":[").text(mounts.view()).text(

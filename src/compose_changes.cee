@@ -127,7 +127,13 @@ fn startAgain(
 ) -> Result<void, BackendError> {
     // Meanwhile its restart policy must not act on it.
     markContainerStopped(id);
+    if (isRestart && backend.isLinuxNative()) {
+        backend.linux.noteRestart(id, true);
+    }
     let result = stopAndStart(backend, id, isRestart, seconds);
+    if (isRestart && backend.isLinuxNative()) {
+        backend.linux.noteRestart(id, false);
+    }
     clearContainerStopped(id);
     return result;
 }

@@ -1205,7 +1205,11 @@ fn dispatchLinuxNative(command: StringView) -> i32 {
             };
         }
         if (sub == "stop") {
-            Console.writeLine("linux-native backend is daemonless (nothing to stop).");
+            if (stopDaemonBackground() is Err(e)) {
+                Console.writeErrorLine($"ceedocker: {e}");
+                return 1;
+            }
+            Console.writeLine("CeeDocker's daemon does not run. Containers go on.");
             return 0;
         }
         printUsage();

@@ -19,7 +19,7 @@
 | Command | What it does |
 |---|---|
 | `engine start` | Starts the engine and the Docker API. On Linux, `ceedocker daemon` or the [service](install.md#install-on-linux) serves the API. |
-| `engine stop` | Stops both. What else stops depends on the [engine](engines.md). |
+| `engine stop` | Stops both. On Linux it stops the daemon, and containers go on. What else stops depends on the [engine](engines.md). |
 | `engine restart` | Stops and starts both |
 | `engine status [--json]` | Shows the engine in use, and whether it runs |
 | `engine use apple-container\|shared-vm` | Chooses the engine on macOS |

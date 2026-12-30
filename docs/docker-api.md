@@ -51,7 +51,7 @@ On `apple-container`, `pause`, `unpause`, `update` and `diff` have no support.
 | `-p`, `-P`, `--expose` | Without a port of the host, as in `-p 80`, a [free one](cli.md#free-ports) is chosen. `docker port` and `docker inspect` show it. Only IPv4 is shown. |
 | `--network`, `--network-alias` | Several networks too. [`network connect`](cli.md#networks-and-volumes) adds others later. The first has the ports and the way to the internet. On `apple-container`, only the containers of Compose find others by name, also those of `docker compose`. |
 | `--memory`, `--cpus` | Parts of a CPU, such as `0.5`, are exact, but `apple-container` rounds them up, with a warning. The least is 0.01, as in Docker |
-| `--ulimit` | As in Docker. Without one for `nofile`, `linux-native` and `shared-vm` allow 65536 open files. |
+| `--ulimit` | As in Docker. Without one for `nofile`, `linux-native` and `shared-vm` allow 65536 open files. `docker exec` and health checks start under the same limits, so very low ones, such as `nofile=3` or `fsize=0`, make them fail. |
 | `--stop-signal` | Also `docker stop --signal`. On `apple-container` only that, and `--stop-signal` has no effect, with a warning. |
 | `--health-cmd` and the other `--health-…`, `--no-healthcheck` | See [health checks](configuration.md#health-checks) |
 
@@ -81,7 +81,7 @@ So `--privileged`, `--security-opt`, `--dns-search` and `--device`, among others
 - **The times of `docker logs`** are noted by the daemon, which looks at the logs every quarter of a second, or every second when all are quiet. What was written between two looks has the time of the last of it. So does all that was written while the daemon was not running.
 - **`docker image inspect`** shows an image's name, size and settings, such as its labels, but not its layers.
 - **Labels of an image** are also those of its containers, but not on `apple-container`.
-- **`docker cp`** works with containers that run, that have ended and, on `linux-native` and `shared-vm`, that have not started yet. On `apple-container` they have to run. An ended container shows its volumes and shared folders too (not without root), and does not start before the copy is done. Into a container, it takes up to 256 MB. `docker load` and build folders can have any size.
+- **`docker cp`** works with containers that run, that have ended and, on `linux-native` and `shared-vm`, that have not started yet (with volumes only if their image has `tar`, and not without root). On `apple-container` they have to run. An ended container shows its volumes and shared folders too (not without root), and does not start before the copy is done. Into a container, it takes up to 256 MB. `docker load` and build folders can have any size.
 - **`docker attach`** and terminals have more limits: see [limitations](limitations.md).
 
 ## Builds

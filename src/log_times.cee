@@ -121,12 +121,16 @@ fn localTime(text: StringView) -> u64? {
     return Some(nanoseconds(UnixTime { seconds: seconds, nanoseconds: time.time.nanosecond() }));
 }
 
-/// The words after `ceedocker logs`, for a machine in another zone: dates without one as seconds since 1970.
+/// The words after `ceedocker logs` or a `prune`, for a machine in another zone: dates without one as seconds since 1970.
 public fn withoutLocalTimes(words: Slice<StringView>) -> Vector<String> {
     var out = Vector<String>.create();
     var isTime = false;
+    var isFilter = false;
     for (word in words) {
-        let from: usize = if (word.startsWith("--since=") || word.startsWith("--until=")) 8 else 0;
+        let from: usize = if (word.startsWith("--since=") || word.startsWith("--until=")) 8
+            else if (word.startsWith("--filter=until=")) 15
+            else if (isFilter && word.startsWith("until=")) 6
+            else 0;
         var said = String.from(word)!;
         if (isTime || from > 0) {
             if (localTime(word[from..]) is Some(time)) {
@@ -138,6 +142,7 @@ public fn withoutLocalTimes(words: Slice<StringView>) -> Vector<String> {
         }
         out.push(said)!;
         isTime = word == "--since" || word == "--until";
+        isFilter = word == "--filter";
     }
     return out;
 }

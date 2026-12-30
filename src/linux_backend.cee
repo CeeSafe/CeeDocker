@@ -1109,6 +1109,22 @@ public struct LinuxNativeBackend {
         return one.pop();
     }
 
+    fn restartNotePath(borrow this, id: StringView) -> String =>
+        joinPath(this.paths.containerDir(id).view(), "restarting");
+
+    /// Says that container `id` ends only to start again, so that one of `--rm` stays, or with `lasts` false that this is over.
+    public fn noteRestart(borrow this, id: StringView, lasts: bool) {
+        let path = this.restartNotePath(id);
+        if (!lasts) {
+            let _ = File.remove(path.view());
+        } else if (isResourceName(id) && fileExists(this.paths.metaJsonPath(id).view())) {
+            let _ = writeFileText(path.view(), "");
+        }
+    }
+
+    /// Whether `noteRestart` says that container `id` is about to start again.
+    public fn isRestarting(borrow this, id: StringView) -> bool => fileExists(this.restartNotePath(id).view());
+
     /// Whether container `id` was created with `--rm`.
     public fn isAutoRemove(borrow this, id: StringView) -> bool {
         let meta = readFileText(this.paths.metaJsonPath(id).view()).ok() ?? { return false; };
@@ -1231,7 +1247,10 @@ public struct LinuxNativeBackend {
         return Ok();
     }
 
-    /// Does `task` at `path` of container `id` if it has ended; `archive` is what to unpack. Null for any other container, in
+    /// Whether no program runs in container `id`, which has ended or not started yet.
+    fn isAtRest(borrow this, id: StringView) -> bool => this.hasEnded(id) || this.isWaiting(id);
+
+    /// Does `task` at `path` of container `id` if it has ended or not started; `archive` is what to unpack. Null for any other container, in
     /// which a program can run. While this lasts, the container does not start.
     public fn filesOfEnded(
         borrow this,
@@ -1240,14 +1259,18 @@ public struct LinuxNativeBackend {
         path: StringView,
         archive: Slice<u8>,
     ) -> Result<Vector<u8>?, BackendError> {
-        if (!isResourceName(id) || !this.hasEnded(id)) {
+        if (!isResourceName(id) || !this.isAtRest(id)) {
             return Ok(null);
         }
         let making = this.lockContainerName(id)?;
-        if (!this.hasEnded(id)) {
+        if (!this.isAtRest(id)) {
             return Ok(null);
         }
         let info = this.inspectContainer(id)?;
+        if (info.mounts.length > 0 && !this.hasEnded(id)) {
+            // The runtime makes the places of its mounts, so that has to create it first.
+            return Ok(null);
+        }
         if (task == FilesTask.Write && info.host.readOnlyRoot) {
             return Err(BackendError.of(BackendErrorKind.InvalidInput, "container rootfs is marked read-only"));
         }
@@ -1592,8 +1615,12 @@ public struct LinuxNativeBackend {
 
     /// Record the end of `run`, a run of container `id`. The runtime forgets such a container, so its exit code file is
     /// what keeps it in lists, as a stopped one; one created with `--rm` is removed instead.
+    ///
+    /// A container of `--rm` stays if `noteRestart` was called.
     public fn finishRun(borrow this, id: StringView, run: StringView, exitCode: i64) {
-        if (this.noteExitCode(id, run, exitCode) && this.isAutoRemove(id)) {
+        // Before the exit code is there, as whoever restarts it waits for that.
+        let isRestart = fileExists(this.restartNotePath(id).view());
+        if (this.noteExitCode(id, run, exitCode) && !isRestart && this.isAutoRemove(id)) {
             let _ = this.removeContainer(id, true);
         }
     }

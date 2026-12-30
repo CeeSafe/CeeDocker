@@ -128,7 +128,7 @@ mac() {
 mac_daemon() {
     pid=$(cat "$HOME/.ceedocker/run/daemon.pid" 2> /dev/null) || return 0
     case "$(ps -o command= -p "$pid" 2> /dev/null)" in
-        "$app/Contents/MacOS/ceedocker daemon"*) ;;
+        "$app/Contents/"*"MacOS/ceedocker daemon"*) ;; # also the one that the menu bar icon started
         *) return 0 ;;
     esac
     kill "$pid"
