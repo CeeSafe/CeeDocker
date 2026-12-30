@@ -1,0 +1,61 @@
+// The images of Apple's `container`. Its full list takes a second or more with a few dozen images, so the last one is kept
+// for as long as nothing has changed.
+
+struct KnownImages {
+    /// What `imageListKey` gave just before the list was asked for.
+    key: String;
+    images: Vector<ImageInfo>;
+}
+
+static KNOWN_IMAGES: Mutex<Vector<KnownImages>> = Mutex<Vector<KnownImages>>.constant(Vector<KnownImages>.empty());
+
+/// All that the list depends on: the names as the engine has them now, its file of which name has which digest, and when it
+/// last got or lost a part of an image. Null if either cannot be had, and then nothing is kept.
+///
+/// The names alone would miss a tag that moved to another image. The file alone would mislead if a later version of
+/// `container` no longer wrote it.
+fn imageListKey(root: StringView, names: Result<String, BackendError>) -> String? {
+    if (root.length == 0) {
+        return null;
+    }
+    let listed = names.ok() ?? { return null; };
+    let state = readFileText(joinPath(root, "state.json").view()).ok() ?? { return null; };
+    if (state.length == 0) {
+        return null;
+    }
+    // Written whenever a file comes or goes. An image can get parts for another processor and keep its digest.
+    let files = File.status(joinPath(root, "content/blobs/sha256").view()).ok() ?? { return null; };
+    let changed = nanoseconds(files.modified);
+    var out = sentence([root, "\n", listed.view(), "\n", state.view()][..]);
+    out.format($"\n{changed}");
+    return Some(out);
+}
+
+/// The kept list, if it was made for `key`.
+fn knownImages(key: StringView) -> Vector<ImageInfo>? {
+    var guard = KNOWN_IMAGES.lock();
+    let known = guard.data();
+    return if (known.length > 0 && known[0].key.view() == key) Some(copyImages(known[0].images)) else null;
+}
+
+fn keepImages(key: String, images: borrow Vector<ImageInfo>) {
+    let kept = KnownImages { key: key, images: copyImages(images) };
+    var guard = KNOWN_IMAGES.lock();
+    let known = guard.data();
+    known.clear();
+    known.push(kept)!;
+}
+
+fn copyImages(images: borrow Vector<ImageInfo>) -> Vector<ImageInfo> {
+    var out = Vector<ImageInfo>.create();
+    for (image in images.view()) {
+        out.push(ImageInfo {
+            reference: String.from(image.reference.view())!,
+            digest: String.from(image.digest.view())!,
+            mediaType: String.from(image.mediaType.view())!,
+            sizeBytes: image.sizeBytes,
+            created: image.created,
+        })!;
+    }
+    return out;
+}

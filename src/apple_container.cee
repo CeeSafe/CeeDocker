@@ -1111,13 +1111,18 @@ impl RuntimeBackend for AppleContainerBackend {
     }
 
     fn listImages(borrow this) -> Result<Vector<ImageInfo>, BackendError> {
-        var args = Vector<StringView>.create();
-        args.push("image")!;
-        args.push("list")!;
-        args.push("--format")!;
-        args.push("json")!;
-        let raw = this.execChecked(args)?;
-        return parseImageList(raw.view());
+        let names = this.execChecked(commandWords(["image", "list", "--quiet"][..]));
+        // Before the list, so that a change during it makes the next one new.
+        let key = imageListKey(this.dataRoot().view(), names);
+        if (borrow key is Some(now) && knownImages(now.view()) is Some(images)) {
+            return Ok(images);
+        }
+        let raw = this.execChecked(commandWords(["image", "list", "--format", "json"][..]))?;
+        let images = parseImageList(raw.view())?;
+        if (key is Some(now)) {
+            keepImages(now, images);
+        }
+        return Ok(images);
     }
 
     fn pullImage(borrow this, reference: StringView) -> Result<String, BackendError> =>
@@ -1662,7 +1667,7 @@ public fn parseImageList(raw: StringView) -> Result<Vector<ImageInfo>, BackendEr
                     Some(desc) => {
                         img.digest = jsonStr(desc, "digest");
                         img.mediaType = jsonStr(desc, "mediaType");
-                        img.sizeBytes = jsonU64(desc, "size");
+                        img.sizeBytes = sizeOfImage(item) ?? jsonU64(desc, "size");
                     }
                     null => {}
                 }
@@ -1672,6 +1677,25 @@ public fn parseImageList(raw: StringView) -> Result<Vector<ImageInfo>, BackendEr
         null => {}
     }
     return Ok(list);
+}
+
+/// The size of what an image of the list has for this Mac's processor, else for the first other one. Null if it does not
+/// say: the size beside its digest is only that of a small file, which names the image for each processor.
+fn sizeOfImage(item: borrow JsonValue) -> u64? {
+    let variants = (item.get("variants") ?? { return null; }).asArray() ?? { return null; };
+    var first: u64? = null;
+    for (variant in variants.view()) {
+        let platform = variant.get("platform") ?? { continue; };
+        let size = jsonU64(variant, "size");
+        if (size == 0 || jsonStr(platform, "os").view() != "linux") {
+            continue;
+        }
+        if (jsonStr(platform, "architecture").view() == "arm64") {
+            return Some(size);
+        }
+        first = first ?? size;
+    }
+    return first;
 }
 
 /// The networks in the output of `container network list --format json`.

@@ -1,0 +1,46 @@
+// When the last list of images still counts.
+
+fn keyIn(folder: StringView, names: StringView) -> String? => imageListKey(folder, Ok(String.from(names)!));
+
+@test
+fn aListCountsUntilSomethingChanges() -> Result<void, TestFailure> {
+    let folder = "out/tests/image-list";
+    let state = "out/tests/image-list/state.json";
+    Check.isTrue(Process.run("mkdir", commandWords(["-p", "out/tests/image-list/content/blobs/sha256"][..])).ok() == Some(0), "made")?;
+    let _ = File.remove(state);
+    Check.isTrue(keyIn(folder, "a:1").isNull(), "no file")?;
+    Check.isTrue(writeFileText(state, "{\"a:1\":\"sha256:1\"}").isOk(), "written")?;
+    let first = keyIn(folder, "a:1") ?? String.create();
+    let raw = "[{\"configuration\":{\"name\":\"a:1\",\"creationDate\":\"2026-01-02T03:04:05Z\",\"descriptor\":{\"digest\":\"sha256:1\",\"size\":7}}}]";
+    keepImages(String.from(first.view())!, parseImageList(raw).ok()!);
+    let same = keyIn(folder, "a:1") ?? String.create();
+    let known = knownImages(same.view()) ?? Vector<ImageInfo>.create();
+    Check.isTrue(known.length == 1 && known[0].digest.view() == "sha256:1" && known[0].created > 0, "kept")?;
+    Check.isTrue(knownImages((keyIn(folder, "a:1\nb:1") ?? String.create()).view()).isNull(), "another name")?;
+    Check.isTrue(writeFileText(state, "{\"a:1\":\"sha256:2\"}").isOk(), "written again")?;
+    Check.isTrue(knownImages((keyIn(folder, "a:1") ?? String.create()).view()).isNull(), "a tag that moved")?;
+    let before = keyIn(folder, "a:1") ?? String.create();
+    Thread.sleep(20);
+    let part = "out/tests/image-list/content/blobs/sha256/part";
+    let _ = File.remove(part);
+    Check.isTrue(writeFileText(part, "x").isOk(), "a part")?;
+    Check.isTrue((keyIn(folder, "a:1") ?? String.create()).view() != before.view(), "another part of an image")?;
+    let _ = File.remove(part);
+    Check.isTrue(imageListKey("", Ok(String.create())).isNull(), "no folder")?;
+    let failed = BackendError.of(BackendErrorKind.IoError, "x");
+    return Check.isTrue(imageListKey(folder, Err(failed)).isNull(), "no names");
+}
+
+@test
+fn anImageHasTheSizeOfItsFiles() -> Result<void, TestFailure> {
+    let head = "[{\"configuration\":{\"name\":\"a:1\",\"descriptor\":{\"digest\":\"sha256:1\",\"size\":7}}";
+    let amd = "{\"platform\":{\"os\":\"linux\",\"architecture\":\"amd64\"},\"size\":100}";
+    let other = "{\"platform\":{\"os\":\"unknown\",\"architecture\":\"unknown\"},\"size\":5}";
+    let arm = "{\"platform\":{\"os\":\"linux\",\"architecture\":\"arm64\"},\"size\":200}";
+    let both = sentence([head, ",\"variants\":[", other, ",", amd, ",", arm, "]}]"][..]);
+    let one = sentence([head, ",\"variants\":[", other, ",", amd, "]}]"][..]);
+    let none = sentence([head, "}]"][..]);
+    Check.equalU64(200, parseImageList(both.view()).ok()![0].sizeBytes)?;
+    Check.equalU64(100, parseImageList(one.view()).ok()![0].sizeBytes)?;
+    return Check.equalU64(7, parseImageList(none.view()).ok()![0].sizeBytes);
+}
