@@ -125,6 +125,9 @@ public fn containerIds() -> ContainerIds? {
 /// Whether containers have only root, because no other IDs can be mapped.
 public fn containersHaveOnlyRoot() -> bool => isRootlessProcess() && containerIds().isNull();
 
+const HELPER_CAPABILITIES: StringView =
+    "[\"CAP_CHOWN\",\"CAP_DAC_OVERRIDE\",\"CAP_FOWNER\",\"CAP_FSETID\",\"CAP_MKNOD\",\"CAP_SETFCAP\",\"CAP_SETGID\",\"CAP_SETUID\"]";
+
 /// Makes a bundle for `captureMapped`. Prints its directory, the working directory, then what to mount from `/`.
 const HELPER_SCRIPT: StringView =
     "d=$(mktemp -d /tmp/ceedocker-ids-XXXXXX) || exit 1; mkdir \"$d/root\" \"$d/state\" || exit 1; echo \"$d\"; pwd; for p in /*; do if [ -L \"$p\" ]; then ln -s \"$(readlink \"$p\")\" \"$d/root$p\"; elif [ \"$p\" != /proc ] && { [ -d \"$p\" ] || [ -f \"$p\" ]; }; then echo \"$p\"; fi; done";
@@ -172,14 +175,19 @@ public fn captureMapped(program: StringView, args: borrow Vector<StringView>) ->
     config.append("]")!;
     appendJsonKvString(mut config, "cwd", cwd, true);
     config.append(",\"user\":{\"uid\":0,\"gid\":0},\"noNewPrivileges\":true,\"capabilities\":{")!;
-    let caps =
-        "[\"CAP_CHOWN\",\"CAP_DAC_OVERRIDE\",\"CAP_FOWNER\",\"CAP_FSETID\",\"CAP_MKNOD\",\"CAP_SETFCAP\",\"CAP_SETGID\",\"CAP_SETUID\"]";
-    config.add().text("\"bounding\":").text(caps).text(",\"effective\":").text(caps).text(",\"permitted\":").text(
-        caps,
+    config.add().text(
+        "\"bounding\":",
+    ).text(HELPER_CAPABILITIES).text(",\"effective\":").text(HELPER_CAPABILITIES).text(",\"permitted\":").text(
+        HELPER_CAPABILITIES,
     ).text("}},\"mounts\":[").text(mounts.view()).text(
         "],\"linux\":{\"namespaces\":[{\"type\":\"user\"},{\"type\":\"mount\"},{\"type\":\"pid\"}],\"uidMappings\":",
     ).text(ids.uidJson.view()).text(",\"gidMappings\":").text(ids.gidJson.view()).text("}}").done()!;
 
+    return runHelper(dir, config.view());
+}
+
+/// Runs the OCI configuration `config` in the bundle `dir`, which is removed after that.
+fn runHelper(dir: StringView, config: StringView) -> Result<ProcessOutput, IoError> {
     let configPath = joinPath(dir, "config.json");
     // Its own state directory, so that `ps` does not list it.
     let state = joinPath(dir, "state");
@@ -193,7 +201,7 @@ public fn captureMapped(program: StringView, args: borrow Vector<StringView>) ->
     runArgs.push("--bundle")!;
     runArgs.push(dir)!;
     runArgs.push(baseNameOf(dir))!;
-    let result = match (writeFileText(configPath.view(), config.view())) {
+    let result = match (writeFileText(configPath.view(), config)) {
         Ok(_) => Process.capture(runtime.view(), runArgs, null),
         Err(e) => Err(e),
     };
@@ -203,6 +211,83 @@ public fn captureMapped(program: StringView, args: borrow Vector<StringView>) ->
     rmArgs.push(dir)!;
     let _ = Process.capture("rm", rmArgs, null);
     return result;
+}
+
+/// Makes a bundle for `unpackInside`. Prints its directory, then where the programs of this machine are.
+const UNPACK_SCRIPT: StringView =
+    "d=$(mktemp -d /tmp/ceedocker-ids-XXXXXX) && cd \"$d\" && mkdir root state root/proc root/dev root/target && : > root/archive || exit 1; echo \"$d\"; for p in usr bin sbin lib lib32 lib64 libx32 nix gnu; do if [ -L \"/$p\" ]; then ln -s \"$(readlink \"/$p\")\" \"root/$p\" || exit 1; elif [ -d \"/$p\" ]; then mkdir \"root/$p\" && echo \"/$p\" || exit 1; fi; done";
+
+/// Unpacks `archive` in `folder`, a path from the root of a container's files at `rootfs`, with this machine's `tar`.
+///
+/// The files, volumes and archive may all come from an attacker, and links in them lead anywhere. So `tar` runs in a container
+/// that has nothing else of this machine than its programs, which it cannot change; nor does it run a program of the container.
+public fn unpackInside(rootfs: StringView, folder: StringView, archive: StringView) -> Result<ProcessOutput, IoError> {
+    let tar = findOnPath("tar") ?? { return Err(IoError.NotFound); };
+    let made = Process.capture("sh", commandWords(["-c", UNPACK_SCRIPT][..]), null)?;
+    if (made.status != 0) {
+        return Ok(made);
+    }
+    let listing = bytesToString(made.stdout.view());
+    let isRootless = isRootlessProcess();
+    // A user cannot mount a folder without what is mounted in it, but has no right to change that either.
+    let programs = if (isRootless) "\"rbind\",\"ro\",\"rprivate\"" else "\"bind\",\"ro\",\"rprivate\"";
+    var mounts = String.from(
+        "{\"destination\":\"/proc\",\"type\":\"proc\",\"source\":\"proc\"},{\"destination\":\"/dev\",\"type\":\"tmpfs\",\"source\":\"tmpfs\",\"options\":[\"nosuid\",\"mode=755\",\"size=64k\"]}",
+    )!;
+    var dir: StringView = "";
+    for (line in listing.view().split("\n")) {
+        if (dir.length == 0) {
+            dir = line;
+        } else if (line.length > 0) {
+            appendBind(mut mounts, line, line, programs);
+        }
+    }
+    appendBind(mut mounts, archive, "/archive", "\"bind\",\"ro\",\"rprivate\"");
+    appendBind(mut mounts, rootfs, "/target", "\"rbind\",\"rprivate\"");
+
+    var config = String.from(
+        "{\"ociVersion\":\"1.0.2\",\"root\":{\"path\":\"root\",\"readonly\":true},\"process\":{\"args\":[",
+    )!;
+    appendJsonString(mut config, tar.view());
+    // With only one ID there is nobody else to give a file to.
+    for (word in ["--numeric-owner", if (containersHaveOnlyRoot()) "--no-same-owner" else "--same-owner", "-C"]) {
+        config.append(",")!;
+        appendJsonString(mut config, word);
+    }
+    config.append(",")!;
+    appendJsonString(mut config, sentence(["/target", folder][..]).view());
+    config.append(",\"-xpf\",\"/archive\"],\"env\":[\"PATH=/usr/bin:/bin:/usr/sbin:/sbin\"]")!;
+    config.append(",\"cwd\":\"/\",\"user\":{\"uid\":0,\"gid\":0},\"noNewPrivileges\":true,\"capabilities\":{")!;
+    config.add().text("\"bounding\":").text(HELPER_CAPABILITIES).text(",\"effective\":").text(HELPER_CAPABILITIES).text(
+        ",\"permitted\":",
+    ).text(HELPER_CAPABILITIES).text("}},\"mounts\":[").text(mounts.view()).text(
+        "],\"linux\":{\"readonlyPaths\":[\"/proc/sys\",\"/proc/sysrq-trigger\",\"/proc/irq\",\"/proc/bus\",\"/proc/fs\"],\"namespaces\":[",
+    ).text(if (isRootless) "{\"type\":\"user\"}," else "").text("{\"type\":\"mount\"},{\"type\":\"pid\"}]").done()!;
+    if (isRootless) {
+        match (containerIds()) {
+            Some(ids) => {
+                config.add().text(",\"uidMappings\":").text(ids.uidJson.view()).text(",\"gidMappings\":").text(
+                    ids.gidJson.view(),
+                ).done()!;
+            }
+            null => {
+                let uid = currentHostId("-u");
+                let gid = currentHostId("-g");
+                config.add().text(",\"uidMappings\":[{\"containerID\":0,\"hostID\":").number(uid as u64).text(
+                    ",\"size\":1}],\"gidMappings\":[{\"containerID\":0,\"hostID\":",
+                ).number(gid as u64).text(",\"size\":1}]").done()!;
+            }
+        }
+    }
+    config.append("}}")!;
+    return runHelper(dir, config.view());
+}
+
+fn appendBind(mounts: borrow mut String, source: StringView, destination: StringView, options: StringView) {
+    mounts.add().text(",{\"type\":\"none\",\"options\":[").text(options).text("]").done()!;
+    appendJsonKvString(mut mounts, "destination", destination, true);
+    appendJsonKvString(mut mounts, "source", source, true);
+    mounts.append("}")!;
 }
 
 /// `Process.capture` of the OCI runtime. `crun` gives its output files to the user a command runs as, and then only their

@@ -81,7 +81,7 @@ So `--privileged`, `--security-opt`, `--dns-search` and `--device`, among others
 - **The times of `docker logs`** are noted by the daemon, which looks at the logs every quarter of a second, or every second when all are quiet. What was written between two looks has the time of the last of it. So does all that was written while the daemon was not running.
 - **`docker image inspect`** shows an image's name, size and settings, such as its labels, but not its layers.
 - **Labels of an image** are also those of its containers, but not on `apple-container`.
-- **`docker cp`** works with containers that run, that have ended and, on `linux-native` and `shared-vm`, that have not started yet (with volumes only if their image has `tar`, and not without root). On `apple-container` they have to run. An ended container shows its volumes and shared folders too (not without root), and does not start before the copy is done. Into a container, it takes up to 256 MB. `docker load` and build folders can have any size.
+- **`docker cp`** works with containers that run, that have ended and, on `linux-native` and `shared-vm`, that have not started yet (with volumes only if their image has `tar`, and not without root). On `apple-container` they have to run. An ended container shows its volumes and shared folders too (not without root), and does not start before the copy is done. Into a container, it takes up to 256 MB. Files that an archive puts under a link with an absolute path, such as `/var/run`, are an error if the container does not run. `docker load` and build folders can have any size.
 - **`docker attach`** and terminals have more limits: see [limitations](limitations.md).
 
 ## Builds

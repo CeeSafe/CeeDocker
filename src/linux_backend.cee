@@ -1125,7 +1125,9 @@ public struct LinuxNativeBackend {
     /// Whether `noteRestart` was called for the last run of container `id`.
     public fn isRestarting(borrow this, id: StringView) -> bool {
         let note = readFileText(this.restartNotePath(id).view()).ok() ?? { return false; };
-        return note.view() == this.currentRun(id).view();
+        let run = this.currentRun(id);
+        // None while it is made anew.
+        return run.length == 0 || note.view() == run.view();
     }
 
     /// Whether container `id` was created with `--rm`.
@@ -1308,7 +1310,12 @@ public struct LinuxNativeBackend {
         for (word in words.view()) {
             args.push(word.view())!;
         }
-        let ran = if (this.rootless) captureMapped(program.view(), args) else Process.capture("unshare", args, null);
+        var ran = if (this.rootless) captureMapped(program.view(), args) else Process.capture("unshare", args, null);
+        if (task == FilesTask.Write && this.rootless && borrow ran is Ok(found) && found.status == 0) {
+            let said = bytesToString(found.stdout.view());
+            let folder = if (said.view().endsWith("\n")) said.view()[..said.length - 1] else said.view();
+            ran = unpackInside(this.paths.rootfsPath(id).view(), folder, packed.view());
+        }
         if (task == FilesTask.Write) {
             let _ = File.remove(packed.view());
         }
@@ -1567,7 +1574,12 @@ public struct LinuxNativeBackend {
     fn prepareRun(borrow this, id: StringView, isTty: bool, isCreated: bool) -> Result<void, BackendError> {
         forgetSharedFiles();
         // Until `docker cp` is done with its files.
+        let before = this.currentRun(id);
         let making = if (isCreated && this.isWaiting(id)) Some(this.lockContainerName(id)?) else null;
+        if (making.isSome() && this.currentRun(id).view() != before.view()) {
+            let what = sentence(["container ", id, " was started by another command"][..]);
+            return Err(BackendError.of(BackendErrorKind.Conflict, what.view()));
+        }
         let cfgPath = this.paths.configJsonPath(id);
         var config = match (readFileText(cfgPath.view())) {
             Ok(s) => s,
@@ -3042,6 +3054,8 @@ public struct LinuxNativeBackend {
     ) -> Result<String, BackendError> {
         var source = String.from("docker://")!;
         source.append(reference)!;
+        // Another pull of it would change the same files.
+        let lock = this.lockImage(name)?;
         return this.takeImage(source.view(), name, platform);
     }
 

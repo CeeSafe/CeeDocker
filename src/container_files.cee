@@ -38,51 +38,6 @@ const TAR_IN_ROOT_SCRIPT: StringView = """
     exec tar "$@"
     """;
 
-/// Unpacks the archive $3 in the folder $2 of the file system $1. A link in there may lead anywhere, also one that another
-/// container changes in a volume meanwhile. No program or library of the container may run for this, as it would with these rights.
-///
-/// With $4 `alone`, this process has mounts of its own. Then all but the container's files is read-only for it. Otherwise no
-/// other container can change these files, and it is enough to look before where each folder that the archive names is.
-const UNTAR_IN_ROOT_SCRIPT: StringView = """
-    root=$(cd "$1" && pwd -P) && folder=$(cd "$2" && pwd -P) || exit 3
-    case "$folder/" in
-        "$root"/*) ;;
-        *) exit 3 ;;
-    esac
-    if [ "$4" = alone ]; then
-        mount --rbind "$root" "$root" || exit 1
-        mounts=$(sed 's/^[^ ]* [^ ]* [^ ]* [^ ]* \([^ ]*\) .*/\1/; s/\\/\\0/g' /proc/self/mountinfo | sort -u) || exit 1
-        [ -n "$mounts" ] || exit 1
-        printf '%s\n' "$mounts" | while IFS= read -r line; do
-            place=$(printf '%b.' "$line") && place=${place%.}
-            case "$place/" in
-                "$root"/*) continue ;;
-            esac
-            # Nothing gets to one that another mount hides.
-            [ -e "$place" ] || continue
-            mount -o remount,bind,ro "$place" || { echo "$place cannot be protected" >&2; exit 1; }
-        done || exit 1
-    else
-        case "$(tar --quoting-style=escape -tf "$3" || echo '\n')" in
-            *\\n*) echo "the archive cannot be read, or has a name of more than one line" >&2; exit 1 ;;
-        esac
-        names=$(tar --quoting-style=literal -tf "$3") || exit 1
-        printf '%s\n' "$names" | sed -n 's#/*$##; s#/[^/]*$##p' | sort -u | while IFS= read -r name; do
-            case "/$name/" in
-                */../*) echo "$name in the archive leads out of its folder" >&2; exit 1 ;;
-            esac
-            place=$folder/$name
-            while [ ! -e "$place" ] && [ ! -L "$place" ]; do place=${place%/*}; done
-            place=$(readlink -f -- "$place") || exit 1
-            case "$place/" in
-                "$root"/*) ;;
-                *) echo "$name in the archive leads out of the container" >&2; exit 1 ;;
-            esac
-        done || exit 1
-    fi
-    cd "$folder" && exec tar --numeric-owner -xpf "$3"
-    """;
-
 /// Where the last name of `path` is found, and that name. A folder of the container's root has no name but ".".
 public fn placeInRoot(root: StringView, path: StringView) -> (String, String)? {
     var end = path.length;
@@ -110,7 +65,7 @@ public fn filesWords(
     canMount: bool,
 ) -> Vector<String> {
     var out = Vector<String>.create();
-    // With mounts of its own it can keep the rest of the machine safe.
+    // Without mounts of its own it only says where the folder is, as it is in a user namespace, or needs one to unpack.
     let what = if (task == FilesTask.Write && canMount) "write-alone" else task.word();
     for (word in ["linux-files", what, root, path, archive][..]) {
         out.push(String.from(word)!)!;
@@ -167,16 +122,21 @@ fn filesCommand() -> i32 {
         if (Process.capture("test", commandWords(["-w", folder.view()][..]), null) is Ok(o) && o.status != 0) {
             return FILES_READ_ONLY;
         }
-        let words = [
-            "-c",
-            UNTAR_IN_ROOT_SCRIPT,
-            "sh",
-            root,
-            folder.view(),
-            archive,
-            if (task == "write") "" else "alone",
-        ];
-        return Process.run("sh", commandWords(words[..])).ok() ?? 1;
+        let inside = if (folder.length > root.length) folder.view()[root.length..] else "/";
+        if (task == "write") {
+            Console.writeLine(inside);
+            return 0;
+        }
+        return match (unpackInside(root, inside, archive)) {
+            Ok(out) => {
+                let _ = Console.writeErrorLine(bytesToString(out.stderr.view()).view().trim());
+                if (out.status == 0) 0 else 1
+            }
+            Err(e) => {
+                Console.writeErrorLine(e.message());
+                1
+            }
+        };
     }
     let (folder, name) = placeInRoot(root, path) ?? { return FILES_MISSING; };
     let whole = joinPath(folder.view(), name.view());
