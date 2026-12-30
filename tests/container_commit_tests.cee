@@ -1,0 +1,18 @@
+// What an image made from a container does not take over.
+
+@test
+fn aCommitHasTheImagesOwnHosts() -> Result<void, TestFailure> {
+    let image = "out/tests/commit/image";
+    let rootfs = "out/tests/commit/rootfs";
+    let _ = Process.run("rm", commandWords(["-rf", "out/tests/commit"][..]));
+    let folders = ["-p", "out/tests/commit/image/etc", "out/tests/commit/rootfs/etc"];
+    Check.isTrue(Process.run("mkdir", commandWords(folders[..])).ok() == Some(0), "made")?;
+    Check.isTrue(writeFileText("out/tests/commit/image/etc/hosts", "of the image").isOk(), "image")?;
+    Check.isTrue(writeFileText("out/tests/commit/rootfs/etc/hosts", "of the container").isOk(), "hosts")?;
+    Check.isTrue(writeFileText("out/tests/commit/rootfs/etc/hostname", "box").isOk(), "hostname")?;
+    Check.isTrue(writeFileText("out/tests/commit/rootfs/etc/motd", "stays").isOk(), "another")?;
+    Check.isTrue(dropOwnFiles(rootfs).isOk() && restoreImageFiles(image, rootfs).isOk(), "done")?;
+    Check.equalText("of the image", (readFileText("out/tests/commit/rootfs/etc/hosts").ok() ?? String.create()).view())?;
+    Check.isFalse(fileExists("out/tests/commit/rootfs/etc/hostname"), "the image has none")?;
+    return Check.equalText("stays", (readFileText("out/tests/commit/rootfs/etc/motd").ok() ?? String.create()).view());
+}
