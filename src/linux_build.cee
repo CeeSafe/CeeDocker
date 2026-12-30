@@ -113,11 +113,15 @@ public fn loadLinuxImageConfig(paths: borrow LinuxNativePaths, reference: String
         return readLinuxImageConfig(path.view());
     }
     let imgDir = joinPath(paths.imagesDir.view(), safeImageDirName(reference).view());
-    let ociDir = joinPath(imgDir.view(), "oci");
-    let index = readFileText(joinPath(ociDir.view(), "index.json").view()).ok() ?? { return null; };
-    let manifestPath = ociBlobPath(ociDir.view(), ociLayoutDigest(index.view()).view()) ?? { return null; };
+    return layoutConfig(joinPath(imgDir.view(), "oci").view());
+}
+
+/// The settings of the image in the OCI layout at `ociDir`.
+public fn layoutConfig(ociDir: StringView) -> LinuxImageConfig? {
+    let index = readFileText(joinPath(ociDir, "index.json").view()).ok() ?? { return null; };
+    let manifestPath = ociBlobPath(ociDir, ociLayoutDigest(index.view()).view()) ?? { return null; };
     let manifest = readFileText(manifestPath.view()).ok() ?? { return null; };
-    return imageConfigOf(ociDir.view(), manifest.view());
+    return imageConfigOf(ociDir, manifest.view());
 }
 
 /// The settings that the text of a manifest names, in the OCI layout at `ociDir`.

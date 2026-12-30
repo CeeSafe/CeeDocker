@@ -38,52 +38,49 @@ const TAR_IN_ROOT_SCRIPT: StringView = """
     exec tar "$@"
     """;
 
-/// Unpacks the archive $3 in the folder $2 of the file system $1, with that as the root, so that no link in it leads out.
-/// The machine's `tar` and its libraries are there for that long, as the container may have none. A user without IDs for
-/// containers may not change the root: then each folder that the archive names is looked at before.
+/// Unpacks the archive $3 in the folder $2 of the file system $1. A link in there may lead anywhere, also one that another
+/// container changes in a volume meanwhile. No program or library of the container may run for this, as it would with these rights.
+///
+/// With $4 `alone`, this process has mounts of its own. Then all but the container's files is read-only for it. Otherwise no
+/// other container can change these files, and it is enough to look before where each folder that the archive names is.
 const UNTAR_IN_ROOT_SCRIPT: StringView = """
     root=$(cd "$1" && pwd -P) && folder=$(cd "$2" && pwd -P) || exit 3
     case "$folder/" in
         "$root"/*) ;;
         *) exit 3 ;;
     esac
-    exec < "$3" || exit 1
-    if chroot / true 2>/dev/null; then
-        tar=$(readlink -f "$(command -v tar)") && tools=$(mktemp -d "$root/.ceedocker-XXXXXXXX") || exit 1
-        trap 'rm -rf "$tools"' EXIT
-        trap 'exit 1' HUP INT TERM
-        files=$(ldd "$tar" 2>/dev/null | tr ' \t' '\n\n' | grep '^/' | sort -u)
-        cp -L -- "$tar" "$tools/tar" || exit 1
-        loader=
-        for file in $files; do
-            cp -L -- "$file" "$tools/" || exit 1
-            case "${file##*/}" in
-                ld-*|ld64*) loader=${file##*/} ;;
+    if [ "$4" = alone ]; then
+        mount --rbind "$root" "$root" || exit 1
+        mounts=$(sed 's/^[^ ]* [^ ]* [^ ]* [^ ]* \([^ ]*\) .*/\1/; s/\\/\\0/g' /proc/self/mountinfo | sort -u) || exit 1
+        [ -n "$mounts" ] || exit 1
+        printf '%s\n' "$mounts" | while IFS= read -r line; do
+            place=$(printf '%b.' "$line") && place=${place%.}
+            case "$place/" in
+                "$root"/*) continue ;;
             esac
-        done
-        inside=/${tools##*/}
-        within=${folder#"$root"}
-        set -- "$inside/tar" --numeric-owner -C "${within:-/}" -xpf -
-        [ -z "$loader" ] || set -- "$inside/$loader" --library-path "$inside" "$@"
-        chroot "$root" "$@"
-        exit
+            # Nothing gets to one that another mount hides.
+            [ -e "$place" ] || continue
+            mount -o remount,bind,ro "$place" || { echo "$place cannot be protected" >&2; exit 1; }
+        done || exit 1
+    else
+        case "$(tar --quoting-style=escape -tf "$3" || echo '\n')" in
+            *\\n*) echo "the archive cannot be read, or has a name of more than one line" >&2; exit 1 ;;
+        esac
+        names=$(tar --quoting-style=literal -tf "$3") || exit 1
+        printf '%s\n' "$names" | sed -n 's#/*$##; s#/[^/]*$##p' | sort -u | while IFS= read -r name; do
+            case "/$name/" in
+                */../*) echo "$name in the archive leads out of its folder" >&2; exit 1 ;;
+            esac
+            place=$folder/$name
+            while [ ! -e "$place" ] && [ ! -L "$place" ]; do place=${place%/*}; done
+            place=$(readlink -f -- "$place") || exit 1
+            case "$place/" in
+                "$root"/*) ;;
+                *) echo "$name in the archive leads out of the container" >&2; exit 1 ;;
+            esac
+        done || exit 1
     fi
-    names=$(tar --quoting-style=escape -tf -) || exit 1
-    exec < "$3" || exit 1
-    case "$names" in
-        *\\*) echo "the archive has names that cannot be checked without root" >&2; exit 1 ;;
-    esac
-    printf '%s\n' "$names" | while IFS= read -r name; do
-        case "$name" in
-            */*) place=$(readlink -m -- "$folder/${name%/*}") || exit 1 ;;
-            *) continue ;;
-        esac
-        case "$place/" in
-            "$root"/*) ;;
-            *) echo "$name in the archive leads out of the container" >&2; exit 1 ;;
-        esac
-    done || exit 1
-    cd "$folder" && exec tar --numeric-owner -xpf -
+    cd "$folder" && exec tar --numeric-owner -xpf "$3"
     """;
 
 /// Where the last name of `path` is found, and that name. A folder of the container's root has no name but ".".
@@ -113,7 +110,9 @@ public fn filesWords(
     canMount: bool,
 ) -> Vector<String> {
     var out = Vector<String>.create();
-    for (word in ["linux-files", task.word(), root, path, archive][..]) {
+    // With mounts of its own it can keep the rest of the machine safe.
+    let what = if (task == FilesTask.Write && canMount) "write-alone" else task.word();
+    for (word in ["linux-files", what, root, path, archive][..]) {
         out.push(String.from(word)!)!;
     }
     for (mount in mounts.view()) {
@@ -156,7 +155,7 @@ fn filesCommand() -> i32 {
             return 1;
         }
     }
-    if (task == "write") {
+    if (task == "write" || task == "write-alone") {
         let folder = pathInRoot(root, path) ?? { return FILES_MISSING; };
         if (isUnderAny(hidden, folder.view())) {
             return FILES_NOT_SHOWN;
@@ -168,7 +167,15 @@ fn filesCommand() -> i32 {
         if (Process.capture("test", commandWords(["-w", folder.view()][..]), null) is Ok(o) && o.status != 0) {
             return FILES_READ_ONLY;
         }
-        let words = ["-c", UNTAR_IN_ROOT_SCRIPT, "sh", root, folder.view(), archive];
+        let words = [
+            "-c",
+            UNTAR_IN_ROOT_SCRIPT,
+            "sh",
+            root,
+            folder.view(),
+            archive,
+            if (task == "write") "" else "alone",
+        ];
         return Process.run("sh", commandWords(words[..])).ok() ?? 1;
     }
     let (folder, name) = placeInRoot(root, path) ?? { return FILES_MISSING; };

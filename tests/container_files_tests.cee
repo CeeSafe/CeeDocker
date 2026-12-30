@@ -44,6 +44,10 @@ fn volumesAreShownInTheirPlaces() -> Result<void, TestFailure> {
     mounts.push(mountOf("/v/data", "/data", "volume", false))!;
     mounts.push(mountOf("size=1m", "/tmp", "tmpfs", false))!;
     mounts.push(mountOf("/home/a b", "/in", "bind", true))!;
+    let writing = filesWords(FilesTask.Write, "/r", "/", "a.tar", Vector<MountInfo>.create(), true);
+    Check.equalText("linux-files|write-alone|/r|/|a.tar", joinWords(writing, "|").view())?;
+    let inPlace = filesWords(FilesTask.Write, "/r", "/", "a.tar", Vector<MountInfo>.create(), false);
+    Check.equalText("linux-files|write|/r|/|a.tar", joinWords(inPlace, "|").view())?;
     let words = filesWords(FilesTask.Read, "/r", "/data/x", "", mounts, true);
     return Check.equalText(
         "linux-files|read|/r|/data/x||rw|/v/data|/data|ro|/home/a b|/in",
