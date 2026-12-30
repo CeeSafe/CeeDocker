@@ -1,6 +1,32 @@
 # Install
 
-CeeDocker is built from source. It is one program, `ceedocker`, for macOS and Linux.
+CeeDocker is one program, `ceedocker`. The same line installs and updates it.
+
+| System | Command |
+|---|---|
+| macOS, Apple silicon | `curl -fsSL https://ceesafe.github.io/CeeDocker/install.sh \| sh` |
+| Linux, also with the packages it needs | `curl -fsSL https://ceesafe.github.io/CeeDocker/install.sh \| sh -s -- --packages` |
+| Windows 11, in PowerShell | `irm https://ceesafe.github.io/CeeDocker/install.ps1 \| iex` |
+
+The script downloads the latest [release](https://github.com/CeeSafe/CeeDocker/releases), checks its SHA-256, and then:
+
+- **On macOS** puts the app into `/Applications`, its icon into the menu bar, and `ceedocker` into `~/.local/bin`. The app is signed and notarized. Apple's
+  [`container`](https://github.com/apple/container/releases) runs the containers: install its `.pkg` yourself. The script says so if it is missing.
+- **On Linux** puts `ceedocker` into `~/.local/bin` and runs its daemon as a service: yours, or the system's if you are root. `--packages` uses `sudo`, and
+  knows Debian, Ubuntu and Fedora. Without it, the script lists what is missing.
+- **On Windows** puts the engine and its packages into your default WSL distribution, where Linux asks for your password, and the tray icon into your user folder. If you have no
+  distribution yet, run `wsl --install -d Ubuntu` first. For `docker` itself, see [Docker's client on Windows](#dockers-client-on-windows).
+
+| Option of `install.sh` | Meaning |
+|---|---|
+| `--packages` | Linux: also installs the packages it needs |
+| `--no-service` | Does not start CeeDocker now and at each login |
+| `--remove` | Removes CeeDocker, but not your images, containers and volumes |
+| `--from FOLDER` | Takes the release's files from a folder, for a computer without Internet |
+
+`CEEDOCKER_VERSION=v0.1.0` in the environment installs that release instead of the latest. Containers go on during an update.
+
+The rest of this page is for building it yourself, and for special cases.
 
 ## What you need
 

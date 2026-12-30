@@ -172,3 +172,12 @@ one, and an App Store Connect key in `~/.appstoreconnect`; the comments at its t
 
 It is in two places, which must agree: `ceesafec` in `ceesafe.toml`, and `CEESAFEC_VERSION` with its checksums in
 `.github/workflows/ci.yml`. CI uses the default branch of CeeUI and the other repositories, so a newer CeeUI can require a newer compiler.
+
+## Making a release
+
+1. Set the version in `ceesafe.toml` and `src/version.cee`, and merge that.
+2. On a Mac with `zig`: `tools/build-linux.sh`, `tools/notarize.sh --build`, then `tools/make-release.sh`. It makes `out/release/`.
+3. Test the files with `packaging/web/install.sh --from out/release`.
+4. `gh release create vVERSION out/release/*`. From then on the install scripts use it.
+
+`packaging/web/` holds the install scripts and their page. `.github/workflows/pages.yml` publishes them when they change on `main`.

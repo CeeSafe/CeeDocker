@@ -22,6 +22,10 @@ fn main() -> i32 {
         // Not for users: `filesOfEnded` starts it. In a user namespace it has no home folder.
         return filesCommand();
     }
+    if (command == "--version" || command == "version") {
+        Console.writeLine($"ceedocker {PROGRAM_VERSION}");
+        return 0;
+    }
     if (command == "tray") {
         return cmdTray(hasFlag("--open"));
     }

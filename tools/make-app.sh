@@ -10,6 +10,7 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 CEESAFEC=${CEESAFEC:-$HERE/tools/ceesafec.sh}
 BUNDLE_ID=com.ceesafe.ceedocker
 APP="$HERE/out/CeeDocker.app"
+VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$HERE/ceesafe.toml" | head -n 1)
 IDENTITY=${CEEDOCKER_SIGN_IDENTITY:--}
 
 if [ "${1:-}" != "--no-build" ]; then
@@ -26,6 +27,8 @@ if [ -f "$HERE/out/ceedocker-linux-arm64" ]; then
     # The engine of the shared-vm backend (tools/build-linux.sh).
     cp "$HERE/out/ceedocker-linux-arm64" "$APP.new/Contents/Resources/ceedocker-linux-arm64"
 fi
+cp "$HERE/packaging/macos/install.sh" "$APP.new/Contents/Resources/install.sh" # for packaging/web/install.sh
+cp "$HERE/LICENSE" "$HERE/THIRD_PARTY_NOTICES.md" "$APP.new/Contents/Resources/"
 if [ -f "$HERE/assets/CeeDocker.icns" ]; then
     cp "$HERE/assets/CeeDocker.icns" "$APP.new/Contents/Resources/CeeDocker.icns"
 fi
@@ -43,7 +46,7 @@ plist() {
     <key>CFBundleExecutable</key><string>ceedocker</string>
     <key>CFBundleIconFile</key><string>CeeDocker</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>NSHighResolutionCapable</key><true/>

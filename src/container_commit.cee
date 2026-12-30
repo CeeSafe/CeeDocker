@@ -174,6 +174,10 @@ fn stageOfContainer(
         stage.addLayer(changes.view())?;
     } else {
         copyDirContents(files.rootfs.view(), stage.rootfs.view())?;
+        dropOwnFiles(stage.rootfs.view())?;
+        if (files.image.length > 0) {
+            restoreImageFiles(files.image.view(), stage.rootfs.view())?;
+        }
     }
     return Ok(BuiltStage {
         files: stage,
@@ -181,6 +185,31 @@ fn stageOfContainer(
         config: String.create(),
         args: Vector<LabelEntry>.create(),
     });
+}
+
+/// Gives `rootfs`, which `dropOwnFiles` was used on, those files as the image has them.
+fn restoreImageFiles(image: StringView, rootfs: StringView) -> Result<void, BackendError> {
+    let to = joinPath(rootfs, "etc");
+    for (folder in [joinPath(image, "etc"), String.from(to.view())!]) {
+        if (File.kind(folder.view()).ok() != Some(Some(PathKind.Directory))) {
+            return Ok();
+        }
+    }
+    for (name in ["hosts", "hostname", "resolv.conf"]) {
+        let from = joinPath(joinPath(image, "etc").view(), name);
+        if (File.kind(from.view()).ok() == Some(null)) {
+            continue;
+        }
+        match (Process.capture("cp", commandWords(["-a", "--", from.view(), to.view()][..]), null)) {
+            Ok(o) => {
+                if (o.status != 0) {
+                    return Err(BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()));
+                }
+            }
+            Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
+        }
+    }
+    return Ok();
 }
 
 /// Takes out of the changes in the folder `changes` what is only for that one container: the names and addresses of others.
