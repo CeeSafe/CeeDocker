@@ -1,0 +1,143 @@
+import json;
+
+// Which containers `docker ps` shows, and in which order.
+
+/// The filters of a list of containers.
+const CONTAINER_FILTERS: StringView = " id name status health ancestor label volume network exited before since ";
+
+/// What a request for a list of containers asks for.
+struct ContainerQuery {
+    /// Also those that do not run.
+    withEnded: bool;
+    /// How many at most, the newest. 0 for all.
+    limit: usize;
+    filters: String;
+
+    fn of(query: StringView) -> ContainerQuery {
+        // Docker's client sends -1 for none.
+        let limit = queryParam(query, "limit");
+        let count = if (limit.view().startsWith("-")) 0u64 else parseU64Simple(limit.view());
+        let filters = queryParam(query, "filters");
+        // As in Docker, both of these are about containers that have ended too.
+        let withEnded = isTruthy(queryParam(query, "all").view()) || count > 0 || hasFilter(filters.view(), "status");
+        return ContainerQuery {
+            withEnded: withEnded,
+            limit: saturatingTruncate<usize>(count),
+            filters: filters,
+        };
+    }
+
+    /// Whether the engine has to be asked for all: `before` and `since` can name one that has ended.
+    fn needsAll(borrow this) -> bool =>
+        this.withEnded || hasFilter(this.filters.view(), "before") || hasFilter(this.filters.view(), "since");
+}
+
+fn hasFilter(filters: StringView, name: StringView) -> bool {
+    if (filters.length == 0) {
+        return false;
+    }
+    let parsed = Json.parse(filters.bytes()).ok() ?? { return false; };
+    let given = parsed.get(name) ?? { return false; };
+    return filterValues(given).length > 0;
+}
+
+/// The places in `list` of those that `query` asks for, the newest first. `created` has the time of each. An error names a
+/// container that a filter is about and that is not there.
+fn containersFor(
+    query: borrow ContainerQuery,
+    list: borrow Vector<ContainerInfo>,
+    created: borrow Vector<u64>,
+    images: borrow Vector<ImageInfo>,
+) -> Result<Vector<usize>, String> {
+    var order = Vector<usize>.create();
+    for (i in 0..list.length) {
+        order.push(i)!;
+    }
+    order.sortBy((a, b) => if (created[*a] > created[*b]) -1
+        else if (created[*a] < created[*b]) 1
+        else if (*a < *b) -1
+        else if (*a == *b) 0
+        else 1);
+    var first: usize = 0;
+    var end = order.length;
+    if (query.filters.length > 0 && Json.parse(query.filters.view().bytes()).ok() is Some(parsed)) {
+        if (parsed.get("before") is Some(given)) {
+            for (name in filterValues(given).view()) {
+                let place = placeInOrder(name.view(), list, order)?;
+                first = if (place + 1 > first) place + 1 else first;
+            }
+        }
+        if (parsed.get("since") is Some(given)) {
+            for (name in filterValues(given).view()) {
+                let place = placeInOrder(name.view(), list, order)?;
+                end = if (place < end) place else end;
+            }
+        }
+    }
+    var out = Vector<usize>.create();
+    for (k in first..end) {
+        let c = borrow list[order[k]];
+        if (!query.withEnded && !c.isRunning() && !c.isPaused()) {
+            continue;
+        }
+        if (containerMatchesFilters(c, query.filters.view(), images)) {
+            out.push(order[k])!;
+            if (out.length == query.limit) {
+                break;
+            }
+        }
+    }
+    return Ok(out);
+}
+
+/// Where in `order` the container with the name or ID `wanted` is.
+fn placeInOrder(
+    wanted: StringView,
+    list: borrow Vector<ContainerInfo>,
+    order: borrow Vector<usize>,
+) -> Result<usize, String> {
+    for (k in 0..order.length) {
+        if (list[order[k]].name.view() == wanted) {
+            return Ok(k);
+        }
+    }
+    for (k in 0..order.length) {
+        if (wanted.length > 0 && list[order[k]].fullId().startsWith(wanted)) {
+            return Ok(k);
+        }
+    }
+    return Err(sentence(["No such container: ", wanted][..]));
+}
+
+/// Whether `c` has a volume or folder that `filters` names, by its name or by where it is in the container, is in one of
+/// the networks, and ended with one of the exit codes. A filter that is not given fits all.
+fn matchesPlaces(c: borrow ContainerInfo, filters: borrow JsonValue) -> bool {
+    if (filters.get("volume") is Some(given)) {
+        let wanted = filterValues(given);
+        var isFound = wanted.length == 0;
+        for (mount in c.mounts.view()) {
+            isFound = isFound || containsName(wanted, mount.source.view()) ||
+                containsName(wanted, mount.destination.view());
+        }
+        if (!isFound) {
+            return false;
+        }
+    }
+    if (filters.get("network") is Some(given)) {
+        let wanted = filterValues(given);
+        var isFound = wanted.length == 0;
+        for (network in c.networks.view()) {
+            isFound = isFound || containsName(wanted, network.name.view());
+        }
+        if (!isFound) {
+            return false;
+        }
+    }
+    if (filters.get("exited") is Some(given)) {
+        let ended = c.exitCode;
+        let code = String.format($"{ended}")!;
+        let wanted = filterValues(given);
+        return wanted.length == 0 || c.status.view() == "stopped" && containsName(wanted, code.view());
+    }
+    return true;
+}

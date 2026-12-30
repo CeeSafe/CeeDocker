@@ -98,7 +98,7 @@ In a folder named `shop`, or with `name: shop` at the top, this makes the contai
 | `build` | A folder, or `context`, `dockerfile`, `target`, `args` and [`secrets`](#secrets-for-a-build). An argument without a value gets the one from your shell. |
 | `command`, `entrypoint` | Text or a list |
 | `container_name` | |
-| `depends_on` | Sets the order. With `condition: service_healthy`, `up` waits for the [health check](#health-checks), also for one that only the image has. `service_completed_successfully` is not supported. |
+| `depends_on` | Sets the order. With `condition: service_healthy`, `up` waits for the [health check](#health-checks), also for one that only the image has. With `condition: service_completed_successfully`, it waits until the other service has ended; if that failed, the service does not start, nor do those that need it, and `up` exits with 1. `apple-container` does not tell exit codes: there `up` warns and starts the service in any case. |
 | `healthcheck` | `test`, `interval`, `timeout`, `retries`, `start_period`, `start_interval` and `disable`; see [health checks](#health-checks) |
 | `hostname` | Not on `apple-container`, where it is always the container's name |
 | `environment`, `env_file` | A variable without a value gets the one from your shell |

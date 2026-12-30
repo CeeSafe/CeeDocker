@@ -1114,9 +1114,15 @@ fn composeUp(
 
     // Start services in topological `depends_on` order
     let startOrder = composeStartOrder(cf);
+    // Those that did not start, as what they need failed.
+    var failed = Vector<String>.create();
     for (idx in startOrder.view()) {
         let svc = borrow cf.services[idx];
         if (!serviceMatchesProfile(svc, activeProfile)) {
+            continue;
+        }
+        if (!canStart(backend, cf, activeProfile, svc, failed)) {
+            failed.push(String.from(svc.name.view())!)!;
             continue;
         }
         let imageName = imageOf(cf, svc);
@@ -1317,7 +1323,7 @@ fn composeUp(
             }
         }
     }
-    return 0;
+    return if (failed.length > 0) 1 else 0;
 }
 
 /// The project's containers that `command` is for. Null, having said why, if that is not known.

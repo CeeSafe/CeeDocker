@@ -587,8 +587,9 @@ fn settingsWithoutEffectAreListed() -> Result<void, TestFailure> {
     );
     Check.equalText("always", cf.services[0].restartPolicy.view())?;
     Check.equalText("db|job|", joinedList(cf.services[0].dependsOn).view())?;
+    Check.equalText("job|", joinedList(cf.services[0].needsCompleted).view())?;
     let file = "not supported, so without effect: volumes.data.driver, volumes.data.driver_opts, configs.c.content|";
-    let web = "web: not supported, so without effect: ports.other, depends_on.db.restart, depends_on.job.condition, privileged|";
+    let web = "web: not supported, so without effect: ports.other, depends_on.db.restart, privileged|";
     var expected = String.from(file)!;
     expected.append(web)!;
     Check.equalText(expected.view(), joinedList(ignoredSettings(cf, "", true)).view())?;

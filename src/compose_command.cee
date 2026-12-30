@@ -181,7 +181,9 @@ fn chooseServices(
             if (isKnown) {
                 continue;
             }
-            if (!containsName(running, cf.services[needed].name.view())) {
+            // One that runs is left alone, but its end is waited for if that is what is needed.
+            let name = cf.services[needed].name.view();
+            if (!containsName(running, name) || containsName(cf.services[service].needsCompleted, name)) {
                 cf.services[needed].choice = ServiceChoice.Yes;
                 open.push(needed)!;
             }

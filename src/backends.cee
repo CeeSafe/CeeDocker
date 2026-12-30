@@ -112,6 +112,10 @@ public struct ActiveBackend {
     public fn status(borrow this) -> EngineStatus =>
         if (this.isShared) this.shared.status() else if (this.isLinux) this.linux.status() else this.apple.status();
 
+    /// As `status`, but without the version of the engine's own program where asking for that starts one more.
+    fn serverStatus(borrow this) -> EngineStatus =>
+        if (this.isShared || this.isLinux) this.status() else this.apple.serverStatus();
+
     public fn startEngine(borrow this) -> Result<void, BackendError> =>
         if (this.isShared) this.shared.startEngine()
             else if (this.isLinux) this.linux.startEngine()

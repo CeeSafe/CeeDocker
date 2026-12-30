@@ -1154,7 +1154,7 @@ fn containerMatchesFilters(
             return false;
         }
     }
-    return matchesLabelFilters(parsed, c.labels);
+    return matchesPlaces(c, parsed) && matchesLabelFilters(parsed, c.labels);
 }
 
 /// `created` is in seconds since 1970, or 0 for nothing.
@@ -1799,7 +1799,7 @@ public fn routeDockerApi(
 
     // Version
     if (cleanPath == "/version" && method == "GET") {
-        let st = backend.status();
+        let st = backend.serverStatus();
         var b = String.create();
         b.append("{\"Platform\":{")!;
         appendJsonKvString(mut b, "Name", sentence(["CeeDocker (", backend.backendName(), ")"][..]).view(), false);
@@ -1816,7 +1816,7 @@ public fn routeDockerApi(
 
     // Info
     if (cleanPath == "/info" && method == "GET") {
-        let st = backend.status();
+        let st = backend.serverStatus();
         let all = backend.listContainers(true).ok() ?? Vector<ContainerInfo>.create();
         let imgs = backend.listImages().ok() ?? Vector<ImageInfo>.create();
         var runningCount: u64 = 0;
@@ -1858,34 +1858,36 @@ public fn routeDockerApi(
 
     // GET /containers/json
     if (cleanPath == "/containers/json" && method == "GET") {
-        let all = isTruthy(queryParam(query, "all").view());
-        let filtersRaw = queryParam(query, "filters");
-        if (filterProblem(filtersRaw.view(), " id name status health ancestor label ") is Some(problem)) {
+        let asked = ContainerQuery.of(query);
+        if (filterProblem(asked.filters.view(), CONTAINER_FILTERS) is Some(problem)) {
             return HttpResponse.badRequest(problem.view());
         }
-        let list = match (backend.listContainers(all)) {
+        let list = match (backend.listContainers(asked.needsAll())) {
             Ok(v) => v,
             Err(e) => { return HttpResponse.error(e); }
         };
         var images = Vector<ImageInfo>.create();
-        if (filtersRaw.view().contains("\"ancestor\"")) {
+        if (hasFilter(asked.filters.view(), "ancestor")) {
             images = match (backend.listImages()) {
                 Ok(found) => found,
                 Err(e) => { return HttpResponse.error(e); }
             };
         }
+        var created = Vector<u64>.create();
+        for (c in list.view()) {
+            created.push(createdOf(c))!;
+        }
+        let shown = match (containersFor(asked, list, created, images)) {
+            Ok(places) => places,
+            Err(problem) => { return HttpResponse.badRequest(problem.view()); }
+        };
         var b = String.create();
         b.append("[")!;
-        var wrote = false;
-        for (i in 0..list.length) {
-            if (!containerMatchesFilters(list[i], filtersRaw.view(), images)) {
-                continue;
-            }
-            if (wrote) {
+        for (k in 0..shown.length) {
+            if (k > 0) {
                 b.append(",")!;
             }
-            appendContainerSummaryJson(mut b, list[i]);
-            wrote = true;
+            appendContainerSummaryJson(mut b, list[shown[k]]);
         }
         b.append("]")!;
         return HttpResponse.json(200, "OK", b);

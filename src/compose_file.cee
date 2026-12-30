@@ -76,6 +76,8 @@ struct ComposeService {
     dependsOn: Vector<String>;
     /// Those of `dependsOn` that must be healthy first.
     needsHealthy: Vector<String>;
+    /// Those of `dependsOn` that must have ended well first.
+    needsCompleted: Vector<String>;
     labels: Vector<LabelEntry>;
     networks: Vector<String>;
     /// The aliases of each network, by its key.
@@ -138,6 +140,7 @@ fn emptyService(name: StringView) -> ComposeService => ComposeService {
     profiles: Vector<String>.create(),
     dependsOn: Vector<String>.create(),
     needsHealthy: Vector<String>.create(),
+    needsCompleted: Vector<String>.create(),
     labels: Vector<LabelEntry>.create(),
     networks: Vector<String>.create(),
     networkAliases: Vector<LabelEntry>.create(),
@@ -315,8 +318,11 @@ fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut Compose
                 svc.dependsOn = names;
                 for (k in 0..value.keys.length) {
                     let condition = value.items[k].find("condition") ?? { continue; };
-                    if (vars.fill(value.items[k].items[condition].text.view()).view() == "service_healthy") {
+                    let asked = vars.fill(value.items[k].items[condition].text.view());
+                    if (asked.view() == "service_healthy") {
                         svc.needsHealthy.push(String.from(value.keys[k].view())!)!;
+                    } else if (asked.view() == "service_completed_successfully") {
+                        svc.needsCompleted.push(String.from(value.keys[k].view())!)!;
                     }
                 }
             }
@@ -652,9 +658,7 @@ fn readNames(
         out.push(String.from(name)!)!;
         let settings = borrow node.items[i];
         for (k in 0..settings.keys.length) {
-            // `up` starts services in order and waits for their health checks, which is what the other conditions ask.
-            let isMet = key == "depends_on" && settings.keys[k].view() == "condition" &&
-                vars.fill(settings.items[k].text.view()).view() != "service_completed_successfully";
+            let isMet = key == "depends_on" && settings.keys[k].view() == "condition";
             if (!isMet && !(key == "networks" && settings.keys[k].view() == "aliases")) {
                 ignore(mut ignored, key, name, settings.keys[k].view());
             }
