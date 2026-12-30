@@ -80,5 +80,5 @@ Version 1.8.0 has none of these problems:
 | Debian 13, `x86_64` | `crun` 1.21, `runc` 1.3.6 |
 | Ubuntu 26.04 in WSL2 on Windows 11, `x86_64` | `crun` 1.21, `runc` 1.4.0 |
 
-The Linux systems were tested with an earlier version. Starting ended containers again, and restarts of the machine, have since been
-tested on Ubuntu 24.04 in a VM on a Mac only, and there without networks for containers without root.
+Debian was tested in a VM, also without root, there with `runc` 1.1.15. Restarts of the machine have been tested with an earlier version
+only.
