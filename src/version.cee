@@ -1,0 +1,2 @@
+/// CeeDocker's version, as in `ceesafe.toml`; tools/make-release.sh checks that they are the same.
+const PROGRAM_VERSION: StringView = "0.1.0";

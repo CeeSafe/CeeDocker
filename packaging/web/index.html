@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Install CeeDocker</title>
+<style>
+    :root { color-scheme: light dark; }
+    body { font: 17px/1.55 system-ui, sans-serif; max-width: 42rem; margin: 0 auto; padding: 2.5rem 1.25rem; }
+    pre { padding: .9rem 1rem; border: 1px solid color-mix(in srgb, currentColor 25%, transparent); border-radius: 8px; overflow-x: auto; }
+    code { font: 15px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+    h2 { font-size: 1.15rem; margin-top: 2rem; }
+</style>
+<h1>Install CeeDocker</h1>
+<p>CeeDocker runs containers on macOS, Linux and Windows. The same line also updates it.</p>
+<h2>macOS (Apple silicon)</h2>
+<pre><code>curl -fsSL https://ceesafe.github.io/CeeDocker/install.sh | sh</code></pre>
+<h2>Linux, with the packages that it needs (Debian, Ubuntu, Fedora)</h2>
+<pre><code>curl -fsSL https://ceesafe.github.io/CeeDocker/install.sh | sh -s -- --packages</code></pre>
+<h2>Windows, with a Linux distribution in WSL2, in PowerShell</h2>
+<pre><code>irm https://ceesafe.github.io/CeeDocker/install.ps1 | iex</code></pre>
+<p>More about it: <a href="https://github.com/CeeSafe/CeeDocker/blob/main/docs/install.md">installation</a>,
+<a href="https://github.com/CeeSafe/CeeDocker">source</a>.</p>
+</html>

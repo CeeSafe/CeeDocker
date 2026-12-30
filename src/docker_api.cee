@@ -95,7 +95,9 @@ public struct HttpResponse {
         head.add().text("HTTP/1.1 ").number(this.status as u64).text(" ").text(this.reason.view()).text("\r\n").done()!;
         head.add().text("Content-Type: ").text(this.contentType.view()).text("\r\n").done()!;
         head.append("Api-Version: 1.45\r\n")!;
-        head.append("Server: CeeDocker/0.1.0 (apple-container)\r\n")!;
+        head.append("Server: CeeDocker/")!;
+        head.append(PROGRAM_VERSION)!;
+        head.append(" (apple-container)\r\n")!;
         head.append("Ostype: linux\r\n")!;
         head.append("Docker-Experimental: false\r\n")!;
         if (this.extraHeader.length > 0) {

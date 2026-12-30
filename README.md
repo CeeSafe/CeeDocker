@@ -13,8 +13,19 @@ rely on it.
 
 ## Quick start
 
-There are no downloads yet, so you build it. You need the CeeSafe compiler and four repositories beside this one:
-[Install](docs/install.md) has the steps. Then:
+On macOS (Apple silicon), and on Linux with `| sh -s -- --packages` at the end:
+
+```sh
+curl -fsSL https://ceesafe.github.io/CeeDocker/install.sh | sh
+```
+
+On Windows, with a Linux distribution in WSL2, in PowerShell:
+
+```powershell
+irm https://ceesafe.github.io/CeeDocker/install.ps1 | iex
+```
+
+[Install](docs/install.md) says what this does, and how to build CeeDocker yourself. Then:
 
 ```sh
 ceedocker doctor                 # what is installed, and what is missing

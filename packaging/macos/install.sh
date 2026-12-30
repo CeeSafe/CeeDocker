@@ -1,17 +1,21 @@
 #!/bin/sh
-# Installs out/CeeDocker.app (tools/make-app.sh) for the current user: the app in /Applications, and its icon in the
+# Installs CeeDocker.app, the one that this script is in or else out/CeeDocker.app (tools/make-app.sh), for the current user: the app in /Applications, and its icon in the
 # menu bar now and at every login.
 #
 #   packaging/macos/install.sh [--no-login | --remove]     --remove leaves the engine and all its data
 set -eu
 
-HERE=$(cd "$(dirname "$0")/../.." && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd)
+case "$HERE" in
+    */CeeDocker.app/Contents/Resources) NEW=$(cd "$HERE/../.." && pwd) ;;
+    *) NEW=$(cd "$HERE/../.." && pwd)/out/CeeDocker.app ;;
+esac
 APP=/Applications/CeeDocker.app
 LABEL=com.ceesafe.ceedocker.tray
 AGENT="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 [ -z "${1:-}" ] || [ "$1" = "--no-login" ] || [ "$1" = "--remove" ] || { echo "usage: install.sh [--no-login | --remove]" >&2; exit 2; }
-[ "${1:-}" = "--remove" ] || [ -d "$HERE/out/CeeDocker.app" ] || { echo "install: run tools/make-app.sh first" >&2; exit 1; }
+[ "${1:-}" = "--remove" ] || [ -d "$NEW" ] || { echo "install: run tools/make-app.sh first" >&2; exit 1; }
 
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 # The icon may also have been started from Finder. A daemon that its menu started has other words, and goes on.
@@ -24,7 +28,7 @@ if [ "${1:-}" = "--remove" ]; then
 fi
 
 rm -rf "$APP.new"
-ditto "$HERE/out/CeeDocker.app" "$APP.new"
+ditto "$NEW" "$APP.new"
 codesign --verify --deep --strict "$APP.new"
 rm -rf "$APP"
 mv "$APP.new" "$APP"
