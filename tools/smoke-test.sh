@@ -355,7 +355,7 @@ services:
     env_file: app.env
     mem_limit: 2g
     hostname: smoke-app
-    stop_signal: SIGTERM
+    shm_size: 64m
     volumes:
       - ./data:/mntdata
       - kept:/kept
@@ -390,7 +390,7 @@ configs:
     file: ./app.conf
 YAML
 CUP=$("$BIN" compose -f "$TMP/$PROJECT/compose.yml" up -d 2>"$TMP/$PROJECT/up.err") || fail "compose up: $(cat "$TMP/$PROJECT/up.err")"
-grep -q "warning: app: not supported, so without effect: .*stop_signal$" "$TMP/$PROJECT/up.err" ||
+grep -q "warning: app: not supported, so without effect: .*shm_size$" "$TMP/$PROJECT/up.err" ||
     fail "compose names settings without effect: $(cat "$TMP/$PROJECT/up.err")"
 echo "$CUP" | grep -q "Service $PROJECT-db healthy" || fail "compose ends a health check at its timeout, and tries again"
 if ! grep -q "hostname (on apple-container)" "$TMP/$PROJECT/up.err"; then
