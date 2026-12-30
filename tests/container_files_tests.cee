@@ -44,11 +44,23 @@ fn volumesAreShownInTheirPlaces() -> Result<void, TestFailure> {
     mounts.push(mountOf("/v/data", "/data", "volume", false))!;
     mounts.push(mountOf("size=1m", "/tmp", "tmpfs", false))!;
     mounts.push(mountOf("/home/a b", "/in", "bind", true))!;
+    let writing = filesWords(FilesTask.Write, "/r", "/", "a.tar", Vector<MountInfo>.create(), true);
+    Check.equalText("linux-files|write-alone|/r|/|a.tar", joinWords(writing, "|").view())?;
+    let inPlace = filesWords(FilesTask.Write, "/r", "/", "a.tar", Vector<MountInfo>.create(), false);
+    Check.equalText("linux-files|write|/r|/|a.tar", joinWords(inPlace, "|").view())?;
     let words = filesWords(FilesTask.Read, "/r", "/data/x", "", mounts, true);
     return Check.equalText(
         "linux-files|read|/r|/data/x||rw|/v/data|/data|ro|/home/a b|/in",
         joinWords(words, "|").view(),
     );
+}
+
+@test
+fn mountsOutsideAreCounted() -> Result<void, TestFailure> {
+    let table = "21 1 8:1 / / rw - ext4 /dev/a rw\n22 21 0:5 / /r\\040b rw - tmpfs t rw\n23 21 0:6 / /r\\040b/c rw - tmpfs t rw\n24 21 0:7 / /r\\040bc rw - tmpfs t rw\n";
+    Check.equalText("/r\\040b", mountTableText("/r b").view())?;
+    Check.isTrue(mountsOutside(table, mountTableText("/r b").view()) == 2, "all but two")?;
+    return Check.isTrue(mountsOutside("", "/r") == 0, "none");
 }
 
 fn answerOf(status: i32) -> Result<Vector<u8>, BackendError> {

@@ -558,12 +558,17 @@ fn dispatchWsl(command: StringView) -> i32 {
     if (command == "setup") {
         return cmdSetupOnWindows();
     }
-    if (command == "engine" && (sub == "start" || sub == "stop")) {
+    // Over SSH the engine's own computer does a restart.
+    let isRestart = sub == "restart" && !isEngineOverSsh();
+    if (command == "engine" && (sub == "start" || sub == "stop" || isRestart)) {
         let backend = SharedVmBackend.inWsl();
-        if ((if (sub == "start") backend.startEngine() else backend.stopEngine()) is Err(e)) {
+        if (sub != "start" && backend.stopEngine() is Err(e)) {
             return dieBackend(e);
         }
-        Console.writeLine(if (sub == "start") "CeeDocker engine started." else "CeeDocker engine stopped.");
+        if (sub != "stop" && backend.startEngine() is Err(e)) {
+            return dieBackend(e);
+        }
+        Console.writeLine(if (sub == "stop") "CeeDocker engine stopped." else "CeeDocker engine started.");
         return 0;
     }
     var words = Vector<StringView>.create();

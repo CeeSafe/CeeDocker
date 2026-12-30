@@ -1109,6 +1109,27 @@ public struct LinuxNativeBackend {
         return one.pop();
     }
 
+    fn restartNotePath(borrow this, id: StringView) -> String =>
+        joinPath(this.paths.containerDir(id).view(), "restarting");
+
+    /// Says that this run of container `id` ends only for another one, so that one of `--rm` stays, or with `lasts` false that this is over.
+    public fn noteRestart(borrow this, id: StringView, lasts: bool) {
+        let path = this.restartNotePath(id);
+        if (!lasts) {
+            let _ = File.remove(path.view());
+        } else if (isResourceName(id) && fileExists(this.paths.metaJsonPath(id).view())) {
+            let _ = writeFileText(path.view(), this.currentRun(id).view());
+        }
+    }
+
+    /// Whether `noteRestart` was called for the last run of container `id`.
+    public fn isRestarting(borrow this, id: StringView) -> bool {
+        let note = readFileText(this.restartNotePath(id).view()).ok() ?? { return false; };
+        let run = this.currentRun(id);
+        // None while it is made anew.
+        return run.length == 0 || note.view() == run.view();
+    }
+
     /// Whether container `id` was created with `--rm`.
     public fn isAutoRemove(borrow this, id: StringView) -> bool {
         let meta = readFileText(this.paths.metaJsonPath(id).view()).ok() ?? { return false; };
@@ -1180,17 +1201,24 @@ public struct LinuxNativeBackend {
             return !this.isOfThisBoot(id);
         }
         // One that the runtime made has a process already.
+        if (this.hasProcess(id)) {
+            return false;
+        }
+        let isStopped = match (this.inspectContainer(id)) {
+            Ok(info) => info.status.view() == "stopped",
+            Err(_) => false,
+        };
+        // A run that began meanwhile has its process by now, though the runtime may not have told of it.
+        return isStopped && !this.hasProcess(id);
+    }
+
+    /// Whether the process of container `id` that the runtime noted is there.
+    fn hasProcess(borrow this, id: StringView) -> bool {
         let text = readFileText(this.paths.pidFilePath(id).view()).ok() ?? String.create();
         let pid = parseU64Simple(text.view().trim());
         var proc = String.create();
         proc.add().text("/proc/").number(pid).done()!;
-        if (pid > 0 && fileExists(proc.view())) {
-            return false;
-        }
-        return match (this.inspectContainer(id)) {
-            Ok(info) => info.status.view() == "stopped",
-            Err(_) => false,
-        };
+        return pid > 0 && fileExists(proc.view());
     }
 
     /// Make container `id`, which has ended, anew for another run, on the files its last run left: a runtime starts
@@ -1231,7 +1259,10 @@ public struct LinuxNativeBackend {
         return Ok();
     }
 
-    /// Does `task` at `path` of container `id` if it has ended; `archive` is what to unpack. Null for any other container, in
+    /// Whether no program runs in container `id`, which has ended or not started yet.
+    fn isAtRest(borrow this, id: StringView) -> bool => this.hasEnded(id) || this.isWaiting(id);
+
+    /// Does `task` at `path` of container `id` if it has ended or not started; `archive` is what to unpack. Null for any other container, in
     /// which a program can run. While this lasts, the container does not start.
     public fn filesOfEnded(
         borrow this,
@@ -1240,14 +1271,18 @@ public struct LinuxNativeBackend {
         path: StringView,
         archive: Slice<u8>,
     ) -> Result<Vector<u8>?, BackendError> {
-        if (!isResourceName(id) || !this.hasEnded(id)) {
+        if (!isResourceName(id) || !this.isAtRest(id)) {
             return Ok(null);
         }
         let making = this.lockContainerName(id)?;
-        if (!this.hasEnded(id)) {
+        if (!this.isAtRest(id)) {
             return Ok(null);
         }
         let info = this.inspectContainer(id)?;
+        if (info.mounts.length > 0 && !this.hasEnded(id)) {
+            // The runtime makes the places of its mounts, so that has to create it first.
+            return Ok(null);
+        }
         if (task == FilesTask.Write && info.host.readOnlyRoot) {
             return Err(BackendError.of(BackendErrorKind.InvalidInput, "container rootfs is marked read-only"));
         }
@@ -1282,7 +1317,12 @@ public struct LinuxNativeBackend {
         for (word in words.view()) {
             args.push(word.view())!;
         }
-        let ran = if (this.rootless) captureMapped(program.view(), args) else Process.capture("unshare", args, null);
+        var ran = if (this.rootless) captureMapped(program.view(), args) else Process.capture("unshare", args, null);
+        if (task == FilesTask.Write && this.rootless && borrow ran is Ok(found) && found.status == 0) {
+            let said = bytesToString(found.stdout.view());
+            let folder = if (said.view().endsWith("\n")) said.view()[..said.length - 1] else said.view();
+            ran = unpackInside(this.paths.rootfsPath(id).view(), folder, packed.view());
+        }
         if (task == FilesTask.Write) {
             let _ = File.remove(packed.view());
         }
@@ -1511,7 +1551,7 @@ public struct LinuxNativeBackend {
     /// for it and exits with its code; `<runtime> start` does none of that. `run` makes the container anew, so the
     /// created one is deleted, and its network namespace, which CNI has set up, is held by a mount for the new one.
     public fn prepareAttachedRun(borrow this, id: StringView, isTty: bool) -> Result<void, BackendError> =>
-        this.prepareRun(id, isTty, true);
+        this.prepareRun(id, isTty, true, false);
 
     /// Has the configuration of container `id` name the network namespace that is held for it.
     fn joinHeldNetns(borrow this, id: StringView) -> Result<void, BackendError> {
@@ -1537,9 +1577,22 @@ public struct LinuxNativeBackend {
         };
     }
 
-    /// The same for a container that the runtime may not have created.
-    fn prepareRun(borrow this, id: StringView, isTty: bool, isCreated: bool) -> Result<void, BackendError> {
+    /// The same for a container that the runtime may not have created. With `isLocked`, the caller has the lock on its name,
+    /// which this would else wait for.
+    fn prepareRun(
+        borrow this,
+        id: StringView,
+        isTty: bool,
+        isCreated: bool,
+        isLocked: bool,
+    ) -> Result<void, BackendError> {
         forgetSharedFiles();
+        // Until `docker cp` is done with its files. Of starts at the same time only the first goes on.
+        let making = if (isLocked) null else Some(this.lockContainerName(id)?);
+        if (this.currentRun(id).length > 0) {
+            let what = sentence(["container ", id, " was started by another command"][..]);
+            return Err(BackendError.of(BackendErrorKind.Conflict, what.view()));
+        }
         let cfgPath = this.paths.configJsonPath(id);
         var config = match (readFileText(cfgPath.view())) {
             Ok(s) => s,
@@ -1592,8 +1645,12 @@ public struct LinuxNativeBackend {
 
     /// Record the end of `run`, a run of container `id`. The runtime forgets such a container, so its exit code file is
     /// what keeps it in lists, as a stopped one; one created with `--rm` is removed instead.
+    ///
+    /// A container of `--rm` stays if `noteRestart` was called for this run.
     public fn finishRun(borrow this, id: StringView, run: StringView, exitCode: i64) {
-        if (this.noteExitCode(id, run, exitCode) && this.isAutoRemove(id)) {
+        // Before the exit code is there, as whoever restarts it waits for that.
+        let isRestart = this.isRestarting(id) && this.currentRun(id).view() == run;
+        if (this.noteExitCode(id, run, exitCode) && !isRestart && this.isAutoRemove(id)) {
             let _ = this.removeContainer(id, true);
         }
     }
@@ -1631,8 +1688,15 @@ public struct LinuxNativeBackend {
     /// Start container `id` with no client attached. The runtime's `start` returns at once, and then nobody is left to see
     /// how the container ends: a process apart from this one is, for as long as it runs. For a terminal, which
     /// needs somebody who holds it, that is a copy of this program (`runWithTerminal`), else a small shell.
-    fn startDetached(borrow this, id: StringView, isTty: bool, isCreated: bool) -> Result<void, BackendError> {
-        let _ = this.prepareRun(id, isTty, isCreated)?;
+    /// For `isLocked`, see `prepareRun`.
+    fn startDetached(
+        borrow this,
+        id: StringView,
+        isTty: bool,
+        isCreated: bool,
+        isLocked: bool,
+    ) -> Result<void, BackendError> {
+        let _ = this.prepareRun(id, isTty, isCreated, isLocked)?;
         let before = sizeOfLog(this.paths.logPath(id).view());
         let run = this.currentRun(id);
         let exe = match (Process.executable()) {
@@ -2527,6 +2591,9 @@ public struct LinuxNativeBackend {
 
     /// Tag an existing local image reference under a new repository:tag.
     public fn tagImage(borrow this, srcRef: StringView, dstRef: StringView) -> Result<void, BackendError> {
+        // Before the lock on all images, as a pull of that name has it when it waits for them.
+        let dstName = this.imageName(dstRef);
+        let lock = this.lockImage(dstName.view())?;
         // Neither the source nor its layers go before the new image has them too.
         let using = lockLayers(this.paths, LayerLock.Images, FileLock.Shared)?;
         let srcRootfs = this.imageFolder(srcRef) ?? {
@@ -2536,11 +2603,9 @@ public struct LinuxNativeBackend {
             return Err(BackendError.of(BackendErrorKind.NotFound, "Source image not found"));
         };
         let srcName = this.imageName(srcRef);
-        let dstName = this.imageName(dstRef);
         if (srcName.view() == dstName.view()) {
             return Ok();
         }
-        let lock = this.lockImage(dstName.view())?;
         let dstOld = this.imageFolder(dstRef) ?? String.create();
         let dstSafe = safeImageDirName(dstName.view());
         let dstImgDir = joinPath(this.paths.imagesDir.view(), dstSafe.view());
@@ -3010,6 +3075,8 @@ public struct LinuxNativeBackend {
     ) -> Result<String, BackendError> {
         var source = String.from("docker://")!;
         source.append(reference)!;
+        // Another pull of it would change the same files.
+        let lock = this.lockImage(name)?;
         return this.takeImage(source.view(), name, platform);
     }
 
@@ -3071,6 +3138,8 @@ public struct LinuxNativeBackend {
         sArgs.push("copy")!;
         sArgs.push(source)!;
         sArgs.push(dst.view())!;
+        let indexPath = joinPath(ociDir.view(), "index.json");
+        let oldIndex = readFileText(indexPath.view()).ok() ?? String.create();
         if (!pulledHere(source, platform, ociDir.view())) {
             let o = match (Process.capture(skopeo.view(), sArgs, null)) {
                 Ok(done) => done,
@@ -3089,12 +3158,26 @@ public struct LinuxNativeBackend {
                 );
             }
         }
+        let layoutIndex = readFileText(indexPath.view()).ok() ?? String.create();
+        let digest = ociLayoutDigest(layoutIndex.view());
+        // A registry gives an image of only one platform for any. That must not take the place of the one that is here.
+        let config = layoutConfig(ociDir.view());
+        if (checkPlatform(name, config, platform) is Err(e)) {
+            if (old.isNull()) {
+                let _ = cleanupDir(ociDir.view());
+                let _ = Directory.remove(imgDir.view());
+            } else if (oldIndex.length > 0) {
+                let _ = writeFileText(indexPath.view(), oldIndex.view());
+                removeOldBlobs(umoci.view(), ociDir.view());
+            } else {
+                let _ = cleanupDir(ociDir.view());
+            }
+            return Err(e);
+        }
         if (hasOthers) {
             removeOldBlobs(umoci.view(), ociDir.view());
         }
 
-        let layoutIndex = readFileText(joinPath(ociDir.view(), "index.json").view()).ok() ?? String.create();
-        let digest = ociLayoutDigest(layoutIndex.view());
         var oldRootfs = String.create();
         match (old) {
             Some(img) => {
@@ -3294,7 +3377,7 @@ impl RuntimeBackend for LinuxNativeBackend {
         // Until it is noted as running or taken back, `volume prune` must not see its volumes.
         let made = this.newContainer(spec, true)?;
         let id = made.id.view();
-        if (this.startDetached(id, this.hasTerminal(id), false) is Err(e)) {
+        if (this.startDetached(id, this.hasTerminal(id), false, true) is Err(e)) {
             this.forgetUnmade(id, spec.ports, made.isNoted);
             for (name in made.volumes.view()) {
                 removeVolumeFolder(this.paths, name.view());
@@ -3311,7 +3394,7 @@ impl RuntimeBackend for LinuxNativeBackend {
         if (this.currentRun(id).length > 0) {
             return Err(BackendError.of(BackendErrorKind.InvalidInput, "the container is already running"));
         }
-        let started = this.startDetached(id, this.hasTerminal(id), !hasEnded);
+        let started = this.startDetached(id, this.hasTerminal(id), !hasEnded, false);
         if (started.isErr() && hasEnded && this.currentRun(id).length == 0) {
             // The runtime does not know it, so without this it would not be in lists.
             this.recordLost(id);

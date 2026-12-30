@@ -710,7 +710,8 @@ fn runAttached(
             let _ = outputCh.send(outputChunk(2, isTty, msg.view().bytes()));
             outputCh.close();
             stdinCh.close();
-            backend.linux.finishRun(id, backend.linux.currentRun(id).view(), 125);
+            // Nothing ran, so if there is a run it is that of another command, which goes on.
+            backend.linux.finishRun(id, "", 125);
             finishAttachedRun(token, 125);
             return;
         }
@@ -1902,7 +1903,9 @@ fn superviseRestartPoliciesLoop() {
             // Also one that is stopped, so that its next start is noticed soon.
             anySupervised = anySupervised || c.health.isCheck();
             // Apple's runtime removes `--rm` containers itself. An attached run removes its own.
-            if (backend.isLinuxNative() && backend.linux.isAutoRemove(c.id.view())) {
+            if (backend.isLinuxNative() && backend.linux.isAutoRemove(c.id.view()) && !backend.linux.isRestarting(
+                c.id.view(),
+            )) {
                 anySupervised = true;
                 match (attachedState(c.id.view())) {
                     AttachedState.Unknown => {

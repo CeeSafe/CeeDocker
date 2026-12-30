@@ -109,6 +109,13 @@ fn timesAreReadAsUsersGiveThem() -> Result<void, TestFailure> {
     let sent = withoutLocalTimes(["--since", "2026-12-24T10:00", "--until=5m", "2026-12-24"][..]);
     Check.equalU64(local, givenTime(sent[1].view(), now) ?? 0)?;
     Check.equalText("--until=5m", sent[2].view())?;
+    let filters = withoutLocalTimes(
+        ["--filter", "until=2026-12-24T10:00", "--filter=until=2026-12-24T10:00", "--filter", "until=24h", "until=2026-12-24"][..],
+    );
+    Check.equalU64(local, givenTime(filters[1].view()[6..], now) ?? 0)?;
+    Check.equalU64(local, givenTime(filters[2].view()[15..], now) ?? 0)?;
+    Check.equalText("until=24h", filters[4].view())?;
+    Check.equalText("until=2026-12-24", filters[5].view())?;
     return Check.equalText("2026-12-24", sent[3].view());
 }
 
