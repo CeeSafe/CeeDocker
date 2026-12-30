@@ -177,7 +177,6 @@ fn aClientsDefaultsGiveNoWarning() -> Result<void, TestFailure> {
 @test
 fn aClientIsToldWhatHasNoEffect() -> Result<void, TestFailure> {
     Check.equalText("""
-        --stop-signal is not supported, so it has no effect
         --privileged is not supported, so it has no effect
         --dns-search is not supported, so it has no effect
         Unheard is not supported, so it has no effect

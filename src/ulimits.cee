@@ -1,0 +1,134 @@
+// The limits of a container's processes, such as of open files: `--ulimit`. Kept as `nofile=1024:2048`, the soft limit first.
+
+import json;
+
+const ULIMIT_NAMES: StringView =
+    " core cpu data fsize locks memlock msgqueue nice nofile nproc rss rtprio rttime sigpending stack ";
+
+/// `NAME=SOFT[:HARD]` as Docker takes it, with both limits. -1 is none.
+public fn parseUlimit(text: StringView) -> Result<String, String> {
+    let equals = text.indexOf("=") ?? { return Err(notAUlimit(text)); };
+    let values = text[equals + 1..];
+    let colon = values.indexOf(":") ?? values.length;
+    let soft = values[..colon].parseInt<i64>() ?? { return Err(notAUlimit(text)); };
+    let hard = if (colon < values.length) values[colon + 1..].parseInt<i64>() ?? { return Err(notAUlimit(text)); }
+        else soft;
+    return ulimitOf(text[..equals], soft, hard);
+}
+
+fn notAUlimit(text: StringView) -> String =>
+    sentence(["--ulimit '", text, "' is not NAME=SOFT[:HARD], such as nofile=1024:2048"][..]);
+
+public fn ulimitOf(name: StringView, soft: i64, hard: i64) -> Result<String, String> {
+    if (name.length == 0 || name.contains(" ") || !ULIMIT_NAMES.contains(sentence([" ", name, " "][..]).view())) {
+        return Err(sentence(["'", name, "' is not a limit that --ulimit knows"][..]));
+    }
+    var out = String.create();
+    out.format($"{name}={soft}:{hard}");
+    if (soft < -1 || hard < -1) {
+        return Err(notAUlimit(out.view()));
+    }
+    if (hard != -1 && (soft == -1 || soft > hard)) {
+        return Err(sentence(["--ulimit ", out.view(), " has a soft limit above the hard one"][..]));
+    }
+    return Ok(out);
+}
+
+/// Those of `HostConfig.Ulimits` in a client's request.
+public fn ulimitsIn(host: borrow JsonValue) -> Result<Vector<String>, String> {
+    var out = Vector<String>.create();
+    let given = host.get("Ulimits") ?? { return Ok(out); };
+    let items = given.asArray() ?? { return Ok(out); };
+    for (one in items.view()) {
+        let soft = (one.get("Soft") ?? { return Err(notAUlimit("")); }).asI64() ?? 0;
+        let hard = (one.get("Hard") ?? { return Err(notAUlimit("")); }).asI64() ?? 0;
+        out.push(ulimitOf(jsonStr(one, "Name").view(), soft, hard)?)!;
+    }
+    return Ok(out);
+}
+
+/// The same back, for `docker inspect`.
+public fn appendUlimits(out: borrow mut String, limits: borrow Vector<String>) {
+    out.append(",\"Ulimits\":[")!;
+    for (i in 0..limits.length) {
+        let (name, soft, hard) = ulimitParts(limits[i].view());
+        out.append(if (i > 0) ",{" else "{")!;
+        appendJsonKvString(mut out, "Name", name.view(), false);
+        out.format($",\"Hard\":{hard},\"Soft\":{soft}");
+        out.append("}")!;
+    }
+    out.append("]")!;
+}
+
+/// The `rlimits` of a container's `config.json`. Without one for open files it has the usual one.
+public fn appendRlimits(out: borrow mut String, limits: borrow Vector<String>) {
+    out.append(",\"rlimits\":[")!;
+    var hasFiles = false;
+    for (i in 0..limits.length) {
+        let (name, soft, hard) = ulimitParts(limits[i].view());
+        hasFiles = hasFiles || name.view() == "nofile";
+        out.append(if (i > 0) ",{\"type\":\"RLIMIT_" else "{\"type\":\"RLIMIT_")!;
+        var capitals = Vector<u8>.create();
+        for (letter in name.view().bytes()) {
+            capitals.push(letter - 32)!;
+        }
+        out.append(bytesToString(capitals.view()).view())!;
+        out.append("\"")!;
+        appendJsonKvU64(mut out, "hard", kernelLimit(hard), true);
+        appendJsonKvU64(mut out, "soft", kernelLimit(soft), true);
+        out.append("}")!;
+    }
+    if (!hasFiles) {
+        out.append(if (limits.length > 0) "," else "")!;
+        out.append("{\"type\":\"RLIMIT_NOFILE\",\"hard\":65536,\"soft\":65536}")!;
+    }
+    out.append("]")!;
+}
+
+/// The kernel's number for no limit is its highest.
+fn kernelLimit(limit: i64) -> u64 => if (limit < 0) 18446744073709551615u64 else truncate<u64>(limit);
+
+/// The parts of one that `ulimitOf` made.
+fn ulimitParts(text: StringView) -> (String, i64, i64) {
+    let equals = text.indexOf("=") ?? text.length;
+    let colon = text.indexOf(":") ?? text.length;
+    if (equals >= colon || colon >= text.length) {
+        return (String.from(text)!, 0, 0);
+    }
+    let soft = text[equals + 1..colon].parseInt<i64>() ?? 0;
+    return (String.from(text[..equals])!, soft, text[colon + 1..].parseInt<i64>() ?? 0);
+}
+
+/// The first words of a command that has the runtime put a process into container `id`: the runtime, or before it
+/// `prlimit` with the container's own limits, which the runtime gives only to the first process.
+public fn execProgram(backend: borrow LinuxNativeBackend, id: StringView) -> Vector<String> {
+    var words = Vector<String>.create();
+    let text = readFileText(backend.paths.metaJsonPath(id).view()).ok() ?? String.create();
+    // Most have none, and then the file is not even read as JSON.
+    if (text.view().contains("\"ulimits\":[\"")) {
+        if (Json.parse(text.view().bytes()) is Ok(meta) && findOnPath("prlimit") is Some(program)) {
+            words.push(program)!;
+            for (limit in jsonTexts(meta, "ulimits").view()) {
+                words.push(prlimitOption(limit.view()))!;
+            }
+        }
+    }
+    words.push(String.from(backend.runtimePath.view())!)!;
+    return words;
+}
+
+/// `nofile=5:-1` as `--nofile=5:unlimited`.
+fn prlimitOption(limit: StringView) -> String {
+    let (name, soft, hard) = ulimitParts(limit);
+    var out = String.create();
+    out.format($"--{name}=");
+    for (one in [soft, hard]) {
+        out.append(if (out.view().endsWith("=")) "" else ":")!;
+        if (one < 0) {
+            out.append("unlimited")!;
+        } else {
+            out.format($"{one}");
+        }
+    }
+    return out;
+}

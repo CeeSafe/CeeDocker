@@ -256,6 +256,13 @@ fn setRunOption(spec: borrow mut CreateSpec, option: StringView, value: StringVi
         if (spec.host.stopSeconds.isNull()) {
             return Err(notAValue(option, value, "a number of seconds"));
         }
+    } else if (option == "--stop-signal") {
+        if (!isSignal(value)) {
+            return Err(notAValue(option, value, "a signal"));
+        }
+        spec.host.stopSignal = String.from(value)!;
+    } else if (option == "--ulimit") {
+        spec.host.ulimits.push(parseUlimit(value)?)!;
     } else if (option == "--cap-add") {
         spec.host.capAdd.push(capabilityNamed(value)?)!;
     } else if (option == "--cap-drop") {
@@ -476,6 +483,7 @@ fn octal(value: u64) -> String {
 public fn readHostSettings(host: borrow JsonValue, spec: borrow mut CreateSpec) -> Result<void, String> {
     spec.host.readOnlyRoot = jsonBool(host, "ReadonlyRootfs");
     spec.host.init = jsonBool(host, "Init");
+    spec.host.ulimits = ulimitsIn(host)?;
     for (word in jsonTexts(host, "CapAdd").view()) {
         spec.host.capAdd.push(capabilityNamed(word.view())?)!;
     }
@@ -633,7 +641,6 @@ const HOST_OPTIONS: StringView = """
     StorageOpt --storage-opt
     Sysctls --sysctl
     UTSMode --uts
-    Ulimits --ulimit
     UsernsMode --userns
     VolumeDriver --volume-driver
     VolumesFrom --volumes-from
@@ -641,14 +648,13 @@ const HOST_OPTIONS: StringView = """
 
 /// Fields of `HostConfig` that are carried out, are for the client itself, or are for Windows.
 const KNOWN_HOST_FIELDS: StringView =
-    " Binds Mounts Tmpfs CapAdd CapDrop ReadonlyRootfs ExtraHosts Dns Init ContainerIDFile NetworkMode PortBindings PublishAllPorts RestartPolicy AutoRemove ConsoleSize Memory NanoCpus Isolation MaskedPaths ReadonlyPaths CpuCount CpuPercent IOMaximumIOps IOMaximumBandwidth ";
+    " Binds Mounts Tmpfs CapAdd CapDrop ReadonlyRootfs ExtraHosts Dns Init ContainerIDFile NetworkMode PortBindings PublishAllPorts RestartPolicy AutoRemove ConsoleSize Memory NanoCpus Ulimits Isolation MaskedPaths ReadonlyPaths CpuCount CpuPercent IOMaximumIOps IOMaximumBandwidth ";
 
 /// The same for the other settings, which are not in `HostConfig`. Others there only describe the container.
 const CONFIG_OPTIONS: StringView = """
     Domainname --domainname
     MacAddress --mac-address
     NetworkDisabled NetworkDisabled
-    StopSignal --stop-signal
     """;
 
 const ENDPOINT_OPTIONS: StringView = """

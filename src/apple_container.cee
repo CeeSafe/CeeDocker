@@ -277,6 +277,9 @@ public struct AppleContainerBackend {
         if (spec.host.stopSeconds.isSome()) {
             out.push(String.from("--stop-timeout has no effect on apple-container: give the time to `stop`")!)!;
         }
+        if (spec.host.stopSignal.length > 0) {
+            out.push(String.from("--stop-signal has no effect on apple-container: give the signal to `docker stop`")!)!;
+        }
         if (spec.host.extraHosts.length > 0 && !canMountNames(this.version().view())) {
             out.push(String.from("--add-host needs version 1.0 or later of Apple's container, so it has no effect")!)!;
         }
@@ -377,6 +380,10 @@ public struct AppleContainerBackend {
         }
         if (spec.host.init) {
             args.push(String.from("--init")!)!;
+        }
+        for (limit in spec.host.ulimits.view()) {
+            args.push(String.from("--ulimit")!)!;
+            args.push(String.from(limit.view())!)!;
         }
         for (server in spec.host.dns.view()) {
             args.push(String.from("--dns")!)!;
@@ -1014,9 +1021,9 @@ impl RuntimeBackend for AppleContainerBackend {
         }
     }
 
-    fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> => this.stopWithin(id, null);
+    fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> => this.stopWithin(id, null, "");
 
-    fn stopWithin(borrow this, id: StringView, seconds: i64?) -> Result<void, BackendError> {
+    fn stopWithin(borrow this, id: StringView, seconds: i64?, signal: StringView) -> Result<void, BackendError> {
         var args = Vector<StringView>.create();
         args.push("stop")!;
         var time = String.create();
@@ -1026,6 +1033,10 @@ impl RuntimeBackend for AppleContainerBackend {
             time.format($"{shown}");
             args.push("--time")!;
             args.push(time.view())!;
+        }
+        if (signal.length > 0) {
+            args.push("--signal")!;
+            args.push(signal)!;
         }
         args.push(id)!;
         let _ = this.endChecked(args)?;

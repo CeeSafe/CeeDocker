@@ -318,11 +318,15 @@ fn spawnExecProcess(
         return Process.spawn("/usr/bin/script", args, opts);
     }
 
+    let program = backend.execProgram(containerId);
     if (isTty) {
         // The runtime's `exec -t` needs a terminal of its own, which script(1) makes. script takes one command line.
         var line = script;
-        line.append("exec ")!;
-        line.append(shellQuote(backend.binaryPath()).view())!;
+        line.append("exec")!;
+        for (word in program.view()) {
+            line.append(" ")!;
+            line.append(shellQuote(word.view()).view())!;
+        }
         if (notes.length > 0) {
             line.append(" --log ")!;
             line.append(shellQuote(logFile.view()).view())!;
@@ -348,6 +352,9 @@ fn spawnExecProcess(
         return Process.spawn("script", args, opts);
     }
 
+    for (word in program.view()[1..]) {
+        args.push(word.view())!;
+    }
     if (notes.length > 0) {
         args.push("--log")!;
         args.push(logFile.view())!;
@@ -369,7 +376,7 @@ fn spawnExecProcess(
     for (c in cmd.view()) {
         args.push(c.view())!;
     }
-    return Process.spawn(backend.binaryPath(), args, opts);
+    return Process.spawn(program[0].view(), args, opts);
 }
 
 /// How a child process ended.

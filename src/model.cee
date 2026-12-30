@@ -79,6 +79,10 @@ public struct HostSettings {
     public init: bool;
     /// How long a stop waits before it kills: null for the usual time, and a negative number for ever.
     public stopSeconds: i64?;
+    /// What a stop sends to end it, "" for that of its image.
+    public stopSignal: String;
+    /// As `parseUlimit` gives them.
+    public ulimits: Vector<String>;
 
     public fn empty() -> HostSettings => HostSettings {
         capAdd: Vector<String>.create(),
@@ -88,6 +92,8 @@ public struct HostSettings {
         dns: Vector<String>.create(),
         init: false,
         stopSeconds: null,
+        stopSignal: String.create(),
+        ulimits: Vector<String>.create(),
     };
 
     public fn copy(borrow this) -> HostSettings => HostSettings {
@@ -98,6 +104,8 @@ public struct HostSettings {
         dns: copyWords(this.dns),
         init: this.init,
         stopSeconds: this.stopSeconds,
+        stopSignal: String.from(this.stopSignal.view())!,
+        ulimits: copyWords(this.ulimits),
     };
 }
 
@@ -402,7 +410,7 @@ public interface RuntimeBackend {
     fn startContainer(borrow this, id: StringView) -> Result<void, BackendError>;
     fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError>;
     /// `seconds` is how long it may take before it is killed: null as the container says, and a negative number for ever.
-    fn stopWithin(borrow this, id: StringView, seconds: i64?) -> Result<void, BackendError>;
+    fn stopWithin(borrow this, id: StringView, seconds: i64?, signal: StringView) -> Result<void, BackendError>;
     fn killContainer(borrow this, id: StringView, signal: StringView) -> Result<void, BackendError>;
     fn removeContainer(borrow this, id: StringView, force: bool) -> Result<void, BackendError>;
     fn containerLogs(borrow this, id: StringView, tail: u32) -> Result<String, BackendError>;

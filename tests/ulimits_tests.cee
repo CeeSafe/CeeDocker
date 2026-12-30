@@ -1,0 +1,86 @@
+// `--ulimit`, `--stop-signal`, and the same in Docker's API and in Compose files.
+
+import json;
+
+fn ulimitOr(text: StringView) -> String => match (parseUlimit(text)) {
+    Ok(limit) => limit,
+    Err(why) => why,
+};
+
+@test
+fn ulimitsAreReadAsDockerDoes() -> Result<void, TestFailure> {
+    Check.equalText("nofile=1024:2048", ulimitOr("nofile=1024:2048").view())?;
+    Check.equalText("core=0:0", ulimitOr("core=0").view())?;
+    Check.equalText("memlock=-1:-1", ulimitOr("memlock=-1").view())?;
+    Check.equalText("nproc=5:-1", ulimitOr("nproc=5:-1").view())?;
+    Check.isTrue(ulimitOr("files=3").view().contains("not a limit"), "a name")?;
+    Check.isTrue(ulimitOr("nofile=3:2").view().contains("above the hard one"), "the order")?;
+    Check.isTrue(ulimitOr("nofile=-1:2").view().contains("above the hard one"), "no soft limit")?;
+    for (wrong in ["nofile", "nofile=", "nofile=x", "nofile=1:", "nofile=-2"]) {
+        Check.isTrue(parseUlimit(wrong).isErr(), wrong)?;
+    }
+    return Ok();
+}
+
+@test
+fn ulimitsReachTheRuntime() -> Result<void, TestFailure> {
+    var limits = Vector<String>.create();
+    var out = String.create();
+    appendRlimits(mut out, limits);
+    Check.equalText(",\"rlimits\":[{\"type\":\"RLIMIT_NOFILE\",\"hard\":65536,\"soft\":65536}]", out.view())?;
+    limits.push(String.from("memlock=-1:-1")!)!;
+    out.clear();
+    appendRlimits(mut out, limits);
+    Check.isTrue(out.view().contains("RLIMIT_MEMLOCK\",\"hard\":18446744073709551615,"), "no limit")?;
+    Check.isTrue(out.view().contains("RLIMIT_NOFILE\",\"hard\":65536,"), "the usual one too")?;
+    limits.push(String.from("nofile=5:6")!)!;
+    out.clear();
+    appendRlimits(mut out, limits);
+    Check.equalText("--nofile=5:6", prlimitOption("nofile=5:6").view())?;
+    Check.equalText("--core=0:unlimited", prlimitOption("core=0:-1").view())?;
+    return Check.isTrue(out.view().endsWith("RLIMIT_NOFILE\",\"hard\":6,\"soft\":5}]"), "only the given one");
+}
+
+@test
+fn ulimitsGoThroughTheApiAndBack() -> Result<void, TestFailure> {
+    let text = "{\"Ulimits\":[{\"Name\":\"nofile\",\"Hard\":9,\"Soft\":8}]}";
+    let host = Json.parse(text.bytes()).ok()!;
+    let limits = ulimitsIn(host).ok()!;
+    var out = String.create();
+    appendUlimits(mut out, limits);
+    return Check.equalText(sentence([",", text[1..text.length - 1]][..]).view(), out.view());
+}
+
+@test
+fn composeStopsAndLimitsServices() -> Result<void, TestFailure> {
+    var vars = testVariables();
+    let cf = parseComposeYaml(
+        "p",
+        ".",
+        """
+        services:
+          a:
+            image: x
+            init: true
+            stop_signal: SIGQUIT
+            stop_grace_period: 1m30s
+            ulimits:
+              nproc: 65
+              nofile: {soft: 20, hard: 40}
+          b: {image: x, stop_grace_period: 1500ms}
+        """,
+        mut vars,
+    );
+    Check.equalText("", vars.problem.view())?;
+    let a = borrow cf.services[0];
+    Check.isTrue(a.hasInit && a.stopSeconds == Some(90) && a.ignored.length == 0, "init and time")?;
+    Check.equalText("SIGQUIT", a.stopSignal.view())?;
+    Check.equalText("nproc=65:65 nofile=20:40", joinWords(a.ulimits, " ").view())?;
+    Check.isTrue(!cf.services[1].hasInit && cf.services[1].stopSeconds == Some(2), "rounded up")?;
+    for (wrong in ["stop_signal: NOPE", "stop_grace_period: soon", "ulimits: {nofile: many}"]) {
+        var others = testVariables();
+        let _ = parseComposeYaml("p", ".", sentence(["services:\n  w: {image: x, ", wrong, "}\n"][..]).view(), mut others);
+        Check.isTrue(others.problem.view().startsWith("w: "), wrong)?;
+    }
+    return Ok();
+}

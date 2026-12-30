@@ -41,6 +41,11 @@ struct ComposeService {
     containerName: String;
     platform: String;
     memoryBytes: u64;
+    hasInit: bool;
+    stopSignal: String;
+    stopSeconds: i64?;
+    /// As `parseUlimit` gives them.
+    ulimits: Vector<String>;
     /// As `CreateSpec` has it.
     nanoCpus: u64;
     entrypoint: Vector<String>;
@@ -105,6 +110,10 @@ fn emptyService(name: StringView) -> ComposeService => ComposeService {
     containerName: String.create(),
     platform: String.create(),
     memoryBytes: 0,
+    hasInit: false,
+    stopSignal: String.create(),
+    stopSeconds: null,
+    ulimits: Vector<String>.create(),
     nanoCpus: 0,
     entrypoint: Vector<String>.create(),
     user: String.create(),
@@ -234,6 +243,22 @@ fn readService(name: StringView, node: borrow YamlNode, vars: borrow mut Compose
             svc.restartPolicy = readText(key, value, mut ignored, mut vars);
         } else if (key == "mem_limit") {
             svc.memoryBytes = parseMemoryBytes(readText(key, value, mut ignored, mut vars).view());
+        } else if (key == "init") {
+            svc.hasInit = readText(key, value, mut ignored, mut vars).view() == "true";
+        } else if (key == "stop_signal") {
+            svc.stopSignal = readText(key, value, mut ignored, mut vars);
+            if (!isSignal(svc.stopSignal.view())) {
+                noteMistake(name, key, svc.stopSignal.view(), "a signal", mut vars);
+            }
+        } else if (key == "stop_grace_period") {
+            let time = readText(key, value, mut ignored, mut vars);
+            if (parseDurationMs(time.view()) is Some(ms)) {
+                svc.stopSeconds = Some(truncate<i64>((ms + 999) / 1000));
+            } else {
+                noteMistake(name, key, time.view(), "a time such as 1m30s", mut vars);
+            }
+        } else if (key == "ulimits") {
+            svc.ulimits = readUlimits(name, value, mut vars);
         } else if (key == "cpus") {
             svc.nanoCpus = readCpus(name, readText(key, value, mut ignored, mut vars).view(), mut vars);
         } else if (key == "command") {
@@ -415,6 +440,47 @@ fn parseDurationMs(text: StringView) -> u64? {
     }
     // No more than a year, so that sums of it fit.
     return if (text.length == 0) null else Some(saturatingTruncate<u64>(if (total > 3.2e10) 3.2e10 else total));
+}
+
+fn noteMistake(
+    service: StringView,
+    key: StringView,
+    given: StringView,
+    wanted: StringView,
+    vars: borrow mut ComposeVariables,
+) {
+    if (vars.problem.length == 0) {
+        vars.problem = sentence([service, ": ", key, " is '", given, "', not ", wanted][..]);
+    }
+}
+
+/// `ulimits`, where each is a number for both of its limits, or has a `soft` and a `hard` one.
+fn readUlimits(service: StringView, node: borrow YamlNode, vars: borrow mut ComposeVariables) -> Vector<String> {
+    var out = Vector<String>.create();
+    for (i in 0..node.keys.length) {
+        let one = borrow node.items[i];
+        var text = String.from(node.keys[i].view())!;
+        text.append("=")!;
+        if (one.kind == YamlKind.Map) {
+            for (part in ["soft", "hard"]) {
+                if (one.find(part) is Some(at)) {
+                    text.append(if (text.view().endsWith("=")) "" else ":")!;
+                    text.append(vars.fill(one.items[at].text.view()).view())!;
+                }
+            }
+        } else {
+            text.append(vars.fill(one.text.view()).view())!;
+        }
+        match (parseUlimit(text.view())) {
+            Ok(limit) => { out.push(limit)!; }
+            Err(why) => {
+                if (vars.problem.length == 0) {
+                    vars.problem = sentence([service, ": ", why.view()][..]);
+                }
+            }
+        }
+    }
+    return out;
 }
 
 /// The limit of CPUs in `text`, in billionths. 0 is none, as in Docker.

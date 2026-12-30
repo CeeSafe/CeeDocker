@@ -532,7 +532,8 @@ impl RuntimeBackend for CeeVmBackend {
         return Ok();
     }
 
-    fn stopWithin(borrow this, id: StringView, seconds: i64?) -> Result<void, BackendError> => this.stopContainer(id);
+    fn stopWithin(borrow this, id: StringView, seconds: i64?, signal: StringView) -> Result<void, BackendError> =>
+        this.stopContainer(id);
 
     fn stopContainer(borrow this, id: StringView) -> Result<void, BackendError> {
         var args = Vector<StringView>.create();

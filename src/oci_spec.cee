@@ -363,7 +363,7 @@ public fn generateOciConfigJson(spec: borrow CreateSpec, opts: borrow OciOptions
     let cwd = if (spec.workdir.length > 0) spec.workdir.view() else "/";
     appendJsonKvString(mut out, "cwd", cwd, true);
     appendJsonKvBool(mut out, "noNewPrivileges", true, true);
-    out.append(",\"rlimits\":[{\"type\":\"RLIMIT_NOFILE\",\"hard\":65536,\"soft\":65536}]")!;
+    appendRlimits(mut out, spec.host.ulimits);
     out.append(",\"capabilities\":{")!;
     let granted = grantedCapabilities(spec.host, lastCapability());
     var list = String.create();

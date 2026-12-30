@@ -112,6 +112,9 @@ In a folder named `shop`, or with `name: shop` at the top, this makes the contai
 | `cpus`, `deploy.resources.limits.cpus` | Such as `2` or `0.5`, as [`--cpus`](cli.md#options-of-run-and-create). `0` is no limit. |
 | `extra_hosts` | A list of `host:ip`. `host-gateway` is [the host](cli.md#options-of-run-and-create). On `apple-container`, needs Apple's `container` 1.0 or later. |
 | `dns` | The IP address of a DNS server, or a list of them; as [`--dns`](cli.md#options-of-run-and-create). Not `dns_search` and `dns_opt`. |
+| `init` | `true` runs a small program first, which passes signals on and cleans up after others |
+| `stop_signal`, `stop_grace_period` | What a stop sends, and how long it waits before it kills, such as `1m30s`. Whole seconds, rounded up. Not on `apple-container`. |
+| `ulimits` | Such as `nofile: 1024`, or with `soft` and `hard` |
 | `cap_add`, `cap_drop`, `read_only`, `tmpfs` | As [for `run`](cli.md#options-of-run-and-create) |
 | `profiles` | |
 
