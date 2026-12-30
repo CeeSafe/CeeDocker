@@ -28,6 +28,7 @@ if [ -f "$HERE/out/ceedocker-linux-arm64" ]; then
     cp "$HERE/out/ceedocker-linux-arm64" "$APP.new/Contents/Resources/ceedocker-linux-arm64"
 fi
 cp "$HERE/packaging/macos/install.sh" "$APP.new/Contents/Resources/install.sh" # for packaging/web/install.sh
+cp "$HERE/LICENSE" "$HERE/THIRD_PARTY_NOTICES.md" "$APP.new/Contents/Resources/"
 if [ -f "$HERE/assets/CeeDocker.icns" ]; then
     cp "$HERE/assets/CeeDocker.icns" "$APP.new/Contents/Resources/CeeDocker.icns"
 fi

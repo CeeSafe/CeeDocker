@@ -36,10 +36,10 @@ for arch in x64 arm64; do
     ARCH=$cpu CEESAFEC=$CEESAFEC tools/build-windows.sh
     mkdir -p "$WORK/$arch" "$WORK/win-$arch/wsl"
     cp out/windows/ceedocker-linux "$WORK/$arch/ceedocker"
-    cp packaging/systemd/ceedocker-daemon.service "$WORK/$arch/"
+    cp packaging/systemd/ceedocker-daemon.service LICENSE THIRD_PARTY_NOTICES.md "$WORK/$arch/"
     # Without macOS's own attributes, of which GNU tar warns.
-    COPYFILE_DISABLE=1 tar --no-xattrs -C "$WORK/$arch" -czf "$OUT/ceedocker-linux-$arch.tar.gz" ceedocker ceedocker-daemon.service
-    cp out/windows/ceedocker.exe out/windows/CeeDocker.ico out/windows/install.ps1 "$WORK/win-$arch/"
+    COPYFILE_DISABLE=1 tar --no-xattrs -C "$WORK/$arch" -czf "$OUT/ceedocker-linux-$arch.tar.gz" .
+    cp out/windows/ceedocker.exe out/windows/CeeDocker.ico out/windows/install.ps1 LICENSE THIRD_PARTY_NOTICES.md "$WORK/win-$arch/"
     cp packaging/web/install.sh "$OUT/ceedocker-linux-$arch.tar.gz" "$WORK/win-$arch/wsl/"
     (cd "$WORK/win-$arch/wsl" && shasum -a 256 "ceedocker-linux-$arch.tar.gz" > SHA256SUMS)
     (cd "$WORK/win-$arch" && zip -q -X -r "$OUT/ceedocker-windows-$arch.zip" .)
