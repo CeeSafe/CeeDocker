@@ -1201,17 +1201,24 @@ public struct LinuxNativeBackend {
             return !this.isOfThisBoot(id);
         }
         // One that the runtime made has a process already.
+        if (this.hasProcess(id)) {
+            return false;
+        }
+        let isStopped = match (this.inspectContainer(id)) {
+            Ok(info) => info.status.view() == "stopped",
+            Err(_) => false,
+        };
+        // A run that began meanwhile has its process by now, though the runtime may not have told of it.
+        return isStopped && !this.hasProcess(id);
+    }
+
+    /// Whether the process of container `id` that the runtime noted is there.
+    fn hasProcess(borrow this, id: StringView) -> bool {
         let text = readFileText(this.paths.pidFilePath(id).view()).ok() ?? String.create();
         let pid = parseU64Simple(text.view().trim());
         var proc = String.create();
         proc.add().text("/proc/").number(pid).done()!;
-        if (pid > 0 && fileExists(proc.view())) {
-            return false;
-        }
-        return match (this.inspectContainer(id)) {
-            Ok(info) => info.status.view() == "stopped",
-            Err(_) => false,
-        };
+        return pid > 0 && fileExists(proc.view());
     }
 
     /// Make container `id`, which has ended, anew for another run, on the files its last run left: a runtime starts
@@ -1544,7 +1551,7 @@ public struct LinuxNativeBackend {
     /// for it and exits with its code; `<runtime> start` does none of that. `run` makes the container anew, so the
     /// created one is deleted, and its network namespace, which CNI has set up, is held by a mount for the new one.
     public fn prepareAttachedRun(borrow this, id: StringView, isTty: bool) -> Result<void, BackendError> =>
-        this.prepareRun(id, isTty, true);
+        this.prepareRun(id, isTty, true, false);
 
     /// Has the configuration of container `id` name the network namespace that is held for it.
     fn joinHeldNetns(borrow this, id: StringView) -> Result<void, BackendError> {
@@ -1570,11 +1577,18 @@ public struct LinuxNativeBackend {
         };
     }
 
-    /// The same for a container that the runtime may not have created.
-    fn prepareRun(borrow this, id: StringView, isTty: bool, isCreated: bool) -> Result<void, BackendError> {
+    /// The same for a container that the runtime may not have created. With `isLocked`, the caller has the lock on its name,
+    /// which this would else wait for.
+    fn prepareRun(
+        borrow this,
+        id: StringView,
+        isTty: bool,
+        isCreated: bool,
+        isLocked: bool,
+    ) -> Result<void, BackendError> {
         forgetSharedFiles();
         // Until `docker cp` is done with its files. Of starts at the same time only the first goes on.
-        let making = this.lockContainerName(id)?;
+        let making = if (isLocked) null else Some(this.lockContainerName(id)?);
         if (this.currentRun(id).length > 0) {
             let what = sentence(["container ", id, " was started by another command"][..]);
             return Err(BackendError.of(BackendErrorKind.Conflict, what.view()));
@@ -1674,8 +1688,15 @@ public struct LinuxNativeBackend {
     /// Start container `id` with no client attached. The runtime's `start` returns at once, and then nobody is left to see
     /// how the container ends: a process apart from this one is, for as long as it runs. For a terminal, which
     /// needs somebody who holds it, that is a copy of this program (`runWithTerminal`), else a small shell.
-    fn startDetached(borrow this, id: StringView, isTty: bool, isCreated: bool) -> Result<void, BackendError> {
-        let _ = this.prepareRun(id, isTty, isCreated)?;
+    /// For `isLocked`, see `prepareRun`.
+    fn startDetached(
+        borrow this,
+        id: StringView,
+        isTty: bool,
+        isCreated: bool,
+        isLocked: bool,
+    ) -> Result<void, BackendError> {
+        let _ = this.prepareRun(id, isTty, isCreated, isLocked)?;
         let before = sizeOfLog(this.paths.logPath(id).view());
         let run = this.currentRun(id);
         let exe = match (Process.executable()) {
@@ -3356,7 +3377,7 @@ impl RuntimeBackend for LinuxNativeBackend {
         // Until it is noted as running or taken back, `volume prune` must not see its volumes.
         let made = this.newContainer(spec, true)?;
         let id = made.id.view();
-        if (this.startDetached(id, this.hasTerminal(id), false) is Err(e)) {
+        if (this.startDetached(id, this.hasTerminal(id), false, true) is Err(e)) {
             this.forgetUnmade(id, spec.ports, made.isNoted);
             for (name in made.volumes.view()) {
                 removeVolumeFolder(this.paths, name.view());
@@ -3373,7 +3394,7 @@ impl RuntimeBackend for LinuxNativeBackend {
         if (this.currentRun(id).length > 0) {
             return Err(BackendError.of(BackendErrorKind.InvalidInput, "the container is already running"));
         }
-        let started = this.startDetached(id, this.hasTerminal(id), !hasEnded);
+        let started = this.startDetached(id, this.hasTerminal(id), !hasEnded, false);
         if (started.isErr() && hasEnded && this.currentRun(id).length == 0) {
             // The runtime does not know it, so without this it would not be in lists.
             this.recordLost(id);
