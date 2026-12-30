@@ -1,0 +1,71 @@
+import json;
+
+// Which containers `docker ps` shows.
+
+fn listedOne(name: StringView, status: StringView, exitCode: i64) -> ContainerInfo {
+    var info = parseContainerObject(Json.parse("{}".bytes())!);
+    info.name = String.from(name)!;
+    info.uid = sentence(["id", name][..]);
+    info.status = String.from(status)!;
+    info.exitCode = exitCode;
+    return info;
+}
+
+/// The names of those that a request with `query` lists.
+fn listedFor(query: StringView) -> String {
+    var list = Vector<ContainerInfo>.create();
+    list.push(listedOne("old", "running", 0))!;
+    list.push(listedOne("new", "stopped", 3))!;
+    list.push(listedOne("mid", "running", 0))!;
+    list.push(listedOne("done", "stopped", 0))!;
+    list[0].networks.push(NetworkJoin.named("front"))!;
+    list[0].mounts.push(MountInfo {
+        source: String.from("data")!,
+        destination: String.from("/var/data")!,
+        mountType: String.from("volume")!,
+        readOnly: false,
+        noCopy: false,
+    })!;
+    var created = Vector<u64>.create();
+    for (time in [10u64, 40, 30, 20]) {
+        created.push(time)!;
+    }
+    let images = Vector<ImageInfo>.create();
+    match (containersFor(ContainerQuery.of(query), list, created, images)) {
+        Ok(places) => {
+            var out = String.create();
+            for (place in places.view()) {
+                out.add().text(list[place].name.view()).text(" ").done()!;
+            }
+            return out;
+        }
+        Err(problem) => { return problem; }
+    }
+}
+
+@test
+fn theNewestContainersComeFirst() -> Result<void, TestFailure> {
+    Check.equalText("mid old ", listedFor("").view())?;
+    Check.equalText("mid old ", listedFor("limit=-1").view())?;
+    Check.equalText("new mid done old ", listedFor("all=1").view())?;
+    // `docker ps -l` and `-n 2`
+    Check.equalText("new ", listedFor("limit=1").view())?;
+    Check.equalText("new mid ", listedFor("limit=2").view())?;
+    return Check.equalText("mid old ", listedFor("limit=3&filters={\"status\":[\"running\"]}").view());
+}
+
+@test
+fn containersAreFilteredAsInDocker() -> Result<void, TestFailure> {
+    Check.equalText("new done ", listedFor("filters={\"status\":[\"exited\"]}").view())?;
+    Check.equalText("new ", listedFor("all=1&filters={\"exited\":[\"3\"]}").view())?;
+    Check.equalText("done ", listedFor("all=1&filters={\"exited\":{\"0\":true}}").view())?;
+    Check.equalText("old ", listedFor("filters={\"network\":[\"front\",\"back\"]}").view())?;
+    Check.equalText("", listedFor("filters={\"network\":[\"fro\"]}").view())?;
+    Check.equalText("old ", listedFor("filters={\"volume\":[\"data\"]}").view())?;
+    Check.equalText("old ", listedFor("filters={\"volume\":[\"/var/data\"]}").view())?;
+    Check.equalText("", listedFor("filters={\"volume\":[\"other\"]}").view())?;
+    Check.equalText("done old ", listedFor("all=1&filters={\"before\":[\"mid\"]}").view())?;
+    Check.equalText("mid old ", listedFor("filters={\"before\":[\"idnew\"]}").view())?;
+    Check.equalText("new mid ", listedFor("all=1&filters={\"since\":[\"done\"]}").view())?;
+    return Check.equalText("No such container: x", listedFor("filters={\"since\":[\"x\"]}").view());
+}

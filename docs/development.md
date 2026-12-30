@@ -87,6 +87,7 @@ flowchart TD
 | `container_changes.cee`, `container_commit.cee`, `container_update.cee` | `docker diff` and `export`, `commit`, and `update` there |
 | `change_cli.cee` | The commands of these and of `pause`, for `linux-native` and `apple-container` |
 | `container_texts.cee` | The command and the times that `docker ps` shows |
+| `container_lists.cee` | Which containers `docker ps` shows, and in which order |
 | `disk_usage.cee` | `docker system df`: what images, containers, volumes and builds take of the disk |
 | `build_usage.cee` | What `docker buildx du` lists and `docker builder prune` removes |
 | `image_layers.cee` | The layers that images share: [the design](image-layers-design.md) |
@@ -101,6 +102,7 @@ flowchart TD
 | `file_sync.cee`, `grpc.cee`, `protobuf.cee` | For it: the client's files, gRPC over HTTP/2, and its messages |
 | `attach.cee`, `execs.cee`, `terminals.cee` | Attached runs, `exec` commands and terminals |
 | `compose_changes.cee` | Whether `up` can leave a container as it is |
+| `compose_conditions.cee` | Services that wait until another has done its work |
 | `compose_command.cee` | The words of `compose`, and the services that a command is for |
 | `compose_logs.cee` | `compose logs`: the logs of a project's containers side by side |
 | `container_logs.cee` | What containers have written, read from the engine's file, and followed |

@@ -1,0 +1,82 @@
+// `depends_on` with `condition: service_completed_successfully`: a service that starts only once another has done its work.
+
+/// How the work of a service went that others wait for.
+enum JobEnd {
+    Done,
+    /// With this exit code.
+    Failed(i64),
+    /// It has ended, and its engine does not tell how.
+    Unknown,
+    /// It has no container.
+    Missing,
+}
+
+/// Waits until container `cname` has ended and its restart policy does not start it again.
+fn waitForJob(backend: borrow ActiveBackend, cname: StringView) -> JobEnd {
+    let started = Clock.monotonicNanos();
+    var isTold = false;
+    loop {
+        let info = backend.inspectContainer(cname).ok() ?? { return JobEnd.Missing; };
+        if (!info.isRunning() && !info.isPaused()) {
+            if (!backend.isLinuxNative()) {
+                return JobEnd.Unknown;
+            }
+            if (!startsAgain(backend, info)) {
+                let code = backend.linux.recordedExitCode(cname) ?? { return JobEnd.Missing; };
+                return if (code == 0) JobEnd.Done else JobEnd.Failed(code);
+            }
+        }
+        if (!isTold && Clock.monotonicNanos() - started > 2000000000) {
+            isTold = true;
+            Console.writeLine($"[+] Waiting for {cname} to complete");
+        }
+        Thread.sleep(200);
+    }
+}
+
+/// Whether `svc` can start: the services whose work it needs have done it, and none that it needs is among `failed`. If
+/// not, it says why.
+fn canStart(
+    backend: borrow ActiveBackend,
+    cf: borrow ComposeFile,
+    activeProfile: StringView,
+    svc: borrow ComposeService,
+    failed: borrow Vector<String>,
+) -> bool {
+    for (needed in svc.dependsOn.view()) {
+        if (containsName(failed, needed.view())) {
+            Console.writeErrorLine($"ceedocker compose: {svc.name} is not started, as {needed} is not");
+            return false;
+        }
+    }
+    for (needed in svc.needsCompleted.view()) {
+        let place = serviceNamed(cf, needed.view()) ?? { continue; };
+        let job = borrow cf.services[place];
+        // Such as with `--no-deps`.
+        if (!serviceMatchesProfile(job, activeProfile)) {
+            continue;
+        }
+        let cname = serviceContainerName(cf.project.view(), job);
+        match (waitForJob(backend, cname.view())) {
+            JobEnd.Done => { Console.writeLine($"[+] Service {cname} completed"); }
+            JobEnd.Failed(code) => {
+                Console.writeErrorLine(
+                    $"ceedocker compose: {svc.name} is not started, as {needed} did not complete successfully: exit code {code}",
+                );
+                return false;
+            }
+            JobEnd.Unknown => {
+                Console.writeErrorLine(
+                    $"ceedocker compose: warning: {cname} has ended. This engine does not tell whether that went well, so {svc.name} starts in any case",
+                );
+            }
+            JobEnd.Missing => {
+                Console.writeErrorLine(
+                    $"ceedocker compose: {svc.name} is not started, as {needed} has no container that ran",
+                );
+                return false;
+            }
+        }
+    }
+    return true;
+}

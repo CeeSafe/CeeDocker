@@ -686,7 +686,6 @@ public fn setupRootlessNet(
     let toolName = baseNameOf(tool.view());
     let holderPidFile = joinPath(cdir, "holder.pid");
     let pidFile = joinPath(cdir, "net.pid");
-    let logFile = joinPath(cdir, "net.log");
     let _ = File.remove(holderPidFile.view());
 
     // 1. Spawn persistent unshare holder process owned by current non-root user. The container joins its namespace, so
@@ -763,8 +762,8 @@ public fn setupRootlessNet(
         finalArgs.push("--config-net")!;
         finalArgs.push("--pid")!;
         finalArgs.push(pidFile.view())!;
-        finalArgs.push("--log-file")!;
-        finalArgs.push(logFile.view())!;
+        // It logs to the system's log. With a file it would not start on Debian, whose AppArmor profile for it allows no
+        // file in the home folder to be read as well as written.
         // By default the container could use what listens on the host's loopback, could not use the host's ports itself,
         // and had all its own ports published.
         finalArgs.push("--no-map-gw")!;
@@ -832,6 +831,7 @@ public fn setupRootlessNet(
     }
 
     // slirp4netns fallback
+    let logFile = joinPath(cdir, "net.log");
     let sockPath = joinPath(cdir, "slirp.sock");
     let _ = File.remove(sockPath.view());
     var shArgs = Vector<StringView>.create();

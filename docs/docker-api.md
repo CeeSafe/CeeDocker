@@ -123,7 +123,7 @@ cannot give secrets.
 
 - `_ping` answers for the daemon, and does not say whether the engine runs.
 - Lists take `filters`; one that is not named here is an error. All take `label`, and besides:
-  - containers: `id`, `name`, `status`, `health` and `ancestor`: the name of an image, which without a tag means `latest`, or its ID or the beginning of that. Containers of images built on it are not among them.
+  - containers: `id`, `name`, `status`, `health`, `volume`, `network`, `exited`, `before`, `since` and `ancestor`: the name of an image, which without a tag means `latest`, or its ID or the beginning of that. Containers of images built on it are not among them.
   - images: `dangling` and `reference`
   - networks: `id`, `name`, `driver` and `scope`
   - volumes: `name` and `driver`
