@@ -81,12 +81,61 @@ public fn filesWords(
     return out;
 }
 
+const MOUNT_TABLE: StringView = "/proc/self/mountinfo";
+
+/// What the mount table `file` says now; empty if that cannot be read.
+fn mountTable(file: File?) -> String {
+    var out = Vector<u8>.create();
+    var table = file ?? { return String.create(); };
+    var buf = [0u8; 4096];
+    while (table.read(mut buf[..]) is Ok(n) && n > 0) {
+        out.extend(buf[..n])!;
+    }
+    return bytesToString(out.view());
+}
+
+/// `path` as the mount table writes it.
+public fn mountTableText(path: StringView) -> String {
+    var out = String.create();
+    for (i in 0..path.length) {
+        match (path[i]) {
+            ' ' => { out.append("\\040")!; }
+            '\t' => { out.append("\\011")!; }
+            '\n' => { out.append("\\012")!; }
+            '\\' => { out.append("\\134")!; }
+            _ => { out.append(path[i..i + 1])!; }
+        }
+    }
+    return out;
+}
+
+/// How many mounts of the table `text` are neither at `root` nor in it.
+public fn mountsOutside(text: StringView, root: StringView) -> usize {
+    var count: usize = 0;
+    for (line in text.split("\n")) {
+        var place: StringView = "";
+        var i = 0;
+        for (word in line.split(" ")) {
+            if (i == 4) {
+                place = word;
+            }
+            i += 1;
+        }
+        if (place.length > 0 && place != root && !place.startsWith(joinPath(root, "").view())) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
 /// `linux-files`, which `filesWords` describes. What it mounts is for this process only, so it goes when this ends.
 fn filesCommand() -> i32 {
     let task = Process.argument(2) ?? "";
     let root = Process.argument(3) ?? { return 1; };
     let path = Process.argument(4) ?? { return 1; };
     let archive = Process.argument(5) ?? "";
+    let placesInRoot = mountTableText(root);
+    let outside = mountsOutside(mountTable(File.open(MOUNT_TABLE).ok()).view(), placesInRoot.view());
     // Where only the container sees files.
     var hidden = Vector<String>.create();
     var i: usize = 6;
@@ -104,9 +153,17 @@ fn filesCommand() -> i32 {
             continue;
         }
         let options = if (isReadOnly) "rbind,ro" else "rbind";
+        // Opened before, as the mount may be over this too.
+        let table = File.open(MOUNT_TABLE).ok();
         let status = Process.run("mount", commandWords(["-o", options, source, place.view()][..])).ok() ?? 1;
         if (status != 0) {
             Console.writeErrorLine($"what the container has at {destination} cannot be shown");
+            return 1;
+        }
+        // Another container may change a folder of a volume to a link meanwhile. Then this process may see that container's files as
+        // this machine's programs, and must start none.
+        if (outside == 0 || mountsOutside(mountTable(table).view(), placesInRoot.view()) != outside) {
+            Console.writeErrorLine($"what the container has at {destination} changed meanwhile");
             return 1;
         }
     }

@@ -710,7 +710,8 @@ fn runAttached(
             let _ = outputCh.send(outputChunk(2, isTty, msg.view().bytes()));
             outputCh.close();
             stdinCh.close();
-            backend.linux.finishRun(id, backend.linux.currentRun(id).view(), 125);
+            // Nothing ran, so if there is a run it is that of another command, which goes on.
+            backend.linux.finishRun(id, "", 125);
             finishAttachedRun(token, 125);
             return;
         }

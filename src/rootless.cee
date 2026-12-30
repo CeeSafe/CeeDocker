@@ -205,17 +205,15 @@ fn runHelper(dir: StringView, config: StringView) -> Result<ProcessOutput, IoErr
         Ok(_) => Process.capture(runtime.view(), runArgs, null),
         Err(e) => Err(e),
     };
-    var rmArgs = Vector<StringView>.create();
-    rmArgs.push("-rf")!;
-    rmArgs.push("--one-file-system")!;
-    rmArgs.push(dir)!;
-    let _ = Process.capture("rm", rmArgs, null);
+    // BusyBox has no such option for `rm`.
+    let clean = "rm -rf --one-file-system \"$1\" 2>/dev/null; [ ! -d \"$1\" ] || find \"$1\" -xdev -delete";
+    let _ = Process.capture("sh", commandWords(["-c", clean, "sh", dir][..]), null);
     return result;
 }
 
-/// Makes a bundle for `unpackInside`. Prints its directory, then where the programs of this machine are.
+/// Makes a bundle for `unpackInside`. Prints its directory, where `tar` ($1) is among this machine's programs, and then where the programs of this machine are.
 const UNPACK_SCRIPT: StringView =
-    "d=$(mktemp -d /tmp/ceedocker-ids-XXXXXX) && cd \"$d\" && mkdir root state root/proc root/dev root/target && : > root/archive || exit 1; echo \"$d\"; for p in usr bin sbin lib lib32 lib64 libx32 nix gnu; do if [ -L \"/$p\" ]; then ln -s \"$(readlink \"/$p\")\" \"root/$p\" || exit 1; elif [ -d \"/$p\" ]; then mkdir \"root/$p\" && echo \"/$p\" || exit 1; fi; done";
+    "d=$(mktemp -d /tmp/ceedocker-ids-XXXXXX) && cd \"$d\" && mkdir root state root/proc root/dev root/target && : > root/archive || exit 1; echo \"$d\"; case \"$1\" in /usr/*|/bin/*|/sbin/*|/lib*|/nix/*|/gnu/*) echo \"$1\" ;; *) readlink -f \"$1\" || exit 1 ;; esac; for p in usr bin sbin lib lib32 lib64 libx32 nix gnu; do if [ -L \"/$p\" ]; then ln -s \"$(readlink \"/$p\")\" \"root/$p\" || exit 1; elif [ -d \"/$p\" ]; then mkdir \"root/$p\" && echo \"/$p\" || exit 1; fi; done";
 
 /// Unpacks `archive` in `folder`, a path from the root of a container's files at `rootfs`, with this machine's `tar`.
 ///
@@ -223,7 +221,7 @@ const UNPACK_SCRIPT: StringView =
 /// that has nothing else of this machine than its programs, which it cannot change; nor does it run a program of the container.
 public fn unpackInside(rootfs: StringView, folder: StringView, archive: StringView) -> Result<ProcessOutput, IoError> {
     let tar = findOnPath("tar") ?? { return Err(IoError.NotFound); };
-    let made = Process.capture("sh", commandWords(["-c", UNPACK_SCRIPT][..]), null)?;
+    let made = Process.capture("sh", commandWords(["-c", UNPACK_SCRIPT, "sh", tar.view()][..]), null)?;
     if (made.status != 0) {
         return Ok(made);
     }
@@ -235,9 +233,12 @@ public fn unpackInside(rootfs: StringView, folder: StringView, archive: StringVi
         "{\"destination\":\"/proc\",\"type\":\"proc\",\"source\":\"proc\"},{\"destination\":\"/dev\",\"type\":\"tmpfs\",\"source\":\"tmpfs\",\"options\":[\"nosuid\",\"mode=755\",\"size=64k\"]}",
     )!;
     var dir: StringView = "";
+    var program: StringView = "";
     for (line in listing.view().split("\n")) {
         if (dir.length == 0) {
             dir = line;
+        } else if (program.length == 0) {
+            program = line;
         } else if (line.length > 0) {
             appendBind(mut mounts, line, line, programs);
         }
@@ -248,12 +249,13 @@ public fn unpackInside(rootfs: StringView, folder: StringView, archive: StringVi
     var config = String.from(
         "{\"ociVersion\":\"1.0.2\",\"root\":{\"path\":\"root\",\"readonly\":true},\"process\":{\"args\":[",
     )!;
-    appendJsonString(mut config, tar.view());
-    // With only one ID there is nobody else to give a file to.
-    for (word in ["--numeric-owner", if (containersHaveOnlyRoot()) "--no-same-owner" else "--same-owner", "-C"]) {
-        config.append(",")!;
-        appendJsonString(mut config, word);
+    appendJsonString(mut config, program);
+    config.append(",\"--numeric-owner\"")!;
+    if (containersHaveOnlyRoot()) {
+        // There is nobody else to give a file to.
+        config.append(",\"--no-same-owner\"")!;
     }
+    config.append(",\"-C\"")!;
     config.append(",")!;
     appendJsonString(mut config, sentence(["/target", folder][..]).view());
     config.append(",\"-xpf\",\"/archive\"],\"env\":[\"PATH=/usr/bin:/bin:/usr/sbin:/sbin\"]")!;

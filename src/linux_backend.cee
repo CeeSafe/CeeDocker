@@ -1573,10 +1573,9 @@ public struct LinuxNativeBackend {
     /// The same for a container that the runtime may not have created.
     fn prepareRun(borrow this, id: StringView, isTty: bool, isCreated: bool) -> Result<void, BackendError> {
         forgetSharedFiles();
-        // Until `docker cp` is done with its files.
-        let before = this.currentRun(id);
-        let making = if (isCreated && this.isWaiting(id)) Some(this.lockContainerName(id)?) else null;
-        if (making.isSome() && this.currentRun(id).view() != before.view()) {
+        // Until `docker cp` is done with its files. Of starts at the same time only the first goes on.
+        let making = this.lockContainerName(id)?;
+        if (this.currentRun(id).length > 0) {
             let what = sentence(["container ", id, " was started by another command"][..]);
             return Err(BackendError.of(BackendErrorKind.Conflict, what.view()));
         }
@@ -2571,6 +2570,9 @@ public struct LinuxNativeBackend {
 
     /// Tag an existing local image reference under a new repository:tag.
     public fn tagImage(borrow this, srcRef: StringView, dstRef: StringView) -> Result<void, BackendError> {
+        // Before the lock on all images, as a pull of that name has it when it waits for them.
+        let dstName = this.imageName(dstRef);
+        let lock = this.lockImage(dstName.view())?;
         // Neither the source nor its layers go before the new image has them too.
         let using = lockLayers(this.paths, LayerLock.Images, FileLock.Shared)?;
         let srcRootfs = this.imageFolder(srcRef) ?? {
@@ -2580,11 +2582,9 @@ public struct LinuxNativeBackend {
             return Err(BackendError.of(BackendErrorKind.NotFound, "Source image not found"));
         };
         let srcName = this.imageName(srcRef);
-        let dstName = this.imageName(dstRef);
         if (srcName.view() == dstName.view()) {
             return Ok();
         }
-        let lock = this.lockImage(dstName.view())?;
         let dstOld = this.imageFolder(dstRef) ?? String.create();
         let dstSafe = safeImageDirName(dstName.view());
         let dstImgDir = joinPath(this.paths.imagesDir.view(), dstSafe.view());
