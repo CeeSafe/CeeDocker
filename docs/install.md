@@ -47,6 +47,8 @@ The rest of this page is for building it yourself, and for special cases.
     └── sqlite/           github.com/CeeSafe/sqlite
 ```
 
+CeeUI has to be at commit `0aceba1`, as later ones need a newer compiler: `git -C CeeUI checkout 0aceba1`.
+
 ### To run on macOS
 
 - A Mac with Apple silicon.

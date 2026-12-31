@@ -112,8 +112,8 @@ public fn mountTableText(path: StringView) -> String {
     return out;
 }
 
-/// How many mounts of the table `text` are neither at `root` nor in it.
-public fn mountsOutside(text: StringView, root: StringView) -> usize {
+/// How many mounts of the table `text` are at `root` or in it.
+public fn mountsInside(text: StringView, root: StringView) -> usize {
     var count: usize = 0;
     for (line in text.split("\n")) {
         var place: StringView = "";
@@ -124,7 +124,7 @@ public fn mountsOutside(text: StringView, root: StringView) -> usize {
             }
             i += 1;
         }
-        if (place.length > 0 && place != root && !place.startsWith(joinPath(root, "").view())) {
+        if (place.length > 0 && (place == root || place.startsWith(joinPath(root, "").view()))) {
             count += 1;
         }
     }
@@ -157,7 +157,6 @@ fn filesCommand() -> i32 {
     let path = Process.argument(4) ?? { return 1; };
     let archive = Process.argument(5) ?? "";
     let placesInRoot = mountTableText(root);
-    let outside = mountsOutside(mountTable(File.open(MOUNT_TABLE).ok()).view(), placesInRoot.view());
     // Where only the container sees files.
     var hidden = Vector<String>.create();
     var i: usize = 6;
@@ -175,6 +174,7 @@ fn filesCommand() -> i32 {
             continue;
         }
         let options = if (isReadOnly) "rbind,ro" else "rbind";
+        let before = mountsInside(mountTable(File.open(MOUNT_TABLE).ok()).view(), placesInRoot.view());
         // Opened before, as the mount may be over this too.
         let table = File.open(MOUNT_TABLE).ok();
         let status = Process.run("mount", commandWords(["-o", options, source, place.view()][..])).ok() ?? 1;
@@ -183,8 +183,9 @@ fn filesCommand() -> i32 {
             return 1;
         }
         // Another container may change a folder of a volume to a link meanwhile. Then this process may see that container's files as
-        // this machine's programs, and must start none.
-        if (outside == 0 || mountsOutside(mountTable(table).view(), placesInRoot.view()) != outside) {
+        // this machine's programs, and must start none. What counts is that there is one more in here: the mounts of other
+        // containers come and go, and a container can only move those that are in here already.
+        if (mountsInside(mountTable(table).view(), placesInRoot.view()) <= before) {
             Console.writeErrorLine($"what the container has at {destination} changed meanwhile");
             return 1;
         }

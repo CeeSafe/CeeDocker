@@ -1479,7 +1479,7 @@ public struct LinuxNativeBackend {
     /// Prepare the files of container `cid` and have the runtime create it. One that is `isRemade` keeps the files and
     /// the log it has, on the image's files at `lower`. The runtime does not create it if that can be left to its start,
     /// which would have to delete that again. What is left to do now is its network. `forRun` is for one that
-    /// `startDetached` starts at once; any other is noted as waiting for its start.
+    /// `startDetached` starts at once; if that is new, it is not noted as waiting for its start.
     fn makeContainer(
         borrow this,
         cid: StringView,
@@ -1570,7 +1570,8 @@ public struct LinuxNativeBackend {
         }
         let gateway = hostGateway(this.paths, netName, this.rootless) ?? String.create();
         addExtraHosts(this.paths.rootfsPath(cid).view(), spec.host.extraHosts, gateway.view());
-        if (isLeft && !forRun) {
+        // One made anew stays in lists all the time: its old exit code goes before its run is noted.
+        if (isLeft && (!forRun || isRemade)) {
             if (writeFileText(this.paths.waitingPath(cid).view(), "") is Err(e)) {
                 return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
             }
@@ -3474,6 +3475,7 @@ impl RuntimeBackend for LinuxNativeBackend {
         if (started.isErr() && hasEnded && this.currentRun(id).length == 0) {
             // The runtime does not know it, so without this it would not be in lists.
             this.recordLost(id);
+            let _ = File.remove(this.paths.waitingPath(id).view());
         }
         return started;
     }

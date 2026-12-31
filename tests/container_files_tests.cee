@@ -72,11 +72,11 @@ fn mountsOfReadOnlyContainersCanBeWritten() -> Result<void, TestFailure> {
 }
 
 @test
-fn mountsOutsideAreCounted() -> Result<void, TestFailure> {
+fn mountsInsideAreCounted() -> Result<void, TestFailure> {
     let table = "21 1 8:1 / / rw - ext4 /dev/a rw\n22 21 0:5 / /r\\040b rw - tmpfs t rw\n23 21 0:6 / /r\\040b/c rw - tmpfs t rw\n24 21 0:7 / /r\\040bc rw - tmpfs t rw\n";
     Check.equalText("/r\\040b", mountTableText("/r b").view())?;
-    Check.isTrue(mountsOutside(table, mountTableText("/r b").view()) == 2, "all but two")?;
-    return Check.isTrue(mountsOutside("", "/r") == 0, "none");
+    Check.isTrue(mountsInside(table, mountTableText("/r b").view()) == 2, "it and the one in it")?;
+    return Check.isTrue(mountsInside("", "/r") == 0, "none");
 }
 
 fn answerOf(status: i32) -> Result<Vector<u8>, BackendError> {
