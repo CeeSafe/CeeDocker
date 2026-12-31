@@ -59,6 +59,11 @@ public fn lockLayers(
     return Ok(file);
 }
 
+/// Ends the lock that `lockLayers` gave, at once also if another thread is just starting a program.
+public fn unlockLayers(file: borrow File, what: LayerLock) {
+    let _ = file.unlock(placeOf(what), 1);
+}
+
 /// Whether images can be made of layers here.
 public fn canShareLayers(paths: borrow LinuxNativePaths, rootless: bool) -> bool =>
     !rootless && !hasMountSign(paths.root.view());

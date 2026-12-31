@@ -202,6 +202,12 @@ fn dnsServersAreRead() -> Result<void, TestFailure> {
     for (wrong in ["dns.example", "1.2.3", "1.2.3.4.5", "1.2.3.256", "1.2.3.+4", "1.2..4", "::1\nsearch x", "::1%eth0", ""]) {
         Check.isTrue(parseDnsServer(wrong).isErr(), wrong)?;
     }
+    for (wrong in [":", "1:2", "fd00:::53", "12345::53", "1::2::3", "::1.2.3"][..]) {
+        Check.isTrue(parseDnsServer(wrong).isErr(), wrong)?;
+    }
+    for (right in ["::1", "2001:4860:4860::8888", "::ffff:1.2.3.4", "1:2:3:4:5:6:7:8"][..]) {
+        Check.isTrue(parseDnsServer(right).isOk(), right)?;
+    }
     let asked = parseCreateSpec("n", "{\"Image\":\"i\",\"HostConfig\":{\"Dns\":[\"9.9.9.9\"]}}").ok()!;
     Check.equalText("9.9.9.9", asked.host.dns[0].view())?;
     Check.isTrue(parseCreateSpec("n", "{\"Image\":\"i\",\"HostConfig\":{\"Dns\":[\"x\"]}}").isErr(), "not an address")?;

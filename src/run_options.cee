@@ -334,7 +334,7 @@ public fn parseDnsServer(text: StringView) -> Result<String, String> {
         isIpv6 = isIpv6 && (byte >= '0' && byte <= ':' || byte >= 'a' && byte <= 'f' || byte >= 'A' && byte <= 'F' ||
             byte == '.');
     }
-    if (!isIpv6 && !isIpv4(address)) {
+    if (if (isIpv6) SocketAddresses.parseIp(address, 53).isNull() else !isIpv4(address)) {
         return Err(sentence(["'", text, "' is not the IP address of a DNS server"][..]));
     }
     return Ok(String.from(address)!);

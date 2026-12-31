@@ -849,7 +849,13 @@ public fn buildLinuxImageFromDockerfile(
     };
     folder.remove();
     // Now nothing of this build needs the layers.
+    if (borrow state.store is Some(store)) {
+        store.close();
+    }
     state.store = null;
+    if (borrow state.layerLock is Some(file)) {
+        unlockLayers(file, LayerLock.Layers);
+    }
     state.layerLock = null;
     trimLayersAfterBuild(backend, mut state.log);
     let image = saved?;

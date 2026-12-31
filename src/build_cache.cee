@@ -196,6 +196,12 @@ public struct LayerStore {
         });
     }
 
+    /// Lets others remove layers again. The end of the store does that too, but later if another thread is just starting a
+    /// program, which has the open files until it runs.
+    public fn close(borrow this) {
+        let _ = this.lock.unlock(0, 1);
+    }
+
     /// The ID of the layer for `key`.
     public fn find(borrow this, key: StringView) -> String? {
         let id = readFileText(joinPath(joinPath(this.folder.view(), "keys").view(), key).view()).ok() ?? {
@@ -451,6 +457,8 @@ fn trimOldLayers(folder: StringView, limit: u64, before: u64, imagesDir: StringV
                 })!;
             }
         }
+        // As in `LayerStore.close`.
+        let _ = lock.unlock(0, 1);
     }
     for (path in gone.view()) {
         let _ = cleanupDir(path.view());
