@@ -169,6 +169,10 @@ fn isEmptyObject(value: borrow JsonValue) -> bool => match (value.asObject()) {
 /// Whether a signature policy is the usual one, which lets every image in.
 public fn acceptsAnything(policy: StringView) -> bool {
     let parsed = Json.parse(policy.bytes()).ok() ?? { return false; };
+    // An escape can hide any of the words.
+    if (policy.indexOf("\\").isSome()) {
+        return false;
+    }
     for (word in ["reject", "signedBy", "sigstoreSigned"][..]) {
         if (policy.indexOf(word).isSome()) {
             return false;
@@ -526,7 +530,16 @@ struct RegistryPull {
         var hops = 0;
         while (response.status() >= 301 && response.status() <= 308 && hops < 5) {
             let next = addressAfter(response) ?? { return Err(PullProblem.NoHttps); };
-            let _ = await response.finish(this.registry);
+            // This reads what else it sends, which may stall.
+            let ended: Result<bool, PullProblem> = await Async.timeout(
+                REGISTRY_STALL_MS,
+                PullProblem.Silent,
+                async () => {
+                    let _ = await response.finish(this.registry);
+                    return Ok(true);
+                },
+            );
+            let _ = ended?;
             response = if (next.view().startsWith(home.view())) await this.ask(this.registry, next.view(), token)?
                 else await this.ask(this.files, next.view(), "")?;
             hops += 1;

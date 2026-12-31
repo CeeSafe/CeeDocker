@@ -56,6 +56,20 @@ fn volumesAreShownInTheirPlaces() -> Result<void, TestFailure> {
 }
 
 @test
+fn mountsOfReadOnlyContainersCanBeWritten() -> Result<void, TestFailure> {
+    var mounts = Vector<MountInfo>.create();
+    mounts.push(mountOf("/v/a", "/data", "volume", false))!;
+    mounts.push(mountOf("/v/b", "/data/fixed", "volume", true))!;
+    for (path in ["/data", "/data/", "/data/x/y"][..]) {
+        Check.isTrue(isInWritableMount(mounts, path), path)?;
+    }
+    for (path in ["/", "/dat", "/database", "/data/fixed", "/data/fixed/x", "/data/../etc"][..]) {
+        Check.isFalse(isInWritableMount(mounts, path), path)?;
+    }
+    return Ok();
+}
+
+@test
 fn mountsOutsideAreCounted() -> Result<void, TestFailure> {
     let table = "21 1 8:1 / / rw - ext4 /dev/a rw\n22 21 0:5 / /r\\040b rw - tmpfs t rw\n23 21 0:6 / /r\\040b/c rw - tmpfs t rw\n24 21 0:7 / /r\\040bc rw - tmpfs t rw\n";
     Check.equalText("/r\\040b", mountTableText("/r b").view())?;

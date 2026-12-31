@@ -128,6 +128,25 @@ public fn mountsOutside(text: StringView, root: StringView) -> usize {
     return count;
 }
 
+/// Whether `path` of a container is in one of `mounts` that can be written. A mount in a mount counts for what is in it.
+public fn isInWritableMount(mounts: borrow Vector<MountInfo>, path: StringView) -> bool {
+    var longest: usize = 0;
+    var isWritable = false;
+    for (part in path.split("/")) {
+        if (part == "..") {
+            return false;
+        }
+    }
+    for (mount in mounts.view()) {
+        let place = mount.destination.view();
+        if (place.length > longest && (path == place || path.startsWith(joinPath(place, "").view()))) {
+            longest = place.length;
+            isWritable = !mount.readOnly;
+        }
+    }
+    return isWritable;
+}
+
 /// `linux-files`, which `filesWords` describes. What it mounts is for this process only, so it goes when this ends.
 fn filesCommand() -> i32 {
     let task = Process.argument(2) ?? "";

@@ -575,7 +575,9 @@ fn dispatchWsl(command: StringView) -> i32 {
     for (i in 1..Process.argumentCount()) {
         words.push(Process.argument(i) ?? "")!;
     }
-    let owned = if (isEngineOverSsh()) sshArguments(sshHost(), WSL_RUN, words, Console.isTerminal(ConsoleStream.Input))
+    // A terminal over there changes line ends, and mixes errors into the output, which may go to a file here.
+    let isTty = Console.isTerminal(ConsoleStream.Input) && Console.isTerminal(ConsoleStream.Output);
+    let owned = if (isEngineOverSsh()) sshArguments(sshHost(), WSL_RUN, words, isTty)
         else ownWslArguments(WSL_RUN, words);
     var args = Vector<StringView>.create();
     for (arg in owned.view()) {

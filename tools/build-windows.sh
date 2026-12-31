@@ -26,8 +26,10 @@ done
 exec zig cc -target $CPU-windows-gnu -w "\$@" -lws2_32 -lbcrypt -lcrypt32 -ladvapi32 -liphlpapi -luser32 -lgdi32 \\
     -lshell32 -lshlwapi -lole32 -loleaut32 -luuid -lcomdlg32 -lwinspool -ldwmapi -limm32
 EOF
+# Without debug information (-s), which has this machine's paths and is most of the file.
 cat > "$WORK/cc-linux" <<EOF
 #!/bin/sh
+case " \$* " in *" -c "*) ;; *) set -- "\$@" -s ;; esac
 exec zig cc -target $CPU-linux-musl -w "\$@"
 EOF
 chmod +x "$WORK/cc-windows" "$WORK/cc-linux"

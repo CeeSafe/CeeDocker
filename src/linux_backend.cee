@@ -1283,7 +1283,7 @@ public struct LinuxNativeBackend {
             // The runtime makes the places of its mounts, so that has to create it first.
             return Ok(null);
         }
-        if (task == FilesTask.Write && info.host.readOnlyRoot) {
+        if (task == FilesTask.Write && info.host.readOnlyRoot && !isInWritableMount(info.mounts, path)) {
             return Err(BackendError.of(BackendErrorKind.InvalidInput, "container rootfs is marked read-only"));
         }
         this.showEnded(id)?;
@@ -2416,7 +2416,9 @@ public struct LinuxNativeBackend {
         if (needsHostPort(whole)) {
             chooseHostPorts(mut whole, this.listContainers(true)?)?;
         }
-        let made = match (this.lookupImageRootfs(spec.image.view())) {
+        // Before volumes that stay get files of an image for another platform.
+        let isFit = this.checkAskedPlatform(spec);
+        let made = if (isFit.isErr()) isFit else match (this.lookupImageRootfs(spec.image.view())) {
             Some(rootfs) => fillVolumes(this.paths, whole, volumes, rootfs.view()),
             // The next step tells about it.
             null => Ok(),
@@ -2430,6 +2432,15 @@ public struct LinuxNativeBackend {
             return Err(e);
         }
         return Ok(NewContainer { id: cid, volumes: volumes, isNoted: isNoted, making: making });
+    }
+
+    /// An error if the image of `spec` is here for another platform than it asks for.
+    fn checkAskedPlatform(borrow this, spec: borrow CreateSpec) -> Result<void, BackendError> {
+        if (spec.platform.length == 0) {
+            return Ok();
+        }
+        let config = loadLinuxImageConfig(this.paths, this.imageName(spec.image.view()).view());
+        return checkPlatform(spec.image.view(), config, askedPlatform(spec.platform.view())?.view());
     }
 
     /// Leaves container `id`, which could not be made or started, as if it had never been made. Its folder goes too, unless it
@@ -3041,6 +3052,11 @@ public struct LinuxNativeBackend {
             let _ = cleanupDir(dirNameOf(rootfs.view()));
             return Err(e);
         }
+        // They are of the image that had this name before.
+        let _ = File.remove(linuxImageConfigPath(this.paths, reference).view());
+        let _ = cleanupDir(
+            joinPath(joinPath(this.paths.imagesDir.view(), safeImageDirName(reference).view()).view(), "oci").view(),
+        );
         this.recordImage(reference, "local-tar", this.imageSize(rootfs.view()), rootfs.view(), metaNowUnixSeconds());
         let _ = making.unlock(0, 1);
         this.retireRootfs(old.view(), rootfs.view());
