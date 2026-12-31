@@ -153,7 +153,9 @@ public fn updateContainer(
         return Err(BackendError.of(BackendErrorKind.InvalidInput, why));
     }
     let hasLimits = change.memoryBytes.isSome() || change.nanoCpus.isSome();
-    if (info.isRunning() && hasLimits) {
+    // One that the runtime has made, but not started, has its limits already too.
+    let isMade = info.status.view() == "created" && !backend.isWaiting(id);
+    if ((info.isRunning() || isMade) && hasLimits) {
         limitRunning(backend, id, change)?;
     }
     let path = backend.paths.metaJsonPath(id);

@@ -353,8 +353,29 @@ fn foundRuntime() -> String {
 /// service has not, so each would know only its own containers: for root it is always /run.
 public fn keepRuntimeStateInOnePlace() {
     if (Environment.variable("XDG_RUNTIME_DIR").isSome() && fileExists("/proc/version") && !isRootlessProcess()) {
+        let had = Environment.variable("XDG_RUNTIME_DIR") ?? "";
+        let _ = Environment.setVariable(OsStringView.fromText(LOGIN_DIR), OsStringView.fromText(had));
         let _ = Environment.removeVariable(OsStringView.fromText("XDG_RUNTIME_DIR"));
     }
+}
+
+/// Has the XDG_RUNTIME_DIR that `keepRuntimeStateInOnePlace` took away.
+const LOGIN_DIR: StringView = "CEEDOCKER_LOGIN_RUNTIME_DIR";
+
+/// Where `skopeo login` and `podman login` write by themselves; empty if there is no such folder.
+public fn loginRuntimeDir() -> String {
+    let own = Environment.variable("XDG_RUNTIME_DIR") ?? "";
+    return String.from(if (own.length > 0) own else Environment.variable(LOGIN_DIR) ?? "")!;
+}
+
+/// Runs `skopeo`, which finds the logins of the user.
+fn captureSkopeo(program: StringView, args: borrow Vector<StringView>) -> Result<ProcessOutput, IoError> {
+    let logins = loginRuntimeDir();
+    var options = ChildOptions.inherit();
+    if (logins.length > 0) {
+        options.setEnvironment("XDG_RUNTIME_DIR", logins.view())!;
+    }
+    return Process.captureWith(program, args, null, options);
 }
 
 fn isRootlessProcess() -> bool {
@@ -2714,7 +2735,7 @@ public struct LinuxNativeBackend {
         args.push("copy")!;
         args.push(src.view())!;
         args.push(dst.view())!;
-        let pushRes: Result<String, BackendError> = match (Process.capture(skopeo.view(), args, null)) {
+        let pushRes: Result<String, BackendError> = match (captureSkopeo(skopeo.view(), args)) {
             Ok(o) => {
                 if (o.status != 0) {
                     Err(BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()))
@@ -3167,7 +3188,7 @@ public struct LinuxNativeBackend {
         let indexPath = joinPath(ociDir.view(), "index.json");
         let oldIndex = readFileText(indexPath.view()).ok() ?? String.create();
         if (!pulledHere(source, platform, ociDir.view())) {
-            let o = match (Process.capture(skopeo.view(), sArgs, null)) {
+            let o = match (captureSkopeo(skopeo.view(), sArgs)) {
                 Ok(done) => done,
                 Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); },
             };

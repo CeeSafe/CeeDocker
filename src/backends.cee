@@ -24,6 +24,13 @@ fn savedBackendKind() -> BackendKind {
     return kind;
 }
 
+/// Has the saved choice read again, in a program that goes on while others change it.
+public fn forgetSavedBackend() {
+    var guard = SAVED_CHOICE.lock();
+    let known = guard.data();
+    *known = null;
+}
+
 public fn configuredBackendKind() -> BackendKind {
     if (isWindowsHost()) {
         return BackendKind.Wsl;

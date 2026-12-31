@@ -44,7 +44,7 @@ public fn canUseSystemd(root: StringView, uid: u32, user: StringView, bus: Strin
 }
 
 /// The commands that may put a process into a container that runs.
-const COMMANDS_WITH_EXEC: StringView = " exec daemon compose ";
+const COMMANDS_WITH_EXEC: StringView = " exec daemon compose ui ";
 
 /// Set for the program that `runInUserScope` starts.
 const IN_SCOPE: StringView = "CEEDOCKER_IN_SCOPE";

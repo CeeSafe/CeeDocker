@@ -81,6 +81,8 @@ fn isChanging(engine: TrayEngine) -> bool => engine == TrayEngine.Starting || en
 
 /// Looks at the engine once. While it is being started or stopped, that thread says how it is.
 fn lookAtEngine() {
+    // `ceedocker engine use` may have changed it.
+    forgetSavedBackend();
     let backend = ActiveBackend.configured();
     var containers: usize = 0;
     let engine = match (backend.listContainers(false)) {
