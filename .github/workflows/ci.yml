@@ -8,7 +8,7 @@ on:
 
 env:
   # The version ceesafe.toml requires; change both together, with the sums below from that release's SHA256SUMS.
-  CEESAFEC_VERSION: "0.95.127"
+  CEESAFEC_VERSION: "0.95.139"
 
 jobs:
   build-and-check:
@@ -18,10 +18,10 @@ jobs:
         include:
           - os: ubuntu-latest
             asset: ceesafec-linux-x64.tar.gz
-            sha256: 7f736fd2d89bbea890f27bb15428fb4b70311d9a4a8de86d25eed382dbb03f44
+            sha256: aff97e8375ed5afe2367252e85122f346961b27e79c3280a6563504a56bc5fab
           - os: macos-15
             asset: ceesafec-osx-arm64.tar.gz
-            sha256: 0543e523d7fd224222bf2dbb463f4fbef58477699f021ee2f892bb27b9b50598
+            sha256: 23a8b940db5faf6775611921a84de73023fcb000e4975feb33136e9e3a788cd4
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out CeeDocker
@@ -45,8 +45,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: CeeSafe/CeeUI
-          # The last one for the compiler here: 0.13.0 needs ceesafec 0.95.139. Change it together with CEESAFEC_VERSION and docs/install.md.
-          ref: 0aceba145b6227b048c7e0c642b684b94c266b5d
+          # v0.13.0. A later one may need a newer compiler. Change it together with CEESAFEC_VERSION and docs/install.md.
+          ref: 132fe62a023b5402491262cf821ca342ba120e39
           path: ws/CeeSafeApps/CeeUI
 
       - name: Check out sqlite

@@ -63,20 +63,21 @@ The compiler asks for the open file's kind with a stat of `/dev/fd/N` (`descript
 takes no answer for "not a regular file". The reason for the missing answer is not known. `fstat` on the descriptor would not
 need the path.
 
-**Workaround:** run it again. No wrong program comes of it, as the build stops.
+**Workaround:** run it again. No wrong program comes of it, as the build stops. Since 0.95.131 the message gives the reason why
+the kind could not be checked.
 
 ---
 
 ## 2. Tooling Gaps
 
-### 2.1 Source scanner parses macOS AppleDouble `._*.cee` files
+### 2.1 Source scanner parses macOS AppleDouble `._*.cee` files (fixed in 0.95.135)
 
 - **Observed on:** `ceesafec 0.95.115` on Linux after extracting a macOS-created `tar` archive.
 - **Symptom:** `ceesafec check` treats `src/._*.cee` (and dependency `._*.cee` files) as CeeSafe source files and fails with `error[N0001]: unexpected character U+0000` / `error[N0364]` across every dependency package.
 - **Workaround:** Use `COPYFILE_DISABLE=1 tar ...` and/or `find ... -name '._*' -delete` after extraction.
 - **Suggested improvement:** Ignore `._*` dot-underscore metadata files in `ceesafec`'s source directory discovery.
 
-### 2.2 The generated C is deleted when the C compiler fails (minor)
+### 2.2 The generated C is deleted when the C compiler fails (minor; since 0.95.135 a note names the workaround)
 
 - **Observed on:** Windows 11 MSVC failure — `ceesafec` deleted its temp directory (`AppData\Local\Temp\ceesafe-*\main.c`) after `cl` exited non-zero, so we had to locate the corresponding `rt.h` line in a sibling benchmark's emitted output.
 - **Workaround:** `ceesafec build --emit c -o <dir>` writes the same C, with `rt.h` and the runtime, without calling the C compiler.
