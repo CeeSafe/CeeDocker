@@ -32,7 +32,7 @@ The rest of this page is for building it yourself, and for special cases.
 
 ### To build
 
-- [CeeSafe](https://github.com/CeeSafe/CeeSafe)'s compiler, `ceesafec`, in exactly version **0.95.127**. `ceesafe.toml` pins it. If another version is installed,
+- [CeeSafe](https://github.com/CeeSafe/CeeSafe)'s compiler, `ceesafec`, in exactly version **0.95.139**. `ceesafe.toml` pins it. If another version is installed,
   the scripts in `tools/` use the copy `~/.ceesafe/bin/ceesafec-VERSION`, where there is one.
 - These repositories, checked out next to each other. `ceesafe.toml` finds them by path. `ceesafec fetch` downloads the
   packages of [CeeSafe.Web](https://github.com/CeeSafe/CeeSafe.Web):
@@ -47,7 +47,7 @@ The rest of this page is for building it yourself, and for special cases.
     └── sqlite/           github.com/CeeSafe/sqlite
 ```
 
-CeeUI has to be at commit `0aceba1`, as later ones need a newer compiler: `git -C CeeUI checkout 0aceba1`.
+CeeUI has to be at version 0.13.0, as later ones may need a newer compiler: `git -C CeeUI checkout v0.13.0`.
 
 ### To run on macOS
 
