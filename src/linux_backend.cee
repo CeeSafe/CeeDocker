@@ -1682,7 +1682,22 @@ public struct LinuxNativeBackend {
         // Before the exit code is there, as whoever restarts it waits for that.
         let isRestart = this.isRestarting(id) && this.currentRun(id).view() == run;
         if (this.noteExitCode(id, run, exitCode) && !isRestart && this.isAutoRemove(id)) {
-            let _ = this.removeContainer(id, true);
+            this.removeAfterRun(id, run);
+        }
+    }
+
+    /// Removes container `id` of `--rm`, whose `run` has ended, and its volumes. Another may have its name by now, which stays.
+    fn removeAfterRun(borrow this, id: StringView, run: StringView) {
+        let making = this.lockContainerName(id).ok() ?? { return; };
+        if (this.currentRun(id).view() != run) {
+            return;
+        }
+        let volumes = imageVolumesOf(this.paths, id);
+        let removed = this.removeLocked(id, true);
+        // Whoever has the lock on the volumes may wait for this one.
+        let _ = making.unlock(placeOfName(id), 1);
+        if (removed.isOk()) {
+            this.removeVolumesOf(volumes);
         }
     }
 
@@ -1727,13 +1742,15 @@ public struct LinuxNativeBackend {
         isCreated: bool,
         isLocked: bool,
     ) -> Result<void, BackendError> {
-        let _ = this.prepareRun(id, isTty, isCreated, isLocked)?;
+        // Until it runs: a removal has to find all that a start makes.
+        let making = if (isLocked) null else Some(this.lockContainerName(id)?);
+        let _ = this.prepareRun(id, isTty, isCreated, true)?;
         let before = sizeOfLog(this.paths.logPath(id).view());
         let run = this.currentRun(id);
         let exe = match (Process.executable()) {
             Ok(p) => p,
             Err(e) => {
-                this.finishRun(id, run.view(), 125);
+                let _ = this.noteExitCode(id, run.view(), 125);
                 return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
             }
         };
@@ -1768,14 +1785,14 @@ public struct LinuxNativeBackend {
         match (Process.capture("sh", args, null)) {
             Ok(o) => {
                 if (o.status != 0) {
-                    this.finishRun(id, run.view(), 125);
+                    let _ = this.noteExitCode(id, run.view(), 125);
                     return Err(
                         BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view().trim()),
                     );
                 }
             }
             Err(e) => {
-                this.finishRun(id, run.view(), 125);
+                let _ = this.noteExitCode(id, run.view(), 125);
                 return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
             }
         }
@@ -2377,12 +2394,17 @@ public struct LinuxNativeBackend {
     public fn removeWithVolumes(borrow this, id: StringView, force: bool) -> Result<void, BackendError> {
         let volumes = if (isResourceName(id)) imageVolumesOf(this.paths, id) else Vector<String>.create();
         this.removeOnly(id, force)?;
+        this.removeVolumesOf(volumes);
+        return Ok();
+    }
+
+    /// Removes those of `volumes`, which a removed container had from its image, that no other uses.
+    fn removeVolumesOf(borrow this, volumes: borrow Vector<String>) {
         if (volumes.length > 0) {
             // Another container that is being made may use them.
-            let alone = lockVolumes(this.paths, FileLock.Exclusive)?;
+            let alone = lockVolumes(this.paths, FileLock.Exclusive).ok() ?? { return; };
             let _ = removeUnusedVolumes(this.paths, volumes, false);
         }
-        return Ok();
     }
 
     /// Makes a container. With `forRun`, `startDetached` has to start it at once; see `makeContainer`.
@@ -2555,6 +2577,13 @@ public struct LinuxNativeBackend {
         if (!isResourceName(id)) {
             return Err(BackendError.of(BackendErrorKind.InvalidInput, "invalid container name"));
         }
+        // A start of it that is going on, as by its restart policy, would leave its network behind.
+        let making = this.lockContainerName(id)?;
+        return this.removeLocked(id, force);
+    }
+
+    /// The same for a caller that has the lock on the name.
+    fn removeLocked(borrow this, id: StringView, force: bool) -> Result<void, BackendError> {
         let netns = this.readMetaNetns(id);
         let networks = this.networksOf(id);
         var ports = Vector<PortMapping>.create();
