@@ -2500,10 +2500,9 @@ public fn routeDockerApi(
                     appendJsonKvString(mut b, "Variant", platformVariant(settings.platform.view()), true);
                 }
                 appendJsonKvU64(mut b, "Size", img.sizeBytes, true);
-                if (known is Some(config)) {
-                    b.append(",\"Config\":")!;
-                    b.append(ociSettings(config).view())!;
-                }
+                // Clients count on it, also for an image without settings.
+                b.append(",\"Config\":")!;
+                b.append(ociSettings(known ?? LinuxImageConfig.empty()).view())!;
                 b.append("}")!;
                 return HttpResponse.json(200, "OK", b);
             }
