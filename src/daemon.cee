@@ -1956,7 +1956,7 @@ fn superviseRestartPoliciesLoop() {
             let ti = restartTracker(mut trackers, c.id.view(), notedRestarts(c.id.view()));
             if (limit > 0 && trackers[ti].count >= limit) {
                 // Kept for a prune and `compose logs -f`, which may run in another process: it stays as it is.
-                markRestartsSpent(c.id.view());
+                markRestartsSpentAfter(c.id.view(), limit);
                 continue;
             }
             forgetAttachedRuns(c.id.view());

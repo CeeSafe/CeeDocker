@@ -1965,7 +1965,7 @@ public fn routeDockerApi(
                     _ => {}
                 }
             }
-            let pid = if (info.isRunning() && backend.isLinuxNative()) backend.linux.firstProcess(id.view()) else 0u64;
+            let pid = if (info.isRunning()) backend.firstProcess(id.view()) else 0u64;
             appendContainerInspectJson(mut b, info, truncate<u64>(exitCode), pid);
             return HttpResponse.json(200, "OK", b);
         }

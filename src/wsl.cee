@@ -267,8 +267,23 @@ fn cmdApiBridge() -> i32 {
     }
 }
 
+/// Whether `request` ends or restarts a container, which may take as long as the container likes.
+public fn mayTakeLong(request: StringView) -> bool {
+    let line = request[..request.indexOf("\r\n") ?? request.length];
+    if (!line.startsWith("POST ") || !line.contains("/containers/")) {
+        return false;
+    }
+    let target = line[5..];
+    let path = target[..target.indexOf("?") ?? target.indexOf(" ") ?? target.length];
+    return path.endsWith("/stop") || path.endsWith("/restart");
+}
+
 async fn exchangeForBridge(path: StringView, request: StringView) -> Result<Vector<u8>, AsyncError> =>
-    await Async.timeout(BRIDGE_TIMEOUT_MS, AsyncError.TimedOut, async () => await exchangeShared(path, request));
+    if (mayTakeLong(request)) await exchangeShared(path, request) else await Async.timeout(
+        BRIDGE_TIMEOUT_MS,
+        AsyncError.TimedOut,
+        async () => await exchangeShared(path, request),
+    );
 
 struct WslBridge {
     child: ChildProcess;

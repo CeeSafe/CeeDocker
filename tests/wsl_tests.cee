@@ -114,3 +114,14 @@ fn aJobOfTheLoginSessionKeepsItsWords() -> Result<void, TestFailure> {
     )?;
     return Check.isTrue(job.view().contains("<dict><key>HOME</key><string>/Users/me</string></dict>"), job.view());
 }
+
+@test
+fn stopsHaveNoDeadline() -> Result<void, TestFailure> {
+    for (line in ["POST /containers/a/stop HTTP/1.1\r\n\r\n", "POST /v1.44/containers/a/restart?t=300 HTTP/1.1\r\n"][..]) {
+        Check.isTrue(mayTakeLong(line), line)?;
+    }
+    for (line in ["GET /containers/stop/json HTTP/1.1\r\n", "POST /containers/stop/start HTTP/1.1\r\n", "POST /images/x/stop HTTP/1.1\r\n", ""][..]) {
+        Check.isFalse(mayTakeLong(line), line)?;
+    }
+    return Ok();
+}

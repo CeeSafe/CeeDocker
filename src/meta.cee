@@ -414,6 +414,18 @@ public struct MetaStore {
         return Ok();
     }
 
+    /// The same, if `tries` or more are still noted: a client that has just started the container cleared them.
+    public fn setSpentAfter(borrow mut this, id: StringView, tries: u64) -> Result<void, SqliteError> {
+        var params = Params.create();
+        params.add(SqliteValue.text(id)?)?;
+        params.add(SqliteValue.Integer(truncate<i64>(tries)))?;
+        let _ = this.connection.execute(
+            "INSERT OR IGNORE INTO restart_spent SELECT id FROM restart_tried WHERE id = ? AND count >= ?",
+            borrow params,
+        )?;
+        return Ok();
+    }
+
     public fn isSpent(borrow mut this, id: StringView) -> Result<bool, SqliteError> {
         let params = idParams(id)?;
         let found = this.connection.scalar("SELECT 1 FROM restart_spent WHERE id = ?", borrow params)?;
@@ -716,6 +728,19 @@ fn trySetSpent(id: StringView) -> Result<void, SqliteError> {
 /// starts or removes it clears that (`clearContainerStopped`).
 public fn markRestartsSpent(id: StringView) {
     match (trySetSpent(id)) {
+        Ok(_) => {}
+        Err(e) => { warnMeta("noting a container's used-up restarts", borrow e); }
+    }
+}
+
+fn trySetSpentAfter(id: StringView, tries: u64) -> Result<void, SqliteError> {
+    var store = openMetaStore()?;
+    return store.setSpentAfter(id, tries);
+}
+
+/// The same after `tries` of them, but not if a client has started the container since.
+public fn markRestartsSpentAfter(id: StringView, tries: u64) {
+    match (trySetSpentAfter(id, tries)) {
         Ok(_) => {}
         Err(e) => { warnMeta("noting a container's used-up restarts", borrow e); }
     }

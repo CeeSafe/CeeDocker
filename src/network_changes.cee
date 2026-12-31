@@ -191,11 +191,15 @@ fn networkState(backend: borrow LinuxNativeBackend, id: StringView) -> Result<Ne
 fn giveNamespace(backend: borrow LinuxNativeBackend, state: borrow mut NetworkState) -> Result<void, BackendError> {
     if (backend.isWaiting(state.id.view())) {
         // No process has begun, so there is no namespace yet either.
-        if (backend.makeNetns(state.id.view()) == NewNetns.None) {
+        let made = backend.makeNetns(state.id.view());
+        if (made == NewNetns.None) {
             return Err(refused(["cannot make a network for container ", state.id.view()][..]));
         }
         state.netns = backend.paths.netnsPath(state.id.view());
         state.cniId = newCniId(state.id.view());
+        if (made == NewNetns.Bare) {
+            bringLoopbackUp(state.cniId.view(), state.netns.view())?;
+        }
         state.live = backend.paths.netnsPath(state.id.view());
         return Ok();
     }
