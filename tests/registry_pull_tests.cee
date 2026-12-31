@@ -83,6 +83,7 @@ fn settingsForRegistriesAreLeftToSkopeo() -> Result<void, TestFailure> {
     Check.isFalse(acceptsAnything("{\"default\": [{\"type\": \"reject\"}]}"), "case 16")?;
     Check.isFalse(acceptsAnything("{\"default\": [{\"type\": \"insecureAcceptAnything\"}], \"transports\": {\"docker\": {\"ghcr.io\": [{\"type\": \"signedBy\"}]}}}"), "case 17")?;
     Check.isFalse(acceptsAnything("not JSON"), "case 18")?;
+    Check.isFalse(acceptsAnything("{\"default\": [{\"type\": \"re\\u006aect\"}], \"transports\": {\"docker\": {\"ghcr.io\": [{\"type\": \"insecureAcceptAnything\"}]}}}"), "an escape")?;
     Check.isFalse(mayHaveLogin(String.from("{\"auths\": {}, \"currentContext\": \"ceedocker\"}")!), "case 19")?;
     Check.isTrue(mayHaveLogin(String.from("{\"auths\": {\"ghcr.io\": {}}}")!), "case 20")?;
     Check.isTrue(mayHaveLogin(String.from("{\"credsStore\": \"desktop\"}")!), "case 21")?;

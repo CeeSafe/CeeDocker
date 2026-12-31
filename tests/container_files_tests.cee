@@ -44,15 +44,31 @@ fn volumesAreShownInTheirPlaces() -> Result<void, TestFailure> {
     mounts.push(mountOf("/v/data", "/data", "volume", false))!;
     mounts.push(mountOf("size=1m", "/tmp", "tmpfs", false))!;
     mounts.push(mountOf("/home/a b", "/in", "bind", true))!;
-    let writing = filesWords(FilesTask.Write, "/r", "/", "a.tar", Vector<MountInfo>.create(), true);
+    let writing = filesWords(FilesTask.Write, "/r", "/", "a.tar", Vector<MountInfo>.create(), true, false);
     Check.equalText("linux-files|write-alone|/r|/|a.tar", joinWords(writing, "|").view())?;
-    let inPlace = filesWords(FilesTask.Write, "/r", "/", "a.tar", Vector<MountInfo>.create(), false);
+    let fixed = filesWords(FilesTask.Write, "/r", "/", "a.tar", Vector<MountInfo>.create(), true, true);
+    Check.equalText("linux-files|write-mounts|/r|/|a.tar", joinWords(fixed, "|").view())?;
+    let inPlace = filesWords(FilesTask.Write, "/r", "/", "a.tar", Vector<MountInfo>.create(), false, false);
     Check.equalText("linux-files|write|/r|/|a.tar", joinWords(inPlace, "|").view())?;
-    let words = filesWords(FilesTask.Read, "/r", "/data/x", "", mounts, true);
+    let words = filesWords(FilesTask.Read, "/r", "/data/x", "", mounts, true, false);
     return Check.equalText(
         "linux-files|read|/r|/data/x||rw|/v/data|/data|ro|/home/a b|/in",
         joinWords(words, "|").view(),
     );
+}
+
+@test
+fn mountsOfReadOnlyContainersCanBeWritten() -> Result<void, TestFailure> {
+    var mounts = Vector<MountInfo>.create();
+    mounts.push(mountOf("/v/a", "/data", "volume", false))!;
+    mounts.push(mountOf("/v/b", "/data/fixed", "volume", true))!;
+    for (path in ["/data", "/data/", "/data/x/y"][..]) {
+        Check.isTrue(isInWritableMount(mounts, path), path)?;
+    }
+    for (path in ["/", "/dat", "/database", "/data/fixed", "/data/fixed/x", "/data/../etc"][..]) {
+        Check.isFalse(isInWritableMount(mounts, path), path)?;
+    }
+    return Ok();
 }
 
 @test

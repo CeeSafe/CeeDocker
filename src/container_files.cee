@@ -55,7 +55,8 @@ public fn placeInRoot(root: StringView, path: StringView) -> (String, String)? {
 }
 
 /// The words that have this program do `task` in the file system `root`, with the folders of `mounts` in their places. The
-/// archive to unpack is at `archive`. Without root nothing can be mounted, and `canMount` is false.
+/// archive to unpack is at `archive`. Without root nothing can be mounted, and `canMount` is false. With `isFixed` only what is
+/// in mounts can be written.
 public fn filesWords(
     task: FilesTask,
     root: StringView,
@@ -63,10 +64,12 @@ public fn filesWords(
     archive: StringView,
     mounts: borrow Vector<MountInfo>,
     canMount: bool,
+    isFixed: bool,
 ) -> Vector<String> {
     var out = Vector<String>.create();
     // Without mounts of its own it only says where the folder is, as it is in a user namespace, or needs one to unpack.
-    let what = if (task == FilesTask.Write && canMount) "write-alone" else task.word();
+    let alone = if (isFixed) "write-mounts" else "write-alone";
+    let what = if (task == FilesTask.Write && canMount) alone else task.word();
     for (word in ["linux-files", what, root, path, archive][..]) {
         out.push(String.from(word)!)!;
     }
@@ -128,6 +131,25 @@ public fn mountsOutside(text: StringView, root: StringView) -> usize {
     return count;
 }
 
+/// Whether `path` of a container is in one of `mounts` that can be written. A mount in a mount counts for what is in it.
+public fn isInWritableMount(mounts: borrow Vector<MountInfo>, path: StringView) -> bool {
+    var longest: usize = 0;
+    var isWritable = false;
+    for (part in path.split("/")) {
+        if (part == "..") {
+            return false;
+        }
+    }
+    for (mount in mounts.view()) {
+        let place = mount.destination.view();
+        if (place.length > longest && (path == place || path.startsWith(joinPath(place, "").view()))) {
+            longest = place.length;
+            isWritable = !mount.readOnly;
+        }
+    }
+    return isWritable;
+}
+
 /// `linux-files`, which `filesWords` describes. What it mounts is for this process only, so it goes when this ends.
 fn filesCommand() -> i32 {
     let task = Process.argument(2) ?? "";
@@ -167,7 +189,7 @@ fn filesCommand() -> i32 {
             return 1;
         }
     }
-    if (task == "write" || task == "write-alone") {
+    if (task == "write" || task == "write-alone" || task == "write-mounts") {
         let folder = pathInRoot(root, path) ?? { return FILES_MISSING; };
         if (isUnderAny(hidden, folder.view())) {
             return FILES_NOT_SHOWN;
@@ -184,7 +206,7 @@ fn filesCommand() -> i32 {
             Console.writeLine(inside);
             return 0;
         }
-        return match (unpackInside(root, inside, archive)) {
+        return match (unpackInside(root, inside, archive, task == "write-mounts")) {
             Ok(out) => {
                 let _ = Console.writeErrorLine(bytesToString(out.stderr.view()).view().trim());
                 if (out.status == 0) 0 else 1
