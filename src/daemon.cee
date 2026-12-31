@@ -1171,17 +1171,18 @@ fn followLinuxContainer(
     ask: LogAsk,
     outputCh: borrow Channel<Vector<u8>>,
     stdinCh: Channel<Vector<u8>>,
-) {
+) -> u64 {
     let rx = stdinCh.clone();
     let inputPath = backend.linux.inputPath(id);
     let writer = Thread.spawn(move () => inputFileWorker(inputPath, rx));
     let logPath = containerLogPath(backend, id);
-    followLog(backend, id, logPath.view(), isTty, probes, ask, outputCh, borrow stdinCh);
+    let end = followLog(backend, id, logPath.view(), isTty, probes, ask, outputCh, borrow stdinCh);
     stdinCh.close();
     match (writer) {
         Ok(t) => { t.join(); }
         Err(_) => {}
     }
+    return end;
 }
 
 /// Follow the log of container `id` of Apple's `container` until it ends or `stdinCh` is closed. Only where its file is not
@@ -1268,7 +1269,8 @@ fn followAppleContainer(
 }
 
 /// Follow what running container `id` writes into `outputCh`, and pass on what comes by `stdinCh` where the container
-/// takes it, until the container ends or `stdinCh` is closed. Closes `outputCh`.
+/// takes it, until the container ends or `stdinCh` is closed. Closes `outputCh`. Returns up to where the
+/// log was read, if it was.
 fn followContainer(
     id: StringView,
     isTty: bool,
@@ -1276,17 +1278,20 @@ fn followContainer(
     ask: LogAsk,
     outputCh: Channel<Vector<u8>>,
     stdinCh: Channel<Vector<u8>>,
-) {
+) -> u64? {
     let backend = ActiveBackend.configured();
+    var end: u64? = null;
     if (backend.isLinuxNative()) {
-        followLinuxContainer(borrow backend, id, isTty, probes, ask, borrow outputCh, stdinCh);
+        end = Some(followLinuxContainer(borrow backend, id, isTty, probes, ask, borrow outputCh, stdinCh));
     } else {
         let logPath = containerLogPath(borrow backend, id);
         if (fileExists(logPath.view())) {
             // What the client types has nowhere to go.
             let typed = stdinCh.clone();
             let reader = Thread.spawn(move () => { while (typed.recv() is Some(_typed)) {} });
-            followLog(borrow backend, id, logPath.view(), isTty, probes, ask, borrow outputCh, borrow stdinCh);
+            end = Some(
+                followLog(borrow backend, id, logPath.view(), isTty, probes, ask, borrow outputCh, borrow stdinCh),
+            );
             stdinCh.close();
             if (reader is Ok(t)) {
                 t.join();
@@ -1296,6 +1301,7 @@ fn followContainer(
         }
     }
     outputCh.close();
+    return end;
 }
 
 /// Write a running container's output to its attached client. Returns true when the container has ended, or the client
@@ -1376,7 +1382,7 @@ async fn handleRunningAttach(
             let _ = await set.spawn(
                 async move () => {
                     await Async.blocking(move () => {
-                        followContainer(
+                        let _ = followContainer(
                             runId.view(),
                             isTty,
                             !isTty,
