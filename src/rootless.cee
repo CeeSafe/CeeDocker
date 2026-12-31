@@ -219,7 +219,13 @@ const UNPACK_SCRIPT: StringView =
 ///
 /// The files, volumes and archive may all come from an attacker, and links in them lead anywhere. So `tar` runs in a container
 /// that has nothing else of this machine than its programs, which it cannot change; nor does it run a program of the container.
-public fn unpackInside(rootfs: StringView, folder: StringView, archive: StringView) -> Result<ProcessOutput, IoError> {
+/// With `isFixed` the files at `rootfs` cannot change, but what is mounted in them can.
+public fn unpackInside(
+    rootfs: StringView,
+    folder: StringView,
+    archive: StringView,
+    isFixed: bool,
+) -> Result<ProcessOutput, IoError> {
     let tar = findOnPath("tar") ?? { return Err(IoError.NotFound); };
     let made = Process.capture("sh", commandWords(["-c", UNPACK_SCRIPT, "sh", tar.view()][..]), null)?;
     if (made.status != 0) {
@@ -244,7 +250,8 @@ public fn unpackInside(rootfs: StringView, folder: StringView, archive: StringVi
         }
     }
     appendBind(mut mounts, archive, "/archive", "\"bind\",\"ro\",\"rprivate\"");
-    appendBind(mut mounts, rootfs, "/target", "\"rbind\",\"rprivate\"");
+    let changes = if (isFixed) "\"rbind\",\"ro\",\"rprivate\"" else "\"rbind\",\"rprivate\"";
+    appendBind(mut mounts, rootfs, "/target", changes);
 
     var config = String.from(
         "{\"ociVersion\":\"1.0.2\",\"root\":{\"path\":\"root\",\"readonly\":true},\"process\":{\"args\":[",

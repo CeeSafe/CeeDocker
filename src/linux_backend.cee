@@ -1283,7 +1283,9 @@ public struct LinuxNativeBackend {
             // The runtime makes the places of its mounts, so that has to create it first.
             return Ok(null);
         }
-        if (task == FilesTask.Write && info.host.readOnlyRoot && !isInWritableMount(info.mounts, path)) {
+        // A link in a mount may lead out of it: the files are also mounted read-only for this. Without root they cannot be.
+        let isFixed = info.host.readOnlyRoot && (this.rootless || !isInWritableMount(info.mounts, path));
+        if (task == FilesTask.Write && isFixed) {
             return Err(BackendError.of(BackendErrorKind.InvalidInput, "container rootfs is marked read-only"));
         }
         this.showEnded(id)?;
@@ -1306,7 +1308,15 @@ public struct LinuxNativeBackend {
             Ok(found) => found,
             Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); }
         };
-        let words = filesWords(task, this.paths.rootfsPath(id).view(), path, packed.view(), mounts, !this.rootless);
+        let words = filesWords(
+            task,
+            this.paths.rootfsPath(id).view(),
+            path,
+            packed.view(),
+            mounts,
+            !this.rootless,
+            info.host.readOnlyRoot,
+        );
         var args = Vector<StringView>.create();
         if (!this.rootless) {
             args.push("--mount")!;
@@ -1321,7 +1331,7 @@ public struct LinuxNativeBackend {
         if (task == FilesTask.Write && this.rootless && borrow ran is Ok(found) && found.status == 0) {
             let said = bytesToString(found.stdout.view());
             let folder = if (said.view().endsWith("\n")) said.view()[..said.length - 1] else said.view();
-            ran = unpackInside(this.paths.rootfsPath(id).view(), folder, packed.view());
+            ran = unpackInside(this.paths.rootfsPath(id).view(), folder, packed.view(), false);
         }
         if (task == FilesTask.Write) {
             let _ = File.remove(packed.view());
