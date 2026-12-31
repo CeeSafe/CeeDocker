@@ -24,6 +24,13 @@ fn savedBackendKind() -> BackendKind {
     return kind;
 }
 
+/// Has the saved choice read again, in a program that goes on while others change it.
+public fn forgetSavedBackend() {
+    var guard = SAVED_CHOICE.lock();
+    let known = guard.data();
+    *known = null;
+}
+
 public fn configuredBackendKind() -> BackendKind {
     if (isWindowsHost()) {
         return BackendKind.Wsl;
@@ -98,6 +105,9 @@ public struct ActiveBackend {
     }
 
     public fn isLinuxNative(borrow this) -> bool => this.isLinux;
+
+    /// The process ID, on this machine, that a running container began with; 0 where it has none here.
+    public fn firstProcess(borrow this, id: StringView) -> u64 => if (this.isLinux) this.linux.firstProcess(id) else 0;
 
     public fn binaryPath(borrow this) -> StringView =>
         if (this.isShared) this.shared.containerProgram()

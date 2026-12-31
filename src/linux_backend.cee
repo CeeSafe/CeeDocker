@@ -353,8 +353,29 @@ fn foundRuntime() -> String {
 /// service has not, so each would know only its own containers: for root it is always /run.
 public fn keepRuntimeStateInOnePlace() {
     if (Environment.variable("XDG_RUNTIME_DIR").isSome() && fileExists("/proc/version") && !isRootlessProcess()) {
+        let had = Environment.variable("XDG_RUNTIME_DIR") ?? "";
+        let _ = Environment.setVariable(OsStringView.fromText(LOGIN_DIR), OsStringView.fromText(had));
         let _ = Environment.removeVariable(OsStringView.fromText("XDG_RUNTIME_DIR"));
     }
+}
+
+/// Has the XDG_RUNTIME_DIR that `keepRuntimeStateInOnePlace` took away.
+const LOGIN_DIR: StringView = "CEEDOCKER_LOGIN_RUNTIME_DIR";
+
+/// Where `skopeo login` and `podman login` write by themselves; empty if there is no such folder.
+public fn loginRuntimeDir() -> String {
+    let own = Environment.variable("XDG_RUNTIME_DIR") ?? "";
+    return String.from(if (own.length > 0) own else Environment.variable(LOGIN_DIR) ?? "")!;
+}
+
+/// Runs `skopeo`, which finds the logins of the user.
+fn captureSkopeo(program: StringView, args: borrow Vector<StringView>) -> Result<ProcessOutput, IoError> {
+    let logins = loginRuntimeDir();
+    var options = ChildOptions.inherit();
+    if (logins.length > 0) {
+        options.setEnvironment("XDG_RUNTIME_DIR", logins.view())!;
+    }
+    return Process.captureWith(program, args, null, options);
 }
 
 fn isRootlessProcess() -> bool {
@@ -1458,7 +1479,7 @@ public struct LinuxNativeBackend {
     /// Prepare the files of container `cid` and have the runtime create it. One that is `isRemade` keeps the files and
     /// the log it has, on the image's files at `lower`. The runtime does not create it if that can be left to its start,
     /// which would have to delete that again. What is left to do now is its network. `forRun` is for one that
-    /// `startDetached` starts at once; any other is noted as waiting for its start.
+    /// `startDetached` starts at once; if that is new, it is not noted as waiting for its start.
     fn makeContainer(
         borrow this,
         cid: StringView,
@@ -1549,7 +1570,8 @@ public struct LinuxNativeBackend {
         }
         let gateway = hostGateway(this.paths, netName, this.rootless) ?? String.create();
         addExtraHosts(this.paths.rootfsPath(cid).view(), spec.host.extraHosts, gateway.view());
-        if (isLeft && !forRun) {
+        // One made anew stays in lists all the time: its old exit code goes before its run is noted.
+        if (isLeft && (!forRun || isRemade)) {
             if (writeFileText(this.paths.waitingPath(cid).view(), "") is Err(e)) {
                 return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
             }
@@ -1661,7 +1683,22 @@ public struct LinuxNativeBackend {
         // Before the exit code is there, as whoever restarts it waits for that.
         let isRestart = this.isRestarting(id) && this.currentRun(id).view() == run;
         if (this.noteExitCode(id, run, exitCode) && !isRestart && this.isAutoRemove(id)) {
-            let _ = this.removeContainer(id, true);
+            this.removeAfterRun(id, run);
+        }
+    }
+
+    /// Removes container `id` of `--rm`, whose `run` has ended, and its volumes. Another may have its name by now, which stays.
+    fn removeAfterRun(borrow this, id: StringView, run: StringView) {
+        let making = this.lockContainerName(id).ok() ?? { return; };
+        if (this.currentRun(id).view() != run) {
+            return;
+        }
+        let volumes = imageVolumesOf(this.paths, id);
+        let removed = this.removeLocked(id, true);
+        // Whoever has the lock on the volumes may wait for this one.
+        let _ = making.unlock(placeOfName(id), 1);
+        if (removed.isOk()) {
+            this.removeVolumesOf(volumes);
         }
     }
 
@@ -1706,13 +1743,15 @@ public struct LinuxNativeBackend {
         isCreated: bool,
         isLocked: bool,
     ) -> Result<void, BackendError> {
-        let _ = this.prepareRun(id, isTty, isCreated, isLocked)?;
+        // Until it runs: a removal has to find all that a start makes.
+        let making = if (isLocked) null else Some(this.lockContainerName(id)?);
+        let _ = this.prepareRun(id, isTty, isCreated, true)?;
         let before = sizeOfLog(this.paths.logPath(id).view());
         let run = this.currentRun(id);
         let exe = match (Process.executable()) {
             Ok(p) => p,
             Err(e) => {
-                this.finishRun(id, run.view(), 125);
+                let _ = this.noteExitCode(id, run.view(), 125);
                 return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
             }
         };
@@ -1747,14 +1786,14 @@ public struct LinuxNativeBackend {
         match (Process.capture("sh", args, null)) {
             Ok(o) => {
                 if (o.status != 0) {
-                    this.finishRun(id, run.view(), 125);
+                    let _ = this.noteExitCode(id, run.view(), 125);
                     return Err(
                         BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view().trim()),
                     );
                 }
             }
             Err(e) => {
-                this.finishRun(id, run.view(), 125);
+                let _ = this.noteExitCode(id, run.view(), 125);
                 return Err(BackendError.of(BackendErrorKind.IoError, e.message()));
             }
         }
@@ -2356,12 +2395,17 @@ public struct LinuxNativeBackend {
     public fn removeWithVolumes(borrow this, id: StringView, force: bool) -> Result<void, BackendError> {
         let volumes = if (isResourceName(id)) imageVolumesOf(this.paths, id) else Vector<String>.create();
         this.removeOnly(id, force)?;
+        this.removeVolumesOf(volumes);
+        return Ok();
+    }
+
+    /// Removes those of `volumes`, which a removed container had from its image, that no other uses.
+    fn removeVolumesOf(borrow this, volumes: borrow Vector<String>) {
         if (volumes.length > 0) {
             // Another container that is being made may use them.
-            let alone = lockVolumes(this.paths, FileLock.Exclusive)?;
+            let alone = lockVolumes(this.paths, FileLock.Exclusive).ok() ?? { return; };
             let _ = removeUnusedVolumes(this.paths, volumes, false);
         }
-        return Ok();
     }
 
     /// Makes a container. With `forRun`, `startDetached` has to start it at once; see `makeContainer`.
@@ -2534,6 +2578,13 @@ public struct LinuxNativeBackend {
         if (!isResourceName(id)) {
             return Err(BackendError.of(BackendErrorKind.InvalidInput, "invalid container name"));
         }
+        // A start of it that is going on, as by its restart policy, would leave its network behind.
+        let making = this.lockContainerName(id)?;
+        return this.removeLocked(id, force);
+    }
+
+    /// The same for a caller that has the lock on the name.
+    fn removeLocked(borrow this, id: StringView, force: bool) -> Result<void, BackendError> {
         let netns = this.readMetaNetns(id);
         let networks = this.networksOf(id);
         var ports = Vector<PortMapping>.create();
@@ -2714,7 +2765,7 @@ public struct LinuxNativeBackend {
         args.push("copy")!;
         args.push(src.view())!;
         args.push(dst.view())!;
-        let pushRes: Result<String, BackendError> = match (Process.capture(skopeo.view(), args, null)) {
+        let pushRes: Result<String, BackendError> = match (captureSkopeo(skopeo.view(), args)) {
             Ok(o) => {
                 if (o.status != 0) {
                     Err(BackendError.of(BackendErrorKind.CommandFailed, bytesToString(o.stderr.view()).view()))
@@ -3167,7 +3218,7 @@ public struct LinuxNativeBackend {
         let indexPath = joinPath(ociDir.view(), "index.json");
         let oldIndex = readFileText(indexPath.view()).ok() ?? String.create();
         if (!pulledHere(source, platform, ociDir.view())) {
-            let o = match (Process.capture(skopeo.view(), sArgs, null)) {
+            let o = match (captureSkopeo(skopeo.view(), sArgs)) {
                 Ok(done) => done,
                 Err(e) => { return Err(BackendError.of(BackendErrorKind.IoError, e.message())); },
             };
@@ -3424,6 +3475,7 @@ impl RuntimeBackend for LinuxNativeBackend {
         if (started.isErr() && hasEnded && this.currentRun(id).length == 0) {
             // The runtime does not know it, so without this it would not be in lists.
             this.recordLost(id);
+            let _ = File.remove(this.paths.waitingPath(id).view());
         }
         return started;
     }

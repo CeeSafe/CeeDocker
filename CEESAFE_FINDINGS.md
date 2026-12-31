@@ -96,6 +96,7 @@ need the path.
 | **A child of a windowed program opens a console window on Windows** | `Process.spawn` and `capture` give `CreateProcessW` no `CREATE_NO_WINDOW`, and `ChildOptions` has nothing for it. `ceedocker tray` starts `wsl.exe`, so it is a console program that its shortcut starts with `conhost.exe --headless` (`src/tray.cee`). |
 | **No Unix sockets and no named pipes on Windows** | `AsyncUnixListener` is `Unsupported` there (ADR 0298 §6 has it as a later step). `docker.exe` takes either, so without them the API goes over TLS on a local port (`src/tls_api.cee`). |
 | **`Directory.createWith` is `Unsupported` on Windows** | Any mode is refused, also where the caller only wants the folder. `src/paths.cee` calls `Directory.create` there. |
+| **A lock on a file can outlive the `File`** | Closing the file ends its locks only when no other process has it open, and a program that another thread is just starting has a copy until its `exec`. In a loop beside such starts, 4 to 14 % of `tryLock` calls right after the end of the other `File` gave `false` (macOS). `File` could unlock what it locked before it closes. Code here that is followed by a `tryLock` calls `unlock` itself (`LayerStore.close` in `src/build_cache.cee`). |
 | **No recursive directory copy/delete/size** | Implemented small `copyDirContents`, `cleanupDir`, and `dirSizeBytes` helpers wrapping host tools. |
 
 **Not gaps** (listed here before, but the library has them):

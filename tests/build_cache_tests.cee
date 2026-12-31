@@ -155,6 +155,7 @@ fn layersAreFoundByTheirKey() -> Result<void, TestFailure> {
         let _ = writeFileText(joinPath(joinPath(folder.view(), id.view()).view(), "synced").view(), "");
         Check.isTrue(store.find(key.view()).isSome(), "a layer that is on the disk")?;
         Check.isTrue(trimLayers(folder.view(), 0, "").isNull(), "a build is running")?;
+        store.close();
     }
     let pruned = trimLayers(folder.view(), 0, "") ?? { return Check.isTrue(false, "no build is running"); };
     Check.isTrue(pruned.records.length == 1 && pruned.bytes > 0, "one layer")?;
@@ -174,6 +175,7 @@ fn keptLayer(folder: StringView, name: StringView, time: StringView) -> String {
     scratch.append(".kept")!;
     let id = store.keep(files.view(), key.view(), scratch.view()).ok()!;
     store.finish();
+    store.close();
     let _ = writeFileText(joinPath(joinPath(folder, id.view()).view(), "used").view(), time);
     let _ = writeFileText(joinPath(joinPath(folder, id.view()).view(), "size").view(), "1000");
     return key;
@@ -185,6 +187,7 @@ fn keptOf(folder: StringView, keys: borrow Vector<String>) -> String {
     for (key in keys.view()) {
         out.append(if (store.find(key.view()).isSome()) "x" else "-")!;
     }
+    store.close();
     return out;
 }
 

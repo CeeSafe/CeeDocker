@@ -239,7 +239,7 @@ struct LifeWatch {
 }
 
 /// Send what the file at `path` has of what `ask` is for, and what container `id` adds to it, until that ends, the time has
-/// come up to which `ask` wants it, or `stop` is closed. Each piece waits until the client has taken those before it. For `probes`, see `ATTACH_PROBE_MS`.
+/// come up to which `ask` wants it, or `stop` is closed. Returns up to where it was read. Each piece waits until the client has taken those before it. For `probes`, see `ATTACH_PROBE_MS`.
 fn followLog(
     backend: borrow ActiveBackend,
     id: StringView,
@@ -249,7 +249,7 @@ fn followLog(
     ask: LogAsk,
     outputCh: borrow Channel<Vector<u8>>,
     stop: borrow Channel<Vector<u8>>,
-) {
+) -> u64 {
     var life = LifeWatch.of(backend, id);
     var log = File.open(path).ok();
     var offset: u64 = 0;
@@ -267,7 +267,7 @@ fn followLog(
         let alive = !ended && !ask.isPast() && life.isAlive(backend, id);
         // What the file has now is not of the run that was followed.
         if (life.isOther || ended && life.hasOtherLog(backend, id)) {
-            return;
+            return offset;
         }
         if (log.isNull()) {
             log = File.open(path).ok();
@@ -276,7 +276,7 @@ fn followLog(
             // Emptied for another run.
             if ((f.length().ok() ?? offset) < offset) {
                 if (ask.isOneRun) {
-                    return;
+                    return offset;
                 }
                 offset = 0;
                 times = LogTimes.create();
@@ -298,12 +298,12 @@ fn followLog(
                     outputChunk(1, isTty, buf[..n])
                 };
                 if (!sendUnlessStopped(outputCh, stop, chunk)) {
-                    return;
+                    return offset;
                 }
             }
         }
         if (stop.isClosed() || ended) {
-            return;
+            return offset;
         }
         if (!alive) {
             // Once more, after what holds its output has written the rest.
@@ -565,7 +565,7 @@ async fn handleFollowedLogs(
             let _ = await set.spawn(
                 async move () => {
                     await Async.blocking(
-                        move () => { followContainer(runId.view(), isTty, false, ask, cOut, cStop); },
+                        move () => { let _ = followContainer(runId.view(), isTty, false, ask, cOut, cStop); },
                     );
                     return Ok();
                 },

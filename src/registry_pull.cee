@@ -102,9 +102,9 @@ public fn needsSkopeo(registry: StringView) -> bool {
     logins.push(joinPath(settings.view(), "auth.json"))!;
     logins.push(joinPath(home, ".docker/config.json"))!;
     logins.push(joinPath(home, ".dockercfg"))!;
-    let running = Environment.variable("XDG_RUNTIME_DIR") ?? "";
+    let running = loginRuntimeDir();
     if (running.length > 0) {
-        logins.push(joinPath(running, "containers/auth.json"))!;
+        logins.push(joinPath(running.view(), "containers/auth.json"))!;
     }
     logins.push(sentence(["/run/containers/", currentHostIdText().view(), "/auth.json"][..]))!;
     for (path in logins.view()) {

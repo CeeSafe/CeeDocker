@@ -9,14 +9,13 @@
 
 fn main() -> i32 {
     keepRuntimeFilesOffSharedTmp();
-    var noTray = Tray.none();
     let command = Process.argument(1) ?? {
         if (Process.executable() is Ok(program)) {
             if (trayAppOf(program.view()) is Some(trayApp)) {
                 return openTrayApp(trayApp.view());
             }
         }
-        return runDesktopUi(mut noTray);
+        return openDesktop();
     };
     if (command == "linux-files") {
         // Not for users: `filesOfEnded` starts it. In a user namespace it has no home folder.
@@ -49,10 +48,21 @@ fn main() -> i32 {
         if (shot.length > 0) {
             return runDesktopHeadless(shot.view(), tab.view());
         }
-        return runDesktopUi(mut noTray);
+        return openDesktop();
     }
     keepRuntimeStateInOnePlace();
     // It may be about files that the Mac has just written.
     forgetSharedFiles();
     return dispatchCli(command);
+}
+
+/// The desktop app, which has the same containers as the other commands and can run programs in them.
+fn openDesktop() -> i32 {
+    keepRuntimeStateInOnePlace();
+    if (configuredBackendKind() == BackendKind.LinuxNative &&
+        runInUserScope(LinuxNativeBackend.default(), "ui") is Some(status)) {
+        return status;
+    }
+    var noTray = Tray.none();
+    return runDesktopUi(mut noTray);
 }

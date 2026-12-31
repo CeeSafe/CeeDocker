@@ -63,7 +63,7 @@ fn linePrefix(name: StringView, width: usize) -> String {
 struct LogPiece {
     from: usize;
     bytes: Vector<u8>;
-    /// How long the container's log was when it ended.
+    /// Up to where the container's log was read when it ended.
     size: u64;
 }
 
@@ -147,6 +147,7 @@ fn followInto(
     let runId = String.from(id)!;
     let cOut = outputCh.clone();
     let cStop = stop.clone();
+    var size: u64? = null;
     // As with a terminal, so that it comes without Docker's frames.
     let follower = Thread.spawn(move () => followContainer(runId.view(), true, false, ask, cOut, cStop));
     if (follower is Ok(thread)) {
@@ -161,17 +162,20 @@ fn followInto(
         if (last.length > 0) {
             let _ = lines.send(LogPiece { from: from, bytes: last, size: 0 });
         }
-        thread.join();
+        // Not the length of the log: it may have the output of another run by now, which nobody has shown.
+        size = thread.join();
     } else {
         Console.writeErrorLine($"ceedocker compose: {id} cannot be followed: no thread could be started");
     }
-    let backend = ActiveBackend.configured();
-    let path = containerLogPath(borrow backend, id);
+    if (size.isNull()) {
+        let backend = ActiveBackend.configured();
+        size = Some(fileSize(containerLogPath(borrow backend, id).view()));
+    }
     let _ = lines.send(
         LogPiece {
             from: from,
             bytes: Vector<u8>.create(),
-            size: fileSize(path.view()),
+            size: size ?? 0,
         },
     );
 }
@@ -418,8 +422,13 @@ fn composeLogs(backend: borrow ActiveBackend, cf: borrow ComposeFile, argument: 
     var seemsOver = false;
     var failedLooks: u32 = 0;
     loop {
+        // What starts after the time that was asked for is not shown.
+        let isPast = command.ask.isPast();
+        if (isPast && following.followed == 0) {
+            break;
+        }
         let wait = if (seemsOver && pause > SECOND_LOOK_MS) SECOND_LOOK_MS else pause;
-        if (mustLook || (Clock.monotonicNanos() - looked) / 1000000 >= wait) {
+        if (!isPast && (mustLook || (Clock.monotonicNanos() - looked) / 1000000 >= wait)) {
             let waits = following.followStarted(backend, cf, command);
             looked = Clock.monotonicNanos();
             mustLook = false;

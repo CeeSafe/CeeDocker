@@ -1335,6 +1335,28 @@ fn readEnd(folder: StringView, info: borrow mut ContainerInfo) {
     }
 }
 
+/// The limits in `process` of a container's settings, as `--ulimit` takes them.
+fn ulimitsOfApple(process: borrow JsonValue) -> Vector<String> {
+    var out = Vector<String>.create();
+    let given = process.get("rlimits") ?? { return out; };
+    let limits = given.asArray() ?? { return out; };
+    for (limit in limits.view()) {
+        let full = jsonStr(limit, "limit");
+        let prefix: StringView = "RLIMIT_";
+        if (!full.view().startsWith(prefix)) {
+            continue;
+        }
+        let name = lowerCase(full.view()[prefix.length..]);
+        // What does not fit is no limit.
+        let soft = checkedTruncate<i64>(jsonU64(limit, "soft")) ?? -1;
+        let hard = checkedTruncate<i64>(jsonU64(limit, "hard")) ?? -1;
+        if (ulimitOf(name.view(), soft, hard) is Ok(text)) {
+            out.push(text)!;
+        }
+    }
+    return out;
+}
+
 public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
     var info = ContainerInfo {
         uid: String.create(),
@@ -1540,6 +1562,10 @@ public fn parseContainerObject(obj: borrow JsonValue) -> ContainerInfo {
             }
 
             info.host.readOnlyRoot = jsonBool(cfg, "readOnly");
+            info.host.init = jsonBool(cfg, "useInit");
+            if (cfg.get("initProcess") is Some(process)) {
+                info.host.ulimits = ulimitsOfApple(process);
+            }
             info.host.capAdd = jsonTexts(cfg, "capAdd");
             info.host.capDrop = jsonTexts(cfg, "capDrop");
             if (cfg.get("dns") is Some(dns)) {

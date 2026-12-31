@@ -431,6 +431,16 @@ fn hasLoopback(netns: StringView) -> bool {
     return routes.view().indexOf("127.0.0.1").isSome();
 }
 
+/// Gives the network namespace `netns` 127.0.0.1, if it has none.
+public fn bringLoopbackUp(cniId: StringView, netns: StringView) -> Result<void, BackendError> {
+    let cniDir = cniPluginsDir() ?? { return Ok(); };
+    if (!hasLoopback(netns)) {
+        let config = cniLoopbackConfigJson();
+        let _ = runCniPlugin(cniDir.view(), "loopback", "ADD", cniId, netns, "lo", config.view())?;
+    }
+    return Ok();
+}
+
 /// Attach the container whose network namespace is `netns` to `networks`, as `eth0`, `eth1` and so on, and note its address on
 /// each, unless there are no network plugins. Its ports are on the first. `cniId` names it to the plugins: unlike its name, it is not given to the next container of the same name, whose address and rules the
 /// removal of this one, which ends after `rm` returns, must not take.
@@ -443,9 +453,8 @@ public fn cniSetupContainer(
     isLoopbackUp: bool,
 ) -> Result<void, BackendError> {
     let cniDir = cniPluginsDir() ?? { return Ok(); };
-    if (!isLoopbackUp && !hasLoopback(netns)) {
-        let loCfg = cniLoopbackConfigJson();
-        let _ = runCniPlugin(cniDir.view(), "loopback", "ADD", cniId, netns, "lo", loCfg.view())?;
+    if (!isLoopbackUp) {
+        bringLoopbackUp(cniId, netns)?;
     }
 
     for (i in 0..networks.length) {

@@ -36,6 +36,7 @@ Version 1.8.0 has none of these problems:
 
 ## `linux-native` and `shared-vm`
 
+- **`docker cp` into a stopped container with `--read-only`** works only for its writable volumes, and only if CeeDocker runs as root.
 - **A script whose interpreter is missing,** or a file that is no program, exits with 1, as `crun` finds that out only after
   the start. In Docker, `docker run` exits with 127 for a missing interpreter.
 - **`ping` does not work** in containers without `--cap-add NET_RAW`.

@@ -45,6 +45,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: CeeSafe/CeeUI
+          # The last one for the compiler here: 0.13.0 needs ceesafec 0.95.139. Change it together with CEESAFEC_VERSION and docs/install.md.
+          ref: 0aceba145b6227b048c7e0c642b684b94c266b5d
           path: ws/CeeSafeApps/CeeUI
 
       - name: Check out sqlite

@@ -51,6 +51,23 @@ fn usedUpRestartsLastUntilAClientStartsOrRemovesTheContainer() -> Result<void, T
 }
 
 @test
+fn aStartKeepsTheTriesFromBeingUsedUp() -> Result<void, TestFailure> {
+    let root = freshRoot("spent-after");
+    var store = MetaStore.open(root.view())!;
+    store.setTried("web", 3)!;
+    store.setTried("db", 2)!;
+    store.setSpentAfter("db", 3)!;
+    Check.isFalse(store.isSpent("db")!, "it has one left")?;
+    // The start comes between the look at the tries and the mark.
+    store.clearStopped("web")!;
+    store.setSpentAfter("web", 3)!;
+    Check.isFalse(store.isSpent("web")!, "it was just started")?;
+    store.setTried("web", 3)!;
+    store.setSpentAfter("web", 3)!;
+    return Check.isTrue(store.isSpent("web")!, "all are used");
+}
+
+@test
 fn aRestartIsNotedUntilAClientStartsOrRemovesTheContainer() -> Result<void, TestFailure> {
     let root = freshRoot("tried");
     var store = MetaStore.open(root.view())!;
